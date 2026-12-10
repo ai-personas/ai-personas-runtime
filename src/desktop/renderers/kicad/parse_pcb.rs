@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::geom::{
-    pcb_fp_to_board, tessellate_arc_3pt, tessellate_cubic_bezier, triangulate_polygon, BBox,
+    bbox_of_pts, extract_stroke_width, graphic_layer, is_right_angle, pcb_fp_to_board,
+    tessellate_arc_3pt, tessellate_bezier_chain, triangulate_polygon, BBox,
 };
 use super::model::{
     PadKind, PadShape, PcbDoc, PcbFootprint, PcbGraphic, PcbLayerInfo, PcbPad, PcbTrack, PcbVia,
@@ -11,7 +12,6 @@ use super::model::{
 };
 use super::sexpr::{parse_root, Sexpr};
 
-const DEFAULT_THICKNESS_MM: f64 = 1.6;
 const DEFAULT_GRAPHIC_WIDTH_MM: f64 = 0.12;
 const DEFAULT_TRACK_WIDTH_MM: f64 = 0.2;
 const DEFAULT_VIA_SIZE_MM: f64 = 0.6;
@@ -20,7 +20,6 @@ const MAX_ZONE_FILLED_POLYS: usize = 2000;
 type FilledPoly = (Vec<[f64; 2]>, Vec<[u32; 3]>);
 
 /// Parse a KiCad 5/6/7/8/9 board file (`.kicad_pcb`) into a [`PcbDoc`].
-#[allow(dead_code)]
 pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
     let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad PCB".to_owned())?;
     if root.tag() != Some("kicad_pcb") {
@@ -29,18 +28,6 @@ pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
             root.tag().unwrap_or("<atom>")
         ));
     }
-
-    let version = root.child_atom("version").unwrap_or("").to_owned();
-    let thickness_mm = root
-        .child_by_tag("general")
-        .and_then(|g| g.child_f64("thickness"))
-        .filter(|&t| t > 0.0)
-        .unwrap_or(DEFAULT_THICKNESS_MM);
-    let title = root
-        .child_by_tag("title_block")
-        .and_then(|tb| tb.child_atom("title"))
-        .unwrap_or("")
-        .to_owned();
 
     let layers = root
         .child_by_tag("layers")
@@ -68,9 +55,6 @@ pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
     }
 
     let mut doc = PcbDoc {
-        version,
-        title,
-        thickness_mm,
         layers,
         nets,
         edge_cuts_bbox: BBox::empty(),
@@ -144,7 +128,6 @@ pub fn parse_pcb(src: &str) -> Result<PcbDoc, String> {
 }
 
 /// Parse a standalone KiCad footprint file (`.kicad_mod`) as a single-footprint [`PcbDoc`].
-#[allow(dead_code)]
 pub fn parse_footprint(src: &str) -> Result<PcbDoc, String> {
     let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad footprint".to_owned())?;
     if !matches!(root.tag(), Some("footprint" | "module")) {
@@ -154,21 +137,12 @@ pub fn parse_footprint(src: &str) -> Result<PcbDoc, String> {
         ));
     }
 
-    let version = root.child_atom("version").unwrap_or("").to_owned();
     let empty_nets = BTreeMap::new();
     let fp = parse_footprint_node(&root, &empty_nets, true);
-    let title = if !fp.lib_id.is_empty() {
-        fp.lib_id.clone()
-    } else {
-        fp.reference.clone()
-    };
     let layers = derive_footprint_layers(&fp);
     let bounds = fp.bbox;
 
     Ok(PcbDoc {
-        version,
-        title,
-        thickness_mm: DEFAULT_THICKNESS_MM,
         layers,
         nets: BTreeMap::new(),
         footprints: vec![fp],
@@ -187,17 +161,14 @@ fn parse_layers(layers_node: &Sexpr<'_>) -> Vec<PcbLayerInfo> {
     };
     let mut out = Vec::with_capacity(items.len().saturating_sub(1));
     for item in items.iter().skip(1) {
-        let Some(id) = item.i32_at(0) else {
+        if item.i32_at(0).is_none() {
             continue;
-        };
+        }
         let Some(name) = item.atom_at(1) else {
             continue;
         };
-        let kind = item.atom_at(2).unwrap_or("user").to_owned();
         out.push(PcbLayerInfo {
-            id,
             name: name.to_owned(),
-            kind,
         });
     }
     out
@@ -293,7 +264,6 @@ fn parse_track_segment(node: &Sexpr<'_>) -> Option<PcbTrack> {
     let pts = vec![start, end];
     let bbox = bbox_of_pts(&pts);
     Some(PcbTrack {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         pts,
         width: extract_stroke_width(node, DEFAULT_TRACK_WIDTH_MM),
         layer: node.child_atom("layer").unwrap_or("F.Cu").to_owned(),
@@ -310,7 +280,6 @@ fn parse_track_arc(node: &Sexpr<'_>) -> Option<PcbTrack> {
     }
     let bbox = bbox_of_pts(&pts);
     Some(PcbTrack {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         pts,
         width: extract_stroke_width(node, DEFAULT_TRACK_WIDTH_MM),
         layer: node.child_atom("layer").unwrap_or("F.Cu").to_owned(),
@@ -337,7 +306,6 @@ fn parse_via(node: &Sexpr<'_>) -> Option<PcbVia> {
         .unwrap_or(0);
 
     Some(PcbVia {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         at: [x, y],
         size,
         drill,
@@ -867,27 +835,6 @@ fn tessellate_legacy_arc(
     out
 }
 
-fn tessellate_bezier_chain(raw: &[[f64; 2]], steps: usize) -> Vec<[f64; 2]> {
-    if raw.len() < 4 {
-        return raw.to_vec();
-    }
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while idx + 3 < raw.len() {
-        let seg = tessellate_cubic_bezier(raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3], steps);
-        for pt in seg {
-            let dup = out.last().is_some_and(|p: &[f64; 2]| {
-                (p[0] - pt[0]).abs() <= 1e-9 && (p[1] - pt[1]).abs() <= 1e-9
-            });
-            if !dup {
-                out.push(pt);
-            }
-        }
-        idx += 3;
-    }
-    out
-}
-
 fn close_ring_if_needed(pts: &mut Vec<[f64; 2]>) {
     if pts.len() >= 3 {
         let first = pts[0];
@@ -896,14 +843,6 @@ fn close_ring_if_needed(pts: &mut Vec<[f64; 2]>) {
             pts.push(first);
         }
     }
-}
-
-fn extract_stroke_width(node: &Sexpr<'_>, default_w: f64) -> f64 {
-    node.child_by_tag("stroke")
-        .and_then(|s| s.child_f64("width"))
-        .or_else(|| node.child_f64("width"))
-        .filter(|&w| w > 0.0)
-        .unwrap_or(default_w)
 }
 
 fn extract_fill_default(node: &Sexpr<'_>, default_fill: bool) -> bool {
@@ -917,20 +856,6 @@ fn extract_fill_default(node: &Sexpr<'_>, default_fill: bool) -> bool {
             && kind != "0";
     }
     true
-}
-
-fn is_right_angle(deg: f64) -> bool {
-    let rem = deg.rem_euclid(90.0);
-    rem.min(90.0 - rem) < 1e-4
-}
-
-fn graphic_layer(g: &PcbGraphic) -> &str {
-    match g {
-        PcbGraphic::Line { layer, .. }
-        | PcbGraphic::Rect { layer, .. }
-        | PcbGraphic::Circle { layer, .. }
-        | PcbGraphic::Poly { layer, .. } => layer.as_str(),
-    }
 }
 
 fn include_graphic_bbox(bbox: &mut BBox, g: &PcbGraphic) {
@@ -973,14 +898,6 @@ fn include_pad_bbox(bbox: &mut BBox, pad: &PcbPad) {
     };
     bbox.include([pad.at_board[0] - rx, pad.at_board[1] - ry]);
     bbox.include([pad.at_board[0] + rx, pad.at_board[1] + ry]);
-}
-
-fn bbox_of_pts(pts: &[[f64; 2]]) -> BBox {
-    let mut b = BBox::empty();
-    for pt in pts {
-        b.include(*pt);
-    }
-    b
 }
 
 fn compute_pcb_bounds(doc: &PcbDoc) -> BBox {
@@ -1034,18 +951,6 @@ fn derive_footprint_layers(fp: &PcbFootprint) -> Vec<PcbLayerInfo> {
 
     names
         .into_iter()
-        .enumerate()
-        .map(|(idx, name)| {
-            let kind = if name.ends_with(".Cu") {
-                "signal"
-            } else {
-                "user"
-            };
-            PcbLayerInfo {
-                id: idx as i32,
-                name,
-                kind: kind.to_owned(),
-            }
-        })
+        .map(|name| PcbLayerInfo { name })
         .collect()
 }

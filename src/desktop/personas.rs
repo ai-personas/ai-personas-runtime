@@ -1,6 +1,7 @@
 //! Continuing identities have a workspace independent of the selected task.
 use super::super::design;
 use super::*;
+use crate::desktop::fmt::linear_to_srgb_u8;
 use eframe::egui::Stroke;
 
 impl App {
@@ -173,8 +174,7 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 10.0_f32;
                                     design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                                     ui.label(
-                                        RichText::new("Loading retained profile…")
-                                            .strong()
+                                        design::semibold("Loading retained profile…", 13.5_f32)
                                             .color(p.text),
                                     );
                                 });
@@ -585,7 +585,9 @@ impl App {
                             match fragment_map::entry_scope(entry, revision) {
                                 "fragments" => {
                                     ui.add_space(4.0_f32);
-                                    ui.strong(s(entry, "path"));
+                                    ui.label(
+                                        design::semibold(s(entry, "path"), 14.0_f32).color(p.text),
+                                    );
                                     theme::message_body(ui, s(entry, "text"));
                                 }
                                 scope => {
@@ -690,7 +692,13 @@ impl App {
             ui.push_id(id, |ui| {
                 studio_card(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(s(&task, "need")).strong()).wrap());
+                    ui.add(
+                        egui::Label::new(
+                            design::semibold(document::excerpt(s(&task, "need"), 180), 14.5_f32)
+                                .color(p.text),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(id).monospace().size(11.5_f32).color(p.muted));
@@ -773,12 +781,7 @@ fn roster_persona_row(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0_f32;
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(label)
-                                .size(13.5_f32)
-                                .strong()
-                                .color(title_col),
-                        )
+                        egui::Label::new(design::semibold(label, 13.5_f32).color(title_col))
                         .truncate()
                         .selectable(false),
                     );
@@ -852,17 +855,7 @@ fn format_lifecycle_status(raw: &str, p: theme::Palette) -> (String, Color32) {
     (label, tone)
 }
 
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let c = linear.clamp(0.0_f32, 1.0_f32);
-    let encoded = if c <= 0.003_130_8_f32 {
-        12.92_f32 * c
-    } else {
-        1.055_f32 * c.powf(1.0_f32 / 2.4_f32) - 0.055_f32
-    };
-    (encoded * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u8
-}
-
-fn persona_hue(id: &str) -> Color32 {
+pub(super) fn persona_hue(id: &str) -> Color32 {
     let mut hash = id.bytes().fold(0x811c_9dc5_u32, |h, byte| {
         (h ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });

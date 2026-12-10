@@ -57,7 +57,7 @@ async fn wait_for_backoff(until: Option<std::time::Instant>) {
 }
 
 enum Wake {
-    Call(provider_calls::Completion),
+    Call((String, Result<provider_calls::Completion>)),
     Jobs(Result<()>),
     Clock(Result<()>),
     Backoff,
@@ -78,7 +78,7 @@ pub(super) async fn run<D: Driver>(
     driver: &mut D,
     owner: &s::ExecutionOwner,
 ) -> Result<Output> {
-    run_with_subtree(app, work, driver, Some(owner)).await
+    run_with_subtree(app, work, driver, owner).await
 }
 
 pub(super) async fn run_delegated<D: Driver>(
@@ -87,14 +87,14 @@ pub(super) async fn run_delegated<D: Driver>(
     driver: &mut D,
     owner: &s::ExecutionOwner,
 ) -> Result<Output> {
-    run_with_subtree(app, work, driver, Some(owner)).await
+    run_with_subtree(app, work, driver, owner).await
 }
 
 async fn run_with_subtree<D: Driver>(
     app: &mut Runtime,
     root: &str,
     driver: &mut D,
-    owner: Option<&s::ExecutionOwner>,
+    owner: &s::ExecutionOwner,
 ) -> Result<Output> {
     let (_, saved) = load(app)?;
     saved.execution_provider()?;
@@ -185,36 +185,34 @@ async fn run_with_subtree<D: Driver>(
                     // turn without waiting for unrelated transports to finish.
                     require(pending.is_empty(), "subtree changed while transports were owned")?;
                     driver.before_step(app)?;
-                    if let Some(owner) = owner {
-                        deliver_inputs(app, owner, unix_now()?)?;
-                        let mut state = maintenance_state(app)?;
-                        works = delegated::subtree(&state, root)?;
-                        for work in &works {
-                            let calls = rejected_continuation::active_invocations_for_work(&state, work)?;
-                            // Empty maintenance checks share this round's current
-                            // snapshot. Release it before helpers that can mutate
-                            // state, then reload even if they make no change.
-                            if !calls.is_empty() {
-                                drop(state);
-                                phase_timing::measure("launch.maintenance_rejections", ||
-                                    app.retire_ready_rejected_continuations(work, calls, unix_now()?, owner))?;
-                                state = maintenance_state(app)?;
-                            }
-                            if persona_birth::has_pending_for_work(&state, work) {
-                                drop(state);
-                                phase_timing::measure("launch.maintenance_creation", ||
-                                    persona_birth::create_pending_for_work_owned(app, work, driver, owner))?;
-                                state = maintenance_state(app)?;
-                            }
-                            if intake_delegation::has_pending_for_work(&state, work) {
-                                drop(state);
-                                phase_timing::measure("launch.maintenance_admission", ||
-                                    intake_delegation::admit_pending_for_work_owned(app, work, owner))?;
-                                state = maintenance_state(app)?;
-                            }
+                    deliver_inputs(app, owner, unix_now()?)?;
+                    let mut state = maintenance_state(app)?;
+                    works = delegated::subtree(&state, root)?;
+                    for work in &works {
+                        let calls = rejected_continuation::active_invocations_for_work(&state, work)?;
+                        // Empty maintenance checks share this round's current
+                        // snapshot. Release it before helpers that can mutate
+                        // state, then reload even if they make no change.
+                        if !calls.is_empty() {
+                            drop(state);
+                            phase_timing::measure("launch.maintenance_rejections", ||
+                                app.retire_ready_rejected_continuations(work, calls, unix_now()?, owner))?;
+                            state = maintenance_state(app)?;
                         }
-                        works = delegated::subtree(&state, root)?;
+                        if persona_birth::has_pending_for_work(&state, work) {
+                            drop(state);
+                            phase_timing::measure("launch.maintenance_creation", ||
+                                persona_birth::create_pending_for_work_owned(app, work, driver, owner))?;
+                            state = maintenance_state(app)?;
+                        }
+                        if intake_delegation::has_pending_for_work(&state, work) {
+                            drop(state);
+                            phase_timing::measure("launch.maintenance_admission", ||
+                                intake_delegation::admit_pending_for_work_owned(app, work, owner))?;
+                            state = maintenance_state(app)?;
+                        }
                     }
+                    works = delegated::subtree(&state, root)?;
                     for work in &works {
                         if !handover(app, work)? {
                             return Ok(Some("character_fence"));
@@ -329,14 +327,16 @@ async fn run_with_subtree<D: Driver>(
                     if call.request.mode == Mode::SelectionRepair {
                         exclusivity = Exclusivity::Runtime;
                     }
+                    let call_id = call.request.id;
                     if exclusivity != Exclusivity::None {
-                        exclusive.insert(call.request.id.clone(), exclusivity);
+                        exclusive.insert(call_id.clone(), exclusivity);
                     }
-                    owned_work.insert(call.request.id.clone(), call.request.work.clone());
-                    owned.insert(call.request.id);
+                    owned_work.insert(call_id.clone(), call.request.work);
+                    owned.insert(call_id.clone());
                     // Provider I/O and control observation must keep progressing
                     // while this coordinator prepares or adopts another decision.
-                    pending.push(transport_tasks::spawn(call.completion));
+                    let spawned = transport_tasks::spawn(call.completion);
+                    pending.push(async move { (call_id, spawned.await) });
                 }
                 Ok(None) if deferred_candidate => continue,
                 Ok(None) => break,
@@ -392,7 +392,14 @@ async fn run_with_subtree<D: Driver>(
                         failure_backoff_until = None;
                     }
                 }
-                Wake::Call(completion) => {
+                Wake::Call((id, Err(error))) => {
+                    owned.remove(&id);
+                    owned_work.remove(&id);
+                    exclusive.remove(&id);
+                    handover_barrier.remove(&id);
+                    stop.get_or_insert(stop_for_error(&error));
+                }
+                Wake::Call((_, Ok(completion))) => {
                     let id = completion.prepared.request.id.clone();
                     let work = completion.prepared.request.work.clone();
                     let persona = completion.prepared.request.persona.clone();
@@ -475,7 +482,7 @@ async fn run_with_subtree<D: Driver>(
             round_started = false;
             continue;
         }
-        match foreground::wait_for_activity(app, &works, owner).await {
+        match foreground::wait_for_activity(app, &works, Some(owner)).await {
             Ok(true) => {
                 round_started = false;
                 continue;

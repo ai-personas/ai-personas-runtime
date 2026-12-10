@@ -99,7 +99,6 @@ struct ParsedRow {
     utc_resolved: bool,
     field_report_request: Option<String>,
     field_report_edition: Option<String>,
-    has_field_report: bool,
     text: String,
     text_non_empty: bool,
     is_long: bool,
@@ -228,7 +227,6 @@ impl ParsedPage {
                 utc_resolved: seq.is_none(),
                 field_report_request,
                 field_report_edition,
-                has_field_report,
                 text,
                 text_non_empty,
                 is_long,
@@ -486,7 +484,9 @@ impl App {
         if show_heading {
             ui.horizontal_wrapped(|ui| {
                 theme::glyph(ui, Icon::Conversation, theme::palette(ui).accent);
-                ui.label(RichText::new("Correspondence").size(20.0_f32).strong());
+                ui.label(
+                    design::semibold("Correspondence", 20.0_f32).color(theme::palette(ui).text),
+                );
                 if panel.reader.is_some() {
                     design::inline_calm_spinner(ui, 13.0_f32, theme::palette(ui).accent);
                 }
@@ -499,7 +499,10 @@ impl App {
         let page = match page {
             Ok(page) => Arc::clone(page),
             Err(reason) => {
-                ui.strong("Correspondence unavailable");
+                ui.label(
+                    design::semibold("Correspondence unavailable", 15.0_f32)
+                        .color(theme::palette(ui).text),
+                );
                 ui.add(egui::Label::new(reason).wrap());
                 if ui.button("Retry correspondence").clicked() {
                     self.inbox.correspondence.retry();
@@ -655,7 +658,7 @@ impl App {
                     Icon::People,
                     p.ink(theme::ACCENT),
                 );
-                ui.label(RichText::new(format!("Operator {author}")).strong())
+                ui.label(design::semibold(format!("Operator {author}"), 14.5_f32).color(p.text))
                     .on_hover_text(author);
             } else {
                 if !author.is_empty() {
@@ -669,12 +672,8 @@ impl App {
                     );
                 }
                 let who = self.label(author);
-                ui.label(
-                    RichText::new(who)
-                        .strong()
-                        .color(p.ink(persona_color(author))),
-                )
-                .on_hover_text(author);
+                ui.label(design::semibold(who, 14.5_f32).color(p.ink(persona_color(author))))
+                    .on_hover_text(author);
             }
             if let Some(time) = stamp {
                 ui.small(RichText::new(time).color(p.muted));
@@ -689,9 +688,7 @@ impl App {
         if row.text_non_empty {
             let id = ui.make_persistent_id("full-correspondence-text");
             let full = !row.is_long || ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-            if full && row.has_field_report {
-                ui.add(egui::Label::new(&row.text).wrap().selectable(true));
-            } else if full {
+            if full {
                 document::message_markdown(ui, &row.text);
             } else {
                 let excerpt_str = row.excerpt_360.as_deref().unwrap_or(&row.text);

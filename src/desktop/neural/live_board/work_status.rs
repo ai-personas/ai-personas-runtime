@@ -62,12 +62,39 @@ enum Source {
     Edition(String),
 }
 
+const WORK_STATUS_CACHE_ID: &str = "live-board-work-status-cache";
+
 struct TurnShare {
     person: String,
     name: String,
     turns: usize,
     hue: Color32,
     state: String,
+}
+
+struct WorkStatusCache {
+    root: PathBuf,
+    work: String,
+    home_generation: u64,
+    snapshot_generation: u64,
+    decisions_len: usize,
+    first_decision_inv: String,
+    last_decision_inv: String,
+    active_len: usize,
+    has_work: bool,
+    open: bool,
+    part_indices: Vec<usize>,
+    waits_count: usize,
+    matched: usize,
+    checked: usize,
+    deciding: usize,
+    deciding_all: usize,
+    withdrawn_count: usize,
+    unfinished_indices: Vec<usize>,
+    qualified_indices: Vec<usize>,
+    open_request_indices: Vec<usize>,
+    turn_shares: Vec<TurnShare>,
+    total_turns: usize,
 }
 
 // The match and the participation come from one read transaction. Don't open
@@ -100,104 +127,213 @@ fn match_source(ui: &mut Ui, app: &App, record: &Value) -> Option<Source> {
 }
 
 impl App {
-    pub(super) fn activity_work_status(&mut self, ui: &mut Ui) {
-        let Some(work) = self
-            .records("work")
-            .iter()
-            .find(|r| r["body"]["id"] == self.work)
-        else {
-            ui.weak("No activity selected.");
-            return;
-        };
-        let open = work["body"]["phase"] == "open";
-        let parts: Vec<_> = self
-            .records("participation")
-            .iter()
-            .filter(|r| r["body"]["work"] == self.work)
-            .collect();
-        let waits: Vec<_> = parts
-            .iter()
-            .filter(|r| open && current_wait(&r["body"]))
-            .collect();
-        let matched = waits
-            .iter()
-            .filter(|r| r["wake_check"]["matched"] == true)
-            .count();
-        let checked = waits
-            .iter()
-            .filter(|r| r["wake_check"]["matched"].is_boolean())
-            .count();
-        let deciding = waits.iter().filter(|r| self.snapshot.active.iter().any(|call|
-            call["work"] == self.work && call["actor"] == r["body"]["persona"] && call["stage"] == "ordinary"
-        )).count();
-        let deciding_all = self.snapshot.active.iter().filter(|call|
-            call["work"] == self.work && call["stage"] == "ordinary"
-        ).count();
-        let ownership = &self.snapshot.status["outcome_ownership"];
-        let mut withdrawn_count = 0usize;
-        let (unfinished, claims): (Vec<_>, Vec<_>) = self
-            .records("outcomes")
-            .iter()
-            .filter(|r| {
-                if r["body"]["work"] != self.work {
-                    return false;
-                }
-                if r["body"]["state"] == "withdrawn"
-                    || ownership[&inbox::handle(r)]["state"] == "withdrawn"
-                {
-                    withdrawn_count += 1;
-                    return false;
-                }
-                true
-            })
-            .partition(|r| r["body"]["state"] != "claimed_complete");
-        let qualified: Vec<_> = claims
-            .into_iter()
-            .filter(|r| {
-                r["body"]["remaining"]
-                    .as_array()
-                    .is_some_and(|v| !v.is_empty())
-            })
-            .collect();
-        let requests: Vec<_> = self
-            .records("human_requests")
-            .iter()
-            .filter(|r| {
-                r["body"]["work"] == self.work
-                    && matches!(s(&r["body"], "state"), "open" | "in_progress")
-            })
-            .collect();
-        let mut turn_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for r in &parts {
-            let pid = s(&r["body"], "persona");
-            if !pid.is_empty() {
-                turn_counts.entry(pid.to_owned()).or_insert(0);
+    fn work_status_cache(&self, ctx: &egui::Context) -> Arc<WorkStatusCache> {
+        let cache_id = egui::Id::new(WORK_STATUS_CACHE_ID);
+        let home_generation = self.home_index.generation;
+        let snapshot_generation = self.snapshot_generation;
+        let decisions_len = self.character_decisions.len();
+        let first_decision_inv = self
+            .character_decisions
+            .first()
+            .map_or("", |d| s(d, "invocation"));
+        let last_decision_inv = self
+            .character_decisions
+            .last()
+            .map_or("", |d| s(d, "invocation"));
+        let active_len = self.snapshot.active.len();
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<WorkStatusCache>>(cache_id)) {
+            if cached.root == self.root
+                && cached.work == self.work
+                && cached.home_generation == home_generation
+                && cached.snapshot_generation == snapshot_generation
+                && cached.decisions_len == decisions_len
+                && cached.first_decision_inv == first_decision_inv
+                && cached.last_decision_inv == last_decision_inv
+                && cached.active_len == active_len
+            {
+                return cached;
             }
         }
+        let work_rec = self
+            .records("work")
+            .iter()
+            .find(|r| r["body"]["id"] == self.work);
+        let Some(work) = work_rec else {
+            let empty = Arc::new(WorkStatusCache {
+                root: self.root.clone(),
+                work: self.work.clone(),
+                home_generation,
+                snapshot_generation,
+                decisions_len,
+                first_decision_inv: first_decision_inv.to_owned(),
+                last_decision_inv: last_decision_inv.to_owned(),
+                active_len,
+                has_work: false,
+                open: false,
+                part_indices: Vec::new(),
+                waits_count: 0,
+                matched: 0,
+                checked: 0,
+                deciding: 0,
+                deciding_all: 0,
+                withdrawn_count: 0,
+                unfinished_indices: Vec::new(),
+                qualified_indices: Vec::new(),
+                open_request_indices: Vec::new(),
+                turn_shares: Vec::new(),
+                total_turns: 0,
+            });
+            ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&empty)));
+            return empty;
+        };
+        let open = work["body"]["phase"] == "open";
+        let participation = self.records("participation");
+        let mut part_indices = Vec::new();
+        let mut waits_count = 0usize;
+        let mut matched = 0usize;
+        let mut checked = 0usize;
+        let mut deciding = 0usize;
+        let mut turn_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, r) in participation.iter().enumerate() {
+            if r["body"]["work"] != self.work {
+                continue;
+            }
+            part_indices.push(idx);
+            let body = &r["body"];
+            let pid = s(body, "persona");
+            if !pid.is_empty() && !turn_counts.contains_key(pid) {
+                turn_counts.insert(pid.to_owned(), 0);
+            }
+            if open && current_wait(body) {
+                waits_count += 1;
+                if r["wake_check"]["matched"] == true {
+                    matched += 1;
+                }
+                if r["wake_check"]["matched"].is_boolean() {
+                    checked += 1;
+                }
+                if self.snapshot.active.iter().any(|call| {
+                    call["work"] == self.work
+                        && call["actor"] == body["persona"]
+                        && call["stage"] == "ordinary"
+                }) {
+                    deciding += 1;
+                }
+            }
+        }
+        let deciding_all = self
+            .snapshot
+            .active
+            .iter()
+            .filter(|call| call["work"] == self.work && call["stage"] == "ordinary")
+            .count();
+        let ownership = &self.snapshot.status["outcome_ownership"];
+        let mut withdrawn_count = 0usize;
+        let mut unfinished_indices = Vec::new();
+        let mut qualified_indices = Vec::new();
+        for (idx, r) in self.records("outcomes").iter().enumerate() {
+            if r["body"]["work"] != self.work {
+                continue;
+            }
+            if r["body"]["state"] == "withdrawn"
+                || ownership[&inbox::handle(r)]["state"] == "withdrawn"
+            {
+                withdrawn_count += 1;
+                continue;
+            }
+            if r["body"]["state"] != "claimed_complete" {
+                unfinished_indices.push(idx);
+            } else if r["body"]["remaining"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                qualified_indices.push(idx);
+            }
+        }
+        let open_request_indices: Vec<usize> = self
+            .records("human_requests")
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| {
+                (r["body"]["work"] == self.work
+                    && matches!(s(&r["body"], "state"), "open" | "in_progress"))
+                .then_some(idx)
+            })
+            .collect();
         for d in &self.character_decisions {
             if d["work"] == self.work {
                 let actor = s(d, "actor");
                 if !actor.is_empty() {
-                    *turn_counts.entry(actor.to_owned()).or_insert(0) += 1;
+                    if let Some(count) = turn_counts.get_mut(actor) {
+                        *count += 1;
+                    } else {
+                        turn_counts.insert(actor.to_owned(), 1);
+                    }
                 }
             }
         }
+        let mut total_turns = 0usize;
         let mut turn_shares: Vec<TurnShare> = turn_counts
             .into_iter()
-            .map(|(person, turns)| TurnShare {
-                name: self.label(&person).to_owned(),
-                hue: self.color(&person),
-                state: self.persona_state_in(&person, &self.work),
-                person,
-                turns,
+            .map(|(person, turns)| {
+                total_turns += turns;
+                TurnShare {
+                    name: self.label(&person).to_owned(),
+                    hue: self.color(&person),
+                    state: self.persona_state_in(&person, &self.work),
+                    person,
+                    turns,
+                }
             })
             .collect();
-        turn_shares.sort_by(|a, b| {
-            b.turns
-                .cmp(&a.turns)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        turn_shares.sort_by_cached_key(|t| (std::cmp::Reverse(t.turns), t.name.to_lowercase()));
+        let built = Arc::new(WorkStatusCache {
+            root: self.root.clone(),
+            work: self.work.clone(),
+            home_generation,
+            snapshot_generation,
+            decisions_len,
+            first_decision_inv: first_decision_inv.to_owned(),
+            last_decision_inv: last_decision_inv.to_owned(),
+            active_len,
+            has_work: true,
+            open,
+            part_indices,
+            waits_count,
+            matched,
+            checked,
+            deciding,
+            deciding_all,
+            withdrawn_count,
+            unfinished_indices,
+            qualified_indices,
+            open_request_indices,
+            turn_shares,
+            total_turns,
         });
-        let total_turns: usize = turn_shares.iter().map(|t| t.turns).sum();
+        ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&built)));
+        built
+    }
+
+    pub(super) fn activity_work_status(&mut self, ui: &mut Ui) {
+        let cache = self.work_status_cache(ui.ctx());
+        if !cache.has_work {
+            ui.weak("No activity selected.");
+            return;
+        }
+        let open = cache.open;
+        let parts_len = cache.part_indices.len();
+        let waits_len = cache.waits_count;
+        let matched = cache.matched;
+        let checked = cache.checked;
+        let deciding = cache.deciding;
+        let deciding_all = cache.deciding_all;
+        let withdrawn_count = cache.withdrawn_count;
+        let unfinished_len = cache.unfinished_indices.len();
+        let qualified_len = cache.qualified_indices.len();
+        let requests_len = cache.open_request_indices.len();
+        let turn_shares = cache.turn_shares.as_slice();
+        let total_turns = cache.total_turns;
         let (mut request, mut choice, mut inspect, mut receipt) = (None, None, None, None);
         let mut source = None;
         let mut open_person: Option<String> = None;
@@ -208,31 +344,27 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
             let p = theme::palette(ui);
-            eyebrow(ui, "Activity  /  Work status");
-            ui.label(
-                RichText::new(if !open {
-                    "Activity ended".into()
-                } else if waits.len() == 1 {
-                    "One persona chose to wait".into()
-                } else if !waits.is_empty() {
-                    format!("{} personas chose to wait", waits.len())
-                } else {
-                    "No current waits".into()
-                })
-                .strong()
-                .size(22.0_f32),
-            );
+            let headline: String = if !open {
+                "Activity ended".into()
+            } else if waits_len == 1 {
+                "One persona chose to wait".into()
+            } else if waits_len > 0 {
+                format!("{waits_len} personas chose to wait")
+            } else {
+                "No current waits".into()
+            };
+            ui.label(design::semibold(headline, 22.0_f32).color(p.text));
             ui.small(format!(
                 "Choices through workspace event #{} · Waiting is not completion.",
                 self.cursor
             ));
             ui.add_space(8.0_f32);
-            let any_active_kpi = !waits.is_empty()
+            let any_active_kpi = waits_len > 0
                 || matched > 0
                 || deciding_all > 0
-                || !unfinished.is_empty()
-                || !qualified.is_empty()
-                || !requests.is_empty();
+                || unfinished_len > 0
+                || qualified_len > 0
+                || requests_len > 0;
             if !any_active_kpi {
                 egui::Frame::new()
                     .fill(p.field)
@@ -244,13 +376,14 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0_f32;
                             ui.label(
-                                RichText::new(if !open {
-                                    "Activity ended"
-                                } else {
-                                    "All clear"
-                                })
-                                .size(12.5_f32)
-                                .strong()
+                                design::semibold(
+                                    if !open {
+                                        "Activity ended"
+                                    } else {
+                                        "All clear"
+                                    },
+                                    12.5_f32,
+                                )
                                 .color(if !open { p.muted } else { p.ink(theme::GREEN) }),
                             );
                             ui.label(
@@ -273,25 +406,25 @@ impl App {
                 let kpis: [(&str, String, String, Color32, bool, &str); 5] = [
                     (
                         "WAITING",
-                        waits.len().to_string(),
+                        waits_len.to_string(),
                         if !open {
                             "Activity ended".into()
                         } else {
-                            format!("of {} in activity", parts.len())
+                            format!("of {parts_len} in activity")
                         },
                         theme::ACCENT,
-                        !waits.is_empty(),
+                        waits_len > 0,
                         "Current participations whose chosen continuation is wait. Waiting is not completion.",
                     ),
                     (
                         "MATCHED WAKES",
                         matched.to_string(),
-                        if waits.is_empty() {
+                        if waits_len == 0 {
                             "No current waits".into()
-                        } else if checked == waits.len() {
+                        } else if checked == waits_len {
                             format!("of {checked} checked")
                         } else {
-                            format!("{checked} of {} checked", waits.len())
+                            format!("{checked} of {waits_len} checked")
                         },
                         TEAL,
                         matched > 0,
@@ -313,17 +446,16 @@ impl App {
                     ),
                     (
                         "OPEN OUTCOMES",
-                        unfinished.len().to_string(),
-                        if !qualified.is_empty() {
+                        unfinished_len.to_string(),
+                        if qualified_len > 0 {
                             if withdrawn_count > 0 {
                                 format!(
-                                    "+{} with remaining · {withdrawn_count} withdrawn",
-                                    qualified.len()
+                                    "+{qualified_len} with remaining · {withdrawn_count} withdrawn"
                                 )
                             } else {
-                                format!("+{} with remaining notes", qualified.len())
+                                format!("+{qualified_len} with remaining notes")
                             }
-                        } else if unfinished.is_empty() {
+                        } else if unfinished_len == 0 {
                             if withdrawn_count > 0 {
                                 format!("None unfinished · {withdrawn_count} withdrawn")
                             } else {
@@ -335,19 +467,19 @@ impl App {
                             "In progress".into()
                         },
                         PURPLE,
-                        !unfinished.is_empty() || !qualified.is_empty(),
+                        unfinished_len > 0 || qualified_len > 0,
                         "Individual commitments still in progress with their owners (excluding withdrawn).",
                     ),
                     (
                         "OPEN OUTSIDE STEPS",
-                        requests.len().to_string(),
-                        if requests.is_empty() {
+                        requests_len.to_string(),
+                        if requests_len == 0 {
                             "None open".into()
                         } else {
                             "Awaiting human return".into()
                         },
                         theme::ACCENT,
-                        !requests.is_empty(),
+                        requests_len > 0,
                         "Open or in-progress human requests in this activity.",
                     ),
                 ];
@@ -407,11 +539,11 @@ impl App {
                                             .truncate(),
                                         );
                                         ui.add_space(2.0_f32);
-                                        let mut val_rt =
-                                            RichText::new(value).size(20.0_f32).color(ink);
-                                        if *active {
-                                            val_rt = val_rt.strong();
-                                        }
+                                        let val_rt = if *active {
+                                            design::semibold(value, 20.0_f32).color(ink)
+                                        } else {
+                                            RichText::new(value).size(20.0_f32).color(ink)
+                                        };
                                         ui.add(egui::Label::new(val_rt).truncate());
                                         ui.add(
                                             egui::Label::new(
@@ -449,7 +581,7 @@ impl App {
                     ui.set_width(w);
                     ui.set_max_width(w);
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong("Execution");
+                        ui.label(design::semibold("Execution", theme::BODY_TEXT).color(p.text));
                         match &self.runner_observation {
                             RunnerObservation::Observed { workers, .. } => {
                                 let here = workers.values().filter(|w| **w == self.work).count();
@@ -478,12 +610,11 @@ impl App {
                             resume_all = true;
                         }
                     });
-                    if !waits.is_empty() {
-                        if checked < waits.len() {
+                    if waits_len > 0 {
+                        if checked < waits_len {
                             ui.weak(format!(
-                                "Could not check {} of {}.",
-                                counted((waits.len() - checked) as u64, "wait", "waits"),
-                                waits.len()
+                                "Could not check {} of {waits_len}.",
+                                counted((waits_len - checked) as u64, "wait", "waits"),
                             ));
                         }
                         ui.small("A matching arrival or due timer queues this participant for reconsideration on the next run.");
@@ -500,10 +631,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                             ui.label(
-                                RichText::new("ENSEMBLE TURN SHARE")
-                                    .monospace()
-                                    .size(10.0_f32)
-                                    .strong()
+                                design::mono_bold("ENSEMBLE TURN SHARE", 10.0_f32)
                                     .extra_letter_spacing(0.9_f32)
                                     .color(p.muted),
                             );
@@ -671,7 +799,7 @@ impl App {
                         ui.add_space(5.0_f32);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                            for share in &turn_shares {
+                            for share in turn_shares {
                                 let ink = p.ink(share.hue);
                                 let share_stat = if total_turns > 0 {
                                     let pct = ((share.turns as f64 / total_turns as f64)
@@ -701,9 +829,7 @@ impl App {
                                             );
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&share.name)
-                                                        .size(11.5_f32)
-                                                        .strong()
+                                                    design::semibold(&share.name, 11.5_f32)
                                                         .color(ink),
                                                 )
                                                 .selectable(false),
@@ -736,21 +862,22 @@ impl App {
                     }
                 });
             ui.add_space(9.0_f32);
-            for (label, note, outcomes, show_empty) in [
+            let outcome_records = self.records("outcomes");
+            for (label, note, outcome_indices, show_empty) in [
                 (
                     "Unfinished outcomes",
                     "Individual commitments currently in progress with their owners.",
-                    &unfinished,
+                    cache.unfinished_indices.as_slice(),
                     true,
                 ),
                 (
                     "Completed with follow-up notes",
                     "Marked complete by the owner with follow-up notes or open qualifications recorded alongside.",
-                    &qualified,
+                    cache.qualified_indices.as_slice(),
                     false,
                 ),
             ] {
-                if outcomes.is_empty() && !show_empty {
+                if outcome_indices.is_empty() && !show_empty {
                     continue;
                 }
                 egui::Frame::new()
@@ -762,15 +889,18 @@ impl App {
                         let w = ui.available_width();
                         ui.set_width(w);
                         ui.set_max_width(w);
-                        egui::CollapsingHeader::new(format!("{label} · {}", outcomes.len()))
+                        egui::CollapsingHeader::new(format!("{label} · {}", outcome_indices.len()))
                             .id_salt(("work-status-outcomes", &self.work, label))
                             .show(ui, |ui| {
                                 ui.small(note);
-                                if outcomes.is_empty() {
+                                if outcome_indices.is_empty() {
                                     ui.add_space(3.0_f32);
                                     ui.weak("None currently unfinished.");
                                 }
-                                for r in outcomes {
+                                for &rec_idx in outcome_indices {
+                                    let Some(r) = outcome_records.get(rec_idx) else {
+                                        continue;
+                                    };
                                     let b = &r["body"];
                                     let reference = inbox::handle(r);
                                     ui.add_space(4.0_f32);
@@ -794,9 +924,11 @@ impl App {
                                                 .clicked();
                                             let name_clicked = ui
                                                 .link(
-                                                    RichText::new(self.label(owner))
-                                                        .strong()
-                                                        .color(p.ink(persona_color(owner))),
+                                                    design::semibold(
+                                                        self.label(owner),
+                                                        theme::BODY_TEXT,
+                                                    )
+                                                    .color(p.ink(persona_color(owner))),
                                                 )
                                                 .on_hover_text(format!("Open {}", self.label(owner)))
                                                 .clicked();
@@ -804,7 +936,13 @@ impl App {
                                                 open_person = Some(owner.to_owned());
                                             }
                                         } else {
-                                            ui.strong("No current owner");
+                                            ui.label(
+                                                design::semibold(
+                                                    "No current owner",
+                                                    theme::BODY_TEXT,
+                                                )
+                                                .color(p.text),
+                                            );
                                         }
                                         theme::badge(
                                             ui,
@@ -819,21 +957,33 @@ impl App {
                                             inspect = Some(reference);
                                         }
                                     });
-                                    ui.label(s(b, "description"));
+                                    let description = s(b, "description");
+                                    if !description.trim().is_empty() {
+                                        document::message_markdown(ui, description);
+                                    }
                                     for note in b["remaining"]
                                         .as_array()
                                         .into_iter()
                                         .flatten()
                                         .filter_map(Value::as_str)
+                                        .filter(|note| !note.trim().is_empty())
                                     {
-                                        ui.label(format!("• {note}"));
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                            ui.label(RichText::new("•").color(p.muted));
+                                            ui.vertical(|ui| {
+                                                ui.set_width(ui.available_width().max(1.0_f32));
+                                                document::message_markdown(ui, note);
+                                            });
+                                        });
                                     }
                                 }
                             });
                     });
                 ui.add_space(7.0_f32);
             }
-            if !requests.is_empty() {
+            if !cache.open_request_indices.is_empty() {
+                let request_records = self.records("human_requests");
                 egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
@@ -843,11 +993,15 @@ impl App {
                         let w = ui.available_width();
                         ui.set_width(w);
                         ui.set_max_width(w);
-                        egui::CollapsingHeader::new(format!("Outside steps · {}", requests.len()))
+                        egui::CollapsingHeader::new(format!("Outside steps · {requests_len}"))
                             .id_salt(("work-status-requests", &self.work))
                             .show(ui, |ui| {
                                 ui.small("An open request does not suspend unrelated work.");
-                                for (idx, r) in requests.iter().enumerate() {
+                                for (idx, &rec_idx) in cache.open_request_indices.iter().enumerate()
+                                {
+                                    let Some(r) = request_records.get(rec_idx) else {
+                                        continue;
+                                    };
                                     if idx > 0 {
                                         ui.add_space(3.0_f32);
                                         design::divider_h(ui);
@@ -874,9 +1028,11 @@ impl App {
                                             .clicked();
                                         let name_clicked = ui
                                             .link(
-                                                RichText::new(self.label(requester))
-                                                    .strong()
-                                                    .color(p.ink(persona_color(requester))),
+                                                design::semibold(
+                                                    self.label(requester),
+                                                    theme::BODY_TEXT,
+                                                )
+                                                .color(p.ink(persona_color(requester))),
                                             )
                                             .on_hover_text(format!("Open {}", self.label(requester)))
                                             .clicked();
@@ -952,7 +1108,11 @@ impl App {
             ui.add_space(3.0_f32);
             eyebrow(ui, "Individual choices");
             ui.add_space(5.0_f32);
-            for r in &parts {
+            let part_records = self.records("participation");
+            for &rec_idx in &cache.part_indices {
+                let Some(r) = part_records.get(rec_idx) else {
+                    continue;
+                };
                 let b = &r["body"];
                 let person = s(b, "persona");
                 let c = &b["continuation"];
@@ -1012,7 +1172,7 @@ impl App {
                                     open_person = Some(person.to_owned());
                                 }
                                 if ui
-                                    .link(RichText::new(name).strong().size(15.0_f32).color(ink))
+                                    .link(design::semibold(name, 15.0_f32).color(ink))
                                     .on_hover_text(format!("Open {name}’s profile"))
                                     .clicked()
                                 {
@@ -1020,9 +1180,17 @@ impl App {
                                 }
                                 theme::badge(ui, &state_text, state_color);
                             });
-                            if let Some(reason) = c["reason"].as_str().or(c["purpose"].as_str()) {
+                            if let Some(reason) = c["reason"]
+                                .as_str()
+                                .filter(|reason| !reason.trim().is_empty())
+                                .or_else(|| {
+                                    c["purpose"]
+                                        .as_str()
+                                        .filter(|purpose| !purpose.trim().is_empty())
+                                })
+                            {
                                 ui.add_space(3.0_f32);
-                                ui.label(reason);
+                                document::message_markdown(ui, reason);
                             }
                             if open && current_wait(b) {
                                 let triggers = wake_labels(c, |id| self.label(id));

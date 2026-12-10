@@ -47,6 +47,8 @@ const UV_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const LOGIN_PROMPT_TIMEOUT: Duration = Duration::from_secs(35);
 const LOGIN_SUBMIT_TIMEOUT: Duration = Duration::from_secs(45);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const FATAL_TRACEBACK_HANG_GRACE: Duration = Duration::from_secs(5);
+const DEFAULT_WS_REQUEST_TIMEOUT_SECS: &str = "45";
 
 const SMALL_OUTPUT_CAP: u64 = 4 * 1024 * 1024;
 const EXEC_OUTPUT_CAP: u64 = 16 * 1024 * 1024;
@@ -830,6 +832,7 @@ pub fn probe_cli_version(colab_bin: &Path) -> Option<String> {
         PROBE_VERSION_TIMEOUT,
         SMALL_OUTPUT_CAP,
         None,
+        false,
     ) {
         CmdRunOutcome::Completed(output) if output.status.success() => output,
         _ => return None,
@@ -881,6 +884,7 @@ fn probe_auth_with_bin(colab_bin: &Path, auth_mode: ColabAuthMode) -> ColabAuthS
         PROBE_AUTH_TIMEOUT,
         SMALL_OUTPUT_CAP,
         None,
+        false,
     ) {
         CmdRunOutcome::Completed(out) => out,
         CmdRunOutcome::SpawnError(err) => {
@@ -917,6 +921,15 @@ fn probe_auth_with_bin(colab_bin: &Path, auth_mode: ColabAuthMode) -> ColabAuthS
                 auth_mode,
                 cli_version,
                 detail: "Google Colab authentication probe was cancelled.".to_owned(),
+            };
+        }
+        CmdRunOutcome::TracebackHang { stdout, stderr } => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
+            return ColabAuthStatus::Error {
+                auth_mode,
+                cli_version,
+                detail: summarize_cli_error(&stderr_text, &stdout_text, None),
             };
         }
         CmdRunOutcome::TimedOut { stdout, stderr } => {
@@ -1536,18 +1549,38 @@ try:
         sys.stderr.write(f"Server-side Colab assignment '{target_ep}' is no longer active.\n")
         sys.exit(2)
     info = match.runtime_proxy_info
+    variant_name = getattr(match.variant, "name", str(match.variant))
+    accel_value = getattr(match.accelerator, "value", str(match.accelerator))
+    shape_name = getattr(match.machine_shape, "name", str(match.machine_shape))
     s = SessionState(
         name=sess_name,
         token=info.token,
         url=info.url,
         endpoint=match.endpoint,
         token_expires_at=info.expires_at(),
-        variant=match.variant.name,
-        accelerator=match.accelerator.value,
-        machine_shape=match.machine_shape.name,
+        variant=variant_name,
+        accelerator=accel_value,
+        machine_shape=shape_name,
     )
     state.store.add(s)
-    print(json.dumps({"endpoint": match.endpoint, "accelerator": match.accelerator.value}))
+    try:
+        state.history.log_event(
+            sess_name,
+            "session_adopted",
+            {
+                "endpoint": match.endpoint,
+                "variant": variant_name,
+                "accelerator": accel_value,
+                "machine_shape": shape_name,
+                "via": "adopt_orphan",
+            },
+        )
+    except Exception:
+        pass
+    print(json.dumps({"endpoint": match.endpoint, "accelerator": accel_value}))
+except SystemExit as exc:
+    code = exc.code if isinstance(exc.code, int) else 2
+    sys.exit(code)
 except Exception as exc:
     sys.stderr.write(_safe_exc_summary(exc) + "\n")
     sys.exit(2)
@@ -1910,7 +1943,14 @@ pub fn ensure_ssh_key() -> Result<PathBuf, String> {
     cmd.args(["-t", "ed25519", "-N", "", "-C", "ai-personas-colab", "-f"])
         .arg(&key_path);
 
-    match run_command_guarded(&mut cmd, None, SSH_KEYGEN_TIMEOUT, SMALL_OUTPUT_CAP, None) {
+    match run_command_guarded(
+        &mut cmd,
+        None,
+        SSH_KEYGEN_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        None,
+        false,
+    ) {
         CmdRunOutcome::Completed(out) if out.status.success() => {}
         CmdRunOutcome::Completed(out) => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
@@ -1936,7 +1976,8 @@ pub fn ensure_ssh_key() -> Result<PathBuf, String> {
             }
             return Err(format!("Failed waiting for `ssh-keygen`: {err} ({tail})"));
         }
-        CmdRunOutcome::TimedOut { stdout, stderr } => {
+        CmdRunOutcome::TimedOut { stdout, stderr }
+        | CmdRunOutcome::TracebackHang { stdout, stderr } => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
             let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
             let tail = summarize_cli_error(&stderr_text, &stdout_text, None);
@@ -2133,7 +2174,14 @@ pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
     let mut cmd = Command::new(&uv_bin);
     cmd.args(["tool", "install", "--python", "3.12", "google-colab-cli"]);
 
-    match run_command_guarded(&mut cmd, None, UV_INSTALL_TIMEOUT, SMALL_OUTPUT_CAP, None) {
+    match run_command_guarded(
+        &mut cmd,
+        None,
+        UV_INSTALL_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        None,
+        false,
+    ) {
         CmdRunOutcome::Completed(out) if out.status.success() => {}
         CmdRunOutcome::Completed(out) => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
@@ -2168,7 +2216,8 @@ pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
                 uv_bin.display()
             ));
         }
-        CmdRunOutcome::TimedOut { stdout, stderr } => {
+        CmdRunOutcome::TimedOut { stdout, stderr }
+        | CmdRunOutcome::TracebackHang { stdout, stderr } => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
             let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
             let tail = summarize_cli_error(&stderr_text, &stdout_text, None);
@@ -2206,12 +2255,14 @@ enum CmdRunOutcome {
         stderr: Vec<u8>,
     },
     TimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
+    TracebackHang { stdout: Vec<u8>, stderr: Vec<u8> },
     Cancelled,
 }
 
 enum WaitOutcome {
     Exited(ExitStatus),
     TimedOut,
+    TracebackHang,
     Cancelled,
     Error(String),
 }
@@ -2223,6 +2274,7 @@ struct GuardedPipeState {
     stderr_done: bool,
     stdin_done: bool,
     detached: bool,
+    last_activity: Instant,
 }
 
 fn drain_pipe_bounded(
@@ -2243,6 +2295,7 @@ fn drain_pipe_bounded(
                     let mut guard = lock
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.last_activity = Instant::now();
                     if guard.detached {
                         captured = cap;
                     } else {
@@ -2291,6 +2344,117 @@ fn apply_noninteractive_env(cmd: &mut Command) {
     {
         cmd.env_remove("COLAB_CLI_REQUEST_TIMEOUT");
     }
+    // Give jupyter_kernel_client a 45s WebSocket handshake timeout (instead of
+    // its 10s default) so distant Colab regions (e.g. asia-southeast1) connect
+    // reliably without failing mid-handshake.
+    let has_explicit_ws_timeout = cmd.get_envs().any(|(k, v)| {
+        k.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("REQUEST_TIMEOUT"))
+            && v.is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+    });
+    let has_env_ws_timeout = std::env::var_os("REQUEST_TIMEOUT")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !has_explicit_ws_timeout && !has_env_ws_timeout {
+        cmd.env("REQUEST_TIMEOUT", DEFAULT_WS_REQUEST_TIMEOUT_SECS);
+    }
+}
+
+fn tail_utf8_lossy(bytes: &[u8], max_bytes: usize) -> String {
+    let slice = if bytes.len() > max_bytes {
+        &bytes[bytes.len() - max_bytes..]
+    } else {
+        bytes
+    };
+    strip_ansi(&String::from_utf8_lossy(slice))
+}
+
+fn looks_like_python_exception_line(trimmed: &str) -> bool {
+    let head = trimmed
+        .split_once(':')
+        .map_or(trimmed, |(left, _)| left)
+        .trim();
+    if head.is_empty()
+        || head.len() > 128
+        || head.contains(char::is_whitespace)
+        || !head
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return false;
+    }
+    let leaf = head.rsplit('.').next().unwrap_or(head);
+    if leaf.is_empty() || !leaf.as_bytes()[0].is_ascii_uppercase() || leaf.ends_with("Warning") {
+        return false;
+    }
+    leaf.ends_with("Error")
+        || leaf.ends_with("Exception")
+        || leaf.ends_with("Timeout")
+        || leaf.ends_with("Interrupt")
+        || leaf == "Exit"
+        || leaf == "SystemExit"
+}
+
+fn stream_ends_with_fatal_python_traceback(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let mut last_tb_idx: Option<usize> = None;
+    let mut last_conn_lost_idx: Option<usize> = None;
+    let mut last_progress_idx: Option<usize> = None;
+    let lines: Vec<&str> = text.lines().collect();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("[ai-personas-colab]")
+            || trimmed.contains("AI_PERSONAS_COLAB_READY_JSON:")
+        {
+            last_progress_idx = Some(idx);
+        }
+        if trimmed.contains("Traceback (most recent call last)") {
+            last_tb_idx = Some(idx);
+        }
+        if trimmed.contains("RuntimeError: Connection was lost")
+            || trimmed.contains("WebSocketConnectionClosedException")
+            || trimmed.contains("WebSocketTimeoutException")
+            || trimmed.contains("Connection to remote host was lost")
+        {
+            last_conn_lost_idx = Some(idx);
+        }
+    }
+
+    if let Some(conn_idx) = last_conn_lost_idx {
+        if last_progress_idx.is_none_or(|p| conn_idx > p) {
+            return true;
+        }
+    }
+
+    if let Some(tb_idx) = last_tb_idx {
+        if last_progress_idx.is_some_and(|p| p > tb_idx) {
+            return false;
+        }
+        for raw in &lines[tb_idx + 1..] {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || is_rich_box_border_line(trimmed)
+                || is_rich_box_frame_line(trimmed)
+            {
+                continue;
+            }
+            if looks_like_python_exception_line(trimmed) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn has_fatal_python_traceback_tail(stderr_tail: &str, stdout_tail: &str) -> bool {
+    stream_ends_with_fatal_python_traceback(stderr_tail)
+        || stream_ends_with_fatal_python_traceback(stdout_tail)
 }
 
 fn run_command_guarded(
@@ -2299,6 +2463,7 @@ fn run_command_guarded(
     timeout: Duration,
     output_cap: u64,
     cancel: Option<&AtomicBool>,
+    detect_traceback_hang: bool,
 ) -> CmdRunOutcome {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return CmdRunOutcome::Cancelled;
@@ -2331,6 +2496,7 @@ fn run_command_guarded(
             stderr_done: stderr_pipe.is_none(),
             stdin_done: !has_stdin_writer,
             detached: false,
+            last_activity: Instant::now(),
         }),
         Condvar::new(),
     ));
@@ -2364,6 +2530,8 @@ fn run_command_guarded(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut last_hang_scan = Instant::now();
+    let mut fatal_traceback_seen_at: Option<Instant> = None;
     let wait_outcome = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             if child.try_wait().ok().flatten().is_none() {
@@ -2380,6 +2548,36 @@ fn run_command_guarded(
                     crate::platform::kill_process_tree(&mut child);
                     let _ = child.wait();
                     break WaitOutcome::TimedOut;
+                }
+                if detect_traceback_hang
+                    && now.saturating_duration_since(last_hang_scan) >= Duration::from_millis(250)
+                {
+                    last_hang_scan = now;
+                    let (has_fatal_tb, silent_enough) = {
+                        let (lock, _) = &*pipe_state;
+                        let guard = lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let silent_for = now.saturating_duration_since(guard.last_activity);
+                        let stderr_tail = tail_utf8_lossy(&guard.stderr, 16 * 1024);
+                        let stdout_tail = tail_utf8_lossy(&guard.stdout, 16 * 1024);
+                        let has_tb =
+                            has_fatal_python_traceback_tail(&stderr_tail, &stdout_tail);
+                        (has_tb, silent_for >= FATAL_TRACEBACK_HANG_GRACE)
+                    };
+                    if has_fatal_tb {
+                        let first_seen = *fatal_traceback_seen_at.get_or_insert(now);
+                        if silent_enough
+                            || now.saturating_duration_since(first_seen)
+                                >= FATAL_TRACEBACK_HANG_GRACE
+                        {
+                            crate::platform::kill_process_tree(&mut child);
+                            let _ = child.wait();
+                            break WaitOutcome::TracebackHang;
+                        }
+                    } else {
+                        fatal_traceback_seen_at = None;
+                    }
                 }
                 thread::sleep((deadline - now).min(Duration::from_millis(20)));
             }
@@ -2441,6 +2639,7 @@ fn run_command_guarded(
             stderr,
         }),
         WaitOutcome::TimedOut => CmdRunOutcome::TimedOut { stdout, stderr },
+        WaitOutcome::TracebackHang => CmdRunOutcome::TracebackHang { stdout, stderr },
         WaitOutcome::Cancelled => CmdRunOutcome::Cancelled,
         WaitOutcome::Error(err) => CmdRunOutcome::WaitError {
             err,
@@ -2463,7 +2662,7 @@ fn run_colab_command_or_err(
     cancel: Option<&AtomicBool>,
 ) -> Result<Output, String> {
     let program_display = cmd.get_program().to_string_lossy().into_owned();
-    match run_command_guarded(cmd, stdin_payload, timeout, output_cap, cancel) {
+    match run_command_guarded(cmd, stdin_payload, timeout, output_cap, cancel, true) {
         CmdRunOutcome::Completed(out) => Ok(out),
         CmdRunOutcome::SpawnError(err) => Err(format!(
             "Failed to launch `{program_display}` to {action}: {err}"
@@ -2487,6 +2686,19 @@ fn run_colab_command_or_err(
             }
         }
         CmdRunOutcome::Cancelled => Err(format!("Cancelled trying to {action}.")),
+        CmdRunOutcome::TracebackHang { stdout, stderr } => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
+            Err(classify_colab_error(
+                action,
+                &stderr_text,
+                &stdout_text,
+                None,
+                auth_mode,
+                accelerator,
+                high_mem,
+            ))
+        }
         CmdRunOutcome::TimedOut { stdout, stderr } => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
             let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
@@ -3159,6 +3371,18 @@ fn classify_colab_error(
         );
     }
 
+    if lower.contains("runtimeerror: connection was lost")
+        || lower.contains("connection to remote host was lost")
+        || lower.contains("websocketconnectionclosedexception")
+        || lower.contains("websockettimeoutexception")
+        || (lower.contains("connection was lost") && lower.contains("kernel"))
+    {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!(
+            "Colab kernel connection lost while trying to {action} ({detail}). Retry the operation or restart the Colab session."
+        );
+    }
+
     if lower.contains("timed out") || lower.contains("readtimeout") {
         let detail = summarize_cli_error(stderr, stdout, exit_code);
         let detail_suffix = if detail.is_empty() || detail == "command failed with no output" {
@@ -3189,18 +3413,195 @@ fn classify_colab_error(
     format!("Failed to {action}: {detail}")
 }
 
-fn summarize_cli_error(stderr: &str, stdout: &str, exit_code: Option<i32>) -> String {
-    let pick_lines = |src: &str| -> Vec<String> {
-        src.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !is_auto_update_banner_line(l))
-            .map(redact_secrets)
-            .collect()
-    };
+fn is_box_drawing_char(c: char) -> bool {
+    matches!(
+        c,
+        '│' | '┃'
+            | '║'
+            | '┌'
+            | '┐'
+            | '└'
+            | '┘'
+            | '╭'
+            | '╮'
+            | '╰'
+            | '╯'
+            | '─'
+            | '━'
+            | '═'
+            | '├'
+            | '┤'
+            | '┬'
+            | '┴'
+            | '┼'
+            | '╞'
+            | '╡'
+            | '╟'
+            | '╢'
+            | '╪'
+            | '╫'
+            | '╒'
+            | '╓'
+            | '╕'
+            | '╖'
+            | '╘'
+            | '╙'
+            | '╛'
+            | '╜'
+    )
+}
 
-    let mut lines = pick_lines(stderr);
+fn is_rich_box_border_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_whitespace() || is_box_drawing_char(c))
+    {
+        return true;
+    }
+    let starts_box = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '╭' | '╰' | '┌' | '└' | '├' | '─' | '━' | '═'));
+    let ends_box = trimmed
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '╮' | '╯' | '┐' | '┘' | '┤' | '─' | '━' | '═'));
+    starts_box && ends_box && trimmed.chars().filter(|&c| is_box_drawing_char(c)).count() >= 4
+}
+
+fn is_rich_box_frame_line(trimmed: &str) -> bool {
+    trimmed.starts_with('│')
+        || trimmed.starts_with('┃')
+        || trimmed.starts_with('║')
+        || trimmed.ends_with('│')
+        || trimmed.ends_with('┃')
+        || trimmed.ends_with('║')
+}
+
+fn is_rich_code_or_location_line(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('❱')
+        || trimmed.starts_with("Traceback (most recent call last)")
+        || (trimmed.starts_with("File \"") && trimmed.contains(", line "))
+        || trimmed.chars().all(|c| matches!(c, '^' | '~' | ' '))
+    {
+        return true;
+    }
+    // Rich numbered source lines such as `258     raise RuntimeError(...)`
+    let digit_prefix_len = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_prefix_len > 0
+        && trimmed[digit_prefix_len..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    {
+        return true;
+    }
+    // Rich file location header inside frame: `/path/to/file.py:123 in func`
+    if (trimmed.starts_with('/') || trimmed.contains(".py:")) && trimmed.contains(" in ") {
+        return true;
+    }
+    false
+}
+
+fn clean_inline_box_chars(line: &str) -> String {
+    if !line.chars().any(is_box_drawing_char) {
+        return line.trim().to_owned();
+    }
+    let cleaned: String = line
+        .chars()
+        .map(|c| if is_box_drawing_char(c) { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_clean_error_lines(src: &str) -> Vec<String> {
+    let mut primary = Vec::new();
+    let mut in_std_traceback = false;
+
+    for raw in src.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_auto_update_banner_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("Traceback (most recent call last)") {
+            in_std_traceback = true;
+            continue;
+        }
+        if trimmed.starts_with("During handling of the above exception")
+            || trimmed.starts_with("The above exception was the direct cause")
+        {
+            in_std_traceback = false;
+            continue;
+        }
+        if is_rich_box_border_line(trimmed) || is_rich_box_frame_line(trimmed) {
+            continue;
+        }
+        if trimmed.chars().all(|c| matches!(c, '^' | '~' | ' ')) {
+            continue;
+        }
+        if in_std_traceback {
+            if raw.starts_with([' ', '\t'])
+                || (trimmed.starts_with("File \"") && trimmed.contains(", line "))
+            {
+                continue;
+            }
+            in_std_traceback = false;
+        }
+        let cleaned = clean_inline_box_chars(trimmed);
+        if !cleaned.is_empty() {
+            primary.push(redact_secrets(&cleaned));
+        }
+    }
+
+    if !primary.is_empty() {
+        return primary;
+    }
+
+    // Fallback for Rich Error panels whose only text is inside `│ ... │` borders.
+    let mut fallback = Vec::new();
+    for raw in src.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || is_auto_update_banner_line(trimmed)
+            || is_rich_box_border_line(trimmed)
+        {
+            continue;
+        }
+        let inner = trimmed
+            .trim_matches(|c: char| c.is_whitespace() || is_box_drawing_char(c))
+            .trim();
+        if is_rich_code_or_location_line(inner) {
+            continue;
+        }
+        let cleaned = clean_inline_box_chars(inner);
+        if !cleaned.is_empty() {
+            fallback.push(redact_secrets(&cleaned));
+        }
+    }
+    fallback
+}
+
+/// Strip ANSI escapes, Python Rich traceback box-drawing/frame noise, and secrets
+/// when embedding subprocess stderr/log tails into user-facing error strings.
+pub(crate) fn sanitize_colab_error_text(raw: &str) -> String {
+    let stripped = strip_ansi(raw);
+    extract_clean_error_lines(&stripped).join("\n")
+}
+
+fn summarize_cli_error(stderr: &str, stdout: &str, exit_code: Option<i32>) -> String {
+    let mut lines = extract_clean_error_lines(stderr);
     if lines.is_empty() {
-        lines = pick_lines(stdout);
+        lines = extract_clean_error_lines(stdout);
     }
     if lines.is_empty() {
         return match exit_code {
@@ -3557,8 +3958,14 @@ fn regenerate_public_key(key_path: &Path, pub_path: &Path) -> Result<(), String>
     let mut cmd = Command::new(&ssh_keygen);
     cmd.args(["-y", "-P", "", "-f"]).arg(key_path);
 
-    let out = match run_command_guarded(&mut cmd, None, SSH_KEYGEN_TIMEOUT, SMALL_OUTPUT_CAP, None)
-    {
+    let out = match run_command_guarded(
+        &mut cmd,
+        None,
+        SSH_KEYGEN_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        None,
+        false,
+    ) {
         CmdRunOutcome::Completed(out) if out.status.success() => out,
         CmdRunOutcome::Completed(out) => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
@@ -3586,7 +3993,8 @@ fn regenerate_public_key(key_path: &Path, pub_path: &Path) -> Result<(), String>
                 "Failed waiting for `ssh-keygen -y`: {err} ({tail})"
             ));
         }
-        CmdRunOutcome::TimedOut { stdout, stderr } => {
+        CmdRunOutcome::TimedOut { stdout, stderr }
+        | CmdRunOutcome::TracebackHang { stdout, stderr } => {
             let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
             let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
             let tail = summarize_cli_error(&stderr_text, &stdout_text, None);

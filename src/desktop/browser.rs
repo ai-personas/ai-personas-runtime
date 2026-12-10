@@ -103,7 +103,8 @@ impl App {
                         ui.add_space(10.0);
                         theme::glyph(ui, Icon::Folder, p.ink_on(theme::ACCENT, p.panel));
                         ui.add(
-                            egui::Label::new(RichText::new(&w.title).size(18.0).strong()).wrap(),
+                            egui::Label::new(design::semibold(&w.title, 18.0_f32).color(p.text))
+                                .wrap(),
                         );
                         theme::badge(
                             ui,
@@ -136,7 +137,11 @@ impl App {
                         theme::property(ui, "Updated", &updated(&w));
                         ui.separator();
                         ui.label(RichText::new("LATEST TASK").small().weak());
-                        ui.add(egui::Label::new(&w.summary).wrap().selectable(true));
+                        ui.add(
+                            egui::Label::new(document::excerpt(&w.summary, 240))
+                                .wrap()
+                                .selectable(true),
+                        );
                         if let Some(issue) = &w.issue {
                             ui.colored_label(p.ink_on(theme::ACCENT, p.panel), issue);
                         }

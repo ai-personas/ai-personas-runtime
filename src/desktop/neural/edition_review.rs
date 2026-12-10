@@ -36,7 +36,7 @@ pub(super) fn summary(ui: &mut Ui, review: &Value) -> bool {
             .corner_radius(5)
             .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| {
-                ui.label(RichText::new(verdict).size(11.5_f32).strong().color(ink));
+                ui.label(design::semibold(verdict, 11.5_f32).color(ink));
             })
             .response
             .on_hover_text(s(review, "reference"));
@@ -141,15 +141,26 @@ impl Form {
 
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
         self.poll_issued(app);
-        eyebrow(ui, "Delivery  /  Operator decision");
-        ui.heading(&self.title).on_hover_text(&self.edition);
-        ui.small(format!(
-            "Issued under brief {} · Reviewing as {}",
-            revision(&self.issued_under),
-            app.operator
-        ))
-        .on_hover_text(&self.issued_under);
-        ui.separator();
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(design::semibold(&self.title, theme::SMALL_TEXT).color(p.text))
+            .on_hover_text(&self.edition);
+            ui.label(
+                RichText::new(format!(
+                    "· Issued under brief {} · Reviewing as {}",
+                    revision(&self.issued_under),
+                    app.operator
+                ))
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+            )
+            .on_hover_text(&self.issued_under);
+        });
+        ui.add_space(4.0_f32);
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
         let mut inspect = None;
         brief_terms::show(
             ui,
@@ -161,8 +172,6 @@ impl Form {
         let mut ready = false;
         let mut load_issued = false;
         let mut refreshed = false;
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
         if let Some((issued, current, now)) =
             basis(app, &self.edition).filter(|(i, _, _)| *i == self.issued_under)
         {
@@ -186,15 +195,23 @@ impl Form {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("! The brief changed. Your draft has not moved.")
-                                .strong()
-                                .color(warn_ink),
+                            design::semibold(
+                                "! The brief changed. Your draft has not moved.",
+                                14.0_f32,
+                            )
+                            .color(warn_ink),
                         );
                         if let Some(amendment) =
                             now["amendments"].as_array().and_then(|a| a.last())
                         {
                             ui.add_space(3.0_f32);
-                            ui.strong(format!("Latest amendment · {}", s(amendment, "author")));
+                            ui.label(
+                                design::semibold(
+                                    format!("Latest amendment · {}", s(amendment, "author")),
+                                    13.5_f32,
+                                )
+                                .color(p.ink_on(p.text, wash)),
+                            );
                             ui.add(
                                 egui::Label::new(document::excerpt(s(amendment, "text"), 240))
                                     .wrap(),
@@ -315,9 +332,8 @@ impl Form {
             let concern_ink = p.ink_on(widgets::PEER_CONCERN_COLOR, concern_fill);
             let concern_border = widgets::dual_border(p, dark, widgets::PEER_CONCERN_COLOR);
             let reject_btn = egui::Button::new(
-                RichText::new("Request changes")
-                    .color(if can_submit { concern_ink } else { p.muted })
-                    .strong(),
+                design::semibold("Request changes", 13.5_f32)
+                    .color(if can_submit { concern_ink } else { p.muted }),
             )
             .fill(if can_submit { concern_fill } else { p.header })
             .stroke(Stroke::new(

@@ -15,7 +15,10 @@ use eframe::egui::{
     Shape, Stroke, StrokeKind, TextureId, Ui, UiBuilder, Vec2,
 };
 
-use super::geom::{self, BBox};
+use super::geom::{
+    self, axis_aligned_rect_bbox, bbox_of_pts, graphic_cull_bbox, graphic_layer,
+    sch_prim_cull_bbox, track_cull_bbox, BBox,
+};
 use super::model::{
     HitId, KicadDoc, LabelKind, PadKind, PadShape, PcbDoc, PcbGraphic, PcbPad, PcbTrack, PcbVia,
     PcbZone, SchLabel, SchPrim, SchematicDoc, SpatialGrid,
@@ -24,7 +27,7 @@ use super::palette::{self, SchPalette};
 use crate::desktop::renderers::{
     MetadataChip, RenderedView, ShellAction, ViewCapabilities, ViewCommand,
 };
-use crate::desktop::theme;
+use crate::desktop::{design, theme};
 
 const MIN_ZOOM: f32 = 0.15;
 const MAX_ZOOM: f32 = 64.0;
@@ -193,104 +196,6 @@ fn screen_bbox_of_two(a: Pos2, b: Pos2) -> Rect {
         Pos2::new(a.x.min(b.x), a.y.min(b.y)),
         Pos2::new(a.x.max(b.x), a.y.max(b.y)),
     )
-}
-
-#[inline]
-fn points_bbox(pts: &[[f64; 2]]) -> BBox {
-    let mut bb = BBox::empty();
-    for pt in pts {
-        bb.include(*pt);
-    }
-    bb
-}
-
-#[inline]
-fn track_cull_bbox(track: &PcbTrack) -> BBox {
-    let bb = if track.bbox.valid {
-        track.bbox
-    } else {
-        points_bbox(&track.pts)
-    };
-    bb.expand(track.width.max(0.2))
-}
-
-#[inline]
-fn graphic_cull_bbox(g: &PcbGraphic) -> BBox {
-    match g {
-        PcbGraphic::Line { a, b, width, .. } => {
-            let mut bb = BBox::empty();
-            bb.include(*a);
-            bb.include(*b);
-            bb.expand(*width)
-        }
-        PcbGraphic::Rect {
-            min, max, width, ..
-        } => {
-            let mut bb = BBox::empty();
-            bb.include(*min);
-            bb.include(*max);
-            bb.expand(*width)
-        }
-        PcbGraphic::Circle {
-            center,
-            radius,
-            width,
-            ..
-        } => {
-            let bb = BBox {
-                min: [center[0] - radius, center[1] - radius],
-                max: [center[0] + radius, center[1] + radius],
-                valid: true,
-            };
-            bb.expand(*width)
-        }
-        PcbGraphic::Poly { pts, width, .. } => points_bbox(pts).expand(*width),
-    }
-}
-
-#[inline]
-fn sch_prim_cull_bbox(prim: &SchPrim) -> BBox {
-    match prim {
-        SchPrim::Rect {
-            min, max, width, ..
-        } => {
-            let mut bb = BBox::empty();
-            bb.include(*min);
-            bb.include(*max);
-            bb.expand((*width).max(0.25))
-        }
-        SchPrim::Circle {
-            center,
-            radius,
-            width,
-            ..
-        } => {
-            let pad = (*width).max(0.25);
-            BBox {
-                min: [center[0] - radius - pad, center[1] - radius - pad],
-                max: [center[0] + radius + pad, center[1] + radius + pad],
-                valid: true,
-            }
-        }
-        SchPrim::Polyline { pts, width, .. } => points_bbox(pts).expand((*width).max(0.25)),
-    }
-}
-
-#[inline]
-fn axis_aligned_rect_bbox(center: [f64; 2], size: [f64; 2], angle_deg: f64) -> Option<BBox> {
-    let a = angle_deg.rem_euclid(360.0);
-    let (hx, hy) = if a < 1e-4 || (a - 360.0).abs() < 1e-4 || (a - 180.0).abs() < 1e-4 {
-        ((size[0] * 0.5).max(1e-4), (size[1] * 0.5).max(1e-4))
-    } else if (a - 90.0).abs() < 1e-4 || (a - 270.0).abs() < 1e-4 {
-        ((size[1] * 0.5).max(1e-4), (size[0] * 0.5).max(1e-4))
-    } else {
-        return None;
-    };
-    Some(BBox {
-        min: [center[0] - hx, center[1] - hy],
-        max: [center[0] + hx, center[1] + hy],
-        valid: true,
-    })
 }
 
 pub(crate) fn paint_triangulated_mesh(
@@ -3126,7 +3031,7 @@ impl KicadCanvasView {
             Color32::from_rgb(94, 98, 96)
         };
 
-        // 1. Top-left compact badge + Layers popover (PCB) or Grid toggle (Schematic)
+        // 1. Top-left compact badge + Layers popover (PCB)
         let tl_max = Rect::from_min_max(
             Pos2::new(rect.left() + HUD_INSET, rect.top() + HUD_INSET),
             Pos2::new(
@@ -3149,9 +3054,7 @@ impl KicadCanvasView {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
-                            RichText::new(self.top_left_badge.as_str())
-                                .monospace()
-                                .size(11.0_f32)
+                            design::mono_bold(self.top_left_badge.as_str(), 11.0_f32)
                                 .color(hud_text),
                         );
                         if is_pcb {
@@ -3159,8 +3062,7 @@ impl KicadCanvasView {
                                 self.layers.iter().filter(|l| l.visible).count();
                             let layers_btn = ui.add(
                                 egui::Button::new(
-                                    RichText::new(format!("Layers ({visible_cnt}) ▾"))
-                                        .size(11.0_f32)
+                                    design::medium(format!("Layers ({visible_cnt}) ▾"), 11.0_f32)
                                         .color(if on_dark_canvas {
                                             Color32::from_rgb(142, 212, 196)
                                         } else {
@@ -3180,29 +3082,6 @@ impl KicadCanvasView {
                                 .show(|ui| {
                                     self.show_layers_popover(ui, p);
                                 });
-                        } else {
-                            let grid_btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new("Grid")
-                                        .size(11.0_f32)
-                                        .color(if self.show_grid {
-                                            p.accent
-                                        } else {
-                                            hud_muted
-                                        }),
-                                )
-                                .fill(if self.show_grid {
-                                    scale_alpha(p.accent, 0.16)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(0.75_f32, hud_border))
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(0.0, 20.0)),
-                            );
-                            if grid_btn.clicked() {
-                                self.show_grid = !self.show_grid;
-                            }
                         }
                     })
                     .response
@@ -3218,7 +3097,11 @@ impl KicadCanvasView {
             let label = format_scale_mm(step_mm);
             let zero_g =
                 painter.layout_no_wrap("0".to_owned(), FontId::monospace(9.5_f32), hud_muted);
-            let lbl_g = painter.layout_no_wrap(label, FontId::monospace(10.0_f32), hud_text);
+            let lbl_g = painter.layout_no_wrap(
+                label,
+                FontId::new(10.0_f32, theme::font_mono_bold()),
+                hud_text,
+            );
             let coord_g = self.cursor_world.map(|cw| {
                 painter.layout_no_wrap(
                     format!("X {:.2}  Y {:.2} mm", cw[0], cw[1]),
@@ -3490,9 +3373,7 @@ impl KicadCanvasView {
                                 dock_sep(ui, hud_muted);
                                 let short_net = truncate_chars(&net_name, 16);
                                 ui.label(
-                                    RichText::new(format!("Net: {short_net}"))
-                                        .monospace()
-                                        .size(10.5_f32)
+                                    design::mono_bold(format!("Net: {short_net}"), 10.5_f32)
                                         .color(if on_dark_canvas {
                                             Color32::from_rgb(248, 214, 114)
                                         } else {
@@ -3510,7 +3391,8 @@ impl KicadCanvasView {
 
                             if has_find {
                                 dock_sep(ui, hud_muted);
-                                if dock_btn(ui, "◂", palette::DIFF_MODIFIED, false)
+                                let find_ink = p.ink_on(palette::DIFF_MODIFIED, hud_bg);
+                                if dock_btn(ui, "◂", find_ink, false)
                                     .on_hover_text("Previous match")
                                     .clicked()
                                 {
@@ -3526,7 +3408,7 @@ impl KicadCanvasView {
                                     .as_ref()
                                     .map(|m| format!("Inspect {}", m.label))
                                     .unwrap_or_else(|| "Inspect match".to_owned());
-                                if dock_btn(ui, &match_txt, palette::DIFF_MODIFIED, false)
+                                if dock_btn(ui, &match_txt, find_ink, false)
                                     .on_hover_text(hover_lbl)
                                     .clicked()
                                 {
@@ -3535,7 +3417,7 @@ impl KicadCanvasView {
                                         self.pending_focus_bbox = Some(m.bbox);
                                     }
                                 }
-                                if dock_btn(ui, "▸", palette::DIFF_MODIFIED, false)
+                                if dock_btn(ui, "▸", find_ink, false)
                                     .on_hover_text("Next match")
                                     .clicked()
                                 {
@@ -3588,7 +3470,7 @@ impl KicadCanvasView {
                     ("Edge", LayerPreset::Edge),
                 ] {
                     if ui
-                        .add(egui::Button::new(RichText::new(label).size(11.0_f32)).small())
+                        .add(egui::Button::new(design::medium(label, 11.0_f32)).small())
                         .clicked()
                     {
                         self.apply_layer_preset(preset);
@@ -3621,16 +3503,15 @@ impl KicadCanvasView {
                                     scale_alpha(entry.color, 0.25)
                                 },
                             );
-                            if ui
-                                .checkbox(
-                                    &mut entry.visible,
-                                    RichText::new(&entry.name)
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(if is_visible { p.text } else { p.muted }),
-                                )
-                                .changed()
-                            {
+                            let layer_rt = if is_visible {
+                                design::mono_bold(&entry.name, 11.5_f32).color(p.text)
+                            } else {
+                                RichText::new(&entry.name)
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.muted)
+                            };
+                            if ui.checkbox(&mut entry.visible, layer_rt).changed() {
                                 changed = true;
                             }
                             ui.label(
@@ -3691,10 +3572,7 @@ impl KicadCanvasView {
                             |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(title)
-                                            .size(13.0_f32)
-                                            .strong()
-                                            .color(hud_text),
+                                        design::semibold(title, 13.0_f32).color(hud_text),
                                     )
                                     .truncate(),
                                 );
@@ -3747,16 +3625,17 @@ impl KicadCanvasView {
                                                 "Status",
                                                 "DNP (Do Not Populate)",
                                                 hud_muted,
-                                                palette::DIFF_REMOVED,
+                                                p.ink_on(palette::DIFF_REMOVED, hud_bg),
                                             );
                                         }
                                         if !fp.pads.is_empty() {
                                             ui.add_space(5.0);
                                             ui.label(
-                                                RichText::new(format!("Pads ({})", fp.pads.len()))
-                                                    .size(11.0_f32)
-                                                    .strong()
-                                                    .color(hud_muted),
+                                                design::semibold(
+                                                    format!("Pads ({})", fp.pads.len()),
+                                                    11.0_f32,
+                                                )
+                                                .color(hud_muted),
                                             );
                                             for pad in fp.pads.iter().take(48) {
                                                 let net_txt = if pad.net_name.is_empty() {
@@ -3769,17 +3648,17 @@ impl KicadCanvasView {
                                                     && pad.net_id > 0;
                                                 let row_lbl =
                                                     format!("#{:<3}  {}", pad.number, net_txt);
+                                                let row_rt = if active {
+                                                    design::mono_bold(row_lbl, 10.5_f32)
+                                                        .color(accent)
+                                                } else {
+                                                    RichText::new(row_lbl)
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(hud_text)
+                                                };
                                                 let resp = ui.add(
-                                                    egui::Button::new(
-                                                        RichText::new(row_lbl)
-                                                            .monospace()
-                                                            .size(10.5_f32)
-                                                            .color(if active {
-                                                                accent
-                                                            } else {
-                                                                hud_text
-                                                            }),
-                                                    )
+                                                    egui::Button::new(row_rt)
                                                     .fill(if active {
                                                         scale_alpha(accent, 0.16)
                                                     } else {
@@ -4015,16 +3894,17 @@ impl KicadCanvasView {
                                                 "Status",
                                                 "DNP",
                                                 hud_muted,
-                                                palette::DIFF_REMOVED,
+                                                p.ink_on(palette::DIFF_REMOVED, hud_bg),
                                             );
                                         }
                                         if !sym.pins.is_empty() {
                                             ui.add_space(5.0);
                                             ui.label(
-                                                RichText::new(format!("Pins ({})", sym.pins.len()))
-                                                    .size(11.0_f32)
-                                                    .strong()
-                                                    .color(hud_muted),
+                                                design::semibold(
+                                                    format!("Pins ({})", sym.pins.len()),
+                                                    11.0_f32,
+                                                )
+                                                .color(hud_muted),
                                             );
                                             for pin in sym.pins.iter().take(48) {
                                                 let net_txt = pin
@@ -4044,17 +3924,17 @@ impl KicadCanvasView {
                                                     "#{:<3} {}  [{}]",
                                                     pin.number, pname, net_txt
                                                 );
+                                                let row_rt = if active {
+                                                    design::mono_bold(row_lbl, 10.5_f32)
+                                                        .color(accent)
+                                                } else {
+                                                    RichText::new(row_lbl)
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(hud_text)
+                                                };
                                                 let resp = ui.add(
-                                                    egui::Button::new(
-                                                        RichText::new(row_lbl)
-                                                            .monospace()
-                                                            .size(10.5_f32)
-                                                            .color(if active {
-                                                                accent
-                                                            } else {
-                                                                hud_text
-                                                            }),
-                                                    )
+                                                    egui::Button::new(row_rt)
                                                     .fill(if active {
                                                         scale_alpha(accent, 0.16)
                                                     } else {
@@ -4200,7 +4080,7 @@ impl RenderedView for KicadCanvasView {
         ViewCapabilities {
             searchable: true,
             copyable: true,
-            zoomable: true,
+            zoomable: false,
             wrappable: false,
         }
     }
@@ -4860,7 +4740,7 @@ fn build_pcb_render_cache(
 ) -> PcbRenderCache {
     let edge_loop_bboxes: Vec<BBox> = edge_loops
         .iter()
-        .map(|(verts, _)| points_bbox(verts))
+        .map(|(verts, _)| bbox_of_pts(verts))
         .collect();
 
     let mut zones_by_layer: HashMap<String, Vec<ZoneIndexEntry>> = HashMap::new();
@@ -4868,7 +4748,7 @@ fn build_pcb_render_cache(
         let poly_bboxes: Vec<BBox> = zone
             .filled_polys
             .iter()
-            .map(|(verts, _)| points_bbox(verts))
+            .map(|(verts, _)| bbox_of_pts(verts))
             .collect();
         zones_by_layer
             .entry(zone.layer.clone())
@@ -5100,7 +4980,7 @@ fn build_sch_render_cache(sch: &SchematicDoc) -> SchRenderCache {
             let bb = if w.bbox.valid {
                 w.bbox
             } else {
-                points_bbox(&w.pts)
+                bbox_of_pts(&w.pts)
             };
             SchWireCache {
                 cull_bbox: bb.expand(1.0),
@@ -5109,15 +4989,6 @@ fn build_sch_render_cache(sch: &SchematicDoc) -> SchRenderCache {
         .collect();
 
     SchRenderCache { symbols, wires }
-}
-
-fn graphic_layer(g: &PcbGraphic) -> &str {
-    match g {
-        PcbGraphic::Line { layer, .. }
-        | PcbGraphic::Rect { layer, .. }
-        | PcbGraphic::Circle { layer, .. }
-        | PcbGraphic::Poly { layer, .. } => layer.as_str(),
-    }
 }
 
 fn count_copper_layers(pcb: &PcbDoc) -> usize {
@@ -5441,8 +5312,13 @@ fn inspector_kv(ui: &mut Ui, key: &str, val: &str, key_col: Color32, val_col: Co
 }
 
 fn dock_btn(ui: &mut Ui, label: &str, color: Color32, active: bool) -> egui::Response {
+    let rt = if active {
+        design::mono_bold(label, 11.0_f32).color(color)
+    } else {
+        RichText::new(label).monospace().size(11.0_f32).color(color)
+    };
     ui.add(
-        egui::Button::new(RichText::new(label).monospace().size(11.0_f32).color(color))
+        egui::Button::new(rt)
             .fill(if active {
                 scale_alpha(color, 0.16)
             } else {

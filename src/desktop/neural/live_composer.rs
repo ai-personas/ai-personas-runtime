@@ -507,9 +507,11 @@ impl Draft {
                             {
                                 if !sent.message.text.is_empty() {
                                     ui.label(
-                                        RichText::new(excerpt(&sent.message.text, 54))
-                                            .small()
-                                            .italics(),
+                                        design::italic(
+                                            excerpt(&sent.message.text, 54),
+                                            theme::SMALL_TEXT,
+                                        )
+                                        .color(p.muted_subtle()),
                                     )
                                     .on_hover_text(&sent.message.text);
                                 }
@@ -709,16 +711,23 @@ impl App {
                         theme::glyph(ui, Icon::Conversation, p.accent);
                     }
                     if bound {
-                        ui.strong("To");
+                        ui.label(design::semibold("To", 13.5_f32).color(p.text));
                     } else if members.is_empty() || width >= 330.0_f32 {
-                        ui.strong(excerpt(operator, 28)).on_hover_text(format!("Writing as {operator}"));
+                        ui.label(design::semibold(excerpt(operator, 28), 13.5_f32).color(p.text))
+                            .on_hover_text(format!("Writing as {operator}"));
                         if members.is_empty() {
                             return;
                         }
                         ui.add_space(4.0_f32);
                         ui.label(RichText::new("To").small().color(p.muted));
                     } else {
-                        ui.strong(if width >= 177.0_f32 { "Message to" } else { "To" });
+                        ui.label(
+                            design::semibold(
+                                if width >= 177.0_f32 { "Message to" } else { "To" },
+                                13.5_f32,
+                            )
+                            .color(p.text),
+                        );
                     }
                     let selected = members
                         .iter()
@@ -743,8 +752,7 @@ impl App {
                     if let Some(person) = selected.filter(|_| bound || members.len() == 1) {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&person.name)
-                                    .strong()
+                                design::semibold(&person.name, 13.5_f32)
                                     .color(p.ink(persona_color(&person.id))),
                             )
                             .truncate(),
@@ -767,11 +775,12 @@ impl App {
                             } else {
                                 egui::Stroke::new(0.75_f32, p.hairline)
                             };
-                            let mut rt =
-                                RichText::new(excerpt(&person.name, 16)).size(11.0_f32).color(ink);
-                            if is_sel {
-                                rt = rt.strong();
+                            let rt = if is_sel {
+                                design::semibold(excerpt(&person.name, 16), 11.0_f32)
+                            } else {
+                                design::medium(excerpt(&person.name, 16), 11.0_f32)
                             }
+                            .color(ink);
                             let g = egui::WidgetText::from(rt).into_galley(
                                 ui,
                                 Some(egui::TextWrapMode::Extend),

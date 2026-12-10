@@ -39,10 +39,11 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.overview_filter)
-                .hint_text("Find a task or persona…")
-                .desired_width(f32::INFINITY),
+        design::search_field(
+            ui,
+            &mut self.overview_filter,
+            "Find a task or persona…",
+            "overview-filter",
         );
         ui.weak("Select a task to follow its conversation and outputs. Select a persona to inspect their character.");
         let filter = self.overview_filter.to_lowercase();
@@ -59,7 +60,13 @@ impl App {
                     .striped(true)
                     .spacing([12.0_f32, 10.0_f32])
                     .show(ui, |ui| {
-                        ui.add_sized([task_width, 28.0_f32], egui::Label::new(RichText::new("Task / current phase").strong()));
+                        ui.add_sized(
+                            [task_width, 28.0_f32],
+                            egui::Label::new(
+                                design::semibold("Task / current phase", 14.0_f32)
+                                    .color(theme::palette(ui).text),
+                            ),
+                        );
                         for (id, label) in &people {
                             if ui
                                 .add_enabled(!self.busy, egui::Button::new(label).min_size(egui::vec2(person_width, 24.0)))
@@ -86,11 +93,15 @@ impl App {
                                 if ui
                                     .add_enabled(
                                         !self.busy,
-                                        egui::Button::new(short(s(work, "need"), 130))
-                                            .selected(self.view.selected.as_deref() == Some(s(work, "id")))
-                                            .min_size(egui::vec2(task_width, 48.0)).wrap(),
+                                        egui::Button::new(document::excerpt(s(work, "need"), 130))
+                                            .selected(
+                                                self.view.selected.as_deref()
+                                                    == Some(s(work, "id")),
+                                            )
+                                            .min_size(egui::vec2(task_width, 48.0))
+                                            .wrap(),
                                     )
-                                    .on_hover_text(s(work, "need"))
+                                    .on_hover_text(document::excerpt(s(work, "need"), 240))
                                     .clicked()
                                 {
                                     selected = Some(s(work, "id").to_owned());
@@ -153,7 +164,7 @@ impl App {
         };
         theme::header(ui, Icon::Task, "Selected task", s(&work, "id"));
         ui.add_space(5.0);
-        ui.add(egui::Label::new(RichText::new(s(&work, "need")).strong()).wrap());
+        document::message_markdown(ui, s(&work, "need"));
         ui.horizontal_wrapped(|ui| {
             theme::badge(ui, &s(&work, "phase").to_uppercase(), theme::BLUE);
             let participants = models_at(&work, "participants");
@@ -194,8 +205,14 @@ impl App {
             theme::header(ui, Icon::Task, "Related work requested by personas", &related.len().to_string());
             for child in related {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new(short(s(&child, "need"), 110)).wrap())
-                        .on_hover_text(s(&child, "need")).clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(document::excerpt(s(&child, "need"), 110)).wrap(),
+                        )
+                        .on_hover_text(document::excerpt(s(&child, "need"), 240))
+                        .clicked()
+                    {
                         self.open_task(s(&child, "id").into(), 5, None);
                     }
                     ui.weak(s(&child, "phase"));
@@ -264,41 +281,40 @@ impl App {
                     ui.weak("No persona reports have been recorded for this task.");
                 }
                 for report in &reports {
-                    egui::Frame::new()
-                        .fill(theme::palette(ui).panel)
-                        .inner_margin(10)
-                        .corner_radius(3)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(!self.busy, egui::Button::new(s(report, "label")))
-                                    .clicked()
-                                {
-                                    self.open_profile(s(report, "persona").to_owned());
-                                }
-                                ui.label(match s(&report["judgment"], "kind") {
-                                    "ongoing" => "Continuing",
-                                    "blocked" => "Reports a blocker",
-                                    "individual_sufficient" => {
-                                        "Judges their contribution sufficient"
-                                    }
-                                    "shared_sufficient" => "Judges the shared result sufficient",
-                                    "closed" => "Reports work closed",
-                                    _ => "Recorded update",
-                                });
-                            });
-                            ui.add(
-                                egui::Label::new(short(s(&report["judgment"], "reason"), 220))
-                                    .wrap(),
-                            );
-                            if report["origin"]["mandate_revision"]
-                                != report["current_mandate_revision"]
+                    card_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new(s(report, "label")))
+                                .clicked()
                             {
-                                ui.weak("Recorded before the current task amendment.");
+                                self.open_profile(s(report, "persona").to_owned());
                             }
+                            ui.label(match s(&report["judgment"], "kind") {
+                                "ongoing" => "Continuing",
+                                "blocked" => "Reports a blocker",
+                                "individual_sufficient" => {
+                                    "Judges their contribution sufficient"
+                                }
+                                "shared_sufficient" => "Judges the shared result sufficient",
+                                "closed" => "Reports work closed",
+                                _ => "Recorded update",
+                            });
                         });
-                    ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(document::excerpt(
+                                s(&report["judgment"], "reason"),
+                                220,
+                            ))
+                            .wrap(),
+                        );
+                        if report["origin"]["mandate_revision"]
+                            != report["current_mandate_revision"]
+                        {
+                            ui.weak("Recorded before the current task amendment.");
+                        }
+                    });
+                    ui.add_space(6.0);
                 }
             });
         if ui.small_button("Read full activity & evidence").clicked() {
@@ -323,36 +339,34 @@ impl App {
                     ui.weak("No replies to you are recorded for this task.");
                 }
                 for reply in replies {
-                    egui::Frame::new()
-                        .fill(theme::palette(ui).panel)
-                        .inner_margin(10)
-                        .corner_radius(3)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(self.persona_label(s(reply, "sender")));
-                                ui.weak(format!("→ {}", self.persona_label(s(reply, "recipient"))));
-                                if ui.small_button("Read exchange").clicked() {
-                                    self.open_exchange(
-                                        s(reply, "sender").to_owned(),
-                                        s(reply, "recipient").to_owned(),
-                                        Some(s(reply, "id").to_owned()),
-                                    );
-                                }
-                            });
-                            ui.add(
-                                egui::Label::new(RichText::new(s(reply, "subject")).strong())
-                                    .wrap(),
+                    card_frame(ui).show(ui, |ui| {
+                        let p = theme::palette(ui);
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                design::semibold(self.persona_label(s(reply, "sender")), 14.0_f32)
+                                    .color(p.text),
                             );
-                            ui.add(
-                                egui::Label::new(super::super::document::excerpt(
-                                    s(reply, "text"),
-                                    150,
-                                ))
-                                .wrap(),
-                            );
+                            ui.weak(format!("→ {}", self.persona_label(s(reply, "recipient"))));
+                            if ui.small_button("Read exchange").clicked() {
+                                self.open_exchange(
+                                    s(reply, "sender").to_owned(),
+                                    s(reply, "recipient").to_owned(),
+                                    Some(s(reply, "id").to_owned()),
+                                );
+                            }
                         });
-                    ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                design::semibold(s(reply, "subject"), 14.5_f32).color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(document::excerpt(s(reply, "text"), 150)).wrap(),
+                        );
+                    });
+                    ui.add_space(6.0);
                 }
             });
         if self.view.result["truncated"] == true {
@@ -382,35 +396,67 @@ impl App {
             .filter(|id| !id.is_empty())
             .map(|id| (id.to_owned(), self.persona_label(id)))
             .collect();
+        let p = theme::palette(ui);
         if self.conversation_mode == 0 {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.conversation_inputs, false, "Messages in accepted order");
-                ui.selectable_value(&mut self.conversation_inputs, true, "Your input records");
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                design::segmented_tabs(
+                    ui,
+                    ("conversation-view-switch", &work),
+                    &mut self.conversation_inputs,
+                    &[
+                        (false, "Messages", Some(all.len())),
+                        (true, "Your input records", None),
+                    ],
+                    None,
+                );
+                if !self.conversation_inputs {
+                    ui.label(
+                        RichText::new("Accepted call order · arrows show recipient")
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    )
+                    .on_hover_text("Messages from the same call are ordered by record ID.");
+                }
             });
             if self.conversation_inputs {
                 self.requester_inputs(ui, &snapshot);
                 return;
             }
+            ui.add_space(4.0_f32);
         }
         let previous_filter = (
-            self.conversation_filter.clone(), self.conversation_persona.clone(),
-            self.conversation_channel, self.conversation_route.clone(),
+            self.conversation_filter.clone(),
+            self.conversation_persona.clone(),
+            self.conversation_channel,
+            self.conversation_route.clone(),
             self.conversation_both_directions,
         );
+        let has_filters = !self.conversation_filter.trim().is_empty()
+            || self.conversation_persona.is_some()
+            || self.conversation_channel != 0
+            || self.conversation_route.is_some();
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(counted(all.len() as u64, "message", "messages"))
-                    .small()
-                    .weak(),
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+            let search_w = if ui.available_width() >= 620.0_f32 {
+                (ui.available_width() - 360.0_f32).clamp(180.0_f32, 340.0_f32)
+            } else {
+                ui.available_width().clamp(160.0_f32, 320.0_f32)
+            };
+            ui.allocate_ui_with_layout(
+                egui::vec2(search_w, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    design::search_field(
+                        ui,
+                        &mut self.conversation_filter,
+                        "Search messages, subjects, or people…",
+                        "conversation-search",
+                    );
+                },
             );
-        });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.conversation_filter)
-                .hint_text("Search messages, subjects, or people…")
-                .desired_width(f32::INFINITY),
-        );
-        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("conversation-channel")
+                .width(142.0_f32)
                 .selected_text(
                     ["All communication", "Between personas", "To you"][self.conversation_channel],
                 )
@@ -423,6 +469,7 @@ impl App {
                     }
                 });
             egui::ComboBox::from_id_salt("conversation-person")
+                .width(132.0_f32)
                 .selected_text(
                     self.conversation_persona
                         .as_deref()
@@ -432,33 +479,52 @@ impl App {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.conversation_persona, None, "Everyone");
                     for (id, label) in &people {
-                        ui.selectable_value(&mut self.conversation_persona, Some(id.clone()), label);
+                        ui.selectable_value(
+                            &mut self.conversation_persona,
+                            Some(id.clone()),
+                            label,
+                        );
                     }
                 });
-            if ui.small_button("Clear filters").clicked() {
+            if has_filters && theme::ghost_btn(ui, "Clear").clicked() {
                 self.clear_conversation_filters();
             }
         });
         let query = self.conversation_filter.to_lowercase();
         if let Some((from, to)) = self.conversation_route.clone() {
+            ui.add_space(2.0_f32);
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{} {} {}",
-                    self.persona_label(&from),
-                    if self.conversation_both_directions { "↔" } else { "→" },
-                    self.persona_label(&to)
-                ));
-                ui.checkbox(&mut self.conversation_both_directions, "Both directions in accepted order");
-                if ui.small_button("Show all paths").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                design::pill_tag(
+                    ui,
+                    &format!(
+                        "{} {} {}",
+                        self.persona_label(&from),
+                        if self.conversation_both_directions { "↔" } else { "→" },
+                        self.persona_label(&to)
+                    ),
+                    theme::BLUE,
+                    false,
+                    false,
+                );
+                ui.checkbox(
+                    &mut self.conversation_both_directions,
+                    "Both directions in accepted order",
+                );
+                if theme::ghost_btn(ui, "Show all paths").clicked() {
                     self.conversation_route = None;
                 }
             });
         }
-        if previous_filter != (
-            self.conversation_filter.clone(), self.conversation_persona.clone(),
-            self.conversation_channel, self.conversation_route.clone(),
-            self.conversation_both_directions,
-        ) {
+        if previous_filter
+            != (
+                self.conversation_filter.clone(),
+                self.conversation_persona.clone(),
+                self.conversation_channel,
+                self.conversation_route.clone(),
+                self.conversation_both_directions,
+            )
+        {
             self.conversation_page = 0;
             self.highlight_message = None;
         }
@@ -480,7 +546,9 @@ impl App {
                     channel
                         && self.conversation_route.as_ref().is_none_or(|(from, to)| {
                             (s(m, "sender") == from && s(m, "recipient") == to)
-                                || (self.conversation_both_directions && s(m, "sender") == to && s(m, "recipient") == from)
+                                || (self.conversation_both_directions
+                                    && s(m, "sender") == to
+                                    && s(m, "recipient") == from)
                         })
                         && self
                             .conversation_persona
@@ -500,13 +568,22 @@ impl App {
                                 .contains(&query))
                 })
                 .collect();
-        ui.separator();
+        ui.add_space(4.0_f32);
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
         if self.conversation_mode == 0 {
-            ui.weak(format!(
-                "{} shown · accepted call order · arrows identify the actual recipient",
-                messages.len()
-            ));
-            ui.weak("Messages from the same call are ordered by record ID.");
+            if messages.len() != all.len() {
+                ui.label(
+                    RichText::new(format!(
+                        "Showing {} of {}",
+                        messages.len(),
+                        counted(all.len() as u64, "message", "messages")
+                    ))
+                    .size(12.0_f32)
+                    .color(p.muted),
+                );
+                ui.add_space(4.0_f32);
+            }
             if messages.is_empty() {
                 ui.label(if all.is_empty() {
                     "No messages have been recorded for this task yet."
@@ -633,9 +710,11 @@ impl App {
         }
         for item in items {
             ui.push_id(s(item, "observation"), |ui| {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                card_frame(ui).show(ui, |ui| {
+                    let p = theme::palette(ui);
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong("You");
+                        ui.label(design::semibold("You", 14.0_f32).color(p.text));
                         ui.weak("→");
                         self.persona_link(ui, s(item, "persona"));
                         let status = match s(item, "status") {
@@ -651,7 +730,7 @@ impl App {
                     let account = &item["account"];
                     if !account.is_null() {
                         ui.separator();
-                        ui.strong("Persona's account");
+                        ui.label(design::semibold("Persona's account", 14.0_f32).color(p.text));
                         theme::message_body(ui, s(account, "reason"));
                         let operator = self.view.progress.as_ref()
                             .and_then(|p| p.operator.as_deref()).unwrap_or("");
@@ -684,6 +763,7 @@ impl App {
                     ui.collapsing("Receipt, replacement & mandate context", |ui| json_view(ui, item));
                 });
             });
+            ui.add_space(6.0_f32);
         }
     }
 

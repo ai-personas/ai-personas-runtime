@@ -160,6 +160,36 @@ def check_url_allowed(raw_url):
     return True, None
 
 
+CHROME_SANDBOX_ERROR_MARKERS = (
+    "failed to move to new namespace",
+    "operation not permitted",
+    "zygote process exited prematurely",
+    "no usable sandbox",
+    "suid sandbox helper binary was found",
+    "running as root without --no-sandbox",
+)
+
+
+def is_chrome_sandbox_error(text):
+    sample = (text or "").lower()
+    if not sample:
+        return False
+    if any(marker in sample for marker in CHROME_SANDBOX_ERROR_MARKERS):
+        return True
+    return "sandbox" in sample and (
+        "eperm" in sample or "namespace" in sample or "unshare" in sample
+    )
+
+
+def with_sandbox_fallback_args(args):
+    out = list(args)
+    if "--no-sandbox" not in out:
+        out.append("--no-sandbox")
+    if "--disable-dev-shm-usage" not in out:
+        out.append("--disable-dev-shm-usage")
+    return out
+
+
 def chrome_sandbox_args():
     if os.environ.get("PERSONAS_CHROME_NO_SANDBOX") == "1":
         return ["--no-sandbox"]
@@ -253,12 +283,34 @@ def browse_with_playwright(req, deadline=None):
         return rem
 
     launch_args = ["--disable-dev-shm-usage", "--disable-gpu"] + chrome_sandbox_args()
+    sandbox_fallback = False
     system_chrome = find_system_browser()
 
     with sync_playwright() as p:
         browser = None
         engine = "playwright-chromium"
         launch_errors = []
+
+        def _launch_chromium(executable_path=None):
+            nonlocal sandbox_fallback
+            kwargs = {"headless": True, "args": list(launch_args)}
+            if executable_path:
+                kwargs["executable_path"] = executable_path
+            try:
+                return p.chromium.launch(**kwargs)
+            except Exception as exc:
+                if (
+                    "--no-sandbox" not in launch_args
+                    and is_chrome_sandbox_error(str(exc))
+                    and rem_ms() >= 3000
+                ):
+                    fallback_kwargs = dict(kwargs)
+                    fallback_kwargs["args"] = with_sandbox_fallback_args(launch_args)
+                    launched = p.chromium.launch(**fallback_kwargs)
+                    sandbox_fallback = True
+                    return launched
+                raise
+
         # Check whether the bundled Playwright Chromium executable exists before attempting
         # to launch it, avoiding guaranteed exception overhead when using system Chrome.
         bundled_exec = None
@@ -269,7 +321,7 @@ def browse_with_playwright(req, deadline=None):
 
         if bundled_exec and os.path.exists(bundled_exec):
             try:
-                browser = p.chromium.launch(headless=True, args=launch_args)
+                browser = _launch_chromium()
             except Exception as exc:
                 launch_errors.append(f"bundled: {exc}")
 
@@ -277,11 +329,7 @@ def browse_with_playwright(req, deadline=None):
             if system_chrome:
                 engine = f"playwright:{os.path.basename(system_chrome)}"
                 try:
-                    browser = p.chromium.launch(
-                        executable_path=system_chrome,
-                        headless=True,
-                        args=launch_args,
-                    )
+                    browser = _launch_chromium(executable_path=system_chrome)
                 except Exception as exc:
                     launch_errors.append(f"system: {exc}")
             elif not launch_errors:
@@ -355,7 +403,7 @@ def browse_with_playwright(req, deadline=None):
                     except Exception:
                         pass
                     bot_challenge = detect_bot_challenge(title, sample_text, http_status)
-                    return {
+                    res = {
                         "success": False,
                         "engine": engine,
                         "final_url": final_url,
@@ -374,6 +422,9 @@ def browse_with_playwright(req, deadline=None):
                             else f"wait_selector {wait_selector!r} failed: {exc}"
                         ),
                     }
+                    if sandbox_fallback:
+                        res["sandbox_fallback"] = True
+                    return res
 
             if wait_ms > 0:
                 avail = rem_ms() - 1000
@@ -520,7 +571,7 @@ def browse_with_playwright(req, deadline=None):
                 and extraction_error is None
                 and not bot_challenge
             )
-            return {
+            res = {
                 "success": ok,
                 "engine": engine,
                 "final_url": final_url,
@@ -535,6 +586,9 @@ def browse_with_playwright(req, deadline=None):
                 "screenshot_base64": screenshot_b64,
                 "error": error,
             }
+            if sandbox_fallback:
+                res["sandbox_fallback"] = True
+            return res
         finally:
             browser.close()
 
@@ -630,19 +684,48 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
         deadline = time.monotonic() + timeout_s
     wait_ms = max(1000, min(30_000, int(req.get("wait_ms") if req.get("wait_ms") is not None else 2500)))
 
-    dom_timeout = max(3.0, deadline - time.monotonic())
-    cmd = [
-        chrome_path,
-        "--headless=new",
-        "--disable-gpu",
-        *chrome_sandbox_args(),
-        "--disable-dev-shm-usage",
+    sandbox_args = chrome_sandbox_args()
+    sandbox_fallback = False
+
+    def _build_chrome_cmd(extra_args, use_sandbox_fallback=False):
+        args = [
+            chrome_path,
+            "--headless=new",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            *sandbox_args,
+        ]
+        if use_sandbox_fallback:
+            args = with_sandbox_fallback_args(args)
+        args.extend(extra_args)
+        return args
+
+    dom_extra = [
         f"--virtual-time-budget={wait_ms}",
         "--window-size=1440,900",
         "--dump-dom",
         url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=dom_timeout)
+    dom_timeout = max(3.0, deadline - time.monotonic())
+    cmd = _build_chrome_cmd(dom_extra, use_sandbox_fallback=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=dom_timeout)
+    if (
+        proc.returncode != 0
+        and not (proc.stdout or "").strip()
+        and "--no-sandbox" not in cmd
+        and is_chrome_sandbox_error(proc.stderr)
+    ):
+        retry_timeout = deadline - time.monotonic()
+        if retry_timeout >= 3.0:
+            sandbox_fallback = True
+            cmd = _build_chrome_cmd(dom_extra, use_sandbox_fallback=True)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=retry_timeout,
+            )
     dom = proc.stdout or ""
     parser = SimpleHtmlExtractor(url)
     parser.feed(dom)
@@ -657,20 +740,36 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 shot_path = tf.name
             try:
-                subprocess.run(
-                    [
-                        chrome_path,
-                        "--headless=new",
-                        "--disable-gpu",
-                        *chrome_sandbox_args(),
-                        "--disable-dev-shm-usage",
-                        "--window-size=1440,900",
-                        f"--screenshot={shot_path}",
-                        url,
-                    ],
+                shot_extra = [
+                    "--window-size=1440,900",
+                    f"--screenshot={shot_path}",
+                    url,
+                ]
+                shot_cmd = _build_chrome_cmd(shot_extra, use_sandbox_fallback=sandbox_fallback)
+                shot_proc = subprocess.run(
+                    shot_cmd,
                     capture_output=True,
+                    text=True,
+                    errors="replace",
                     timeout=shot_timeout,
                 )
+                if (
+                    shot_proc.returncode != 0
+                    and not (os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0)
+                    and "--no-sandbox" not in shot_cmd
+                    and is_chrome_sandbox_error(shot_proc.stderr)
+                ):
+                    retry_shot_timeout = deadline - time.monotonic()
+                    if retry_shot_timeout >= 2.0:
+                        sandbox_fallback = True
+                        shot_cmd = _build_chrome_cmd(shot_extra, use_sandbox_fallback=True)
+                        subprocess.run(
+                            shot_cmd,
+                            capture_output=True,
+                            text=True,
+                            errors="replace",
+                            timeout=retry_shot_timeout,
+                        )
                 if os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0:
                     with open(shot_path, "rb") as f:
                         screenshot_b64 = base64.b64encode(f.read()).decode("ascii")
@@ -681,7 +780,7 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
                     pass
 
     bot_challenge = detect_bot_challenge(title, text, None)
-    return {
+    res = {
         "success": proc.returncode == 0 and bool(text) and not bot_challenge,
         "engine": f"chrome-cli:{os.path.basename(chrome_path)}",
         "final_url": url,
@@ -700,6 +799,9 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
             else (None if proc.returncode == 0 else (proc.stderr.strip()[:400] or f"Chrome exited with code {proc.returncode}"))
         ),
     }
+    if sandbox_fallback:
+        res["sandbox_fallback"] = True
+    return res
 
 
 def main():

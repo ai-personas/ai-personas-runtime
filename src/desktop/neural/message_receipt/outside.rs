@@ -42,8 +42,16 @@ impl Asking {
                 let acted = &episode["performed"];
                 let issue = s(acted, "publication");
                 let number = issue.strip_prefix("experience:event-").and_then(|v| v.strip_suffix("@1")).unwrap_or(issue);
+                let p = theme::palette(ui);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("Request #{number} · {}", s(&acted["endpoint"], "id"))).on_hover_text(issue);
+                    ui.label(
+                        design::semibold(
+                            format!("Request #{number} · {}", s(&acted["endpoint"], "id")),
+                            14.0_f32,
+                        )
+                        .color(p.text),
+                    )
+                    .on_hover_text(issue);
                     if ui.add_enabled(!loading, egui::Button::new("Open asking decision").small()).clicked() {
                         self.open_after_check = Some(episode.clone());
                         *refresh = true;
@@ -53,7 +61,12 @@ impl Asking {
                         *refresh = true;
                     }
                 });
-                ui.label(s(episode, "judgment_before")).on_hover_text(s(episode, "decision"));
+                let judgment = s(episode, "judgment_before");
+                if !judgment.trim().is_empty() {
+                    ui.scope(|ui| document::message_markdown(ui, judgment))
+                        .response
+                        .on_hover_text(s(episode, "decision"));
+                }
                 terms(ui, acted);
                 ui.label(match s(trace, "card_in_received_input") {
                     "supplied" => "This action was paired with the report in the receiving decision’s input.",
@@ -74,10 +87,17 @@ impl Asking {
 
 fn terms(ui: &mut Ui, acted: &Value) {
     ui.collapsing("What was requested", |ui| {
-        ui.label(s(acted, "asked"));
-        if let Some(text) = acted["return_requested"].as_str() {
+        let asked = s(acted, "asked");
+        if !asked.trim().is_empty() {
+            document::message_markdown(ui, asked);
+        }
+        if let Some(text) = acted["return_requested"]
+            .as_str()
+            .filter(|t| !t.trim().is_empty())
+        {
+            ui.add_space(4.0_f32);
             ui.small("Requested return");
-            ui.label(text);
+            document::message_markdown(ui, text);
         }
     });
     let revision = |key| s(acted, key).rsplit_once('@').map(|(_, n)| n).unwrap_or("?");

@@ -181,13 +181,16 @@ impl Vault {
             .map_err(|_| AuthError::Vault)?;
             check_file(&lock)?;
             // SAFETY: the live File owns a valid descriptor; flock retains no pointer.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            loop {
+                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
+                }
                 let error = io::Error::last_os_error();
-                return Err(if error.kind() == io::ErrorKind::WouldBlock {
-                    AuthError::Busy
-                } else {
-                    AuthError::Vault
-                });
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Err(AuthError::Busy),
+                    _ => return Err(AuthError::Vault),
+                }
             }
             let metadata = check_file(&lock)?;
             let linked = open_optional(&directory, &lock_name)?.ok_or(AuthError::Vault)?;
@@ -440,9 +443,30 @@ impl LockedVault {
         {
             return Err(AuthError::Binding);
         }
+        struct RestoreAuthorization<'a> {
+            flag: &'a std::sync::atomic::AtomicBool,
+            restore: bool,
+        }
+        impl RestoreAuthorization<'_> {
+            fn disarm(mut self) {
+                self.restore = false;
+            }
+        }
+        impl Drop for RestoreAuthorization<'_> {
+            fn drop(&mut self) {
+                if self.restore {
+                    self.flag
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         let authorization = record
             .verified_authorization
             .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let auth_guard = RestoreAuthorization {
+            flag: &record.verified_authorization,
+            restore: authorization,
+        };
         match refresh_fence {
             Some(fence) => {
                 if before.as_ref().and_then(|old| old.data.refresh_uncertain) != Some(fence) {
@@ -477,7 +501,15 @@ impl LockedVault {
         }
         self.check_host(record)?;
         let recovery = read_recovery(&self.directory, &self.name)?;
-        pending.replace(&self.name)?;
+        match pending.replace(&self.name) {
+            Ok(()) => auth_guard.disarm(),
+            Err(AuthError::CommitUncertain) => {
+                // Replacement rename already occurred; only directory sync failed.
+                auth_guard.disarm();
+                return Err(AuthError::CommitUncertain);
+            }
+            Err(err) => return Err(err),
+        }
         hook(CommitPhase::AfterReplace)?;
         self.cleanup_registration(registration.as_ref())?;
         if let Some(recovery) = recovery {

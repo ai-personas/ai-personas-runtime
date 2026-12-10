@@ -3,13 +3,66 @@
 mod locations;
 use super::*;
 use ai_personas::neural::{
-    issued_files::Source,
+    issued_files::{Edition, Source},
     issued_zip::{self, Comparison, Difference, Locations, MemberAddress, Side},
     tools::DeliveryScope,
 };
+use crate::desktop::renderers::diff::DiffView;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 use std::sync::OnceLock;
 
 const PAGE: usize = 5;
+const MEMBER_DIFF_MAX_BYTES: u64 = 512 * 1024;
+const MEMBER_DIFF_ALIGNMENT_CELLS: usize = 1_500_000;
+const MEMBER_DIFF_LINE_DISPLAY: usize = 360;
+
+enum MemberDiffData {
+    Lines {
+        rows: Vec<(Option<usize>, Option<usize>, String, bool)>,
+        added: usize,
+        removed: usize,
+        shortened: bool,
+        before_text: String,
+        after_text: String,
+    },
+    Region {
+        before: Vec<(usize, String)>,
+        after: Vec<(usize, String)>,
+        before_count: usize,
+        after_count: usize,
+        before_text: String,
+        after_text: String,
+    },
+    NotText(String),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MemberPreviewMode {
+    #[default]
+    Diff,
+    SelectedMarkdown,
+    BaselineMarkdown,
+}
+
+struct MemberDiffState {
+    open: bool,
+    mode: MemberPreviewMode,
+    loader: Option<Arc<OnceLock<Result<MemberDiffData, String>>>>,
+    view: Option<DiffView>,
+}
+
+impl Default for MemberDiffState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: MemberPreviewMode::Diff,
+            loader: None,
+            view: None,
+        }
+    }
+}
 struct Choice {
     edition: String,
     file: String,
@@ -35,10 +88,11 @@ pub(super) struct Window {
     member_page: usize,
     counts: Option<[usize; 4]>,
     visible_members: Vec<usize>,
+    member_diffs: HashMap<String, MemberDiffState>,
 }
 impl Window {
     pub(super) fn new(app: &App, p: &Package) -> Self {
-        let assets: BTreeMap<_, _> = app
+        let assets: HashMap<&str, &Value> = app
             .snapshot
             .assets
             .iter()
@@ -95,12 +149,17 @@ impl Window {
             member_page: 0,
             counts: None,
             visible_members: Vec::new(),
+            member_diffs: HashMap::new(),
         }
     }
 
     fn choose(&mut self, ui: &mut Ui, p: &Package) {
         eyebrow(ui, "Selected edition");
-        ui.add(egui::Label::new(RichText::new(s(&p.body, "title")).strong()).wrap());
+        let pal = theme::palette(ui);
+        ui.add(
+            egui::Label::new(design::semibold(s(&p.body, "title"), theme::BODY_TEXT).color(pal.text))
+                .wrap(),
+        );
         let target = self.target;
         egui::ComboBox::from_id_salt("comparison-target-file")
             .selected_text(
@@ -156,18 +215,85 @@ impl Window {
             ui.weak("No other issued ZIP matches this selection.");
         }
         self.choose_page = self.choose_page.min(choices.len().saturating_sub(1) / PAGE);
+        if !choices.is_empty() {
+            ui.add_space(2.0_f32);
+        }
         for &(i, c) in choices.iter().skip(self.choose_page * PAGE).take(PAGE) {
             ui.push_id((&c.edition, &c.file), |ui| {
-                if ui
-                    .add(egui::Button::selectable(self.baseline == Some(i), &c.title).wrap())
-                    .on_hover_text(&c.edition)
-                    .clicked()
-                {
+                let row_id = ui.id().with("baseline-choice-row");
+                let selected = self.baseline == Some(i);
+                let was_hovered = ui.data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+                let fill = if selected {
+                    pal.wash(theme::ACCENT)
+                } else if was_hovered {
+                    pal.hover
+                } else {
+                    pal.field
+                };
+                let border = if selected {
+                    pal.ink_on(theme::ACCENT, fill)
+                } else if was_hovered {
+                    pal.border.lerp_to_gamma(pal.muted, 0.45_f32)
+                } else {
+                    pal.border
+                };
+                let title_col = if selected {
+                    pal.ink_on(theme::ACCENT, fill)
+                } else {
+                    pal.text
+                };
+                let frame_resp = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(
+                        if selected { 1.2_f32 } else { 0.85_f32 },
+                        border,
+                    ))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                design::semibold(&c.title, theme::BODY_TEXT).color(title_col),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&c.path)
+                                    .monospace()
+                                    .small()
+                                    .color(pal.ink_on(pal.muted, fill)),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                    })
+                    .response;
+                let resp = ui
+                    .interact(frame_resp.rect, row_id, egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}\n{}", c.edition, c.file));
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        selected,
+                        c.title.as_str(),
+                    )
+                });
+                let is_hovered = resp.hovered() || resp.has_focus();
+                if is_hovered != was_hovered {
+                    ui.data_mut(|d| d.insert_temp(row_id, is_hovered));
+                    ui.ctx().request_repaint();
+                }
+                if resp.clicked() {
                     self.baseline = Some(i);
                 }
-                ui.add(egui::Label::new(RichText::new(&c.path).small()).wrap())
-                    .on_hover_text(&c.file);
             });
+            ui.add_space(4.0_f32);
         }
         widgets::pager(ui, &mut self.choose_page, choices.len(), PAGE, "ZIPs");
         ui.add_space(6.);
@@ -178,10 +304,10 @@ impl Window {
             ));
         }
         if ui
-            .add_enabled(
-                self.baseline.is_some(),
-                theme::primary("Compare member bytes"),
-            )
+            .add_enabled_ui(self.baseline.is_some(), |ui| {
+                theme::primary_btn(ui, "Compare member bytes")
+            })
+            .inner
             .clicked()
         {
             self.begin(ui.ctx(), None);
@@ -208,6 +334,7 @@ impl Window {
         self.counts = None;
         self.member_page = 0;
         self.visible_members.clear();
+        self.member_diffs.clear();
         std::thread::spawn(move || {
             let result = data::open(&root)
                 .and_then(|db| issued_zip::compare(&db, &be, &bf, &te, &tf, &br, &tr));
@@ -253,45 +380,56 @@ impl Window {
             DeliveryScope::ClaimedComplete => "Complete",
         };
         ui.collapsing(format!("{scope} · Use & limits"), |ui| {
-            ui.strong(format!("Issued by {}", app.label(&issue.issuer)));
-            ui.add(
-                egui::Label::new(&issue.supported_use)
-                    .wrap()
-                    .selectable(true),
+            let p = theme::palette(ui);
+            ui.label(
+                design::semibold(format!("Issued by {}", app.label(&issue.issuer)), theme::BODY_TEXT)
+                    .color(p.text),
             );
+            if !issue.supported_use.trim().is_empty() {
+                document::message_markdown(ui, &issue.supported_use);
+            }
             if !issue.remaining.is_empty() {
                 ui.small("Still open at issue");
                 for item in &issue.remaining {
-                    ui.add(
-                        egui::Label::new(format!("• {item}"))
-                            .wrap()
-                            .selectable(true),
-                    );
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.label(RichText::new("•").color(theme::palette(ui).muted));
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            document::message_markdown(ui, item);
+                        });
+                    });
                 }
             }
             let file = &source.registration;
             ui.separator();
-            ui.strong(format!("File notes · {}", app.label(&file.owner)));
+            ui.label(
+                design::semibold(
+                    format!("File notes · {}", app.label(&file.owner)),
+                    theme::BODY_TEXT,
+                )
+                .color(p.text),
+            );
             ui.small("Recorded on this file revision, not a later review.");
             if file.retired {
                 ui.label("Retired in this revision");
             }
             if let (Some(by), Some(reason)) = (&file.organized_by, &file.organization_reason) {
-                ui.add(
-                    egui::Label::new(format!("Organization note · {}: {reason}", app.label(by)))
-                        .wrap()
-                        .selectable(true),
-                );
+                ui.small(format!("Organization note · {}", app.label(by)));
+                document::message_markdown(ui, reason);
             }
             if file.qualifications.is_empty() {
                 ui.weak("No qualifications recorded on this revision.");
             }
             for item in &file.qualifications {
-                ui.add(
-                    egui::Label::new(format!("• {item}"))
-                        .wrap()
-                        .selectable(true),
-                );
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(RichText::new("•").color(theme::palette(ui).muted));
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        document::message_markdown(ui, item);
+                    });
+                });
             }
         });
     }
@@ -313,8 +451,10 @@ impl Window {
                     ui.set_width(ui.available_width());
                     eyebrow(ui, label);
                     ui.add(
-                        egui::Label::new(RichText::new(&source.title).strong().color(p.text))
-                            .wrap(),
+                        egui::Label::new(
+                            design::semibold(&source.title, theme::BODY_TEXT).color(p.text),
+                        )
+                        .wrap(),
                     )
                     .on_hover_text(&source.edition);
                     ui.add(
@@ -395,8 +535,9 @@ impl Window {
             "The ZIP files themselves have different bytes."
         });
         ui.collapsing("Exact sources & scope", |ui| {
+            let pal = theme::palette(ui);
             for (side, s) in [("Baseline", &r.baseline), ("Selected", &r.selected)] {
-                ui.strong(side);
+                ui.label(design::semibold(side, theme::BODY_TEXT).color(pal.text));
                 for (what, id) in [
                     ("Delivery", &s.edition),
                     ("Issued file", &s.file),
@@ -431,7 +572,14 @@ impl Window {
                 ui.weak("For a changed package wrapper, choose where each path starts. Every file stays in the comparison.");
                 Self::root_choice(ui,"Baseline folder",&files.baseline_enclosing_folder,&mut self.baseline_root);
                 Self::root_choice(ui,"Selected folder",&files.selected_enclosing_folder,&mut self.selected_root);
-                apply=ui.add_enabled(self.baseline_root!=files.baseline_root || self.selected_root!=files.selected_root,theme::primary("Compare at these folders")).clicked();
+                apply = ui
+                    .add_enabled_ui(
+                        self.baseline_root != files.baseline_root
+                            || self.selected_root != files.selected_root,
+                        |ui| theme::primary_btn(ui, "Compare at these folders"),
+                    )
+                    .inner
+                    .clicked();
             });
             if apply {
                 self.begin(ui.ctx(), None);
@@ -494,7 +642,15 @@ impl Window {
                 },
             );
         }
-        for &i in rows.iter().skip(self.member_page * PAGE).take(PAGE) {
+        let visible_slice: Vec<usize> = self
+            .visible_members
+            .iter()
+            .skip(self.member_page * PAGE)
+            .take(PAGE)
+            .copied()
+            .collect();
+        let total_visible = self.visible_members.len();
+        for i in visible_slice {
             let m = &files.members[i];
             let label = match m.difference {
                 Difference::Same => "Same bytes",
@@ -502,13 +658,153 @@ impl Window {
                 Difference::OnlySelected => "Only in selected ZIP",
                 Difference::OnlyBaseline => "Only in baseline ZIP",
             };
+            let diff_pair = if m.difference == Difference::Changed {
+                match (&m.baseline, &m.selected) {
+                    (Some(b), Some(s)) => Some((b, s)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             ui.push_id(&m.path, |ui| {
                 ui.separator();
-                ui.add(
-                    egui::Label::new(RichText::new(&m.path).strong())
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    let pal = theme::palette(ui);
+                    let pres = crate::desktop::renderers::probe_path(&m.path, None);
+                    super::file_tag_pill(ui, pres.tag, pres.color, pres.display_name);
+                    ui.add(
+                        egui::Label::new(
+                            design::mono_bold(&m.path, theme::MONO_TEXT).color(pal.text),
+                        )
                         .wrap()
                         .selectable(true),
-                );
+                    );
+                    if let Some((base_entry, sel_entry)) = diff_pair {
+                        let base_b = base_entry.fingerprint.bytes;
+                        let sel_b = sel_entry.fingerprint.bytes;
+                        let delta = sel_b as i128 - base_b as i128;
+                        let (delta_str, delta_col) = if delta > 0 {
+                            (
+                                format!(
+                                    "{} → {} (+{})",
+                                    size(base_b),
+                                    size(sel_b),
+                                    size(delta as u64)
+                                ),
+                                pal.ink(theme::GREEN),
+                            )
+                        } else if delta < 0 {
+                            (
+                                format!(
+                                    "{} → {} (−{})",
+                                    size(base_b),
+                                    size(sel_b),
+                                    size(delta.unsigned_abs() as u64)
+                                ),
+                                pal.ink(theme::CORAL),
+                            )
+                        } else {
+                            (format!("{} (same size)", size(sel_b)), pal.muted)
+                        };
+                        ui.label(
+                            RichText::new(delta_str)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(delta_col),
+                        );
+                    } else if m.difference == Difference::OnlySelected {
+                        if let Some(sel_entry) = &m.selected {
+                            ui.label(
+                                RichText::new(format!("+{}", size(sel_entry.fingerprint.bytes)))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(pal.ink(theme::GREEN)),
+                            );
+                        }
+                    } else if m.difference == Difference::OnlyBaseline {
+                        if let Some(base_entry) = &m.baseline {
+                            ui.label(
+                                RichText::new(format!("−{}", size(base_entry.fingerprint.bytes)))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(pal.ink(theme::CORAL)),
+                            );
+                        }
+                    } else if let Some(sel_entry) = &m.selected {
+                        ui.label(
+                            RichText::new(size(sel_entry.fingerprint.bytes))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(pal.muted),
+                        );
+                    }
+                    if let Some((base_entry, sel_entry)) = diff_pair {
+                        let within_cap = base_entry.fingerprint.bytes <= MEMBER_DIFF_MAX_BYTES
+                            && sel_entry.fingerprint.bytes <= MEMBER_DIFF_MAX_BYTES;
+                        let is_open = self
+                            .member_diffs
+                            .get(&m.path)
+                            .is_some_and(|st| st.open);
+                        if within_cap {
+                            let btn_text = if is_open { "Hide diff" } else { "Show diff" };
+                            let btn_rich = if is_open {
+                                design::semibold(btn_text, 11.5_f32)
+                            } else {
+                                design::medium(btn_text, 11.5_f32)
+                            };
+                            if ui
+                                .add(egui::Button::new(btn_rich).small().selected(is_open))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Inspect inline text diff for this changed ZIP member")
+                                .clicked()
+                            {
+                                let entry = self
+                                    .member_diffs
+                                    .entry(m.path.clone())
+                                    .or_insert_with(|| MemberDiffState {
+                                        mode: if is_markdown_path(&m.path) {
+                                            MemberPreviewMode::SelectedMarkdown
+                                        } else {
+                                            MemberPreviewMode::Diff
+                                        },
+                                        ..MemberDiffState::default()
+                                    });
+                                entry.open = !entry.open;
+                                if entry.open && entry.loader.is_none() {
+                                    let slot = Arc::new(OnceLock::new());
+                                    entry.loader = Some(Arc::clone(&slot));
+                                    spawn_member_diff_loader(
+                                        ui.ctx().clone(),
+                                        self.root.clone(),
+                                        r.baseline.edition.clone(),
+                                        r.baseline.file.clone(),
+                                        base_entry.index,
+                                        r.selected.edition.clone(),
+                                        r.selected.file.clone(),
+                                        sel_entry.index,
+                                        slot,
+                                    );
+                                }
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("> 512 KiB")
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(theme::palette(ui).muted),
+                            )
+                            .on_hover_text("Inline member diff supports UTF-8 text files up to 512 KiB");
+                        }
+                    }
+                });
+
+                if let Some(state) = self.member_diffs.get_mut(&m.path).filter(|st| st.open) {
+                    ui.add_space(4.0_f32);
+                    render_member_diff_panel(ui, &m.path, state);
+                    ui.add_space(4.0_f32);
+                }
+
                 ui.collapsing(label, |ui| {
                     for (side, label, root, entry) in [
                         (Side::Baseline, "Baseline", &files.baseline_root, &m.baseline),
@@ -549,7 +845,7 @@ impl Window {
                 });
             });
         }
-        widgets::pager(ui, &mut self.member_page, rows.len(), PAGE, "members");
+        widgets::pager(ui, &mut self.member_page, total_visible, PAGE, "members");
     }
     fn show(&mut self, app: &App, ui: &mut Ui, p: &Package) {
         let Some(state) = self.compare.clone() else {
@@ -611,6 +907,7 @@ impl Window {
             self.selected_root.clear();
             self.counts = None;
             self.visible_members.clear();
+            self.member_diffs.clear();
         }
     }
 }
@@ -648,58 +945,36 @@ impl App {
         if self.root != w.root {
             return;
         }
-        let rect = ctx.content_rect().shrink(12.0_f32);
-        let bounds = (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
-        let initial = egui::vec2(720.0_f32, 600.0_f32).min(bounds);
-        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let modal_frame = egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(Stroke::new(
-                1.0_f32,
-                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
-            ))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
-                    140
-                } else {
-                    48
-                }),
-            });
         let mut open = true;
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let win_resp = egui::Window::new("Compare issued ZIPs")
-            .id(egui::Id::new(("issued-zip-comparison", &p.reference)))
-            .open(&mut open)
-            .collapsible(false)
-            .frame(modal_frame)
-            .min_size(egui::vec2(240.0_f32, 180.0_f32).min(bounds))
-            .max_size(bounds)
-            .default_size(initial)
-            .constrain_to(rect)
-            .resizable(true)
-            .vscroll(true)
-            .show(ctx, |ui| {
+        let subtitle = "Compare member bytes against an earlier issued archive";
+        let comparing = w.compare.is_some();
+        let modal_h = if comparing { 620.0_f32 } else { 420.0_f32 };
+        let allow_dismiss = self.dialog.is_none() && !self.workspace_find.open;
+        design::modal_sheet(
+            ctx,
+            &mut open,
+            design::ModalSheetSpec::new(
+                ("issued-zip-comparison", &p.reference, comparing),
+                "Compare issued ZIPs",
+            )
+            .subtitle(subtitle)
+            .accent(theme::ACCENT)
+            .default_size(egui::vec2(760.0_f32, modal_h))
+            .close_on_scrim(allow_dismiss)
+            .close_on_escape(allow_dismiss)
+            .show_esc_hint(true),
+            |ui| {
                 ui.set_max_width(ui.available_width());
-                w.show(self, ui, p);
-            });
-        if !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && !ctx.wants_keyboard_input()
-            && win_resp
-                .as_ref()
-                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
-            && self.dialog.is_none()
-            && !self.workspace_find.open
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            open = false;
-        }
+                let scroll_h = ui.available_height().max(140.0_f32);
+                egui::ScrollArea::vertical()
+                    .id_salt(("issued-zip-comparison-scroll", &p.reference, comparing))
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        w.show(self, ui, p);
+                    });
+            },
+        );
         if let Some((edition, file, member)) = w.open_member.take() {
             // Re-open the real edition on the chosen side (which can belong to
             // a different activity). The Save and Back actions must follow it.
@@ -720,6 +995,449 @@ impl App {
             }
         } else if open {
             self.delivery_desk.compare = Some(w);
+        }
+    }
+}
+
+fn is_markdown_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdx")
+                || ext.eq_ignore_ascii_case("mdown")
+                || ext.eq_ignore_ascii_case("mkd")
+                || ext.eq_ignore_ascii_case("mkdn")
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_member_diff_loader(
+    ctx: egui::Context,
+    root: PathBuf,
+    baseline_edition: String,
+    baseline_file: String,
+    baseline_index: usize,
+    selected_edition: String,
+    selected_file: String,
+    selected_index: usize,
+    slot: Arc<OnceLock<Result<MemberDiffData, String>>>,
+) {
+    std::thread::spawn(move || {
+        let res = load_member_diff(
+            &root,
+            &baseline_edition,
+            &baseline_file,
+            baseline_index,
+            &selected_edition,
+            &selected_file,
+            selected_index,
+        );
+        let _ = slot.set(res);
+        ctx.request_repaint();
+    });
+}
+
+fn read_zip_member_capped(zip_bytes: &[u8], index: usize, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut zip = issued_zip::directory(zip_bytes).map_err(|e| e.to_string())?;
+    let mut file = zip.by_index(index).map_err(|e| e.to_string())?;
+    if file.size() > max_bytes {
+        return Err(format!(
+            "Member exceeds the {} inline diff limit.",
+            size(max_bytes)
+        ));
+    }
+    let mut out = Vec::with_capacity(file.size().min(max_bytes) as usize);
+    file.by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if (out.len() as u64) > max_bytes {
+        return Err(format!(
+            "Member exceeds the {} inline diff limit.",
+            size(max_bytes)
+        ));
+    }
+    Ok(out)
+}
+
+fn load_member_diff(
+    root: &Path,
+    baseline_edition: &str,
+    baseline_file: &str,
+    baseline_index: usize,
+    selected_edition: &str,
+    selected_file: &str,
+    selected_index: usize,
+) -> Result<MemberDiffData, String> {
+    let db = data::open(root).map_err(|e| e.to_string())?;
+    let (_, base_zip) = Edition::open(&db, baseline_edition)
+        .map_err(|e| e.to_string())?
+        .read(baseline_file, None)
+        .map_err(|e| e.to_string())?;
+    let base_bytes = read_zip_member_capped(&base_zip, baseline_index, MEMBER_DIFF_MAX_BYTES)?;
+    let sel_bytes = if baseline_edition == selected_edition && baseline_file == selected_file {
+        read_zip_member_capped(&base_zip, selected_index, MEMBER_DIFF_MAX_BYTES)?
+    } else {
+        let (_, sel_zip) = Edition::open(&db, selected_edition)
+            .map_err(|e| e.to_string())?
+            .read(selected_file, None)
+            .map_err(|e| e.to_string())?;
+        read_zip_member_capped(&sel_zip, selected_index, MEMBER_DIFF_MAX_BYTES)?
+    };
+
+    let decode_utf8_text = |bytes: &[u8]| -> Option<String> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        (!text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+        .then(|| text.to_owned())
+    };
+
+    let (Some(before_text), Some(after_text)) =
+        (decode_utf8_text(&base_bytes), decode_utf8_text(&sel_bytes))
+    else {
+        return Ok(MemberDiffData::NotText(
+            "Binary or non-UTF-8 member — inline text diff is unavailable.".into(),
+        ));
+    };
+
+    Ok(compute_member_text_diff(before_text, after_text))
+}
+
+fn format_member_diff_line(line: &str) -> (String, bool) {
+    let (line, ending) = if let Some(s) = line.strip_suffix("\r\n") {
+        (s, "  [CRLF]")
+    } else if let Some(s) = line.strip_suffix('\n') {
+        (s, "")
+    } else {
+        (line, "  [no final newline]")
+    };
+    let mut chars = line.chars();
+    let mut text: String = chars.by_ref().take(MEMBER_DIFF_LINE_DISPLAY).collect();
+    let shortened = chars.next().is_some();
+    if shortened {
+        text.push('…');
+    }
+    text.push_str(ending);
+    (text, shortened)
+}
+
+fn compute_member_text_diff(before_text: String, after_text: String) -> MemberDiffData {
+    let a: Vec<&str> = before_text.split_inclusive('\n').collect();
+    let b: Vec<&str> = after_text.split_inclusive('\n').collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (x, y) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+
+    if x.len().saturating_add(y.len()) > 16_000
+        || (x.len() + 1).saturating_mul(y.len() + 1) > MEMBER_DIFF_ALIGNMENT_CELLS
+    {
+        let before = x
+            .iter()
+            .take(12)
+            .enumerate()
+            .map(|(idx, line)| (prefix + idx + 1, format_member_diff_line(line).0))
+            .collect();
+        let after = y
+            .iter()
+            .take(12)
+            .enumerate()
+            .map(|(idx, line)| (prefix + idx + 1, format_member_diff_line(line).0))
+            .collect();
+        return MemberDiffData::Region {
+            before,
+            after,
+            before_count: x.len(),
+            after_count: y.len(),
+            before_text,
+            after_text,
+        };
+    }
+
+    let stride = y.len() + 1;
+    let mut lengths = vec![0_u32; (x.len() + 1) * stride];
+    for i in (0..x.len()).rev() {
+        for j in (0..y.len()).rev() {
+            lengths[i * stride + j] = if x[i] == y[j] {
+                lengths[(i + 1) * stride + j + 1] + 1
+            } else {
+                lengths[(i + 1) * stride + j].max(lengths[i * stride + j + 1])
+            };
+        }
+    }
+
+    let mut indices = Vec::new();
+    for i in prefix.saturating_sub(1)..prefix {
+        indices.push((Some(i), Some(i)));
+    }
+    let (mut i, mut j, mut added, mut removed) = (0usize, 0usize, 0usize, 0usize);
+    while i < x.len() || j < y.len() {
+        if i < x.len() && j < y.len() && x[i] == y[j] {
+            indices.push((Some(prefix + i), Some(prefix + j)));
+            i += 1;
+            j += 1;
+        } else if i < x.len()
+            && (j == y.len() || lengths[(i + 1) * stride + j] >= lengths[i * stride + j + 1])
+        {
+            indices.push((Some(prefix + i), None));
+            i += 1;
+            removed += 1;
+        } else {
+            indices.push((None, Some(prefix + j)));
+            j += 1;
+            added += 1;
+        }
+    }
+    if suffix > 0 {
+        indices.push((Some(a.len() - suffix), Some(b.len() - suffix)));
+    }
+
+    let mut rows = Vec::new();
+    let mut shortened = false;
+    let mut gap = false;
+    for (idx, &(old, new)) in indices.iter().enumerate() {
+        if old.is_some()
+            && new.is_some()
+            && !indices[idx.saturating_sub(1)..(idx + 2).min(indices.len())]
+                .iter()
+                .any(|(ox, oy)| ox.is_none() || oy.is_none())
+        {
+            gap = true;
+            continue;
+        }
+        let raw_line = old.map(|n| a[n]).unwrap_or_else(|| b[new.unwrap()]);
+        let (text, clipped) = format_member_diff_line(raw_line);
+        shortened |= clipped;
+        rows.push((old.map(|n| n + 1), new.map(|n| n + 1), text, gap));
+        gap = false;
+    }
+
+    MemberDiffData::Lines {
+        rows,
+        added,
+        removed,
+        shortened,
+        before_text,
+        after_text,
+    }
+}
+
+fn render_member_diff_panel(ui: &mut Ui, path: &str, state: &mut MemberDiffState) {
+    let p = theme::palette(ui);
+    let Some(loader) = state.loader.clone() else {
+        return;
+    };
+    let Some(outcome) = loader.get() else {
+        ui.horizontal(|ui| {
+            design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+            ui.weak("Loading member bytes and computing diff…");
+        });
+        return;
+    };
+    match outcome {
+        Err(err) => {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        Ok(MemberDiffData::NotText(note)) => {
+            ui.weak(note);
+        }
+        Ok(MemberDiffData::Lines {
+            rows,
+            added,
+            removed,
+            shortened,
+            before_text,
+            after_text,
+        }) => {
+            let is_md = is_markdown_path(path);
+            let view = state.view.get_or_insert_with(|| {
+                DiffView::from_aligned_lines(path.to_owned(), rows.iter().cloned())
+                    .with_toolbar(false)
+                    .with_single_file_header(false)
+                    .with_truncated(*shortened)
+                    .with_id_salt(format!("zip-member-diff-{path}"))
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                design::pill_tag(
+                    ui,
+                    &format!("+{}", number(*added as u64)),
+                    theme::GREEN,
+                    true,
+                    false,
+                );
+                design::pill_tag(
+                    ui,
+                    &format!("−{}", number(*removed as u64)),
+                    theme::CORAL,
+                    true,
+                    false,
+                );
+                if is_md {
+                    design::segmented_tabs(
+                        ui,
+                        ("zip-member-md-mode", path),
+                        &mut state.mode,
+                        &[
+                            (MemberPreviewMode::SelectedMarkdown, "Selected preview", None),
+                            (MemberPreviewMode::BaselineMarkdown, "Baseline preview", None),
+                            (MemberPreviewMode::Diff, "Diff", None),
+                        ],
+                        Some(TEAL),
+                    );
+                }
+                if !is_md || state.mode == MemberPreviewMode::Diff {
+                    let mut mode_idx = if view.is_split() {
+                        2u8
+                    } else if view.is_compact() {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    if design::segmented_tabs(
+                        ui,
+                        ("zip-member-diff-layout", path),
+                        &mut mode_idx,
+                        &[(0u8, "Full", None), (1u8, "Compact", None), (2u8, "Split", None)],
+                        None,
+                    ) {
+                        view.set_split(mode_idx == 2);
+                        view.set_compact(mode_idx == 1);
+                    }
+                    let wrap_on = view.wrap();
+                    let wrap_rich = if wrap_on {
+                        design::semibold("Wrap", 11.5_f32)
+                    } else {
+                        design::medium("Wrap", 11.5_f32)
+                    };
+                    if ui
+                        .add(egui::Button::new(wrap_rich).small().selected(wrap_on))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        view.toggle_wrap();
+                    }
+                }
+            });
+            ui.add_space(4.0_f32);
+
+            if is_md && state.mode != MemberPreviewMode::Diff {
+                let text = if state.mode == MemberPreviewMode::SelectedMarkdown {
+                    after_text.as_str()
+                } else {
+                    before_text.as_str()
+                };
+                egui::Frame::new()
+                    .fill(p.canvas)
+                    .stroke(Stroke::new(0.85_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("zip-member-md-scroll", path, state.mode as u8))
+                            .max_height(260.0_f32)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                document::message_markdown(ui, text);
+                            });
+                    });
+            } else {
+                let diff_h = 260.0_f32;
+                let avail_w = ui.available_width().max(200.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail_w, diff_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(avail_w, diff_h));
+                        ui.set_max_height(diff_h);
+                        view.ui(ui);
+                    },
+                );
+            }
+        }
+        Ok(MemberDiffData::Region {
+            before,
+            after,
+            before_count,
+            after_count,
+            before_text,
+            after_text,
+        }) => {
+            let is_md = is_markdown_path(path);
+            if is_md {
+                design::segmented_tabs(
+                    ui,
+                    ("zip-member-region-md-mode", path),
+                    &mut state.mode,
+                    &[
+                        (MemberPreviewMode::SelectedMarkdown, "Selected preview", None),
+                        (MemberPreviewMode::BaselineMarkdown, "Baseline preview", None),
+                        (MemberPreviewMode::Diff, "Diff excerpts", None),
+                    ],
+                    Some(TEAL),
+                );
+                ui.add_space(4.0_f32);
+            }
+            if is_md && state.mode != MemberPreviewMode::Diff {
+                let text = if state.mode == MemberPreviewMode::SelectedMarkdown {
+                    after_text.as_str()
+                } else {
+                    before_text.as_str()
+                };
+                egui::Frame::new()
+                    .fill(p.canvas)
+                    .stroke(Stroke::new(0.85_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("zip-member-region-md-scroll", path, state.mode as u8))
+                            .max_height(260.0_f32)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                document::message_markdown(ui, text);
+                            });
+                    });
+            } else {
+                ui.weak("Differing region is large — showing leading lines from each side.");
+                for (heading_lbl, lines, total, tone) in [
+                    ("Baseline", before, *before_count, theme::CORAL),
+                    ("Selected", after, *after_count, theme::GREEN),
+                ] {
+                    ui.small(format!("{heading_lbl} · first {} of {total} differing lines", lines.len()));
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.border))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (line_no, text) in lines {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{line_no:>5}  {text}"))
+                                            .monospace()
+                                            .size(11.5_f32)
+                                            .color(p.ink(tone)),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    ui.add_space(3.0_f32);
+                }
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ use ai_personas::neural::{
     relationships::{self as records, Contact, History, Kind, Page},
 };
 use std::{
+    collections::HashMap,
     path::Path,
     sync::mpsc::{Receiver, TryRecvError},
 };
@@ -85,12 +86,85 @@ fn fetch(
 }
 
 #[derive(Default)]
+pub(super) struct NameCache {
+    pub(super) generation: u64,
+    loaded: Option<u64>,
+    personas: HashMap<String, String>,
+    epochs: HashMap<String, u64>,
+    works: HashMap<String, String>,
+}
+
+impl NameCache {
+    fn refresh(&mut self, status: &Value, generation: u64) {
+        if self.loaded == Some(generation) {
+            return;
+        }
+        self.loaded = Some(generation);
+        self.generation = generation;
+        self.personas.clear();
+        self.epochs.clear();
+        self.works.clear();
+        for p in items(status, "personas") {
+            let Some(id) = p["body"]["id"].as_str() else {
+                continue;
+            };
+            if let Some(label) = p["body"]["label"].as_str() {
+                self.personas.insert(id.to_owned(), label.to_owned());
+            }
+            if let Some(epoch) = p["body"]["epoch"].as_u64() {
+                self.epochs.insert(id.to_owned(), epoch);
+            }
+        }
+        for w in items(status, "work") {
+            let Some(id) = w["body"]["id"].as_str() else {
+                continue;
+            };
+            let title = activity_title(&w["body"]);
+            self.works.insert(id.to_owned(), title.to_owned());
+        }
+    }
+
+    pub(super) fn persona<'a>(&'a self, id: &'a str) -> &'a str {
+        self.personas.get(id).map(String::as_str).unwrap_or(id)
+    }
+
+    pub(super) fn has_persona(&self, id: &str) -> bool {
+        self.personas.contains_key(id)
+    }
+
+    pub(super) fn persona_epoch(&self, id: &str) -> u64 {
+        self.epochs.get(id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn work<'a>(&'a self, id: &'a str) -> &'a str {
+        self.works.get(id).map(String::as_str).unwrap_or(id)
+    }
+
+    pub(super) fn contact_label(&self, p: &Contact) -> String {
+        match p.kind {
+            Kind::Persona => format!("{} · Persona", self.persona(&p.id)),
+            Kind::Operator => format!("{} · Operator", p.id),
+        }
+    }
+}
+
+struct ParsedContact {
+    contact: Contact,
+    label: String,
+    label_lower: String,
+    id_lower: String,
+}
+
+#[derive(Default)]
 pub(super) struct Panel {
     map: map::Map,
+    names: NameCache,
     seen_cursor: Option<i64>,
     owner: String,
     selected: Option<Contact>,
     contacts: Option<Arc<Vec<Value>>>,
+    contacts_cache_key: Option<(Arc<Vec<Value>>, u64)>,
+    parsed_contacts: Vec<ParsedContact>,
     result: Option<Result<View, String>>,
     pending: Option<Receiver<Result<View, String>>>,
     filter: String,
@@ -99,8 +173,8 @@ pub(super) struct Panel {
     encounters: usize,
     revisions: usize,
     trace_reference: Option<String>,
-    trace_start: usize,
-    recipient_start: usize,
+    trace_page: usize,
+    recipient_page: usize,
     exchanges: Vec<String>,
 }
 
@@ -120,14 +194,16 @@ impl Panel {
         if self.owner != owner {
             self.map = Default::default();
             self.contacts = None;
+            self.contacts_cache_key = None;
+            self.parsed_contacts.clear();
         }
         self.owner = owner.into();
         self.selected = person;
         self.encounters = 0;
         self.revisions = 0;
         self.trace_reference = None;
-        self.trace_start = 0;
-        self.recipient_start = 0;
+        self.trace_page = 0;
+        self.recipient_page = 0;
         self.filter.clear();
         self.exchanges.clear();
         self.tab = 0;
@@ -183,19 +259,56 @@ impl Panel {
             {
                 self.tab = 1;
             }
+        } else {
+            self.contacts_cache_key = None;
+            self.parsed_contacts.clear();
         }
         self.result = Some(answer);
         self.pending = None;
     }
+    fn ensure_name_cache(&mut self, status: &Value, snapshot_generation: u64) {
+        self.names.refresh(status, snapshot_generation);
+    }
+    fn ensure_parsed_contacts(&mut self, snapshot_generation: u64) {
+        let Some(Ok(report)) = &self.result else {
+            return;
+        };
+        if self
+            .contacts_cache_key
+            .as_ref()
+            .is_some_and(|(src, cached_gen)| {
+                *cached_gen == snapshot_generation && Arc::ptr_eq(src, &report.contacts)
+            })
+        {
+            return;
+        }
+        let contacts = Arc::clone(&report.contacts);
+        self.parsed_contacts = contacts
+            .iter()
+            .filter_map(|row| {
+                let contact: Contact =
+                    serde_json::from_value(row["counterpart"].clone()).ok()?;
+                let label = self.names.contact_label(&contact);
+                let label_lower = label.to_lowercase();
+                let id_lower = contact.id.to_lowercase();
+                Some(ParsedContact {
+                    contact,
+                    label,
+                    label_lower,
+                    id_lower,
+                })
+            })
+            .collect();
+        self.contacts_cache_key = Some((contacts, snapshot_generation));
+    }
     fn show(
         &mut self,
         ui: &mut Ui,
-        status: &Value,
         events: &[Value],
+        docked: bool,
         page_scrolls: bool,
         paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
     ) -> Option<Action> {
-        self.poll();
         let view = match &self.result {
             Some(Ok(report)) => report,
             Some(Err(message)) => {
@@ -212,55 +325,59 @@ impl Panel {
         };
         let mut action = None;
         let selected = view.selected.as_ref();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Counterpart");
-            egui::ComboBox::from_id_salt(("relationship-contact", &self.owner))
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .selected_text(
-                    selected
-                        .map(|p| contact_label(status, p))
-                        .unwrap_or_else(|| "Choose a person".into()),
-                )
-                .show_ui(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("Find a name or role"),
-                    );
-                    let term = self.filter.trim().to_lowercase();
-                    for row in view.contacts.iter() {
-                        let Ok(p) = serde_json::from_value::<Contact>(row["counterpart"].clone())
-                        else {
-                            continue;
-                        };
-                        let label = contact_label(status, &p);
-                        if (label.to_lowercase().contains(&term)
-                            || p.id.to_lowercase().contains(&term))
-                            && ui.selectable_label(selected == Some(&p), label).clicked()
-                        {
-                            action = Some(Action::Select(p));
-                            ui.close();
+        if !docked {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Counterpart");
+                egui::ComboBox::from_id_salt(("relationship-contact", &self.owner))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .selected_text(
+                        selected
+                            .map(|p| self.names.contact_label(p))
+                            .unwrap_or_else(|| "Choose a person".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter)
+                                .hint_text("Find a name or role"),
+                        );
+                        let term = self.filter.trim().to_lowercase();
+                        for entry in &self.parsed_contacts {
+                            if (term.is_empty()
+                                || entry.label_lower.contains(&term)
+                                || entry.id_lower.contains(&term))
+                                && ui
+                                    .selectable_label(
+                                        selected == Some(&entry.contact),
+                                        entry.label.as_str(),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some(Action::Select(entry.contact.clone()));
+                                ui.close();
+                            }
                         }
-                    }
-                });
-            if ui.small_button("Refresh").clicked() {
-                action = Some(Action::Refresh);
-            }
-        });
+                    });
+                if ui.small_button("Refresh").clicked() {
+                    action = Some(Action::Refresh);
+                }
+            });
+            ui.add_space(7.0_f32);
+        }
         let Some(person) = selected else {
             ui.add_space(10.0_f32);
             ui.label("No exchanges with a named counterpart have been recorded for this persona.");
             return action;
         };
-        let owner = name(status, &self.owner);
+        let owner = self.names.persona(&self.owner);
         let partner = if person.kind == Kind::Persona {
-            name(status, &person.id)
+            self.names.persona(&person.id)
         } else {
             &person.id
         };
         let row = view.contacts.iter().find(|r| {
             r["counterpart"]["id"] == person.id && r["counterpart"]["kind"] == role(person.kind)
         });
-        ui.add_space(7.0_f32);
+        let activity_count = row.and_then(|r| r["activity_count"].as_u64()).unwrap_or(0);
         let section_id = (
             "relationship-content",
             &self.owner,
@@ -300,18 +417,84 @@ impl Panel {
                         }
                     }
                     ui.label(
-                        RichText::new(format!("{owner}’s view of {partner}"))
-                            .size(18.0_f32)
-                            .strong(),
+                        design::semibold(format!("{owner}’s view of {partner}"), 18.0_f32)
+                            .color(p.text),
                     );
+                    if docked && !self.parsed_contacts.is_empty() {
+                        let contact_count = self.parsed_contacts.len() as u64;
+                        let btn = ui
+                            .small_button("Counterpart ▾")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_ui(|ui| {
+                                ui.label(format!(
+                                    "Switch counterpart ({})",
+                                    counted(contact_count, "contact", "contacts")
+                                ));
+                            });
+                        let popup_w = 240.0_f32
+                            .min((ui.ctx().content_rect().width() - 24.0_f32).max(160.0_f32));
+                        egui::Popup::from_toggle_button_response(&btn)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .width(popup_w)
+                            .show(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0_f32;
+                                if self.parsed_contacts.len() > 3 || !self.filter.is_empty() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.filter)
+                                            .hint_text("Find a name or role")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                                let term = self.filter.trim().to_lowercase();
+                                let mut any_match = false;
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("docked-relationship-contact-list", &self.owner))
+                                    .max_height(240.0_f32)
+                                    .show(ui, |ui| {
+                                        for entry in &self.parsed_contacts {
+                                            if term.is_empty()
+                                                || entry.label_lower.contains(&term)
+                                                || entry.id_lower.contains(&term)
+                                            {
+                                                any_match = true;
+                                                if ui
+                                                    .selectable_label(
+                                                        selected == Some(&entry.contact),
+                                                        entry.label.as_str(),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        Some(Action::Select(entry.contact.clone()));
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                        if !any_match {
+                                            ui.weak("No matching contacts.");
+                                        }
+                                    });
+                            });
+                    }
                     if person.kind == Kind::Persona
                         && ui
                             .small_button("Switch viewpoint")
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Read {partner}’s own account of {owner}"))
+                            .on_hover_ui(|ui| {
+                                ui.label(format!("Read {partner}’s own account of {owner}"));
+                            })
                             .clicked()
                     {
                         action = Some(Action::Reverse(person.id.clone()));
+                    }
+                    if docked
+                        && ui
+                            .small_button("Refresh")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        action = Some(Action::Refresh);
                     }
                 });
                 if let Some(row) = row {
@@ -375,6 +558,25 @@ impl Panel {
             ui.add_space(8.0_f32);
             match self.tab {
                 1 => {
+                    if activity_count == 1 {
+                        if let Some(first_work) = items(history, "encounters")
+                            .next()
+                            .map(|e| s(e, "work"))
+                            .filter(|w| !w.is_empty())
+                        {
+                            let shared_work = self.names.work(first_work);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Activity · {}", excerpt(shared_work, 120)))
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(shared_work);
+                            ui.add_space(6.0_f32);
+                        }
+                    }
                     for entry in items(history, "encounters") {
                         let ref_str = s(entry, "reference");
                         ui.push_id(ref_str, |ui| {
@@ -392,7 +594,10 @@ impl Panel {
                                 };
                                 ui.horizontal_wrapped(|ui| {
                                     theme::badge(ui, &direction, dir_color);
-                                    ui.strong(title(s(entry, "kind")));
+                                    ui.label(
+                                        design::semibold(title(s(entry, "kind")), 15.0_f32)
+                                            .color(p.text),
+                                    );
                                     ui.label(
                                         RichText::new(s(entry, "created_utc"))
                                             .monospace()
@@ -416,23 +621,22 @@ impl Panel {
                                     }) {
                                         let clean = map::strip_inline_markdown(extract);
                                         ui.add_space(3.0_f32);
-                                        ui.add(
-                                            egui::Label::new(widgets::short_text(&clean, 150))
-                                                .truncate(),
-                                        )
-                                        .on_hover_text(widgets::short_text(&clean, 480));
+                                        wrapped_label(ui, widgets::short_text(&clean, 240), 2)
+                                            .on_hover_ui(|ui| {
+                                                ui.label(widgets::short_text(&clean, 480));
+                                            });
                                     }
                                 }
-                                ui.add_space(2.0_f32);
-                                ui.label(
-                                    RichText::new(excerpt(
-                                        work_name(status, s(entry, "work")),
-                                        110,
-                                    ))
-                                    .small()
-                                    .color(p.muted),
-                                )
-                                .on_hover_text(work_name(status, s(entry, "work")));
+                                if activity_count != 1 {
+                                    let work = self.names.work(s(entry, "work"));
+                                    ui.add_space(2.0_f32);
+                                    wrapped_label(
+                                        ui,
+                                        RichText::new(excerpt(work, 140)).small().color(p.muted),
+                                        2,
+                                    )
+                                    .on_hover_text(work);
+                                }
                                 ui.add_space(4.0_f32);
                                 ui.horizontal_wrapped(|ui| {
                                     link(ui, "Open exchange ↗", &entry["reference"], &mut action);
@@ -442,11 +646,13 @@ impl Panel {
                             ui.add_space(6.0_f32);
                         });
                     }
-                    if let Some(offset) =
-                        pager(ui, self.encounters, history["total"].as_u64().unwrap_or(0))
-                    {
+                    let total = history["total"].as_u64().unwrap_or(0) as usize;
+                    let old_page = self.encounters / PAGE;
+                    let mut page = old_page;
+                    widgets::pager(ui, &mut page, total, PAGE, "encounters");
+                    if page != old_page {
                         action = Some(Action::Page {
-                            encounters: offset,
+                            encounters: page * PAGE,
                             revisions: self.revisions,
                         });
                     }
@@ -460,7 +666,13 @@ impl Panel {
                             row_card(ui).show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.strong(format!("Revision {}", revision["revision"]));
+                                    ui.label(
+                                        design::semibold(
+                                            format!("Revision {}", revision["revision"]),
+                                            15.0_f32,
+                                        )
+                                        .color(p.text),
+                                    );
                                     let retired = revision["status"] == "retired";
                                     design::pill_tag(
                                         ui,
@@ -492,28 +704,27 @@ impl Panel {
                                     );
                                 });
                                 ui.add_space(3.0_f32);
-                                let work = work_name(status, s(revision, "work"));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(excerpt(work, 110))
-                                            .size(theme::SMALL_TEXT)
-                                            .color(p.muted),
-                                    )
-                                    .truncate(),
+                                let work = self.names.work(s(revision, "work"));
+                                wrapped_label(
+                                    ui,
+                                    RichText::new(excerpt(work, 140))
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                    2,
                                 )
                                 .on_hover_text(work);
                             });
                             ui.add_space(6.0_f32);
                         });
                     }
-                    if let Some(offset) = pager(
-                        ui,
-                        self.revisions,
-                        history["revision_count"].as_u64().unwrap_or(0),
-                    ) {
+                    let total = history["revision_count"].as_u64().unwrap_or(0) as usize;
+                    let old_page = self.revisions / PAGE;
+                    let mut page = old_page;
+                    widgets::pager(ui, &mut page, total, PAGE, "revisions");
+                    if page != old_page {
                         action = Some(Action::Page {
                             encounters: self.encounters,
-                            revisions: offset,
+                            revisions: page * PAGE,
                         });
                     }
                 }
@@ -521,7 +732,9 @@ impl Panel {
                     if let Some(trace) = &view.trace {
                         let rev = s(trace, "reference").rsplit('@').next().unwrap_or_default();
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("Revision {rev}"));
+                            ui.label(
+                                design::semibold(format!("Revision {rev}"), 15.0_f32).color(p.text),
+                            );
                             theme::badge(
                                 ui,
                                 &format!("{} cue decisions", trace["cue_decisions"]),
@@ -551,7 +764,10 @@ impl Panel {
                                 ))
                                 .id_salt(("shared-edition-inputs", s(trace, "reference")))
                                 .show(ui, |ui| {
-                                    for input in reads.iter().skip(self.recipient_start).take(PAGE)
+                                    let max_page = reads.len().saturating_sub(1) / PAGE;
+                                    self.recipient_page = self.recipient_page.min(max_page);
+                                    for input in
+                                        reads.iter().skip(self.recipient_page * PAGE).take(PAGE)
                                     {
                                         ui.push_id(s(input, "decision"), |ui| {
                                             ui.add_space(4.0_f32);
@@ -562,19 +778,24 @@ impl Panel {
                                                 .inner_margin(egui::Margin::symmetric(10, 7))
                                                 .show(ui, |ui| {
                                                     ui.set_min_width(ui.available_width());
-                                                    ui.strong(format!(
-                                                        "{} · {}",
-                                                        name(status, s(input, "reader")),
-                                                        s(input, "accepted_utc")
-                                                    ));
-                                                    let work = work_name(status, s(input, "work"));
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(excerpt(work, 90))
-                                                                .size(theme::SMALL_TEXT)
-                                                                .color(p.muted),
+                                                    ui.label(
+                                                        design::semibold(
+                                                            format!(
+                                                                "{} · {}",
+                                                                self.names.persona(s(input, "reader")),
+                                                                s(input, "accepted_utc")
+                                                            ),
+                                                            15.0_f32,
                                                         )
-                                                        .truncate(),
+                                                        .color(p.text),
+                                                    );
+                                                    let work = self.names.work(s(input, "work"));
+                                                    wrapped_label(
+                                                        ui,
+                                                        RichText::new(excerpt(work, 120))
+                                                            .size(theme::SMALL_TEXT)
+                                                            .color(p.muted),
+                                                        2,
                                                     )
                                                     .on_hover_text(work);
                                                     ui.add_space(3.0_f32);
@@ -601,11 +822,13 @@ impl Panel {
                                                 });
                                         });
                                     }
-                                    if let Some(next) =
-                                        pager(ui, self.recipient_start, reads.len() as u64)
-                                    {
-                                        self.recipient_start = next;
-                                    }
+                                    widgets::pager(
+                                        ui,
+                                        &mut self.recipient_page,
+                                        reads.len(),
+                                        PAGE,
+                                        "peer decisions",
+                                    );
                                 });
                             });
                         }
@@ -614,14 +837,19 @@ impl Panel {
                             .as_array()
                             .map(Vec::as_slice)
                             .unwrap_or_default();
-                        for row in decisions.iter().skip(self.trace_start).take(PAGE) {
+                        let max_page = decisions.len().saturating_sub(1) / PAGE;
+                        self.trace_page = self.trace_page.min(max_page);
+                        for row in decisions.iter().skip(self.trace_page * PAGE).take(PAGE) {
                             ui.push_id(s(row, "decision"), |ui| {
                                 row_card(ui).show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    let work = work_name(status, s(row, "work"));
+                                    let work = self.names.work(s(row, "work"));
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(excerpt(work, 100)).strong())
-                                            .on_hover_text(work);
+                                        ui.label(
+                                            design::semibold(excerpt(work, 100), 15.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .on_hover_text(work);
                                         ui.label(
                                             RichText::new(s(row, "accepted_utc"))
                                                 .monospace()
@@ -667,9 +895,13 @@ impl Panel {
                                 ui.add_space(6.0_f32);
                             });
                         }
-                        if let Some(next) = pager(ui, self.trace_start, decisions.len() as u64) {
-                            self.trace_start = next;
-                        }
+                        widgets::pager(
+                            ui,
+                            &mut self.trace_page,
+                            decisions.len(),
+                            PAGE,
+                            "decisions",
+                        );
                     }
                 }
                 _ => {
@@ -718,17 +950,12 @@ impl Panel {
                         });
                         ui.add_space(4.0_f32);
                         if note["status"] == "retired" {
-                            ui.add(egui::Label::new(s(note, "reason")).wrap());
+                            document::message_markdown(ui, s(note, "reason"));
                         } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(s(note, "interpretation")).size(16.0_f32),
-                                )
-                                .wrap(),
-                            );
+                            document::message_markdown(ui, s(note, "interpretation"));
                             ui.add_space(8.0_f32);
                             eyebrow(ui, "Scope and uncertainty");
-                            ui.add(egui::Label::new(s(note, "scope")).wrap());
+                            document::message_markdown(ui, s(note, "scope"));
                             ui.add_space(8.0_f32);
                             eyebrow(ui, "Cited experiences");
                             ui.add_space(2.0_f32);
@@ -764,12 +991,6 @@ impl Panel {
     }
 }
 
-fn name<'a>(status: &'a Value, id: &'a str) -> &'a str {
-    items(status, "personas")
-        .find(|p| p["body"]["id"] == id)
-        .and_then(|p| p["body"]["label"].as_str())
-        .unwrap_or(id)
-}
 pub(super) fn work_name<'a>(status: &'a Value, id: &'a str) -> &'a str {
     items(status, "work")
         .find(|p| p["body"]["id"] == id)
@@ -782,14 +1003,21 @@ fn role(kind: Kind) -> &'static str {
         Kind::Operator => "operator",
     }
 }
-fn contact_label(status: &Value, p: &Contact) -> String {
-    match p.kind {
-        Kind::Persona => format!("{} · Persona", name(status, &p.id)),
-        Kind::Operator => format!("{} · Operator", p.id),
-    }
-}
 fn items<'a>(value: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
     value[field].as_array().into_iter().flatten()
+}
+fn wrapped_label(
+    ui: &mut Ui,
+    text: impl Into<egui::WidgetText>,
+    max_rows: usize,
+) -> egui::Response {
+    let mut job = text.into().into_layout_job(
+        ui.style(),
+        egui::FontSelection::Default,
+        egui::Align::Min,
+    );
+    Arc::make_mut(&mut job).wrap.max_rows = max_rows;
+    ui.add(egui::Label::new(job).wrap())
 }
 fn row_card(ui: &Ui) -> egui::Frame {
     let p = theme::palette(ui);
@@ -810,29 +1038,6 @@ fn link(ui: &mut Ui, label: &str, reference: &Value, action: &mut Option<Action>
         {
             *action = Some(Action::Inspect(reference.into()));
         }
-    }
-}
-fn pager(ui: &mut Ui, start: usize, total: u64) -> Option<usize> {
-    if total <= PAGE as u64 {
-        return None;
-    }
-    let range = format!(
-        "{}–{} of {total}",
-        start + 1,
-        (start as u64 + PAGE as u64).min(total)
-    );
-    let (prev, next) = design::editorial_pager(
-        ui,
-        &range,
-        start > 0,
-        (start + PAGE) < total as usize,
-    );
-    if prev {
-        Some(start.saturating_sub(PAGE))
-    } else if next {
-        Some(start + PAGE)
-    } else {
-        None
     }
 }
 
@@ -956,58 +1161,207 @@ impl App {
         let profile = self.tool == Some(Tool::Profile)
             && self.profile_view == people::ProfileView::Connections;
         let page_scrolls = profile && Self::constrained_sheet_layout(ui);
-        let on_map = profile && !self.relationships.map.detail;
+        let avail_w = ui.available_width();
+        let split_mode = avail_w >= 860.0_f32;
+        let on_map = !split_mode && profile && !self.relationships.map.detail;
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
-        let mut panel = std::mem::take(&mut self.relationships);
-        let mut back_to_map = false;
-        let selected = if on_map {
-            match &panel.result {
-                Some(Ok(view)) => panel.map.show(
-                    ui,
-                    &self.snapshot.status,
-                    &self.persona,
-                    &view.contacts,
-                    &self.events,
-                    &self.flow_ledger,
-                    page_scrolls,
-                    &|ui, rect, id| self.paint_persona_sigil(ui, rect, id, work_filter),
-                ),
-                Some(Err(error)) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                    ui.button("Retry").clicked().then_some(Action::Refresh)
-                }
-                None => {
-                    ui.horizontal(|ui| {
-                        design::inline_calm_spinner(ui, 15.0_f32, theme::palette(ui).accent);
-                        ui.weak("Loading contacts…");
-                    });
-                    None
+        self.relationships
+            .ensure_name_cache(&self.snapshot.status, self.home_index.generation);
+        if split_mode || !on_map {
+            self.relationships
+                .ensure_parsed_contacts(self.home_index.generation);
+        }
+        if let Some(Ok(view)) = &self.relationships.result {
+            let _ = self.persona_sigil_spec(&self.persona, work_filter);
+            if let Some(sel) = view.selected.as_ref().filter(|p| p.kind == Kind::Persona) {
+                let _ = self.persona_sigil_spec(&sel.id, work_filter);
+            }
+            if split_mode || on_map {
+                for row in view.contacts.iter() {
+                    if row["counterpart"]["kind"] == "persona" {
+                        if let Some(id) = row["counterpart"]["id"].as_str() {
+                            let _ = self.persona_sigil_spec(id, work_filter);
+                        }
+                    }
                 }
             }
-        } else {
-            if profile && ui.link("← All contacts").clicked() {
+        }
+        let mut back_to_map = false;
+        let selected = {
+            let persona = &self.persona;
+            let events = &self.events;
+            let flow_ledger = &self.flow_ledger;
+            let home_index = &self.home_index;
+            let stage_model = (self.error.is_none() && self.stage.model.generation > 0)
+                .then_some(self.stage.model.as_ref());
+            let cache_key = (
+                self.home_index.generation,
+                self.snapshot.active.len(),
+                self.snapshot.active_effects.len(),
+                runner_workers_sig(&self.runner_observation),
+            );
+            let sigil_cache = self.persona_sigil_cache.borrow();
+            let paint_sigil = |ui: &Ui, rect: egui::Rect, id: &str| {
+                if !ui.is_rect_visible(rect) {
+                    return;
+                }
+                let spec = stage_model
+                    .and_then(|m| m.persona(id))
+                    .filter(|p| work_filter.is_none() || p.work.as_deref() == work_filter)
+                    .map(|p| p.sigil)
+                    .or_else(|| {
+                        if sigil_cache.key != cache_key {
+                            return None;
+                        }
+                        match work_filter {
+                            None => sigil_cache.global.get(id).copied(),
+                            Some(work) => {
+                                sigil_cache.by_work.get(work).and_then(|m| m.get(id)).copied()
+                            }
+                        }
+                    })
+                    .unwrap_or_else(|| design::PersonaSigilSpec::seeded(id));
+                design::persona_sigil(
+                    ui,
+                    rect,
+                    home_index.persona_label(id),
+                    persona_color(id),
+                    &spec,
+                );
+            };
+            let panel = &mut self.relationships;
+            if split_mode {
+                let split_ready = panel
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|v| (Arc::clone(&v.contacts), v.selected.clone()));
+                if let Some((contacts_arc, active_contact)) = split_ready {
+                    if contacts_arc.is_empty() {
+                        ui.weak("No named contacts have been recorded yet.");
+                        None
+                    } else {
+                        let gap = 12.0_f32;
+                        let left_w = ((avail_w - gap) * 0.46_f32).floor().max(360.0_f32);
+                        let right_w = (avail_w - gap - left_w).max(380.0_f32);
+                        let avail_h = ui.available_height().max(380.0_f32);
+                        let mut map_action = None;
+                        let mut dossier_action = None;
+                        let prev_x = ui.spacing().item_spacing.x;
+                        let render_left =
+                            |ui: &mut Ui, panel: &mut Panel, out: &mut Option<Action>| {
+                                ui.set_width(left_w);
+                                ui.set_max_width(left_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                *out = panel.map.show(
+                                    ui,
+                                    &panel.names,
+                                    persona,
+                                    &contacts_arc,
+                                    events,
+                                    flow_ledger,
+                                    active_contact.as_ref(),
+                                    true,
+                                    page_scrolls,
+                                    &paint_sigil,
+                                );
+                            };
+                        let render_right =
+                            |ui: &mut Ui, panel: &mut Panel, out: &mut Option<Action>| {
+                                ui.set_width(right_w);
+                                ui.set_max_width(right_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                *out = panel.show(
+                                    ui,
+                                    events,
+                                    true,
+                                    page_scrolls,
+                                    &paint_sigil,
+                                );
+                            };
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if page_scrolls {
+                                ui.vertical(|ui| render_left(ui, &mut *panel, &mut map_action));
+                                ui.vertical(|ui| {
+                                    render_right(ui, &mut *panel, &mut dossier_action)
+                                });
+                            } else {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(left_w, avail_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| render_left(ui, &mut *panel, &mut map_action),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(right_w, avail_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| render_right(ui, &mut *panel, &mut dossier_action),
+                                );
+                            }
+                        });
+                        map_action.or(dossier_action)
+                    }
+                } else {
+                    match &panel.result {
+                        Some(Err(error)) => {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            ui.button("Retry").clicked().then_some(Action::Refresh)
+                        }
+                        _ => {
+                            ui.horizontal(|ui| {
+                                design::inline_calm_spinner(
+                                    ui,
+                                    15.0_f32,
+                                    theme::palette(ui).accent,
+                                );
+                                ui.weak("Loading contacts…");
+                            });
+                            None
+                        }
+                    }
+                }
+            } else if on_map {
+                match &panel.result {
+                    Some(Ok(view)) => panel.map.show(
+                        ui,
+                        &panel.names,
+                        persona,
+                        &view.contacts,
+                        events,
+                        flow_ledger,
+                        view.selected.as_ref(),
+                        false,
+                        page_scrolls,
+                        &paint_sigil,
+                    ),
+                    Some(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        ui.button("Retry").clicked().then_some(Action::Refresh)
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            design::inline_calm_spinner(ui, 15.0_f32, theme::palette(ui).accent);
+                            ui.weak("Loading contacts…");
+                        });
+                        None
+                    }
+                }
+            } else if profile && ui.link("← All contacts").clicked() {
                 panel.map.detail = false;
                 panel.exchanges.clear();
                 back_to_map = true;
                 None
             } else {
-                panel.show(
-                    ui,
-                    &self.snapshot.status,
-                    &self.events,
-                    page_scrolls,
-                    &|ui, rect, id| self.paint_persona_sigil(ui, rect, id, work_filter),
-                )
+                panel.show(ui, events, false, page_scrolls, &paint_sigil)
             }
         };
-        self.relationships = panel;
         if back_to_map {
             return;
         }
         let allow_escape = self.dialog.is_none() && !self.workspace_find.open;
         let reading = reader::show(
             &ctx,
-            &self.snapshot.status,
+            &self.relationships.names,
             &self.events,
             &mut self.relationships.exchanges,
             allow_escape,
@@ -1035,8 +1389,8 @@ impl App {
             Some(Action::Trace(reference)) => {
                 self.relationships.tab = 3;
                 self.relationships.trace_reference = Some(reference);
-                self.relationships.trace_start = 0;
-                self.relationships.recipient_start = 0;
+                self.relationships.trace_page = 0;
+                self.relationships.recipient_page = 0;
             }
             Some(Action::Refresh) => {
                 self.relationships.contacts = None;

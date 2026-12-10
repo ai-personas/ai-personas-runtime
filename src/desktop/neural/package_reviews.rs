@@ -1,6 +1,7 @@
 //! Compare a delivered or proposed file set with the actual scope of a finding.
 use super::{
-    activity_title, card, data, design, excerpt, operator_call, s, theme, title, widgets, TEAL,
+    activity_title, card, data, design, document, excerpt, operator_call, s, theme, title, widgets,
+    TEAL,
 };
 use ai_personas::neural::{
     self,
@@ -8,7 +9,7 @@ use ai_personas::neural::{
     input_files::CapturedFile,
     package_review::{self, EvidenceFile, Lookup, Review, Subject, Verdict},
 };
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashMap, path::Path, sync::mpsc};
 
@@ -568,6 +569,7 @@ enum Reply {
 pub(super) struct Desk {
     visible: bool,
     selection: Selection,
+    chooser_open: bool,
     offset: usize,
     page: Option<Box<PreparedPage>>,
     status_index: StatusIndex,
@@ -596,6 +598,7 @@ impl Desk {
             delivery: delivery.unwrap_or_default().into(),
             ..Default::default()
         };
+        self.chooser_open = false;
         self.reset();
         if self.selection.can_compare() {
             self.load(ctx, root, 0);
@@ -698,7 +701,10 @@ impl Desk {
         self.pending = None;
         self.publishing = false;
         match result {
-            Ok(Reply::Page(page)) => self.page = Some(page),
+            Ok(Reply::Page(page)) => {
+                self.page = Some(page);
+                self.chooser_open = false;
+            }
             Ok(Reply::Published(reference)) => {
                 self.posted = Some(reference);
                 self.draft = None;
@@ -728,76 +734,114 @@ impl Desk {
         let mut save = None;
         let mut load = None;
         let mut publish = false;
-        let rect = ctx.content_rect().shrink(12.0_f32);
-        let bounds =
-            (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
-        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let modal_frame = egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
-            ))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
-                    140
-                } else {
-                    48
-                }),
-            });
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let win_resp = egui::Window::new("Package reviews")
-            .id(egui::Id::new("studio-package-reviews"))
-            .open(&mut visible)
-            .collapsible(false)
-            .frame(modal_frame)
-            .min_size(egui::vec2(240.0_f32, 180.0_f32).min(bounds))
-            .max_size(bounds)
-            .default_size(egui::vec2(760.0_f32, 590.0_f32).min(bounds))
-            .constrain_to(rect)
-            .resizable(true)
-            .show(ctx, |ui| {
-                if self.draft.is_none() {
-                    let (changed, compare) =
-                        choose_subject(ui, &mut self.selection, &self.status_index);
-                    if changed {
-                        self.reset();
-                    }
+        let allow_dismiss = self.draft.is_none() && !self.publishing;
+        design::modal_sheet(
+            ctx,
+            &mut visible,
+            design::ModalSheetSpec::new("studio-package-reviews", "Package reviews")
+                .chrome(design::ModalChrome::None)
+                .default_size(egui::vec2(760.0_f32, 590.0_f32))
+                .min_size(egui::vec2(260.0_f32, 200.0_f32))
+                .close_on_scrim(allow_dismiss)
+                .close_on_escape(allow_dismiss),
+            |ui| {
+                let pal = theme::palette(ui);
+                let mut toggle_chooser = false;
+                let mut start_draft = false;
+                if let Some(page) = self.page.as_deref() {
+                    ui.add(
+                        egui::Label::new(design::safe_display(&page.title, 19.0_f32, pal.text))
+                            .wrap(),
+                    );
+                    ui.add_space(2.0_f32);
                     ui.horizontal_wrapped(|ui| {
-                        if (ui
-                            .add_enabled(
-                                self.selection.can_compare() && self.pending.is_none(),
-                                egui::Button::new("Compare reviews"),
-                            )
-                            .clicked()
-                            || compare)
-                            && self.selection.can_compare()
-                        {
-                            load = Some(0);
+                        ui.small(&page.file_count_label);
+                        if let Some((brief, label)) = &page.brief_button {
+                            ref_button(ui, brief, label, &mut inspect);
                         }
-                        if ui
-                            .add_enabled(
-                                self.page.is_some()
-                                    && !self.selection.work.is_empty()
-                                    && !operator.trim().is_empty(),
-                                egui::Button::new("Write review…"),
-                            )
-                            .clicked()
-                        {
-                            self.draft = Some(Draft::default());
-                            self.posted = None;
+                        if let Some(delivery) = &page.delivery_ref {
+                            ref_button(ui, delivery, "Delivery record", &mut inspect);
+                        }
+                        if self.draft.is_none() {
+                            if ui
+                                .add_enabled(
+                                    !self.selection.work.is_empty() && !operator.trim().is_empty(),
+                                    egui::Button::new("Write review…").small(),
+                                )
+                                .clicked()
+                            {
+                                start_draft = true;
+                            }
+                            let toggle_label = if self.chooser_open {
+                                "Change subject ▴"
+                            } else {
+                                "Change subject ▾"
+                            };
+                            if theme::ghost_btn(ui, toggle_label).clicked() {
+                                toggle_chooser = true;
+                            }
                         }
                         if self.pending.is_some() {
                             design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                         }
                     });
                 }
+                if toggle_chooser {
+                    self.chooser_open = !self.chooser_open;
+                }
+                if start_draft {
+                    self.draft = Some(Draft::default());
+                    self.posted = None;
+                    self.chooser_open = false;
+                }
+                if self.draft.is_none() && (self.page.is_none() || self.chooser_open) {
+                    let show_in_well = self.page.is_some();
+                    let mut run_chooser = |ui: &mut Ui| {
+                        let (changed, compare) =
+                            choose_subject(ui, &mut self.selection, &self.status_index);
+                        if changed {
+                            self.reset();
+                            self.chooser_open = true;
+                        }
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            if (ui
+                                .add_enabled(
+                                    self.selection.can_compare() && self.pending.is_none(),
+                                    egui::Button::new("Compare reviews"),
+                                )
+                                .clicked()
+                                || compare)
+                                && self.selection.can_compare()
+                            {
+                                load = Some(0);
+                            }
+                            if self.page.is_none() && self.pending.is_some() {
+                                design::inline_calm_spinner(
+                                    ui,
+                                    14.0_f32,
+                                    theme::palette(ui).accent,
+                                );
+                            }
+                        });
+                    };
+                    if show_in_well {
+                        ui.add_space(6.0_f32);
+                        egui::Frame::new()
+                            .fill(pal.panel)
+                            .stroke(egui::Stroke::new(0.75_f32, pal.hairline))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                run_chooser(ui);
+                            });
+                    } else {
+                        run_chooser(ui);
+                    }
+                }
                 if let Some(error) = &self.error {
+                    ui.add_space(4.0_f32);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                     if self.draft.is_some() && self.pending.is_none() {
                         ui.horizontal(|ui| {
@@ -811,6 +855,7 @@ impl Desk {
                     }
                 }
                 if let Some(reference) = &self.posted {
+                    ui.add_space(4.0_f32);
                     ui.horizontal(|ui| {
                         ui.colored_label(theme::palette(ui).ink(TEAL), "Review published");
                         if ui.small_button("Open record").clicked() {
@@ -821,24 +866,19 @@ impl Desk {
                 let Some(page) = self.page.as_deref() else {
                     return;
                 };
-                ui.separator();
-                ui.heading(&page.title);
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(&page.file_count_label);
-                    if let Some((brief, label)) = &page.brief_button {
-                        ref_button(ui, brief, label, &mut inspect);
-                    }
-                    if let Some(delivery) = &page.delivery_ref {
-                        ref_button(ui, delivery, "Delivery record", &mut inspect);
-                    }
-                });
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
                 if let Some(draft) = &mut self.draft {
                     let mut cancel = false;
                     egui::ScrollArea::vertical()
                         .id_salt("package-review-compose")
                         .show(ui, |ui| {
                             ui.add_enabled_ui(!self.publishing, |ui| {
-                                ui.strong(format!("Finding by {operator}"));
+                                ui.label(
+                                    design::semibold(format!("Finding by {operator}"), 14.5_f32)
+                                        .color(pal.text),
+                                );
                                 ui.weak("Publish what you checked. This does not accept the edition or complete an outside step.");
                                 if let Some(activity) =
                                     self.status_index.work_by_id(&self.selection.work)
@@ -904,7 +944,9 @@ impl Desk {
                                     }
                                 }
                                 ui.add_space(5.0_f32);
-                                ui.strong("My evidence files");
+                                ui.label(
+                                    design::semibold("My evidence files", 14.0_f32).color(pal.text),
+                                );
                                 ui.small("Optional. These files will be available with your published finding, separately from the issuer’s files.");
                                 draft.picker.show(ui, &mut draft.files);
                                 ui.horizontal_wrapped(|ui| {
@@ -956,7 +998,10 @@ impl Desk {
                                                 &mut inspect,
                                             );
                                         });
-                                        ui.label(&review.reason);
+                                        if !review.reason.trim().is_empty() {
+                                            ui.add_space(2.0_f32);
+                                            document::message_markdown(ui, &review.reason);
+                                        }
                                         if let Some((basis, label)) = &review.reviewed_brief {
                                             ref_button(ui, basis, label, &mut inspect);
                                         }
@@ -976,7 +1021,10 @@ impl Desk {
                             match entry {
                                 PreparedEntry::Unavailable(reason) => {
                                     card(ui).show(ui, |ui| {
-                                        ui.strong("Finding unavailable");
+                                        ui.label(
+                                            design::semibold("Finding unavailable", 14.0_f32)
+                                                .color(pal.text),
+                                        );
                                         ui.label(reason);
                                         if ui.small_button("Check again").clicked() {
                                             load = Some(self.offset);
@@ -1013,19 +1061,8 @@ impl Desk {
                             });
                         }
                     });
-            });
-        if self.draft.is_none()
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && !ctx.wants_keyboard_input()
-            && win_resp
-                .as_ref()
-                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            visible = false;
-        }
+            },
+        );
         self.visible = visible;
         if let Some(offset) = load {
             self.load(ctx, root, offset);
@@ -1213,19 +1250,23 @@ fn review_card(
     save: &mut Option<EvidenceFile>,
 ) {
     let reference = review.reference.as_str();
+    let p = theme::palette(ui);
     card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let color = match review.verdict_tone {
                 VerdictTone::Supported => theme::GREEN,
                 VerdictTone::Concern => widgets::PEER_CONCERN_COLOR,
-                VerdictTone::Muted => theme::palette(ui).muted,
+                VerdictTone::Muted => p.muted,
             };
             theme::badge(ui, &review.verdict_title, color);
-            ui.strong(&review.criterion);
+            let criterion = document::excerpt(&review.criterion, 320);
+            if !criterion.is_empty() {
+                ui.label(design::semibold(criterion, 14.5_f32).color(p.text));
+            }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.strong(&review.author_label)
+            ui.label(design::semibold(&review.author_label, 14.0_f32).color(p.text))
                 .on_hover_text(&review.author_hover);
             if let Some((brief, _)) = &review.reporting_mandate {
                 ui.weak("published in");
@@ -1235,12 +1276,12 @@ fn review_card(
         ui.horizontal_wrapped(|ui| {
             if review.same_basis {
                 ui.colored_label(
-                    theme::palette(ui).ink(TEAL),
+                    p.ink(TEAL),
                     "Exact files, inputs and brief",
                 );
             } else {
                 if let Some(summary) = &review.changed_summary {
-                    ui.strong(summary);
+                    ui.label(design::semibold(summary, 13.5_f32).color(p.text));
                 }
                 if review.brief_unrecorded {
                     ui.weak("Brief unrecorded");
@@ -1255,9 +1296,18 @@ fn review_card(
                 ui.weak("Cited as evidence");
             }
         });
-        ui.label(&review.finding);
+        if !review.finding.trim().is_empty() {
+            ui.add_space(4.0_f32);
+            document::message_markdown(ui, &review.finding);
+        }
         if !review.attachments.is_empty() {
-            ui.strong("Reviewer’s files · not part of the issued package");
+            ui.label(
+                design::semibold(
+                    "Reviewer’s files · not part of the issued package",
+                    14.0_f32,
+                )
+                .color(p.text),
+            );
             for f in &review.attachments {
                 if let Some(file) = file_button(ui, reference, &f.name, &f.reference, f.bytes) {
                     *save = Some(file);
@@ -1271,11 +1321,10 @@ fn review_card(
                 egui::Grid::new(("review-file-grid", reference))
                     .striped(true)
                     .show(ui, |ui| {
-                        ui.strong("File");
-                        ui.strong("Reviewed");
-                        ui.strong("Selected");
+                        ui.label(design::semibold("File", theme::SMALL_TEXT).color(p.text));
+                        ui.label(design::semibold("Reviewed", theme::SMALL_TEXT).color(p.text));
+                        ui.label(design::semibold("Selected", theme::SMALL_TEXT).color(p.text));
                         ui.end_row();
-                        let p = theme::palette(ui);
                         for file in &review.files {
                             ui.label(RichText::new(&file.path_excerpt).color(if file.is_same {
                                 p.text
@@ -1301,7 +1350,7 @@ fn review_card(
                         ("Reviewed inputs", review.reviewed_inputs.as_slice()),
                         ("Selected inputs", review.selected_inputs.as_slice()),
                     ] {
-                        ui.strong(label);
+                        ui.label(design::semibold(label, 13.5_f32).color(p.text));
                         if inputs.is_empty() {
                             ui.weak("None declared");
                         }

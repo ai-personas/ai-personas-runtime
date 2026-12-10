@@ -1,0 +1,889 @@
+//! Receipt Audit forensic view: Audit Coverage & Integrity Strip,
+//! Reasoning receipts, Text supplied to verified calls, Local tool results,
+//! and shared usage cards/pills.
+
+use super::super::{
+    card, counted, design, excerpt, number, persona_color, s, section, theme, widgets, TEAL,
+};
+use super::{
+    calls::{call_list, CallFilterCache},
+    stats::{connection, counted_value, persona_name, ActivityStats, PersonaIndex},
+};
+use eframe::egui::{self, Color32, FontId, RichText, Stroke, Ui};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub(super) fn draw_activity_picker(
+    ui: &mut Ui,
+    work: &mut String,
+    activities: &[(String, String)],
+    picker_w: f32,
+    wide: bool,
+) {
+    let p = theme::palette(ui);
+    let text_limit = if wide { 52 } else { 36 };
+    let dropdown_limit = if wide { 64 } else { 48 };
+    let full_title = activities
+        .iter()
+        .find(|(id, _)| id == work)
+        .map(|(_, t)| t.as_str());
+    let current = full_title
+        .map(|t| widgets::short_text(t, text_limit))
+        .unwrap_or_else(|| "Choose activity…".into());
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = p.panel;
+        w.inactive.bg_fill = p.panel;
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+        let combo = egui::ComboBox::from_id_salt("usage-activity-picker")
+            .selected_text(current)
+            .width(picker_w)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (id, title) in activities {
+                    ui.selectable_value(
+                        work,
+                        id.clone(),
+                        widgets::short_text(title, dropdown_limit),
+                    )
+                    .on_hover_text(title);
+                }
+            });
+        let resp = combo
+            .response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(title) = full_title {
+            resp.on_hover_text(title);
+        }
+    });
+}
+
+pub(super) fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub: Option<&str>) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let ink = p.ink(color);
+    let resp = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            let inner_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label.to_uppercase())
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted)
+                        .extra_letter_spacing(0.9_f32),
+                )
+                .truncate(),
+            );
+            ui.add_space(2.0_f32);
+            ui.add(
+                egui::Label::new(design::semibold(detail.as_str(), 23.0_f32).color(ink))
+                    .truncate(),
+            )
+            .on_hover_text(if detail == "—" {
+                "No calls yet"
+            } else {
+                detail.as_str()
+            });
+            if let Some(sub) = sub {
+                if sub.trim().is_empty() {
+                    let row_h = ui
+                        .ctx()
+                        .fonts_mut(|f| f.row_height(&FontId::proportional(11.5_f32)));
+                    ui.allocate_space(egui::vec2(0.0_f32, row_h));
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(sub).size(11.5_f32).color(p.muted))
+                            .truncate(),
+                    )
+                    .on_hover_text(sub);
+                }
+            }
+        })
+        .response;
+    design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(color), p, dark);
+}
+
+fn reasoning_receipts(
+    ui: &mut Ui,
+    report: &Value,
+    personas: &PersonaIndex,
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+) -> Option<String> {
+    let p = theme::palette(ui);
+    let rows = report["reasoning_receipts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    ui.label(design::semibold("Reasoning receipts", 15.5_f32).color(p.text));
+    ui.small("Accepted decisions with verified inputs. Model and effort are provider reports, not current settings.");
+    let mut open = None;
+    card(ui).show(ui, |ui| {
+        if rows.is_empty() {
+            ui.weak("No matching receipts yet. Pending and unsuccessful calls remain in the call list.");
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if i != 0 {
+                ui.separator();
+            }
+            ui.push_id(s(row, "last_invocation"), |ui| {
+                let actor = s(row, "actor");
+                let name = persona_name(personas, actor);
+                ui.horizontal_top(|ui| {
+                    let (mark, hover) =
+                        ui.allocate_exact_size(egui::Vec2::splat(34.0_f32), egui::Sense::hover());
+                    let fallback = design::PersonaSigilSpec::seeded(actor);
+                    let spec = sigils.get(actor).unwrap_or(&fallback);
+                    design::persona_sigil(ui, mark, name, persona_color(actor), spec);
+                    hover.on_hover_text(actor);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::semibold(name, 15.0_f32).color(p.text))
+                                .on_hover_text(actor);
+                            let count = row["calls"].as_u64().unwrap_or_default();
+                            ui.weak(counted(count, "call", "calls"));
+                            let last_inv = s(row, "last_invocation");
+                            if ui
+                                .link("Receipt ↗")
+                                .on_hover_ui(|ui| {
+                                    ui.label(format!(
+                                        "Open the most recently prepared call in this group\n{last_inv}"
+                                    ));
+                                })
+                                .clicked()
+                            {
+                                open = row["last_receipt"].as_str().map(str::to_owned);
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(row["reported_model"].as_str().unwrap_or("Model unreported"));
+                            theme::badge(
+                                ui,
+                                row["reported_effort"]
+                                    .as_str()
+                                    .unwrap_or("Effort unreported"),
+                                theme::palette(ui).muted,
+                            );
+                            ui.small(connection(row))
+                                .on_hover_text(s(row, "transport_profile"));
+                        });
+                    });
+                });
+            });
+        }
+    });
+    open
+}
+
+pub(super) fn pill(ui: &mut Ui, text: &str, color: Color32, min_width: f32) -> egui::Response {
+    let ink = theme::palette(ui).ink(color);
+    let galley = egui::WidgetText::from(design::mono_bold(text, 11.5_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+    let pad_x = 7.0_f32;
+    let pad_y = 2.0_f32;
+    let width = (galley.size().x + pad_x * 2.0_f32).max(min_width);
+    let height = (galley.size().y + pad_y * 2.0_f32).max(18.0_f32);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let radius = height * 0.5_f32;
+    ui.painter()
+        .rect_filled(rect, radius, ink.gamma_multiply(0.11_f32));
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.30_f32)),
+        egui::StrokeKind::Inside,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5_f32,
+        rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(pos, galley, ink);
+    response
+}
+
+pub(super) fn quiet_chip_resp(ui: &mut Ui, label: &str) -> egui::Response {
+    let p = theme::palette(ui);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+        let btn = egui::Button::new(RichText::new(label).size(11.0_f32).color(p.muted))
+            .fill(p.field)
+            .stroke(Stroke::new(0.8_f32, p.hairline))
+            .corner_radius(5)
+            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+            .wrap_mode(egui::TextWrapMode::Extend);
+        ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
+}
+
+pub(super) fn quiet_chip(ui: &mut Ui, label: &str, hover: &str) -> bool {
+    quiet_chip_resp(ui, label).on_hover_text(hover).clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_audit_integrity_strip(
+    ui: &mut Ui,
+    report: &Value,
+    stats: &ActivityStats,
+    verifying: bool,
+    workspace_assessments: usize,
+    selected_call: &mut Option<String>,
+    gaps_only: &mut bool,
+    calls: &[Value],
+) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let totals = &report["totals"];
+    let call_count = stats.call_count;
+    let partial_window = verifying && stats.loaded_calls < call_count;
+    let sampled_calls = if partial_window {
+        stats.loaded_calls
+    } else {
+        call_count
+    };
+    let no_calls = call_count == 0;
+    let gaps = stats.gaps;
+    if gaps == 0 {
+        *gaps_only = false;
+    }
+
+    let tok_reported = totals["total_tokens"]["reported"].as_u64().unwrap_or(0);
+    let verified_opt = report["verified_completed_inputs"].as_u64();
+    let verified_inputs = verified_opt.unwrap_or(0);
+    let cost = &totals["actual_cost_microusd"];
+    let cost_sum = cost["sum"].as_u64();
+    let cost_reported = cost["reported"].as_u64().unwrap_or(0);
+    let cost_missing = cost["missing"].as_u64().unwrap_or(0);
+
+    let (status_text, status_tone) = if no_calls {
+        ("NO CALLS YET".to_owned(), p.muted)
+    } else if verifying && verified_opt.is_none() {
+        ("VERIFYING…".to_owned(), TEAL)
+    } else if gaps == 0 && verified_inputs >= call_count {
+        ("100% VERIFIED".to_owned(), theme::GREEN)
+    } else {
+        (
+            format!("{}/{} VERIFIED", number(verified_inputs), number(call_count)),
+            if gaps > 0 { p.amber } else { TEAL },
+        )
+    };
+
+    let tok_tone = if no_calls {
+        p.muted
+    } else if tok_reported >= sampled_calls && sampled_calls > 0 {
+        theme::GREEN
+    } else if tok_reported > 0 {
+        p.amber
+    } else {
+        p.coral
+    };
+    let ver_tone = if no_calls {
+        p.muted
+    } else if verifying && verified_opt.is_none() {
+        TEAL
+    } else if verified_inputs >= call_count && call_count > 0 {
+        theme::GREEN
+    } else if verified_inputs > 0 {
+        p.amber
+    } else {
+        p.coral
+    };
+    let (charge_val, charge_tone) = if let Some(micro) = cost_sum {
+        let usd = micro as f64 / 1_000_000.0_f64;
+        let usd_s = if usd >= 1.0_f64 {
+            format!("${usd:.2}")
+        } else {
+            format!("${usd:.4}")
+        };
+        (
+            format!("{usd_s} ({}/{})", number(cost_reported), number(call_count)),
+            p.amber,
+        )
+    } else {
+        ("Unreported".to_owned(), p.muted)
+    };
+
+    let strip = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            // Top bar: title + status pill on left, prominent `Inspect reporting gaps · N` toggle on right
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                ui.label(
+                    RichText::new("AUDIT COVERAGE & INTEGRITY")
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted)
+                        .extra_letter_spacing(0.85_f32),
+                );
+                pill(ui, &status_text, status_tone, 52.0_f32);
+                if gaps > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let accent = p.ink(theme::ACCENT);
+                        let label = if *gaps_only {
+                            "← Full audit report".to_owned()
+                        } else {
+                            format!("Inspect reporting gaps · {}", number(gaps as u64))
+                        };
+                        let button = egui::Button::new(
+                            design::semibold(label, 12.0_f32)
+                                .color(if *gaps_only { p.text } else { accent }),
+                        )
+                        .fill(if *gaps_only { p.selection } else { p.header })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if *gaps_only {
+                                p.accent
+                            } else {
+                                p.border.lerp_to_gamma(accent, 0.45_f32)
+                            },
+                        ))
+                        .corner_radius(6.0_f32);
+                        if ui
+                            .add(button)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if *gaps_only {
+                                "Return to the full forensic audit report"
+                            } else {
+                                "Filter call receipts to calls missing token counts or verified inputs"
+                            })
+                            .clicked()
+                        {
+                            *gaps_only = !*gaps_only;
+                            *selected_call = if *gaps_only && gaps == 1 {
+                                stats
+                                    .gap_indices
+                                    .first()
+                                    .and_then(|&idx| calls.get(idx))
+                                    .and_then(|c| c["id"].as_str())
+                                    .map(str::to_owned)
+                            } else {
+                                None
+                            };
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(6.0_f32);
+
+            // Crisp single-strip coverage & integrity metrics
+            let tok_str = if no_calls {
+                "—".to_owned()
+            } else {
+                format!("{}/{}", number(tok_reported), number(sampled_calls))
+            };
+            let ver_str = if no_calls {
+                "—".to_owned()
+            } else if verifying && verified_opt.is_none() {
+                "Verifying…".to_owned()
+            } else {
+                format!("{}/{}", number(verified_inputs), number(call_count))
+            };
+            let kinds_str = format!(
+                "Decisions {} · Appraisals {} · Comparisons {}",
+                number(stats.decisions.count),
+                number(stats.appraisals.count),
+                number(stats.comparisons.count),
+            );
+
+            let metric_job = |label: &str, val: &str, tone: Color32| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    label,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(11.5_f32),
+                        color: p.muted,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    val,
+                    5.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::new(12.0_f32, theme::font_mono_bold()),
+                        color: p.ink(tone),
+                        ..Default::default()
+                    },
+                );
+                job
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 4.0_f32);
+
+                ui.label(metric_job("Tokens reported", &tok_str, tok_tone))
+                    .on_hover_ui(|ui| {
+                        let inp_rep = totals["input_tokens"]["reported"].as_u64().unwrap_or(0);
+                        let cac_rep = totals["cached_input_tokens"]["reported"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        let out_rep = totals["output_tokens"]["reported"].as_u64().unwrap_or(0);
+                        ui.label(format!(
+                            "Provider usage receipt coverage ({} sampled):\nTotal: {}/{}\nInput: {}/{}\nCached input: {}/{}{}\nOutput: {}/{}",
+                            counted(sampled_calls, "call", "calls"),
+                            number(tok_reported),
+                            number(sampled_calls),
+                            number(inp_rep),
+                            number(sampled_calls),
+                            number(cac_rep),
+                            number(sampled_calls),
+                            if stats.all_local_non_caching {
+                                " (local non-caching transport)"
+                            } else {
+                                ""
+                            },
+                            number(out_rep),
+                            number(sampled_calls),
+                        ));
+                    });
+
+                ui.label(
+                    RichText::new("·")
+                        .size(11.5_f32)
+                        .color(p.muted.gamma_multiply(0.55_f32)),
+                );
+
+                ui.label(metric_job("Inputs verified", &ver_str, ver_tone))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Completed calls whose recorded input snapshot SHA-256 matches the provider receipt audit: {} of {}.",
+                            number(verified_inputs),
+                            counted(call_count, "call", "calls"),
+                        ));
+                    });
+
+                ui.label(
+                    RichText::new("·")
+                        .size(11.5_f32)
+                        .color(p.muted.gamma_multiply(0.55_f32)),
+                );
+
+                ui.label(metric_job("Charge provenance", &charge_val, charge_tone))
+                    .on_hover_ui(|ui| {
+                        if let Some(micro) = cost_sum {
+                            let usd = micro as f64 / 1_000_000.0_f64;
+                            ui.label(format!(
+                                "Provider-reported billed charge: ${usd:.6} USD\nReported on {} · Unreported on {}.",
+                                counted(cost_reported, "call", "calls"),
+                                counted(cost_missing, "call", "calls"),
+                            ));
+                        } else {
+                            ui.label("Provider receipts did not report per-call monetary charge (does not mean calls were free).");
+                        }
+                    });
+
+                ui.label(
+                    RichText::new("·")
+                        .size(11.5_f32)
+                        .color(p.muted.gamma_multiply(0.55_f32)),
+                );
+
+                ui.label(
+                    RichText::new(&kinds_str)
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.text),
+                )
+                .on_hover_ui(|ui| {
+                    let mut lines = vec![
+                        format!(
+                            "Ordinary decisions: {} ({} tok across {} reported{})",
+                            number(stats.decisions.count),
+                            number(stats.decisions.tokens),
+                            number(stats.decisions.reported_tokens),
+                            if stats.init_calls > 0 {
+                                format!(", incl. {} init", number(stats.init_calls))
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        format!(
+                            "Pre-decision appraisals: {} ({} tok across {} reported)",
+                            number(stats.appraisals.count),
+                            number(stats.appraisals.tokens),
+                            number(stats.appraisals.reported_tokens),
+                        ),
+                        format!(
+                            "Behavioral comparisons: {} ({} tok across {} reported)",
+                            number(stats.comparisons.count),
+                            number(stats.comparisons.tokens),
+                            number(stats.comparisons.reported_tokens),
+                        ),
+                    ];
+                    if stats.comparisons.count == 0 && workspace_assessments > 0 {
+                        lines.push(format!(
+                            "Workspace-wide assessments: {} (inspect in Character Lab)",
+                            number(workspace_assessments as u64)
+                        ));
+                    }
+                    ui.label(lines.join("\n"));
+                });
+            });
+
+            // Compact 4px integrity coverage bar (green verified vs amber gaps)
+            if call_count > 0 && verified_opt.is_some() {
+                ui.add_space(6.0_f32);
+                let (bar, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(60.0_f32), 4.0_f32),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                let ver_frac = (verified_inputs as f64 / call_count as f64).clamp(0.0, 1.0) as f32;
+                let ver_w = (bar.width() * ver_frac).min(bar.width());
+                if ver_w >= 1.5_f32 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(bar.min, egui::vec2(ver_w, bar.height())),
+                        2.0_f32,
+                        p.ink(theme::GREEN).gamma_multiply(0.88_f32),
+                    );
+                }
+                if gaps > 0 && ver_w < bar.width() {
+                    let rem_w = bar.width() - ver_w;
+                    if rem_w >= 1.5_f32 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(bar.left() + ver_w, bar.top()),
+                                bar.max,
+                            ),
+                            2.0_f32,
+                            p.ink(p.amber).gamma_multiply(0.70_f32),
+                        );
+                    }
+                }
+            }
+        });
+    design::specimen_card_chrome(
+        ui.painter(),
+        strip.response.rect,
+        8.0_f32,
+        Some(status_tone),
+        p,
+        dark,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn activity_view(
+    ui: &mut Ui,
+    work: &str,
+    report: &Value,
+    report_ptr: usize,
+    stats: &ActivityStats,
+    verifying: bool,
+    personas: &PersonaIndex,
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    workspace_assessments: usize,
+    selected_call: &mut Option<String>,
+    gaps_only: &mut bool,
+    call_filter: &mut String,
+    filter_cache: &mut CallFilterCache,
+) -> Option<String> {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let calls = report["calls"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let call_count = stats.call_count;
+
+    // ONE compact, uniquely purposeful Audit Coverage & Integrity Strip (replaces 520px Observatory duplication)
+    paint_audit_integrity_strip(
+        ui,
+        report,
+        stats,
+        verifying,
+        workspace_assessments,
+        selected_call,
+        gaps_only,
+        calls,
+    );
+
+    ui.add_space(10.0_f32);
+    if *gaps_only {
+        ui.label(design::semibold("Reporting gaps", 15.5_f32).color(p.text));
+        ui.small("Calls missing token counts or verified inputs. Coverage metrics above still cover the whole activity.");
+        ui.add_space(6.0_f32);
+        return call_list(
+            ui,
+            calls,
+            report_ptr,
+            stats,
+            verifying,
+            personas,
+            sigils,
+            selected_call,
+            true,
+            call_filter,
+            filter_cache,
+        );
+    }
+
+    // Forensic sections promoted directly above the fold!
+    let mut open = reasoning_receipts(ui, report, personas, sigils);
+    ui.add_space(10.0_f32);
+
+    let sources = report["text_sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let images = report["verified_image_bytes_with_repeats"]
+        .as_u64()
+        .unwrap_or_default();
+    let sources_card = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            section(
+                ui,
+                "Text supplied to verified calls",
+                &counted(sources.len() as u64, "exact source", "exact sources"),
+            );
+            if sources.is_empty() {
+                ui.label(
+                    RichText::new(if verifying {
+                        "Scanning verified sources…"
+                    } else {
+                        "No text resource bodies in the verified inputs."
+                    })
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+                );
+            } else {
+                for (idx, source) in sources.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(5.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(5.0_f32);
+                    }
+                    let reference = s(source, "reference");
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if quiet_chip(ui, "Open ↗", reference) {
+                                open = Some(reference.into());
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if let Some(path) = source["path"].as_str() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::semibold(path, 14.0_f32).color(p.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            if reference.is_empty() || reference == path {
+                                                ui.label(path);
+                                            } else {
+                                                ui.label(format!("{path}\n{reference}"));
+                                            }
+                                        });
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(excerpt(reference, 44))
+                                                    .monospace()
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(reference);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}  ·  {}",
+                            counted_value(&source["appearances"], "appearance", "appearances"),
+                            counted_value(
+                                &source["text_bytes_with_repeats"],
+                                "byte supplied",
+                                "bytes supplied",
+                            ),
+                            counted_value(
+                                &source["unique_covered_bytes"],
+                                "distinct byte covered",
+                                "distinct bytes covered",
+                            ),
+                        ))
+                        .size(11.5_f32)
+                        .color(p.muted),
+                    );
+                }
+            }
+            if images > 0 {
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(4.0_f32);
+                ui.label(
+                    RichText::new(counted(
+                        images,
+                        "image byte supplied",
+                        "image bytes supplied",
+                    ))
+                    .size(12.0_f32)
+                    .color(p.muted),
+                );
+            }
+        });
+    design::specimen_card_chrome(
+        ui.painter(),
+        sources_card.response.rect,
+        8.0_f32,
+        None,
+        p,
+        dark,
+    );
+
+    if let Some(tools) = report["tool_results"].as_object().filter(|o| !o.is_empty()) {
+        ui.add_space(10.0_f32);
+        let tools_card = card(ui)
+            .corner_radius(8)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .shadow(p.shadow())
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                egui::CollapsingHeader::new(
+                    design::semibold(
+                        format!("Local tool results and scans ({})", tools.len()),
+                        14.0_f32,
+                    )
+                    .color(p.text),
+                )
+                .id_salt(("usage-local-tools", work))
+                .show(ui, |ui| {
+                    for (idx, (tool, result)) in tools.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(5.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(5.0_f32);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            design::pill_tag(ui, tool, theme::BLUE, true, false);
+                            ui.label(
+                                RichText::new(counted_value(
+                                    &result["results"],
+                                    "result",
+                                    "results",
+                                ))
+                                .size(theme::SMALL_TEXT)
+                                .color(p.text),
+                            );
+                            for (key, singular, plural) in [
+                                (
+                                    "scanned_text_bytes",
+                                    "text byte scanned",
+                                    "text bytes scanned",
+                                ),
+                                (
+                                    "scanned_revisions",
+                                    "revision examined",
+                                    "revisions examined",
+                                ),
+                            ] {
+                                if let Some(measure) = result.get(key) {
+                                    ui.label(
+                                        RichText::new(counted_value(
+                                            &measure["sum"],
+                                            singular,
+                                            plural,
+                                        ))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    );
+                                    if let Some(missing) =
+                                        measure["missing"].as_u64().filter(|&n| n > 0)
+                                    {
+                                        ui.label(
+                                            RichText::new(counted(
+                                                missing,
+                                                "missing count",
+                                                "missing counts",
+                                            ))
+                                            .size(11.5_f32)
+                                            .color(p.ink(theme::ACCENT)),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        design::specimen_card_chrome(
+            ui.painter(),
+            tools_card.response.rect,
+            8.0_f32,
+            None,
+            p,
+            dark,
+        );
+    }
+
+    ui.add_space(10.0_f32);
+    design::divider_h(ui);
+    ui.add_space(8.0_f32);
+    section(
+        ui,
+        "Call receipts",
+        &format!("{} recorded", number(call_count)),
+    );
+    if calls.is_empty() {
+        card(ui)
+            .corner_radius(8)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .shadow(p.shadow())
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "No call receipts recorded yet. Model calls and their verified inputs will appear here once personas run on this activity.",
+                        )
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            });
+        open
+    } else {
+        call_list(
+            ui,
+            calls,
+            report_ptr,
+            stats,
+            verifying,
+            personas,
+            sigils,
+            selected_call,
+            false,
+            call_filter,
+            filter_cache,
+        )
+        .or(open)
+    }
+}

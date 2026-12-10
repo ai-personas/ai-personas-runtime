@@ -93,74 +93,39 @@ impl History {
         let mut inspect = None;
         let mut action = None;
         let mut refresh = false;
-        let dark = ctx.style().visuals.dark_mode;
-        let pal = theme::Palette::new(dark);
-        let viewport = ctx.content_rect().shrink(14.0_f32);
-        let bounds = viewport.size().max(egui::vec2(260.0_f32, 180.0_f32));
+        let bounds = ctx
+            .content_rect()
+            .shrink(14.0_f32)
+            .size()
+            .max(egui::vec2(260.0_f32, 180.0_f32));
         // In a short or highly zoomed window the labels and navigation must
         // scroll too. Use a single scroll surface in that layout.
         let compact = bounds.x < 380.0_f32 || bounds.y < 400.0_f32;
-        let default_size = egui::vec2(720.0_f32, 560.0_f32).min(bounds);
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let scrim_id = egui::Id::new("question-history-scrim");
-        let win_id = egui::Id::new("question-history");
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Middle);
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Middle, scrim_id),
-            egui::LayerId::new(egui::Order::Middle, win_id),
-        );
-        let window_frame = egui::Frame::new()
-            .fill(pal.canvas)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(16, 14))
-            .shadow(pal.elevated_shadow());
         let owner_subtitle = self
             .result
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .map(|report| persona_label(status, s(report, "owner")).to_owned())
             .filter(|name| !name.is_empty());
-        let win = egui::Window::new("Question history")
-            .id(win_id)
-            .order(egui::Order::Middle)
-            .title_bar(false)
-            .collapsible(false)
-            .frame(window_frame)
-            .constrain_to(viewport)
-            .default_pos(viewport.center() - default_size * 0.5_f32)
-            .min_size(egui::vec2(260.0_f32, 180.0_f32).min(bounds))
-            .max_size(bounds)
-            .default_size(default_size)
-            .vscroll(compact)
-            .resizable(true)
-            .show(ctx, |ui| {
-                if design::sheet_header_bar(
-                    ui,
-                    "Question history",
-                    owner_subtitle.as_deref(),
-                    true,
-                ) {
-                    visible = false;
+        let spec = design::ModalSheetSpec::new("question-history", "Question history")
+            .maybe_subtitle(owner_subtitle.as_deref())
+            .accent(PURPLE)
+            .default_size(egui::vec2(720.0_f32, 560.0_f32))
+            .min_size(egui::vec2(260.0_f32, 180.0_f32))
+            .vscroll(compact);
+        design::modal_sheet(ctx, &mut visible, spec, |ui| {
+            let p = theme::palette(ui);
+            ui.add(
+                egui::Label::new(design::semibold(title.as_str(), 16.5_f32).color(p.text)).wrap(),
+            );
+            ui.add_space(6.0_f32);
+            match &self.result {
+                None => {
+                    ui.horizontal(|ui| {
+                        design::inline_calm_spinner(ui, 14.0_f32, p.accent);
+                        ui.weak("Reading accepted decisions…");
+                    });
                 }
-                let p = theme::palette(ui);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .strong()
-                            .size(16.5_f32)
-                            .color(p.text),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(6.0_f32);
-                match &self.result {
-                    None => {
-                        ui.horizontal(|ui| {
-                            design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
-                            ui.weak("Reading accepted decisions…");
-                        });
-                    }
                     Some(Err(error)) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                         ui.add_space(4.0_f32);
@@ -194,7 +159,6 @@ impl History {
                             })
                             .count();
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(persona_label(status, s(report, "owner")));
                             design::pill_tag(
                                 ui,
                                 &format!("Record or cue · {}", report["decisions_supplied"]),
@@ -356,12 +320,18 @@ impl History {
                                             } else {
                                                 "Revised the question"
                                             };
-                                            ui.strong(phase);
+                                            ui.label(
+                                                design::semibold(phase, 14.0_f32).color(p.text),
+                                            );
                                             ui.small(excerpt(activity, 92)).on_hover_text(activity);
                                         } else {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(excerpt(activity, 92)).strong(),
+                                                    design::semibold(
+                                                        excerpt(activity, 92),
+                                                        14.0_f32,
+                                                    )
+                                                    .color(p.text),
                                                 )
                                                 .wrap(),
                                             )
@@ -387,17 +357,22 @@ impl History {
                                                     })
                                                     .show(ui, |ui| {
                                                         ui.set_min_width(ui.available_width());
-                                                        ui.strong(format!(
-                                                            "Finding · {}",
-                                                            s(finding, "finding")
-                                                        ));
+                                                        let finding_clean = document::excerpt(
+                                                            s(finding, "finding"),
+                                                            200,
+                                                        );
+                                                        ui.label(
+                                                            design::semibold(
+                                                                format!(
+                                                                    "Finding · {finding_clean}"
+                                                                ),
+                                                                14.0_f32,
+                                                            )
+                                                            .color(p.text),
+                                                        );
                                                         let interp = s(finding, "interpretation");
                                                         if !interp.trim().is_empty() {
-                                                            ui.add(
-                                                                egui::Label::new(interp)
-                                                                    .wrap()
-                                                                    .selectable(true),
-                                                            );
+                                                            document::message_markdown(ui, interp);
                                                         }
                                                     })
                                                     .response;
@@ -432,11 +407,7 @@ impl History {
                                             .filter(|txt| !txt.trim().is_empty())
                                         {
                                             ui.add_space(4.0_f32);
-                                            ui.add(
-                                                egui::Label::new(reason)
-                                                    .wrap()
-                                                    .selectable(true),
-                                            );
+                                            document::message_markdown(ui, reason);
                                         }
 
                                         let detail = &row["application_detail"];
@@ -452,11 +423,13 @@ impl History {
                                                 _ => "Examined in this choice".into(),
                                             };
                                             ui.add_space(4.0_f32);
-                                            ui.strong(role);
-                                            ui.add(
-                                                egui::Label::new(format!("Watching for · {watch}"))
-                                                    .wrap(),
+                                            ui.label(
+                                                design::semibold(role, 14.0_f32).color(p.text),
                                             );
+                                            ui.small(
+                                                RichText::new("Watching for").color(p.muted),
+                                            );
+                                            document::message_markdown(ui, watch);
                                         }
 
                                         // 3. Epoch / model status row
@@ -558,7 +531,13 @@ impl History {
                                                 });
                                             }
                                             for read in app_reads {
-                                                ui.strong("Received an earlier application record");
+                                                ui.label(
+                                                    design::semibold(
+                                                        "Received an earlier application record",
+                                                        14.0_f32,
+                                                    )
+                                                    .color(p.text),
+                                                );
                                                 ui.horizontal_wrapped(|ui| {
                                                     if ui
                                                         .small_button("Open application ↗")
@@ -623,31 +602,6 @@ impl History {
                     }
                 }
             });
-        if let Some(resp) = &win {
-            let layer_painter = ctx.layer_painter(resp.response.layer_id);
-            design::specimen_card_chrome(
-                &layer_painter,
-                resp.response.rect,
-                10.0_f32,
-                Some(PURPLE),
-                pal,
-                dark,
-            );
-        }
-        let top_win = win
-            .as_ref()
-            .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id));
-        if visible
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim_resp.clicked()
-                || (top_win
-                    && !ctx.wants_keyboard_input()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
-        {
-            visible = false;
-        }
         if refresh {
             self.open(ctx, root, reference.clone(), title.clone());
         }

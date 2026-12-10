@@ -1,34 +1,75 @@
 use super::*;
 use ai_personas::neural::{character_paths::Query, revision_uses::inspect_follow_up};
-use std::{path::Path, sync::OnceLock};
+use std::{collections::VecDeque, path::Path, sync::OnceLock};
 
 type Read = Arc<OnceLock<Result<Value, String>>>;
+type FollowUpKey = (String, String, usize);
+
+const FOLLOW_UP_CACHE_MAX: usize = 16;
+
+fn follow_up_cache_id() -> egui::Id {
+    egui::Id::new("development-follow-up-cache")
+}
+
+#[derive(Clone, Default)]
+struct FollowUpCache {
+    root: PathBuf,
+    entries: VecDeque<(FollowUpKey, Read)>,
+}
 
 // The question revision and entry index identify immutable input. Only the
 // selected entry of an expanded question starts a read.
-fn comparison(ui: &Ui, root: &Path, owner: &str, question: &str, index: usize) -> (egui::Id, Read) {
-    let id = egui::Id::new(("development-follow-up", root, owner, question, index));
-    let result = ui.data_mut(|data| {
-        data.get_temp_mut_or_insert_with(id, || {
-            let result = Read::default();
-            let slot = result.clone();
-            let (root, owner, question, ctx) = (
-                root.to_owned(),
-                owner.to_owned(),
-                question.to_owned(),
-                ui.ctx().clone(),
-            );
-            std::thread::spawn(move || {
-                let read = super::data::open(&root)
-                    .and_then(|db| inspect_follow_up(&db, &owner, &question, index));
-                let _ = slot.set(read.map_err(|e| e.to_string()));
-                ctx.request_repaint();
-            });
-            result
-        })
-        .clone()
+fn comparison(ui: &Ui, root: &Path, owner: &str, question: &str, index: usize) -> Read {
+    let cache_id = follow_up_cache_id();
+    let key: FollowUpKey = (owner.to_owned(), question.to_owned(), index);
+    let ctx = ui.ctx();
+    ui.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<FollowUpCache>(cache_id);
+        if cache.root.as_path() != root {
+            cache.root = root.to_path_buf();
+            cache.entries.clear();
+        }
+        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            let found = cache.entries[pos].1.clone();
+            if pos + 1 != cache.entries.len() {
+                if let Some(item) = cache.entries.remove(pos) {
+                    cache.entries.push_back(item);
+                }
+            }
+            return found;
+        }
+        while cache.entries.len() >= FOLLOW_UP_CACHE_MAX {
+            cache.entries.pop_front();
+        }
+        let result = Read::default();
+        let slot = result.clone();
+        let (root, owner, question, ctx) = (
+            root.to_owned(),
+            owner.to_owned(),
+            question.to_owned(),
+            ctx.clone(),
+        );
+        std::thread::spawn(move || {
+            let read = super::data::open(&root)
+                .and_then(|db| inspect_follow_up(&db, &owner, &question, index));
+            let _ = slot.set(read.map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+        cache.entries.push_back((key, result.clone()));
+        result
+    })
+}
+
+fn clear_comparison(ui: &Ui, root: &Path, owner: &str, question: &str, index: usize) {
+    let cache_id = follow_up_cache_id();
+    ui.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<FollowUpCache>(cache_id);
+        if cache.root.as_path() == root {
+            cache
+                .entries
+                .retain(|((o, q, i), _)| !(o == owner && q == question && *i == index));
+        }
     });
-    (id, result)
 }
 
 fn relation(value: &str) -> String {
@@ -63,8 +104,8 @@ fn origin(report: &Value) -> (String, bool) {
 
 fn paragraph(ui: &mut Ui, label: &str, value: &Value) {
     if let Some(text) = value.as_str().filter(|s| !s.trim().is_empty()) {
-        ui.small(RichText::new(label).strong());
-        ui.add(egui::Label::new(text).wrap());
+        ui.label(design::semibold(label, theme::SMALL_TEXT).color(theme::palette(ui).text));
+        document::message_markdown(ui, text);
     }
 }
 
@@ -82,7 +123,10 @@ impl App {
                 .unwrap_or(rows.len() - 1)
                 .min(rows.len() - 1);
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Follow-up after adoption");
+                ui.label(
+                    design::semibold("Follow-up after adoption", 14.0_f32)
+                        .color(theme::palette(ui).text),
+                );
                 if rows.len() > 1 {
                     let range = format!("{} of {}", index + 1, rows.len());
                     let (prev, next) = design::editorial_pager(
@@ -144,23 +188,27 @@ impl App {
         let observation = &row["observation"];
         let note = &row["interpretation"];
         let author = s(observation, "judgment_author");
-        let (id, read) = comparison(ui, &self.root, s(body, "owner"), question, index);
+        let owner = s(body, "owner");
+        let read = comparison(ui, &self.root, owner, question, index);
         ui.horizontal_wrapped(|ui| {
+            let p = theme::palette(ui);
             if !author.is_empty() && matches!(read.get(), Some(Ok(_))) {
-                ui.strong(format!("{}’s judgment", self.label(author)));
+                ui.label(
+                    design::semibold(format!("{}’s judgment", self.label(author)), 14.0_f32)
+                        .color(p.text),
+                );
             } else {
-                ui.strong("Recorded judgment");
+                ui.label(design::semibold("Recorded judgment", 14.0_f32).color(p.text));
                 if !author.is_empty() {
                     ui.small(format!("Attributed to {}", self.label(author)));
                 }
             }
             if let Some(finding) = row["disposition"].as_str() {
-                let p = theme::palette(ui);
                 theme::badge(ui, &title(finding), disposition_color(finding, p));
             }
         });
         if let Some(text) = note["observed_behavior"].as_str() {
-            ui.add(egui::Label::new(text).wrap());
+            document::message_markdown(ui, text);
         }
         ui.add_space(4.);
         match read.get() {
@@ -188,7 +236,7 @@ impl App {
                     ui.add(egui::Label::new(error).wrap());
                 });
                 if retry {
-                    ui.data_mut(|d| d.remove::<Read>(id));
+                    clear_comparison(ui, &self.root, owner, question, index);
                     ui.ctx().request_repaint();
                 }
             }

@@ -14,6 +14,7 @@ use std::{
     fmt,
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 pub type Result<T> = std::result::Result<T, Code>;
@@ -470,9 +471,11 @@ impl Backend {
     fn transport(&self) -> Result<Arc<dyn wire::Transport>> {
         match &self.transport {
             Some(t) => Ok(t.clone()),
-            None => Ok(Arc::new(
-                p::ReqwestTransport::new().map_err(|_| Code::Network)?,
-            )),
+            None => {
+                let transport: Arc<dyn wire::Transport> =
+                    p::ReqwestTransport::shared().map_err(|_| Code::Network)?;
+                Ok(transport)
+            }
         }
     }
     fn read(&self) -> Result<Journal> {
@@ -504,16 +507,24 @@ impl Backend {
         let transport = self.transport()?;
         let guard = wire::expiry_guard(access.expires_at_unix, self.clock.clone())
             .map_err(|_| Code::CredentialExpired)?;
+        const MAX_CATALOGUE_BYTES: usize = 16 * 1024 * 1024;
+        const CATALOGUE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+        const CATALOGUE_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+        let total_deadline = tokio::time::Instant::now() + CATALOGUE_TOTAL_TIMEOUT;
         let operation = async {
-            let response = transport
-                .catalog(access.bearer.clone(), guard)
-                .await
-                .map_err(|e| match e {
-                    p::Failure::IntakeExpired | p::Failure::CredentialExpired => {
-                        Code::CredentialExpired
-                    }
-                    _ => Code::Network,
-                })?;
+            let response = tokio::time::timeout(
+                CATALOGUE_CHUNK_TIMEOUT,
+                transport.catalog(access.bearer.clone(), guard),
+            )
+            .await
+            .map_err(|_| Code::Timeout)?
+            .map_err(|e| match e {
+                p::Failure::IntakeExpired | p::Failure::CredentialExpired => {
+                    Code::CredentialExpired
+                }
+                p::Failure::Timeout => Code::Timeout,
+                _ => Code::Network,
+            })?;
             check(!matches!(response.status, 401 | 403), Code::Denied)?;
             check(
                 response.status == 200 && response.unencoded_json,
@@ -521,10 +532,34 @@ impl Backend {
             )?;
             let mut stream = response.body;
             let mut bytes = Vec::new();
+            let mut idle_deadline = tokio::time::Instant::now() + CATALOGUE_CHUNK_TIMEOUT;
             loop {
                 tokio::task::yield_now().await;
-                match stream.read().await.map_err(|_| Code::Network)? {
-                    Some(part) => bytes.extend_from_slice(&part),
+                let step_deadline = idle_deadline.min(total_deadline);
+                if tokio::time::Instant::now() >= step_deadline {
+                    return Err(Code::Timeout);
+                }
+                let chunk = tokio::time::timeout_at(step_deadline, stream.read())
+                    .await
+                    .map_err(|_| Code::Timeout)?
+                    .map_err(|e| match e {
+                        p::Failure::Timeout => Code::Timeout,
+                        _ => Code::Network,
+                    })?;
+                match chunk {
+                    Some(part) => {
+                        if !part.is_empty() {
+                            if bytes
+                                .len()
+                                .checked_add(part.len())
+                                .is_none_or(|len| len > MAX_CATALOGUE_BYTES)
+                            {
+                                return Err(Code::Limit);
+                            }
+                            bytes.extend_from_slice(&part);
+                            idle_deadline = tokio::time::Instant::now() + CATALOGUE_CHUNK_TIMEOUT;
+                        }
+                    }
                     None => break,
                 }
             }

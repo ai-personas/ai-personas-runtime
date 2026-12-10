@@ -1,5 +1,5 @@
 use super::{design, number, size, theme, Icon};
-use crate::desktop::renderers::probe_path;
+use crate::desktop::{file_picker::AsyncMultiFilePicker, renderers::probe_path};
 use ai_personas::neural::input_files::CapturedFile;
 use eframe::egui::{self, RichText, Stroke, Ui};
 use std::{path::PathBuf, sync::mpsc};
@@ -11,6 +11,8 @@ const ROW_SPACING_Y: f32 = 2.0_f32;
 /// activities, recipients or dialogs without attaching files to another draft.
 #[derive(Default)]
 pub(super) struct Picker {
+    dialog: AsyncMultiFilePicker,
+    dialog_ctx: Option<egui::Context>,
     pending: Option<mpsc::Receiver<Result<Vec<CapturedFile>, String>>>,
     entering_path: bool,
     focus_path: bool,
@@ -29,7 +31,7 @@ impl Picker {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some() || self.entering_path
+        self.dialog.is_busy() || self.pending.is_some() || self.entering_path
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, files: &mut Vec<CapturedFile>) {
@@ -40,7 +42,7 @@ impl Picker {
 
     pub(super) fn button(&mut self, ui: &mut Ui, file_count: usize) {
         let p = theme::palette(ui);
-        if self.pending.is_some() {
+        if self.dialog.is_busy() || self.pending.is_some() {
             design::inline_calm_spinner(ui, 13.0_f32, p.accent);
             ui.small("Adding files…");
             return;
@@ -59,7 +61,15 @@ impl Picker {
             .on_hover_text("Choose local files to attach")
             .clicked()
         {
-            self.read(ui.ctx(), None);
+            self.issue = None;
+            if self
+                .dialog
+                .pick_files((), ui.ctx(), |d| d.set_title("Attach files"))
+            {
+                self.dialog_ctx = Some(ui.ctx().clone());
+            } else {
+                self.issue = Some("Could not start file selection.".into());
+            }
         }
 
         let path_label = if self.entering_path {
@@ -107,6 +117,12 @@ impl Picker {
     }
 
     pub(super) fn poll(&mut self, files: &mut Vec<CapturedFile>) {
+        if let Some(((), paths)) = self.dialog.poll() {
+            let ctx = self.dialog_ctx.take();
+            if !paths.is_empty() {
+                self.read_paths(ctx, paths);
+            }
+        }
         let Some(pending) = &self.pending else {
             return;
         };
@@ -135,27 +151,22 @@ impl Picker {
         }
     }
 
-    fn read(&mut self, ctx: &egui::Context, paths: Option<Vec<PathBuf>>) {
+    fn read_paths(&mut self, ctx: Option<egui::Context>, paths: Vec<PathBuf>) {
         let (sender, receiver) = mpsc::channel();
         self.issue = None;
-        let ctx = ctx.clone();
         let worker = std::thread::Builder::new()
             .name("studio-input-files".into())
             .spawn(move || {
-                let paths = paths.or_else(|| {
-                    rfd::FileDialog::new()
-                        .set_title("Attach files")
-                        .pick_files()
-                });
                 let result = paths
-                    .unwrap_or_default()
                     .iter()
                     .map(|path| {
                         CapturedFile::read(path).map_err(|e| format!("No files added. {e}"))
                     })
                     .collect();
                 let _ = sender.send(result);
-                ctx.request_repaint();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
             });
         match worker {
             Ok(_) => self.pending = Some(receiver),
@@ -200,7 +211,7 @@ impl Picker {
                         if has_path && (enter || add) {
                             let target = PathBuf::from(trimmed);
                             self.entering_path = false;
-                            self.read(ui.ctx(), Some(vec![target]));
+                            self.read_paths(Some(ui.ctx().clone()), vec![target]);
                         }
                         if esc
                             || ui

@@ -17,6 +17,7 @@ pub(super) fn source(r: &Comparison, side: Side) -> &Source {
 }
 
 pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) -> Option<Action> {
+    let p = theme::palette(ui);
     let mut action = None;
     if ui.link("← Member differences").clicked() {
         action = Some(Action::Back);
@@ -33,7 +34,7 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
     ))
     .on_hover_text(&a.edition);
     ui.add(
-        egui::Label::new(RichText::new(&found.source.path).strong())
+        egui::Label::new(design::mono_bold(&found.source.path, theme::MONO_TEXT).color(p.text))
             .wrap()
             .selectable(true),
     );
@@ -86,17 +87,24 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
         }
     });
     ui.add_space(6.);
-    ui.strong(format!(
-        "{} · {} checked",
-        counted(found.matching as u64, "matching path", "matching paths"),
-        counted(found.searched_files as u64, "file", "files")
-    ));
+    ui.label(
+        design::semibold(
+            format!(
+                "{} · {} checked",
+                counted(found.matching as u64, "matching path", "matching paths"),
+                counted(found.searched_files as u64, "file", "files")
+            ),
+            theme::BODY_TEXT,
+        )
+        .color(p.text),
+    );
     if found.matching == 0 {
         ui.weak("No regular file in this archive has the source member’s length and SHA-256.");
     }
     for path in &found.paths {
         ui.horizontal_wrapped(|ui| {
-            theme::glyph(ui, Icon::Files, theme::palette(ui).ink(TEAL));
+            let pres = crate::desktop::renderers::probe_path(path, None);
+            super::super::file_tag_pill(ui, pres.tag, pres.color, pres.display_name);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if ui
                 .link(path)
@@ -116,7 +124,7 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
     ui.weak("Original paths and uncompressed contents. A match does not show who copied, renamed or used a file.");
     ui.collapsing("Lookup details", |ui| {
         for (label, s) in [("Source", a), ("Searched", b)] {
-            ui.strong(label);
+            ui.label(design::semibold(label, theme::BODY_TEXT).color(p.text));
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(

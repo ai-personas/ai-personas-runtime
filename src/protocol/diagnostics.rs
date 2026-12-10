@@ -137,7 +137,6 @@ pub(super) fn hint(path: &Path, bytes: &[u8]) -> ShapeHint {
     let mut hint = ShapeHint::default();
     // Called only after the complete, duplicate-free whole JSON preflight.
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
     let Ok(received) = Value::deserialize(&mut deserializer) else {
         return hint;
     };

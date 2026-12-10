@@ -5,21 +5,21 @@ pub(super) fn event<'a>(events: &'a [Value], reference: &str) -> Option<&'a Valu
     Some(&events[super::super::home_navigation::event_position(events, reference)?])
 }
 
-pub(super) fn sender(status: &Value, e: &Value) -> String {
+pub(super) fn sender(names: &NameCache, e: &Value) -> String {
     let actor = s(e, "actor");
     if let Some(operator) = super::super::operator_desk::author(e) {
         format!("{operator} · operator")
     } else if e["invocation"].is_null() {
         actor.to_owned()
     } else {
-        name(status, actor).to_owned()
+        names.persona(actor).to_owned()
     }
 }
 
 fn paint_participant_crest(
     ui: &Ui,
     rect: egui::Rect,
-    status: &Value,
+    names: &NameCache,
     id: &str,
     is_operator: bool,
     is_room: bool,
@@ -58,17 +58,14 @@ fn paint_participant_crest(
         );
     } else {
         let mut spec = design::PersonaSigilSpec::seeded(id);
-        spec.epoch = items(status, "personas")
-            .find(|row| row["body"]["id"] == id)
-            .and_then(|row| row["body"]["epoch"].as_u64())
-            .unwrap_or(0);
-        design::persona_sigil(ui, rect, name(status, id), persona_color(id), &spec);
+        spec.epoch = names.persona_epoch(id);
+        design::persona_sigil(ui, rect, names.persona(id), persona_color(id), &spec);
     }
 }
 
 pub(super) fn show(
     ctx: &egui::Context,
-    status: &Value,
+    names: &NameCache,
     events: &[Value],
     stack: &mut Vec<String>,
     allow_escape: bool,
@@ -77,60 +74,34 @@ pub(super) fn show(
     let e = event(events, reference)?;
     let body = &e["body"];
     let actor_id = s(e, "actor");
-    let sender_label = sender(status, e);
+    let sender_label = sender(names, e);
     let sender_is_operator =
         super::super::operator_desk::author(e).is_some() || e["invocation"].is_null();
     let target_id = s(e, "target");
     let target_is_room = target_id == "*";
     let target_is_persona =
-        !target_is_room && target_id != "user" && items(status, "personas").any(|p| p["body"]["id"] == target_id);
+        !target_is_room && target_id != "user" && names.has_persona(target_id);
     let target = match target_id {
         "*" => "Activity",
         "user" => "User inbox",
-        id => name(status, id),
+        id => names.persona(id),
     };
     let mut visible = true;
-    let popup_open_before = egui::Popup::is_any_open(ctx);
     let mut action = None;
     let mut back = false;
+    let spec = design::ModalSheetSpec::new("relationship-exchange-reader", "Recorded exchange")
+        .surface(design::ModalSurface::Panel)
+        .chrome(design::ModalChrome::Accent(theme::TEAL))
+        .viewport_margin(12.0_f32)
+        .default_size(egui::vec2(580.0_f32, 460.0_f32))
+        .min_size(egui::vec2(240.0_f32, 160.0_f32))
+        .close_on_escape(allow_escape)
+        .escape_while_typing(true);
 
-    let scrim_id = egui::Id::new("relationship-exchange-scrim");
-    let win_id = egui::Id::new("relationship-exchange-reader");
-    let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-    if scrim.clicked() && !popup_open_before && !egui::Popup::is_any_open(ctx) {
-        visible = false;
-    }
-    ctx.set_sublayer(
-        egui::LayerId::new(egui::Order::Foreground, scrim_id),
-        egui::LayerId::new(egui::Order::Foreground, win_id),
-    );
-
-    let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-    let viewport = ctx.content_rect().shrink(12.0_f32);
-    let room =
-        (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(240.0_f32, 160.0_f32));
-    let win_frame = egui::Frame::window(&ctx.style())
-        .fill(pal.canvas)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(egui::CornerRadius::same(9))
-        .inner_margin(egui::Margin::same(14))
-        .shadow(pal.elevated_shadow());
-
-    egui::Window::new("Recorded exchange")
-        .id(win_id)
-        .order(egui::Order::Foreground)
-        .frame(win_frame)
-        .open(&mut visible)
-        .collapsible(false)
-        .constrain_to(viewport)
-        .default_size(egui::vec2(580.0_f32, 460.0_f32).min(room))
-        .min_size(egui::vec2(240.0_f32, 160.0_f32).min(room))
-        .max_size(room)
-        .resizable(true)
-        .show(ctx, |ui| {
+    design::modal_sheet(ctx, &mut visible, spec, |ui| {
             let p = theme::palette(ui);
             ui.horizontal_wrapped(|ui| {
-                theme::badge(ui, &title(s(e, "kind")), TEAL);
+                theme::badge(ui, &title(s(e, "kind")), theme::TEAL);
                 ui.label(
                     RichText::new(s(e, "created_utc"))
                         .monospace()
@@ -142,17 +113,14 @@ pub(super) fn show(
             ui.horizontal_wrapped(|ui| {
                 let (s_rect, _) =
                     ui.allocate_exact_size(egui::vec2(26.0_f32, 26.0_f32), egui::Sense::hover());
-                paint_participant_crest(ui, s_rect, status, actor_id, sender_is_operator, false);
+                paint_participant_crest(ui, s_rect, names, actor_id, sender_is_operator, false);
                 let sender_col = if sender_is_operator {
                     p.text
                 } else {
                     p.ink(persona_color(actor_id))
                 };
                 ui.label(
-                    RichText::new(&sender_label)
-                        .size(16.0_f32)
-                        .strong()
-                        .color(sender_col),
+                    design::semibold(sender_label.as_str(), 16.0_f32).color(sender_col),
                 )
                 .on_hover_text(actor_id);
                 ui.label(
@@ -166,7 +134,7 @@ pub(super) fn show(
                 paint_participant_crest(
                     ui,
                     t_rect,
-                    status,
+                    names,
                     target_id,
                     !target_is_persona && !target_is_room,
                     target_is_room,
@@ -176,15 +144,10 @@ pub(super) fn show(
                 } else {
                     p.text
                 };
-                ui.label(
-                    RichText::new(target)
-                        .size(16.0_f32)
-                        .strong()
-                        .color(target_col),
-                )
-                .on_hover_text(target_id);
+                ui.label(design::semibold(target, 16.0_f32).color(target_col))
+                    .on_hover_text(target_id);
             });
-            let work = work_name(status, s(e, "work"));
+            let work = names.work(s(e, "work"));
             ui.add_space(2.0_f32);
             ui.add(
                 egui::Label::new(
@@ -248,32 +211,54 @@ pub(super) fn show(
             let footer_reserve = 24.0_f32 + item_gap + 6.0_f32 + refs_reserve + actions_reserve;
             let scroll_max_h = (ui.available_height() - footer_reserve).clamp(80.0_f32, 360.0_f32);
 
+            let body_fill = if p.dark { p.field } else { p.canvas };
             egui::Frame::new()
-                .fill(p.panel)
-                .stroke(Stroke::new(1.0_f32, p.border))
+                .fill(body_fill)
+                .stroke(Stroke::new(1.0_f32, p.hairline))
                 .corner_radius(7)
                 .inner_margin(egui::Margin::symmetric(14, 12))
-                .shadow(p.shadow())
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .max_height(scroll_max_h)
                         .id_salt(("exchange-text", reference))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             if let Some(text) = body["text"].as_str() {
-                                theme::message_body(ui, text);
+                                document::message_markdown(ui, text);
                             } else if matches!(
                                 s(e, "kind"),
                                 "agreement_proposed" | "agreement_response"
                             ) {
-                                ui.strong(s(body, "title"));
+                                let ag_title = s(body, "title");
+                                if !ag_title.trim().is_empty() {
+                                    ui.label(design::semibold(ag_title, 14.5_f32).color(p.text));
+                                }
                                 if let Some(position) = body["position"].as_str() {
-                                    ui.label(format!("Position · {}", title(position)));
+                                    ui.label(
+                                        RichText::new(format!("Position · {}", title(position)))
+                                            .size(12.5_f32)
+                                            .color(p.muted),
+                                    );
+                                }
+                                for (lbl, key) in [
+                                    ("Terms", "terms"),
+                                    ("Rationale", "rationale"),
+                                    ("Reason", "reason"),
+                                ] {
+                                    if let Some(prose) = body[key]
+                                        .as_str()
+                                        .filter(|t| !t.trim().is_empty())
+                                    {
+                                        ui.add_space(5.0_f32);
+                                        eyebrow(ui, lbl);
+                                        document::message_markdown(ui, prose);
+                                    }
                                 }
                                 if let Some(edition) =
                                     body["agreement"].as_str().or(body["reference"].as_str())
                                 {
-                                    ui.add_space(4.0_f32);
+                                    ui.add_space(6.0_f32);
                                     if ui
                                         .button("Open agreement edition")
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -300,7 +285,7 @@ pub(super) fn show(
                                             ui.add_space(6.0_f32);
                                         }
                                         eyebrow(ui, label);
-                                        theme::message_body(ui, text);
+                                        document::message_markdown(ui, text);
                                         rendered = true;
                                     }
                                 }
@@ -360,15 +345,6 @@ pub(super) fn show(
                 }
             });
         });
-    if visible
-        && allow_escape
-        && !popup_open_before
-        && !egui::Popup::is_any_open(ctx)
-        && ctx.memory(|m| m.top_modal_layer().is_none())
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        visible = false;
-    }
     if back {
         stack.pop();
     }
@@ -383,58 +359,63 @@ pub(super) fn markers(ui: &mut Ui, history: &Value, action: &mut Option<Action>)
         return;
     };
     let pal = theme::palette(ui);
-    ui.small(if history["offset"] == 0 {
-        "Recent"
-    } else {
-        "On this page"
-    });
-    for row in entries.iter().rev() {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(17., 18.), egui::Sense::click());
-        let c = rect.center();
-        let (color, direction, sign) = match s(row, "direction") {
-            "sent" => (pal.ink(TEAL), "Sent", 1.0_f32),
-            "received" => (pal.ink(PURPLE), "Received", -1.0_f32),
-            _ => (pal.muted, "Activity-wide", 0.0_f32),
-        };
-        if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(rect, 3.0_f32, pal.hover);
-        }
-        if sign == 0. {
-            ui.painter().rect_stroke(
-                egui::Rect::from_center_size(c, egui::vec2(8., 8.)),
-                2.0_f32,
-                Stroke::new(1.4_f32, color),
-                egui::StrokeKind::Inside,
-            );
+    ui.label(
+        RichText::new(if history["offset"] == 0 {
+            "Recent"
         } else {
-            ui.painter().line_segment(
-                [
-                    c + egui::vec2(-5. * sign, 0.),
-                    c + egui::vec2(4. * sign, 0.),
-                ],
-                Stroke::new(1.7_f32, color),
-            );
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    c + egui::vec2(6. * sign, 0.),
-                    c + egui::vec2(0., -4.),
-                    c + egui::vec2(0., 4.),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        let label = format!(
-            "{direction} · {} · {}",
-            title(s(row, "kind")),
-            s(row, "created_utc")
+            "On this page"
+        })
+        .size(11.0_f32)
+        .color(pal.muted),
+    );
+    for row in entries.iter().rev() {
+        let (tone, tag, direction) = match s(row, "direction") {
+            "sent" => (TEAL, "→ Sent", "Sent"),
+            "received" => (PURPLE, "← Recv", "Received"),
+            _ => (theme::BLUE, "• Shared", "Activity-wide"),
+        };
+        let fill_rest = pal.wash(tone);
+        let ink = pal.ink_on(tone, fill_rest);
+        let galley = ui.painter().layout_no_wrap(
+            tag.to_owned(),
+            FontId::proportional(10.5_f32),
+            ink,
         );
+        let sz = galley.size();
+        let chip_w = (sz.x + 10.0_f32).max(40.0_f32);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(chip_w, 18.0_f32), egui::Sense::click());
+        let hovered = response.hovered() || response.has_focus();
+        let fill = if hovered {
+            fill_rest.lerp_to_gamma(pal.hover, 0.45_f32)
+        } else {
+            fill_rest
+        };
+        let border = if hovered {
+            Stroke::new(1.0_f32, ink.gamma_multiply(0.8_f32))
+        } else {
+            Stroke::new(0.8_f32, pal.border_for(tone))
+        };
+        ui.painter().rect(rect, 4.0_f32, fill, border, egui::StrokeKind::Inside);
+        ui.painter().galley(
+            egui::pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+            galley,
+            ink,
+        );
+        let kind = s(row, "kind");
+        let created_utc = s(row, "created_utc");
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                format!("{direction} · {} · {created_utc}", title(kind)),
+            )
         });
         if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(label)
+            .on_hover_ui(|ui| {
+                ui.label(format!("{direction} · {} · {created_utc}", title(kind)));
+            })
             .clicked()
         {
             *action = Some(Action::Inspect(s(row, "reference").into()));

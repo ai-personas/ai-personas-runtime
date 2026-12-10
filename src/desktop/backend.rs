@@ -209,168 +209,197 @@ impl Sender {
         self.ctx.request_repaint();
     }
 }
+fn handle_input(
+    input: Input,
+    sender: &Sender,
+    internal: &mpsc::Sender<Input>,
+    controller: &mut Option<Controller>,
+    next: &mut Instant,
+) -> bool {
+    match input {
+        Input::Action(Action::Discover(current)) => {
+            sender.send(Event::Workspaces(journal::discover(&current)));
+        }
+        Input::Action(Action::Open { root, helpers }) => {
+            if controller
+                .as_ref()
+                .is_some_and(|c| c.run.is_some() || c.login.is_some())
+            {
+                sender.send(Event::Error(
+                    "Pause current work before switching progress folders.".into(),
+                ));
+            } else {
+                controller.take();
+                match Controller::open(root, helpers, sender.clone(), internal.clone()) {
+                    Ok(mut c) => {
+                        if let Err(e) = c.refresh() {
+                            sender.send(Event::Error(e));
+                        }
+                        if !c.view.ready {
+                            if let Err(e) = c.metadata() {
+                                sender.send(Event::Notice(e));
+                            }
+                        }
+                        c.publish();
+                        *controller = Some(c);
+                    }
+                    Err(e) => sender.send(Event::Error(e)),
+                }
+            }
+            sender.send(Event::Idle);
+        }
+        Input::Action(action) => {
+            if let Some(c) = controller.as_mut() {
+                if let Err(e) = c.handle(action) {
+                    sender.send(Event::Error(e));
+                }
+                c.publish();
+                if c.maybe_close() {
+                    sender.send(Event::Idle);
+                    return true;
+                }
+            } else if matches!(action, Action::Close) {
+                sender.send(Event::SafeToClose);
+                sender.send(Event::Idle);
+                return true;
+            }
+            sender.send(Event::Idle);
+        }
+        Input::RunDone(result) => {
+            if let Some(c) = controller.as_mut() {
+                c.invalidate_snapshot();
+                c.run = None;
+                c.view.running = None;
+                match result {
+                    Ok(v) => {
+                        c.view.session_status = v;
+                        sender.send(Event::Notice("Session finished. Its recorded outcome and results are available below.".into()));
+                    }
+                    Err(e) => sender.send(Event::Error(e)),
+                }
+                if let Err(e) = c.refresh() {
+                    sender.send(Event::Error(e));
+                }
+                c.publish();
+                if c.maybe_close() {
+                    return true;
+                }
+            }
+        }
+        Input::SnapshotDone { job, generation, result } => {
+            if let Some(c) = controller.as_mut() {
+                if c.snapshot_job.as_ref().is_some_and(|(id, _)| *id == job) {
+                    c.snapshot_job = None;
+                    c.view.refreshing = false;
+                    let mut publish = c.snapshot_loading_published;
+                    if generation == c.snapshot_generation {
+                        let result = result.and_then(|value| c.apply_snapshot(value));
+                        match result {
+                            Err(error) => {
+                                if c.last_refresh_error.as_ref() != Some(&error) {
+                                    sender.send(Event::Error(error.clone()));
+                                }
+                                c.last_refresh_error = Some(error);
+                            }
+                            Ok(changed) => {
+                                publish |= changed;
+                                c.last_refresh_error = None;
+                            }
+                        }
+                    }
+                    if std::mem::take(&mut c.snapshot_pending) {
+                        if let Err(error) = c.refresh() { sender.send(Event::Error(error)); }
+                        publish = true;
+                    }
+                    if publish { c.publish(); }
+                    *next = Instant::now() + Duration::from_secs(1);
+                }
+            }
+        }
+        Input::LoginDone(result) => {
+            if let Some(c) = controller.as_mut() {
+                c.login = None;
+                c.view.login = false;
+                match result {
+                    Ok(v) => {
+                        c.view.account = v;
+                        if !c.view.closing {
+                            if let Err(e) = c.metadata() {
+                                sender.send(Event::Error(e));
+                            }
+                        }
+                    }
+                    Err(e) => sender.send(Event::Error(e)),
+                }
+                c.publish();
+                if c.maybe_close() {
+                    return true;
+                }
+            }
+        }
+        Input::MetadataDone {
+            job,
+            provider,
+            account,
+            models,
+        } => {
+            if let Some(c) = controller.as_mut() {
+                if c.metadata.as_ref().is_some_and(|(id, _)| *id == job) {
+                    c.metadata = None;
+                    c.view.loading_models = false;
+                    if !c.view.closing {
+                        if let Some(provider) = provider {
+                            c.view.provider_status.insert(provider, match &models {
+                                Ok(_) => "Connection check passed · model list loaded. This check does not test inference.".into(),
+                                Err(error) => error.clone(),
+                            });
+                            if let Ok(catalogue) = &models { c.view.provider_catalogs.insert(provider, catalogue.clone()); }
+                        }
+                        match account {
+                            Ok(v) if provider == c.view.api_provider => c.view.account = v,
+                            Ok(_) => (),
+                            Err(e) => sender.send(Event::Notice(e)),
+                        }
+                        match models {
+                            Ok(v) if provider == c.view.api_provider => c.view.models = v,
+                            Ok(_) => (),
+                            Err(e) => sender.send(Event::Notice(e)),
+                        }
+                    }
+                    c.publish();
+                    if c.maybe_close() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn start(ctx: egui::Context) -> (mpsc::Sender<Input>, mpsc::Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
+    let (internal_tx, internal_rx) = mpsc::channel();
     let (events, output) = mpsc::channel();
-    let internal = tx.clone();
     thread::spawn(move || {
         let sender = Sender { tx: events, ctx };
         let mut controller: Option<Controller> = None;
         let mut next = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Input::Action(Action::Discover(current))) => {
-                    sender.send(Event::Workspaces(journal::discover(&current)));
+            let mut exit = false;
+            while let Ok(msg) = internal_rx.try_recv() {
+                if handle_input(msg, &sender, &internal_tx, &mut controller, &mut next) {
+                    exit = true;
+                    break;
                 }
-                Ok(Input::Action(Action::Open { root, helpers })) => {
-                    if controller
-                        .as_ref()
-                        .is_some_and(|c| c.run.is_some() || c.login.is_some())
-                    {
-                        sender.send(Event::Error(
-                            "Pause current work before switching progress folders.".into(),
-                        ));
-                    } else {
-                        controller.take();
-                        match Controller::open(root, helpers, sender.clone(), internal.clone()) {
-                            Ok(mut c) => {
-                                if let Err(e) = c.refresh() {
-                                    sender.send(Event::Error(e));
-                                }
-                                if !c.view.ready {
-                                    if let Err(e) = c.metadata() {
-                                        sender.send(Event::Notice(e));
-                                    }
-                                }
-                                c.publish();
-                                controller = Some(c);
-                            }
-                            Err(e) => sender.send(Event::Error(e)),
-                        }
-                    }
-                    sender.send(Event::Idle);
-                }
-                Ok(Input::Action(action)) => {
-                    if let Some(c) = controller.as_mut() {
-                        if let Err(e) = c.handle(action) {
-                            sender.send(Event::Error(e));
-                        }
-                        c.publish();
-                        if c.maybe_close() {
-                            sender.send(Event::Idle);
-                            break;
-                        }
-                    } else if matches!(action, Action::Close) {
-                        sender.send(Event::SafeToClose);
-                    }
-                    sender.send(Event::Idle);
-                }
-                Ok(Input::RunDone(result)) => {
-                    if let Some(c) = controller.as_mut() {
-                        c.invalidate_snapshot();
-                        c.run = None;
-                        c.view.running = None;
-                        match result {
-                            Ok(v) => {
-                                c.view.session_status = v;
-                                sender.send(Event::Notice("Session finished. Its recorded outcome and results are available below.".into()));
-                            }
-                            Err(e) => sender.send(Event::Error(e)),
-                        }
-                        if let Err(e) = c.refresh() {
-                            sender.send(Event::Error(e));
-                        }
-                        c.publish();
-                        if c.maybe_close() {
-                            break;
-                        }
-                    }
-                }
-                Ok(Input::SnapshotDone { job, generation, result }) => {
-                    if let Some(c) = controller.as_mut() {
-                        if c.snapshot_job.as_ref().is_some_and(|(id, _)| *id == job) {
-                            c.snapshot_job = None;
-                            c.view.refreshing = false;
-                            let mut publish = c.snapshot_loading_published;
-                            if generation == c.snapshot_generation {
-                                let result = result.and_then(|value| c.apply_snapshot(value));
-                                match result {
-                                    Err(error) => {
-                                        if c.last_refresh_error.as_ref() != Some(&error) {
-                                            sender.send(Event::Error(error.clone()));
-                                        }
-                                        c.last_refresh_error = Some(error);
-                                    }
-                                    Ok(changed) => {
-                                        publish |= changed;
-                                        c.last_refresh_error = None;
-                                    }
-                                }
-                            }
-                            if std::mem::take(&mut c.snapshot_pending) {
-                                if let Err(error) = c.refresh() { sender.send(Event::Error(error)); }
-                                publish = true;
-                            }
-                            if publish { c.publish(); }
-                            next = Instant::now() + Duration::from_secs(1);
-                        }
-                    }
-                }
-                Ok(Input::LoginDone(result)) => {
-                    if let Some(c) = controller.as_mut() {
-                        c.login = None;
-                        c.view.login = false;
-                        match result {
-                            Ok(v) => {
-                                c.view.account = v;
-                                if !c.view.closing {
-                                    if let Err(e) = c.metadata() {
-                                        sender.send(Event::Error(e));
-                                    }
-                                }
-                            }
-                            Err(e) => sender.send(Event::Error(e)),
-                        }
-                        c.publish();
-                        if c.maybe_close() {
-                            break;
-                        }
-                    }
-                }
-                Ok(Input::MetadataDone {
-                    job,
-                    provider,
-                    account,
-                    models,
-                }) => {
-                    if let Some(c) = controller.as_mut() {
-                        if c.metadata.as_ref().is_some_and(|(id, _)| *id == job) {
-                            c.metadata = None;
-                            c.view.loading_models = false;
-                            if !c.view.closing {
-                                if let Some(provider) = provider {
-                                    c.view.provider_status.insert(provider, match &models {
-                                        Ok(_) => "Connection check passed · model list loaded. This check does not test inference.".into(),
-                                        Err(error) => error.clone(),
-                                    });
-                                    if let Ok(catalogue) = &models { c.view.provider_catalogs.insert(provider, catalogue.clone()); }
-                                }
-                                match account {
-                                    Ok(v) if provider == c.view.api_provider => c.view.account = v,
-                                    Ok(_) => (),
-                                    Err(e) => sender.send(Event::Notice(e)),
-                                }
-                                match models {
-                                    Ok(v) if provider == c.view.api_provider => c.view.models = v,
-                                    Ok(_) => (),
-                                    Err(e) => sender.send(Event::Notice(e)),
-                                }
-                            }
-                            c.publish();
-                            if c.maybe_close() {
-                                break;
-                            }
-                        }
+            }
+            if exit {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => {
+                    if handle_input(msg, &sender, &internal_tx, &mut controller, &mut next) {
+                        break;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,

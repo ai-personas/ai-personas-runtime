@@ -3185,6 +3185,7 @@ pub(crate) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Opti
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::platform::configure_no_window(cmd);
+    crate::platform::configure_process_group(cmd);
     let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();

@@ -3,21 +3,6 @@ use super::super::design;
 use super::*;
 use eframe::egui::Stroke;
 
-fn persona_hue(id: &str) -> Color32 {
-    const HUES: [Color32; 6] = [
-        theme::TEAL,
-        theme::BLUE,
-        theme::PURPLE,
-        theme::ACCENT,
-        theme::GREEN,
-        theme::CORAL,
-    ];
-    let hash = id.bytes().fold(0x811c_9dc5_u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-    });
-    HUES[(hash as usize) % HUES.len()]
-}
-
 fn panel_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
     let resp = egui::Frame::new()
@@ -39,15 +24,7 @@ fn provenance_drawer(ui: &mut Ui, title: &str, value: &Value) {
     egui::CollapsingHeader::new(RichText::new(title).size(12.0_f32).color(p.muted))
         .default_open(false)
         .show(ui, |ui| {
-            egui::Frame::new()
-                .fill(p.field)
-                .stroke(Stroke::new(0.85_f32, p.hairline))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    json_view(ui, value);
-                });
+            json_view(ui, value);
         });
 }
 
@@ -55,7 +32,8 @@ impl App {
     fn persona_chip(&mut self, ui: &mut Ui, id: &str, size: f32) {
         let label = self.persona_label(id);
         let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
-        design::persona_mark(ui, rect, &label, persona_hue(id));
+        let spec = design::PersonaSigilSpec::seeded(id);
+        design::persona_sigil(ui, rect, &label, personas::persona_hue(id), &spec);
         self.persona_link(ui, id);
     }
 
@@ -217,13 +195,7 @@ impl App {
                     panel_card(ui, Some(tone), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
-                            ui.label(
-                                RichText::new(id)
-                                    .monospace()
-                                    .size(12.5_f32)
-                                    .strong()
-                                    .color(p.text),
-                            );
+                            ui.label(design::mono_bold(id, 12.5_f32).color(p.text));
                             design::pill_tag(
                                 ui,
                                 if adopted {
@@ -316,13 +288,7 @@ impl App {
                     panel_card(ui, Some(tone), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
-                            ui.label(
-                                RichText::new(id)
-                                    .monospace()
-                                    .size(12.5_f32)
-                                    .strong()
-                                    .color(p.text),
-                            );
+                            ui.label(design::mono_bold(id, 12.5_f32).color(p.text));
                             design::pill_tag(
                                 ui,
                                 if current {
@@ -417,21 +383,12 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     theme::glyph(ui, Icon::Alert, warn_ink);
                                     ui.label(
-                                        RichText::new("Accountability gap")
-                                            .size(12.5_f32)
-                                            .strong()
+                                        design::semibold("Accountability gap", 12.5_f32)
                                             .color(warn_ink),
                                     );
                                 });
                                 ui.add_space(2.0_f32);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(gap)
-                                            .size(12.5_f32)
-                                            .color(p.ink_on(p.text, fill)),
-                                    )
-                                    .wrap(),
-                                );
+                                document::message_markdown(ui, gap);
                             });
                     } else {
                         ui.label(

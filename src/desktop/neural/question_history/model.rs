@@ -2,11 +2,12 @@ use super::*;
 
 pub(super) fn switch_heading(ui: &mut Ui, row: &Value) {
     ui.horizontal_wrapped(|ui| {
-        ui.strong(match row["next_model_choice"].as_str() {
+        let heading = match row["next_model_choice"].as_str() {
             Some("rollback") => "Rollback choice",
             Some("activate") => "Activation choice",
             _ => "Model choice",
-        });
+        };
+        ui.label(crate::desktop::design::semibold(heading, 13.5));
         if let Some(n) = row["model_transition"]["reference"]
             .as_str()
             .and_then(|r| r.strip_prefix("experience:event-"))

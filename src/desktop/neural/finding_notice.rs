@@ -377,22 +377,22 @@ fn epoch_pill(ui: &mut Ui, epoch: u64, label: &str, color: Color32) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let tone = if epoch > 1 { p.amber } else { color };
-    let ink = p.ink(tone);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::monospace(10.0_f32), ink);
+    let base_ink = p.ink(tone);
+    let fill = base_ink.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 });
+    let ink = p.ink_on(tone, fill);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::new(10.0_f32, theme::font_mono_bold()),
+        ink,
+    );
     let w = galley.size().x + 10.0_f32;
     let h = (galley.size().y + 3.0_f32).max(16.0_f32);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        5,
-        ink.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 }),
-    );
+    ui.painter().rect_filled(rect, 5, fill);
     ui.painter().rect_stroke(
         rect,
         5,
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.42_f32)),
+        Stroke::new(0.75_f32, base_ink.gamma_multiply(0.42_f32)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -420,7 +420,6 @@ fn report(
     let r = &notice.record.body;
     let subject = &r["subject"];
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
     let mut open = None;
     let delivery = subject["delivery"].as_str();
     let author_id = s(r, "author");
@@ -429,118 +428,104 @@ fn report(
     let verdict_tone = loaded.verdict_tone;
     let work_filter = (!work.is_empty()).then_some(work);
 
-    // Subject & author header specimen plate.
-    let header_card = card(ui)
-        .corner_radius(8)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-            ui.horizontal_wrapped(|ui| {
-                if is_persona {
-                    let (sig_rect, sig_resp) = ui.allocate_exact_size(
-                        egui::Vec2::splat(28.0_f32),
-                        egui::Sense::hover(),
-                    );
-                    app.paint_persona_sigil(ui, sig_rect, author_id, work_filter);
-                    hover_str(sig_resp, author_id);
-                    hover_str(
-                        ui.label(
-                            RichText::new(label)
-                                .strong()
-                                .color(p.ink(loaded.author_hue)),
-                        ),
-                        author_id,
-                    );
-                    if let Some((ep, ep_label)) = author_epoch {
-                        epoch_pill(ui, ep, ep_label, loaded.author_hue);
-                    }
-                } else {
-                    let (crest, _) = ui.allocate_exact_size(
-                        egui::Vec2::splat(26.0_f32),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(crest, 6, p.field);
-                    ui.painter().rect_stroke(
-                        crest,
-                        6,
-                        Stroke::new(0.8_f32, p.border),
-                        egui::StrokeKind::Inside,
-                    );
-                    theme::paint_icon(ui.painter(), crest.shrink(5.5_f32), Icon::People, p.text);
-                    ui.strong(label);
+    // Subject & author header directly on the sheet (no nested specimen card chrome).
+    ui.vertical(|ui| {
+        ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+        ui.horizontal_wrapped(|ui| {
+            if is_persona {
+                let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                    egui::Vec2::splat(28.0_f32),
+                    egui::Sense::hover(),
+                );
+                app.paint_persona_sigil(ui, sig_rect, author_id, work_filter);
+                hover_str(sig_resp, author_id);
+                hover_str(
+                    ui.label(
+                        design::semibold(label, 14.5_f32).color(p.ink(loaded.author_hue)),
+                    ),
+                    author_id,
+                );
+                if let Some((ep, ep_label)) = author_epoch {
+                    epoch_pill(ui, ep, ep_label, loaded.author_hue);
                 }
-                theme::badge(
-                    ui,
-                    if loaded.is_operator {
-                        "Operator finding"
-                    } else {
-                        "Persona finding"
-                    },
-                    if is_persona {
-                        loaded.author_hue
-                    } else {
-                        p.muted
-                    },
+            } else {
+                let (crest, _) = ui.allocate_exact_size(
+                    egui::Vec2::splat(26.0_f32),
+                    egui::Sense::hover(),
                 );
-                ui.label(
-                    RichText::new(&loaded.source_label)
-                        .monospace()
-                        .size(10.5_f32)
-                        .color(p.muted),
+                ui.painter().rect_filled(crest, 6, p.field);
+                ui.painter().rect_stroke(
+                    crest,
+                    6,
+                    Stroke::new(0.8_f32, p.hairline),
+                    egui::StrokeKind::Inside,
                 );
-            });
-            ui.add_space(6.0_f32);
-            ui.label(design::caption(
-                if delivery.is_some() {
-                    "Reviewed edition"
+                theme::paint_icon(ui.painter(), crest.shrink(5.5_f32), Icon::People, p.text);
+                ui.label(design::semibold(label, 14.5_f32).color(p.text));
+            }
+            theme::badge(
+                ui,
+                if loaded.is_operator {
+                    "Operator finding"
                 } else {
-                    "Proposed files"
+                    "Persona finding"
                 },
-                p.muted,
-            ));
-            ui.add(
-                egui::Label::new(inbox::safe_display(
-                    subject["title"].as_str().unwrap_or("File set at review"),
-                    21.0_f32,
-                    p.text,
-                ))
-                .wrap(),
-            );
-            ui.add_space(3.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.small(&loaded.files_label);
-                if let Some(inputs_label) = &loaded.inputs_label {
-                    ui.small(inputs_label);
-                }
-                if let (Some(edition), Some(issue_label)) = (delivery, &loaded.issue_label) {
-                    ui.small(issue_label);
-                    if hover_str(ui.link("Open package ↗"), edition).clicked() {
-                        open = Some(Open::Edition(edition.into()));
-                    }
-                    if let Some(choice) = &loaded.issuing_decision {
-                        if hover_str(
-                            ui.link("Issuing choice ↗"),
-                            "Read the decision that issued these files, not a response to the later finding.",
-                        )
-                        .clicked()
-                        {
-                            open = Some(Open::Record(choice.clone()));
-                        }
-                    }
+                if is_persona {
+                    loaded.author_hue
                 } else {
-                    ui.weak("Not a finding on an issued delivery");
-                }
-            });
+                    p.muted
+                },
+            );
+            ui.label(
+                RichText::new(&loaded.source_label)
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(p.muted),
+            );
         });
-    design::specimen_card_chrome(
-        ui.painter(),
-        header_card.response.rect,
-        8.0_f32,
-        Some(verdict_tone),
-        p,
-        dark,
-    );
+        ui.add_space(6.0_f32);
+        ui.label(design::caption(
+            if delivery.is_some() {
+                "Reviewed edition"
+            } else {
+                "Proposed files"
+            },
+            p.muted,
+        ));
+        ui.add(
+            egui::Label::new(inbox::safe_display(
+                subject["title"].as_str().unwrap_or("File set at review"),
+                21.0_f32,
+                p.text,
+            ))
+            .wrap(),
+        );
+        ui.add_space(3.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.small(&loaded.files_label);
+            if let Some(inputs_label) = &loaded.inputs_label {
+                ui.small(inputs_label);
+            }
+            if let (Some(edition), Some(issue_label)) = (delivery, &loaded.issue_label) {
+                ui.small(issue_label);
+                if hover_str(ui.link("Open package ↗"), edition).clicked() {
+                    open = Some(Open::Edition(edition.into()));
+                }
+                if let Some(choice) = &loaded.issuing_decision {
+                    if hover_str(
+                        ui.link("Issuing choice ↗"),
+                        "Read the decision that issued these files, not a response to the later finding.",
+                    )
+                    .clicked()
+                    {
+                        open = Some(Open::Record(choice.clone()));
+                    }
+                }
+            } else {
+                ui.weak("Not a finding on an issued delivery");
+            }
+        });
+    });
 
     ui.add_space(8.0_f32);
     let basis_count = loaded.basis_count;
@@ -558,9 +543,10 @@ fn report(
 
     if *basis {
         basis_cache.sync(notice, &app.snapshot.assets, app.snapshot.assets_version);
-        let basis_card = card(ui)
-            .corner_radius(8)
-            .stroke(Stroke::new(1.0_f32, p.border))
+        egui::Frame::new()
+            .fill(p.field)
+            .corner_radius(7)
+            .stroke(Stroke::new(0.75_f32, p.hairline))
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
@@ -617,7 +603,10 @@ fn report(
                 }
                 if let Some(files) = r["attachments"].as_array().filter(|a| !a.is_empty()) {
                     ui.add_space(5.0_f32);
-                    ui.strong("Reviewer’s files · not part of the package");
+                    ui.label(
+                        design::semibold("Reviewer’s files · not part of the package", 14.0_f32)
+                            .color(p.text),
+                    );
                     for f in files {
                         if let Some(file) = package_reviews::file_button(
                             ui,
@@ -631,20 +620,12 @@ fn report(
                     }
                 }
             });
-        design::specimen_card_chrome(
-            ui.painter(),
-            basis_card.response.rect,
-            8.0_f32,
-            None,
-            p,
-            dark,
-        );
     } else {
         let verdict_ink = p.ink(verdict_tone);
-        let body_card = card(ui)
+        let body_card = egui::Frame::new()
             .fill(p.field)
-            .corner_radius(8)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .stroke(Stroke::new(0.75_f32, p.hairline))
             .inner_margin(egui::Margin {
                 left: 14,
                 right: 12,
@@ -657,16 +638,23 @@ fn report(
                     theme::badge(ui, &loaded.verdict_title, verdict_tone);
                     ui.weak("On this criterion · not acceptance");
                 });
+                let criterion = document::excerpt(s(r, "criterion"), 320);
+                if !criterion.is_empty() {
+                    ui.add_space(4.0_f32);
+                    ui.add(
+                        egui::Label::new(design::semibold(criterion, 14.5_f32).color(p.text))
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                let finding_text = s(r, "finding");
+                if !finding_text.trim().is_empty() {
+                    ui.add_space(6.0_f32);
+                    document::message_markdown(ui, finding_text);
+                }
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
                 ui.add_space(4.0_f32);
-                ui.add(
-                    egui::Label::new(RichText::new(s(r, "criterion")).strong().color(p.text))
-                        .wrap()
-                        .selectable(true),
-                );
-                ui.add_space(6.0_f32);
-                ui.add(egui::Label::new(s(r, "finding")).wrap().selectable(true));
-                ui.add_space(6.0_f32);
-                ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if let Some(decision_ref) = &loaded.decision_ref {
                         link(ui, decision_ref, "Reviewer's choice ↗", &mut open);
@@ -813,11 +801,6 @@ impl App {
                 reader.epoch_gen = Some(self.home_index.generation);
             }
         }
-        let dark = ctx.style().visuals.dark_mode;
-        let p = theme::Palette::new(dark);
-        let viewport = ctx.content_rect().shrink(10.0_f32);
-        let bounds = viewport.size().max(egui::vec2(240.0_f32, 180.0_f32));
-        let size = egui::vec2(660.0_f32, 560.0_f32).min(bounds);
         let mut visible = true;
         let mut again = false;
         let mut open = None;
@@ -827,166 +810,65 @@ impl App {
             .and_then(|r| r.as_ref().ok())
             .map(|loaded| loaded.verdict_tone)
             .unwrap_or(TEAL);
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let win = egui::Window::new("Published finding")
-            .id(egui::Id::new(("finding-notice", &self.root, reader.event)))
-            .title_bar(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(10)
-                    .shadow(egui::Shadow {
-                        offset: [0, 10],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if dark { 145 } else { 52 }),
-                    })
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .default_size(size)
-            .default_pos(viewport.center() - size * 0.5_f32)
-            .min_size(egui::vec2(280.0_f32, 180.0_f32).min(bounds))
-            .max_size(bounds)
-            .constrain_to(viewport)
-            .resizable(true)
-            .show(ctx, |ui| {
-                // Precision Studio modal header strip.
-                let header = egui::Frame::new()
-                    .fill(p.header)
-                    .inner_margin(egui::Margin::symmetric(14, 9))
-                    .corner_radius(egui::CornerRadius {
-                        nw: 10,
-                        ne: 10,
-                        sw: 0,
-                        se: 0,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_height(28.0_f32);
-                        egui::Sides::new()
-                            .height(28.0_f32)
-                            .shrink_left()
-                            .spacing(8.0_f32)
-                            .show(
+        let allow_dismiss = !self.workspace_find.open;
+        let spec = design::ModalSheetSpec::new(
+            ("finding-notice", &self.root, reader.event),
+            "Published finding",
+        )
+        .subtitle(&reader.header_tag)
+        .surface(design::ModalSurface::Panel)
+        .accent(accent)
+        .default_size(egui::vec2(660.0_f32, 560.0_f32))
+        .min_size(egui::vec2(280.0_f32, 180.0_f32))
+        .close_on_scrim(allow_dismiss)
+        .close_on_escape(allow_dismiss)
+        .show_esc_hint(true);
+        design::modal_sheet(ctx, &mut visible, spec, |ui| {
+            let p = theme::palette(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(("finding-notice-scroll", reader.event))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match &reader.report {
+                        Some(Ok(loaded)) => {
+                            let author_epoch = reader
+                                .author_epoch
+                                .as_ref()
+                                .map(|(ep, lbl)| (*ep, lbl.as_str()));
+                            open = report(
+                                self,
                                 ui,
-                                |ui| {
-                                    theme::glyph(ui, Icon::Files, p.ink(accent));
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("Published finding")
-                                                .size(14.5_f32)
-                                                .strong()
-                                                .color(p.text),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(
-                                        RichText::new(&reader.header_tag)
-                                            .monospace()
-                                            .size(10.0_f32)
-                                            .color(p.muted),
-                                    );
-                                },
-                                |ui| {
-                                    let close_btn = egui::Button::new(
-                                        RichText::new("×").size(14.0_f32).strong().color(p.text),
-                                    )
-                                    .fill(p.field)
-                                    .stroke(Stroke::new(0.8_f32, p.border))
-                                    .corner_radius(5)
-                                    .min_size(egui::vec2(24.0_f32, 22.0_f32));
-                                    if hover_str(
-                                        ui.add(close_btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand),
-                                        "Close (Esc)",
-                                    )
-                                    .clicked()
-                                    {
-                                        visible = false;
-                                    }
-                                },
+                                &reader.work,
+                                loaded,
+                                author_epoch,
+                                &mut reader.basis,
+                                &mut reader.basis_cache,
+                                self.package_reviews.can_browse(),
                             );
-                    });
-                let sep_y = header.response.rect.bottom();
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(ui.max_rect().left(), sep_y),
-                        egui::pos2(ui.max_rect().right(), sep_y),
-                    ],
-                    Stroke::new(1.0_f32, p.border),
-                );
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(("finding-notice-scroll", reader.event))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                match &reader.report {
-                                    Some(Ok(loaded)) => {
-                                        let author_epoch = reader
-                                            .author_epoch
-                                            .as_ref()
-                                            .map(|(ep, lbl)| (*ep, lbl.as_str()));
-                                        open = report(
-                                            self,
-                                            ui,
-                                            &reader.work,
-                                            loaded,
-                                            author_epoch,
-                                            &mut reader.basis,
-                                            &mut reader.basis_cache,
-                                            self.package_reviews.can_browse(),
-                                        );
-                                    }
-                                    Some(Err(e)) => {
-                                        ui.strong(&reader.unavailable_title);
-                                        ui.label(
-                                            "Studio could not verify this notice and its reviewed subject.",
-                                        );
-                                        again = ui.button("Check again").clicked();
-                                        ui.collapsing("Verification details", |ui| {
-                                            ui.add(egui::Label::new(e).wrap().selectable(true));
-                                        });
-                                    }
-                                    None => {
-                                        ui.horizontal(|ui| {
-                                            design::inline_calm_spinner(
-                                                ui,
-                                                14.0_f32,
-                                                theme::palette(ui).accent,
-                                            );
-                                            ui.weak(
-                                                "Checking the notice and reviewed subject…",
-                                            );
-                                        });
-                                    }
-                                }
-                                ui.add_space(6.0_f32);
+                        }
+                        Some(Err(e)) => {
+                            ui.label(
+                                design::semibold(&reader.unavailable_title, 14.5_f32)
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                "Studio could not verify this notice and its reviewed subject.",
+                            );
+                            again = ui.button("Check again").clicked();
+                            ui.collapsing("Verification details", |ui| {
+                                ui.add(egui::Label::new(e).wrap().selectable(true));
                             });
-                    });
-            });
-        if let Some(resp) = &win {
-            let layer_painter = ctx.layer_painter(resp.response.layer_id);
-            design::specimen_card_chrome(
-                &layer_painter,
-                resp.response.rect,
-                10.0_f32,
-                Some(accent),
-                p,
-                dark,
-            );
-        }
-        if visible
-            && !self.workspace_find.open
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && !ctx.wants_keyboard_input()
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            visible = false;
-        }
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                design::inline_calm_spinner(ui, 14.0_f32, p.accent);
+                                ui.weak("Checking the notice and reviewed subject…");
+                            });
+                        }
+                    }
+                    ui.add_space(6.0_f32);
+                });
+        });
         if !visible {
             return;
         }

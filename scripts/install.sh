@@ -76,7 +76,7 @@ Comment=Create personas, work together, and follow their results
 Exec=${install_dir}/bin/personas-desktop %F
 Icon=org.ai-personas.desktop
 Terminal=false
-Categories=Office;Utility;Development;
+Categories=Office;Utility;
 StartupWMClass=org.ai-personas.desktop
 DESKTOP
     chmod 644 "$apps_dir/org.ai-personas.desktop.desktop"

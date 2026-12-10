@@ -83,7 +83,6 @@ pub(super) struct List {
     picker: PickerCache,
     cached_title: String,
     cached_title_short: String,
-    cached_title_excerpt: String,
 }
 
 impl List {
@@ -103,7 +102,6 @@ impl List {
         self.matches_valid = false;
         self.cached_title.clear();
         self.cached_title_short.clear();
-        self.cached_title_excerpt.clear();
     }
 }
 
@@ -255,7 +253,7 @@ impl App {
                         }
                         let supported = s(b, "supported_use");
                         let supported_excerpt =
-                            (!supported.is_empty()).then(|| excerpt(supported, 180));
+                            (!supported.is_empty()).then(|| document::excerpt(supported, 180));
                         rows.push(CachedEditionRow {
                             delivery_index: index,
                             reference_lower: reference.to_lowercase(),
@@ -418,7 +416,7 @@ impl App {
                     let deliveries = a.deliveries.len();
                     PickerRow {
                         id: a.id.clone(),
-                        title_excerpt: excerpt(&a.title, 96),
+                        title_excerpt: document::excerpt(&a.title, 96),
                         title: a.title.clone(),
                         deliveries,
                         editions_label: counted(deliveries as u64, "edition", "editions"),
@@ -455,12 +453,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().min(680.0_f32));
-                ui.label(
-                    RichText::new("Select an activity")
-                        .size(15.5_f32)
-                        .strong()
-                        .color(p.text),
-                );
+                ui.label(design::semibold("Select an activity", 15.5_f32).color(p.text));
                 ui.label(
                     RichText::new("Choose an activity below to inspect its issued handoff editions.")
                         .size(theme::SMALL_TEXT)
@@ -514,9 +507,7 @@ impl App {
                                         |ui| {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&row.title_excerpt)
-                                                        .size(13.5_f32)
-                                                        .strong()
+                                                    design::semibold(&row.title_excerpt, 13.5_f32)
                                                         .color(p.ink_on(p.text, fill)),
                                                 )
                                                 .truncate()
@@ -548,6 +539,10 @@ impl App {
         if self.edition_list.work != self.work {
             self.edition_list.reset_for_work(&self.work);
         }
+        if self.work.is_empty() {
+            self.edition_activity_picker(ui);
+            return;
+        }
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
 
@@ -559,99 +554,107 @@ impl App {
         if self.edition_list.cached_title != cur_title {
             self.edition_list.cached_title = cur_title.to_owned();
             self.edition_list.cached_title_short = widgets::short_text(cur_title, 28);
-            self.edition_list.cached_title_excerpt = excerpt(cur_title, 150);
         }
 
-        ui.horizontal(|ui| {
-            let show_switcher = !self.work.is_empty() && self.home_index.activities.len() > 1;
-            let mut picked: Option<String> = None;
+        self.sync_edition_rows_and_matches(false);
+        let initial_count = self.edition_list.matches.len();
+        let initial_last = initial_count.saturating_sub(1) / PAGE;
+        self.edition_list.page = self.edition_list.page.min(initial_last);
+        let initial_page = self.edition_list.page;
+        let first_idx = initial_page * PAGE + 1;
+        let last_idx = ((initial_page + 1) * PAGE).min(initial_count);
+        let show_switcher = self.home_index.activities.len() > 1;
+
+        let mut changed = false;
+        let mut picked: Option<String> = None;
+        let mut prev_clicked = false;
+        let mut next_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 6.0_f32);
+            let reserved = if show_switcher { 215.0_f32 } else { 0.0_f32 }
+                + if initial_count == 0 {
+                    0.0_f32
+                } else if initial_last > 0 {
+                    210.0_f32
+                } else {
+                    96.0_f32
+                };
+            let search_w = (ui.available_width() - reserved).clamp(180.0_f32, 420.0_f32);
+            changed = ui
+                .scope(|ui| {
+                    ui.set_max_width(search_w);
+                    design::search_field(
+                        ui,
+                        &mut self.edition_list.query,
+                        "Find an edition, issuer, file or exact reference…",
+                        ("edition-library-search", &self.work),
+                    )
+                })
+                .inner;
             if show_switcher {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("edition-library-work-switch")
-                        .selected_text(&self.edition_list.cached_title_short)
-                        .width(210.0_f32)
-                        .show_ui(ui, |ui| {
-                            for a in &self.home_index.activities {
-                                let label = format!(
-                                    "{} ({})",
-                                    widgets::short_text(&a.title, 36),
-                                    a.deliveries.len()
-                                );
-                                if ui
-                                    .selectable_label(self.work == a.id, label)
-                                    .on_hover_text(&a.title)
-                                    .clicked()
-                                {
-                                    picked = Some(a.id.clone());
-                                }
+                egui::ComboBox::from_id_salt("edition-library-work-switch")
+                    .selected_text(&self.edition_list.cached_title_short)
+                    .width(200.0_f32)
+                    .show_ui(ui, |ui| {
+                        for a in &self.home_index.activities {
+                            let label = format!(
+                                "{} ({})",
+                                widgets::short_text(&a.title, 36),
+                                a.deliveries.len()
+                            );
+                            if ui
+                                .selectable_label(self.work == a.id, label)
+                                .on_hover_text(&a.title)
+                                .clicked()
+                            {
+                                picked = Some(a.id.clone());
                             }
-                        });
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            ui.label(design::caption("Issued editions  /  Selected work", p.muted));
-                            ui.label(design::display("Issued editions", 22.0_f32).color(p.text));
-                        });
+                        }
                     });
-                });
-            } else {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0_f32;
-                    ui.label(design::caption("Issued editions  /  Selected work", p.muted));
-                    ui.label(design::display("Issued editions", 22.0_f32).color(p.text));
-                });
             }
-            if let Some(id) = picked {
-                self.select_activity(&id);
-                self.edition_list.reset_for_work(&self.work);
-                let title = self
-                    .home_index
-                    .activity(&self.work)
-                    .map(|a| a.title.as_str())
-                    .unwrap_or("Your workspace");
-                self.edition_list.cached_title = title.to_owned();
-                self.edition_list.cached_title_short = widgets::short_text(title, 28);
-                self.edition_list.cached_title_excerpt = excerpt(title, 150);
+            if initial_count > 0 {
+                if initial_last > 0 {
+                    let range_text = format!(
+                        "{first_idx}–{last_idx} of {}",
+                        counted(initial_count as u64, "edition", "editions")
+                    );
+                    let (prev, next) = design::editorial_pager(
+                        ui,
+                        &range_text,
+                        initial_page > 0,
+                        initial_page < initial_last,
+                    );
+                    prev_clicked = prev;
+                    next_clicked = next;
+                } else {
+                    ui.label(
+                        RichText::new(counted(initial_count as u64, "edition", "editions"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                }
             }
         });
-        ui.add_space(4.0_f32);
-
-        if self.work.is_empty() {
-            self.edition_activity_picker(ui);
-            return;
-        }
-
-        ui.label(
-            RichText::new(&self.edition_list.cached_title_excerpt)
-                .size(14.0_f32)
-                .color(p.text),
-        )
-        .on_hover_text(&self.edition_list.cached_title);
-        ui.label(
-            RichText::new(
-                "Choose a handoff before opening its files. The same file can belong to more than one edition.",
-            )
-            .size(12.5_f32)
-            .color(p.muted),
-        );
-        ui.add_space(6.0_f32);
-
-        let search_w = ui.available_width().min(540.0_f32);
-        let changed = ui
-            .scope(|ui| {
-                ui.set_max_width(search_w);
-                design::search_field(
-                    ui,
-                    &mut self.edition_list.query,
-                    "Find an edition, issuer, file or exact reference…",
-                    ("edition-library-search", &self.work),
-                )
-            })
-            .inner;
-        if changed {
+        if let Some(id) = picked {
+            self.select_activity(&id);
+            self.edition_list.reset_for_work(&self.work);
+            let title = self
+                .home_index
+                .activity(&self.work)
+                .map(|a| a.title.as_str())
+                .unwrap_or("Your workspace");
+            self.edition_list.cached_title = title.to_owned();
+            self.edition_list.cached_title_short = widgets::short_text(title, 28);
+            self.sync_edition_rows_and_matches(true);
+        } else if changed {
             self.edition_list.page = 0;
+            self.sync_edition_rows_and_matches(true);
+        } else if prev_clicked {
+            self.edition_list.page = initial_page.saturating_sub(1);
+        } else if next_clicked {
+            self.edition_list.page = (initial_page + 1).min(initial_last);
         }
-        self.sync_edition_rows_and_matches(changed);
 
         ui.add_space(6.0_f32);
         let count = self.edition_list.matches.len();
@@ -692,31 +695,6 @@ impl App {
 
         let last = (count - 1) / PAGE;
         self.edition_list.page = self.edition_list.page.min(last);
-        let page = self.edition_list.page;
-        let first_idx = page * PAGE + 1;
-        let last_idx = ((page + 1) * PAGE).min(count);
-
-        if last > 0 {
-            let range_text = format!(
-                "{first_idx}–{last_idx} of {}",
-                counted(count as u64, "edition", "editions")
-            );
-            let (prev, next) = design::editorial_pager(ui, &range_text, page > 0, page < last);
-            if prev {
-                self.edition_list.page = page.saturating_sub(1);
-            } else if next {
-                self.edition_list.page = (page + 1).min(last);
-            }
-        } else {
-            ui.label(
-                RichText::new(counted(count as u64, "edition", "editions"))
-                    .monospace()
-                    .size(11.5_f32)
-                    .color(p.muted),
-            );
-        }
-        ui.add_space(6.0_f32);
-
         let page = self.edition_list.page;
         let mut open = None;
         egui::ScrollArea::vertical()
@@ -762,9 +740,7 @@ impl App {
                                                     );
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(&row.title)
-                                                                .size(15.5_f32)
-                                                                .strong()
+                                                            design::semibold(&row.title, 15.5_f32)
                                                                 .color(p.text),
                                                         )
                                                         .wrap(),
@@ -799,9 +775,7 @@ impl App {
                                         p.muted
                                     };
                                     ui.label(
-                                        RichText::new(&row.owner_label)
-                                            .size(13.0_f32)
-                                            .strong()
+                                        design::semibold(&row.owner_label, 13.0_f32)
                                             .color(owner_col),
                                     )
                                     .on_hover_text(&row.owner);

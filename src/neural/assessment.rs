@@ -10,7 +10,7 @@ use super::{
 };
 use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
 use rusqlite::{Connection, OptionalExtension};
-use serde::{ser::SerializeMap, Deserialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,23 +73,8 @@ pub(crate) fn render_arm_data(data: &Value, order: &[String]) -> Result<String> 
     let fields = data
         .as_object()
         .ok_or_else(|| failure("assessment arm data is not an object"))?;
-    let mut remaining: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::new(&mut bytes);
-    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
-    for name in order {
-        if !remaining.remove(name.as_str()) {
-            return Err(failure(
-                "assessment arm data_order has an unknown or duplicate field",
-            ));
-        }
-        map.serialize_entry(name, &fields[name])?;
-    }
-    if !remaining.is_empty() {
-        return Err(failure("assessment arm data_order omits fields"));
-    }
-    map.end()?;
-    Ok(String::from_utf8(bytes)?)
+    let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+    super::serialize_ordered_json(fields, &order_refs, true)
 }
 
 pub(super) fn schema() -> Value {
@@ -262,7 +247,9 @@ pub(super) fn dispatch_source(db: &Connection, actor: &str, work: &str, call: &s
         return Err(failure("Comparison was not requested by this accepted choice"));
     }
     if op.id == "trial_auto_assess" {
-        if author.snapshot.development_version < 19 {
+        if !super::SnapshotCapabilities::new(author.snapshot.development_version)
+            .supports_trial_auto_assess()
+        {
             return Err(failure("Comparison was not requested by this accepted choice"));
         }
         let expected = trial_auto_assess_op(db, &author.snapshot, &author.response)?
@@ -355,7 +342,9 @@ fn authorized_comparison(
         .as_str()
         .ok_or_else(|| failure("Missing assessment operation"))?;
     let input: AssessModel = if operation == "trial_auto_assess" {
-        if snapshot.development_version < 19 {
+        if !super::SnapshotCapabilities::new(snapshot.development_version)
+            .supports_trial_auto_assess()
+        {
             return Err(failure(
                 "This decision input did not support automatic personal trial assessments",
             ));

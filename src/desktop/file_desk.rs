@@ -1,20 +1,62 @@
 //! A local inspection window. The workspace keeps receiving updates while it is open.
-use super::{artifacts::Viewer, design, renderers, theme};
+use super::{artifacts::Viewer, design, file_picker::AsyncMultiFilePicker, fmt, renderers, theme};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Ui};
 use std::{
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::Arc,
 };
-use theme::Icon;
 
 const DEFAULT_TITLE: &str = "File viewer · Persona Studio";
+const MAX_RETAINED_TEMP_DIRS: usize = 16;
+
+#[derive(Clone)]
+struct RequestedFile {
+    path: PathBuf,
+    _keep_alive: Option<Arc<tempfile::TempDir>>,
+}
 
 fn request_id() -> egui::Id {
     egui::Id::new("studio/open-file-viewer")
 }
 
+fn request_paths_id() -> egui::Id {
+    egui::Id::new("studio/open-file-viewer-paths")
+}
+
 pub fn request(ctx: &egui::Context, choose_files: bool) {
     ctx.data_mut(|d| d.insert_temp(request_id(), choose_files));
+    ctx.request_repaint();
+}
+
+pub fn open_path(ctx: &egui::Context, path: PathBuf) {
+    ctx.data_mut(|d| {
+        let mut items = d
+            .get_temp::<Vec<RequestedFile>>(request_paths_id())
+            .unwrap_or_default();
+        items.push(RequestedFile {
+            path,
+            _keep_alive: None,
+        });
+        d.insert_temp(request_paths_id(), items);
+    });
+    ctx.request_repaint();
+}
+
+pub fn open_temp_path(
+    ctx: &egui::Context,
+    path: PathBuf,
+    keep_alive: Arc<tempfile::TempDir>,
+) {
+    ctx.data_mut(|d| {
+        let mut items = d
+            .get_temp::<Vec<RequestedFile>>(request_paths_id())
+            .unwrap_or_default();
+        items.push(RequestedFile {
+            path,
+            _keep_alive: Some(keep_alive),
+        });
+        d.insert_temp(request_paths_id(), items);
+    });
     ctx.request_repaint();
 }
 
@@ -60,10 +102,21 @@ impl eframe::App for Host {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.app.update(ctx, frame);
         let action = ctx.data_mut(|d| d.remove_temp::<bool>(request_id()));
+        let requested = ctx
+            .data_mut(|d| d.remove_temp::<Vec<RequestedFile>>(request_paths_id()))
+            .unwrap_or_default();
+        let has_requested = !requested.is_empty();
         let mut files = std::mem::take(&mut self.initial_files);
+        let mut keep_alive_dirs = Vec::new();
+        for item in requested {
+            files.push(item.path);
+            if let Some(dir) = item._keep_alive {
+                keep_alive_dirs.push(dir);
+            }
+        }
         files.extend(dropped(ctx));
         let choose = open_shortcut(ctx) || action == Some(true);
-        let reveal = action.is_some() || choose || !files.is_empty();
+        let reveal = action.is_some() || choose || has_requested || !files.is_empty();
         self.visible |= reveal;
         if !self.visible {
             return;
@@ -72,6 +125,7 @@ impl eframe::App for Host {
         let desk = self
             .desk
             .get_or_insert_with(|| Desk::new(ctx, self.gl.as_ref()));
+        desk.retain_temp_dirs(keep_alive_dirs);
         desk.open(files);
         if choose {
             desk.choose(ctx);
@@ -120,31 +174,46 @@ struct Desk {
     selected: Option<PathBuf>,
     shelf_open: bool,
     shelf_toggled_by_user: bool,
-    picker: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    picker: AsyncMultiFilePicker,
     path_field: Option<String>,
     focus_path_field: bool,
     message: Option<String>,
     window_title: String,
+    retained_dirs: Vec<Arc<tempfile::TempDir>>,
 }
 
 impl Desk {
     fn new(ctx: &egui::Context, gl: Option<&Arc<eframe::glow::Context>>) -> Self {
+        let mut viewer = Viewer::new(ctx, gl);
+        viewer.set_host_owns_actions(true);
         Self {
-            viewer: Viewer::new(ctx, gl),
+            viewer,
             files: vec![],
             selected: None,
             shelf_open: false,
             shelf_toggled_by_user: false,
-            picker: None,
+            picker: AsyncMultiFilePicker::new(),
             path_field: None,
             focus_path_field: false,
             message: None,
             window_title: DEFAULT_TITLE.to_owned(),
+            retained_dirs: Vec::new(),
         }
     }
 
-    fn desired_title(&self) -> String {
-        let trail = self.viewer.breadcrumb_trail();
+    fn retain_temp_dirs(&mut self, dirs: Vec<Arc<tempfile::TempDir>>) {
+        for dir in dirs {
+            if !self.retained_dirs.iter().any(|existing| Arc::ptr_eq(existing, &dir)) {
+                self.retained_dirs.push(dir);
+            }
+        }
+        if self.retained_dirs.len() > MAX_RETAINED_TEMP_DIRS {
+            let excess = self.retained_dirs.len() - MAX_RETAINED_TEMP_DIRS;
+            self.retained_dirs.drain(..excess);
+        }
+    }
+
+    fn title_for_trail(&self, trail: &[String]) -> String {
         if !trail.is_empty() {
             let parts: Vec<&str> = trail.iter().rev().map(String::as_str).collect();
             return format!("{} · {DEFAULT_TITLE}", parts.join(" · "));
@@ -156,20 +225,14 @@ impl Desk {
             .unwrap_or_else(|| DEFAULT_TITLE.to_owned())
     }
 
+    fn desired_title(&self) -> String {
+        let trail = self.viewer.breadcrumb_trail();
+        self.title_for_trail(&trail)
+    }
+
     fn choose(&mut self, ctx: &egui::Context) {
-        if self.picker.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        self.picker = Some(rx);
-        std::thread::spawn(move || {
-            let files = rfd::FileDialog::new()
-                .set_title("Open files in Persona Studio")
-                .pick_files()
-                .unwrap_or_default();
-            let _ = tx.send(files);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        self.picker.pick_files((), ctx, |d| {
+            d.set_title("Open files in Persona Studio")
         });
     }
 
@@ -323,22 +386,12 @@ impl Desk {
     }
 
     fn ui(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.picker {
-            match rx.try_recv() {
-                Ok(paths) => {
-                    self.picker = None;
-                    self.open(paths);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.picker = None;
-                    self.message =
-                        Some("File picker closed. Use Open by path to enter a filename.".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
+        if let Some(((), paths)) = self.picker.poll() {
+            self.open(paths);
         }
         self.handle_shortcuts(ctx);
-        let title = self.desired_title();
+        let trail = self.viewer.breadcrumb_trail();
+        let title = self.title_for_trail(&trail);
         if self.window_title != title {
             self.window_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -346,7 +399,6 @@ impl Desk {
         let dark = ctx.style().visuals.dark_mode;
         let p = theme::Palette::new(dark);
         let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
-        let trail = self.viewer.breadcrumb_trail();
         let active_full_path = self
             .selected
             .as_ref()
@@ -366,7 +418,7 @@ impl Desk {
         let has_selected = self.selected.is_some();
         let can_ext = self.viewer.can_open_external();
         let path_active = self.path_field.is_some();
-        let picker_free = self.picker.is_none();
+        let picker_free = !self.picker.is_busy();
         let mut navigate_depth: Option<usize> = None;
         let mut do_toggle_shelf = false;
         let mut do_toggle_path = false;
@@ -416,22 +468,14 @@ impl Desk {
                                 if let Some(name) = &active_leaf_name {
                                     let tip = active_full_path.as_deref().unwrap_or(name.as_str());
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(name)
-                                                .size(13.0_f32)
-                                                .strong()
-                                                .color(p.text),
-                                        )
-                                        .truncate(),
+                                        egui::Label::new(design::semibold(name, 13.0_f32).color(p.text))
+                                            .truncate(),
                                     )
                                     .on_hover_text(tip);
                                 } else {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("File viewer")
-                                                .size(13.0_f32)
-                                                .strong()
-                                                .color(p.muted),
+                                            design::semibold("File viewer", 13.0_f32).color(p.muted),
                                         )
                                         .truncate(),
                                     );
@@ -452,10 +496,7 @@ impl Desk {
                                             .unwrap_or(segment.as_str());
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(segment)
-                                                    .size(13.0_f32)
-                                                    .strong()
-                                                    .color(p.text),
+                                                design::semibold(segment, 13.0_f32).color(p.text),
                                             )
                                             .truncate(),
                                         )
@@ -492,9 +533,7 @@ impl Desk {
                                 let actions_btn = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("⋯")
-                                                .size(13.0_f32)
-                                                .strong()
+                                            design::semibold("⋯", 13.0_f32)
                                                 .color(p.ink_on(p.muted, p.header)),
                                         )
                                         .small()
@@ -586,28 +625,37 @@ impl Desk {
                             } else {
                                 "Open files… (Ctrl+O)"
                             };
-                            let (open_fill, open_ink) = if dark {
+                            let (open_fill, open_ink, open_stroke) = if !picker_free {
+                                let fill = if dark { p.field } else { p.header };
                                 (
-                                    Color32::from_rgb(235, 155, 111),
-                                    Color32::from_rgb(35, 29, 26),
+                                    fill,
+                                    p.ink_on(p.muted, fill),
+                                    Stroke::new(0.85_f32, p.hairline),
+                                )
+                            } else if dark {
+                                let fill = p.accent;
+                                (
+                                    fill,
+                                    p.ink_on(Color32::from_rgb(35, 29, 26), fill),
+                                    Stroke::new(0.85_f32, fill),
                                 )
                             } else {
+                                let fill = Color32::from_rgb(185, 83, 53);
                                 (
-                                    Color32::from_rgb(185, 83, 53),
-                                    Color32::from_rgb(255, 253, 248),
+                                    fill,
+                                    p.ink_on(Color32::from_rgb(255, 253, 248), fill),
+                                    Stroke::new(0.85_f32, fill),
                                 )
                             };
                             if ui
                                 .add_enabled(
                                     picker_free,
                                     egui::Button::new(
-                                        RichText::new("Open…")
-                                            .size(12.0_f32)
-                                            .strong()
-                                            .color(open_ink),
+                                        design::semibold("Open…", 12.5_f32).color(open_ink),
                                     )
                                     .small()
                                     .fill(open_fill)
+                                    .stroke(open_stroke)
                                     .corner_radius(CornerRadius::same(5))
                                     .min_size(egui::vec2(0.0_f32, 22.0_f32))
                                     .wrap_mode(egui::TextWrapMode::Extend),
@@ -771,11 +819,11 @@ impl Desk {
 
         let viewport_w = ctx.content_rect().width();
         if self.shelf_open {
-            let max_shelf_w = (viewport_w * 0.36_f32).clamp(168.0_f32, 320.0_f32);
-            let min_shelf_w = 160.0_f32.min(max_shelf_w);
+            let max_shelf_w = (viewport_w * 0.36_f32).clamp(180.0_f32, 340.0_f32);
+            let min_shelf_w = 172.0_f32.min(max_shelf_w);
             egui::SidePanel::left("file-shelf")
                 .resizable(true)
-                .default_width(216.0_f32.clamp(min_shelf_w, max_shelf_w))
+                .default_width(244.0_f32.clamp(min_shelf_w, max_shelf_w))
                 .width_range(min_shelf_w..=max_shelf_w)
                 .frame(
                     egui::Frame::new()
@@ -836,7 +884,9 @@ impl Desk {
                     egui::ScrollArea::vertical()
                         .id_salt("file-shelf-list")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| self.file_list(ui));
+                        .show_rows(ui, 44.0_f32, self.files.len(), |ui, row_range| {
+                            self.file_list(ui, row_range);
+                        });
                 });
         }
         egui::CentralPanel::default()
@@ -869,16 +919,31 @@ impl Desk {
                                                 ui.set_max_width(inner_w);
                                                 ui.set_min_width(inner_w);
                                                 ui.vertical_centered(|ui| {
-                                                    let (r, _) = ui.allocate_exact_size(
-                                                        egui::Vec2::splat(44.0_f32),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    ui.painter().rect_filled(r, 10, p.selection);
-                                                    theme::paint_icon(
-                                                        ui.painter(),
-                                                        r.shrink(11.0_f32),
-                                                        Icon::Files,
-                                                        p.ink_on(p.accent, p.selection),
+                                                    let capability_tags: Vec<(&str, Color32)> = [
+                                                        ("MD", "doc.md"),
+                                                        ("PDF", "doc.pdf"),
+                                                        ("DIFF", "changes.diff"),
+                                                        ("IPYNB", "notebook.ipynb"),
+                                                        ("CSV", "table.csv"),
+                                                        ("SQLITE", "data.sqlite"),
+                                                        ("SVG", "diagram.svg"),
+                                                        ("KICAD", "board.kicad_pcb"),
+                                                        ("WAV", "audio.wav"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(label, sample)| {
+                                                        (
+                                                            label,
+                                                            renderers::probe_path(sample, None)
+                                                                .color,
+                                                        )
+                                                    })
+                                                    .collect();
+                                                    paint_centered_format_strip(
+                                                        ui,
+                                                        &p,
+                                                        &capability_tags,
+                                                        inner_w,
                                                     );
                                                     ui.add_space(12.0_f32);
                                                     let heading_size = if avail_w < 420.0_f32 {
@@ -909,7 +974,7 @@ impl Desk {
                                                     ui.add_space(14.0_f32);
                                                     if ui
                                                         .add_enabled(
-                                                            self.picker.is_none(),
+                                                            !self.picker.is_busy(),
                                                             theme::primary("Choose files…"),
                                                         )
                                                         .clicked()
@@ -987,22 +1052,74 @@ impl Desk {
                         egui::Stroke::new(1.5_f32, p.accent),
                         egui::StrokeKind::Inside,
                     );
-                    let badge_rect = egui::Rect::from_center_size(
-                        egui::pos2(card_rect.center().x, card_rect.top() + 42.0_f32),
-                        egui::Vec2::splat(42.0_f32),
-                    );
-                    painter.rect_filled(badge_rect, 10, p.selection);
-                    theme::paint_icon(
+                    let mut detected_tags: Vec<(String, Color32)> = Vec::new();
+                    let mut extra_count: usize = 0;
+                    for file in &hovered_files {
+                        let mime = (!file.mime.is_empty()).then_some(file.mime.as_str());
+                        let name = file
+                            .path
+                            .as_deref()
+                            .and_then(|path| path.file_name())
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default();
+                        let pres = renderers::probe_path(name.as_ref(), mime);
+                        let tag = if pres.tag == "FILE" {
+                            file.path
+                                .as_deref()
+                                .and_then(|path| path.extension())
+                                .map(|e| {
+                                    e.to_string_lossy()
+                                        .chars()
+                                        .filter(|c| c.is_ascii_alphanumeric())
+                                        .take(5)
+                                        .flat_map(char::to_uppercase)
+                                        .collect::<String>()
+                                })
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "BIN".to_owned())
+                        } else {
+                            pres.tag.to_owned()
+                        };
+                        if !detected_tags.iter().any(|(t, _)| t == &tag) {
+                            if detected_tags.len() < 6 {
+                                detected_tags.push((tag, pres.color));
+                            } else {
+                                extra_count += 1;
+                            }
+                        }
+                    }
+                    if extra_count > 0 {
+                        detected_tags.push((format!("+{extra_count}"), p.muted));
+                    }
+                    let tag_refs: Vec<(&str, Color32)> = detected_tags
+                        .iter()
+                        .map(|(t, c)| (t.as_str(), *c))
+                        .collect();
+                    paint_format_pill_row_centered(
+                        ui,
                         painter,
-                        badge_rect.shrink(10.0_f32),
-                        Icon::Files,
-                        p.ink_on(p.accent, p.selection),
+                        &p,
+                        &tag_refs,
+                        egui::pos2(card_rect.center().x, card_rect.top() + 42.0_f32),
+                        (card_rect.width() - 32.0_f32).max(120.0_f32),
                     );
-                    painter.text(
-                        egui::pos2(card_rect.center().x, card_rect.top() + 86.0_f32),
-                        egui::Align2::CENTER_CENTER,
+                    let drop_galley = egui::WidgetText::from(design::safe_display(
                         "Drop files to open",
-                        egui::FontId::new(24.0_f32, egui::FontFamily::Name("Studio display".into())),
+                        24.0_f32,
+                        p.text,
+                    ))
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Heading,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            card_rect.center().x - drop_galley.size().x * 0.5_f32,
+                            card_rect.top() + 86.0_f32 - drop_galley.size().y * 0.5_f32,
+                        ),
+                        drop_galley,
                         p.text,
                     );
                     painter.text(
@@ -1016,11 +1133,13 @@ impl Desk {
         }
     }
 
-    fn file_list(&mut self, ui: &mut Ui) {
+    fn file_list(&mut self, ui: &mut Ui, row_range: std::ops::Range<usize>) {
         let mut choice = None;
         let mut remove = None;
         let p = theme::palette(ui);
-        for entry in &self.files {
+        let end = row_range.end.min(self.files.len());
+        let start = row_range.start.min(end);
+        for entry in &self.files[start..end] {
             let path = &entry.path;
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let selected = self.selected.as_ref() == Some(path);
@@ -1097,19 +1216,20 @@ impl Desk {
                 egui::pos2(r.left() + 21.0_f32, r.center().y),
                 egui::Vec2::splat(26.0_f32),
             );
-            let ext = path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            design::file_stamp(ui, stamp, &ext);
+            design::file_stamp(ui, stamp, name.as_ref());
             let text_left = r.left() + 40.0_f32;
             let right_reserve = if show_close { 32.0_f32 } else { 8.0_f32 };
             let text_w = (r.right() - text_left - right_reserve).max(1.0_f32);
-            let title_text = if selected {
-                RichText::new(name.as_ref()).size(13.5_f32).strong()
+            let title_font = if selected {
+                egui::FontId::new(13.5_f32, theme::font_semibold())
             } else {
-                RichText::new(name.as_ref()).size(13.5_f32)
+                egui::FontId::proportional(13.5_f32)
+            };
+            let display_name = middle_elide_filename(ui, name.as_ref(), title_font, text_w);
+            let title_text = if selected {
+                design::semibold(display_name, 13.5_f32)
+            } else {
+                RichText::new(display_name).size(13.5_f32)
             };
             let title_galley = egui::WidgetText::from(title_text).into_galley(
                 ui,
@@ -1206,7 +1326,7 @@ fn shelf_toggle_button(ui: &mut Ui, p: &theme::Palette, open: bool, count: usize
         None
     };
     let badge_galley = badge_text.as_deref().map(|txt| {
-        egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32).strong()).into_galley(
+        egui::WidgetText::from(design::mono_bold(txt, 11.0_f32)).into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
             f32::INFINITY,
@@ -1302,15 +1422,9 @@ fn format_micro_pill(
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(
-                    RichText::new(pres.tag)
-                        .monospace()
-                        .size(10.5_f32)
-                        .strong()
-                        .color(ink),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false),
+                egui::Label::new(design::mono_bold(pres.tag, 11.0_f32).color(ink))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             )
         })
         .response;
@@ -1371,14 +1485,213 @@ fn theme_toggle_button(ui: &mut Ui, p: &theme::Palette, dark: bool) -> bool {
         .clicked()
 }
 
-fn size_label(size: u64) -> String {
-    if size >= 1024 * 1024 * 1024 {
-        format!("{:.1} GiB", size as f64 / 1_073_741_824.0_f64)
-    } else if size >= 1024 * 1024 {
-        format!("{:.1} MiB", size as f64 / 1_048_576.0_f64)
-    } else if size >= 1024 {
-        format!("{:.1} KiB", size as f64 / 1024.0_f64)
-    } else {
-        format!("{size} B")
+fn paint_format_pill_row_centered(
+    ui: &Ui,
+    painter: &egui::Painter,
+    p: &theme::Palette,
+    tags: &[(&str, Color32)],
+    center: egui::Pos2,
+    max_width: f32,
+) {
+    if tags.is_empty() {
+        return;
     }
+    let gap = 5.0_f32;
+    let pad_x = 6.0_f32;
+    let pill_h = 20.0_f32;
+    let mut items: Vec<(Arc<egui::Galley>, Color32, f32)> = Vec::with_capacity(tags.len());
+    let mut total_w = 0.0_f32;
+    for &(label, hue) in tags {
+        let galley = egui::WidgetText::from(design::mono_bold(label, 10.5_f32)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Monospace,
+        );
+        let w = (galley.size().x + pad_x * 2.0_f32).ceil();
+        let next_w = if items.is_empty() { w } else { total_w + gap + w };
+        if !items.is_empty() && next_w > max_width {
+            break;
+        }
+        total_w = next_w;
+        items.push((galley, hue, w));
+    }
+    let mut x = center.x - total_w * 0.5_f32;
+    let top = center.y - pill_h * 0.5_f32;
+    for (galley, hue, w) in items {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, pill_h));
+        let fill = hue.gamma_multiply(if p.dark { 0.18_f32 } else { 0.13_f32 });
+        let border = hue.gamma_multiply(0.42_f32);
+        let ink = p.ink_on(hue, fill);
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(0.85_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(text_pos, galley, ink);
+        x += w + gap;
+    }
+}
+
+fn paint_centered_format_strip(
+    ui: &mut Ui,
+    p: &theme::Palette,
+    tags: &[(&str, Color32)],
+    max_width: f32,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    let gap_x = 5.0_f32;
+    let gap_y = 5.0_f32;
+    let pad_x = 5.5_f32;
+    let pill_h = 20.0_f32;
+    let mut rows: Vec<Vec<(Arc<egui::Galley>, Color32, f32)>> = vec![Vec::new()];
+    let mut row_widths: Vec<f32> = vec![0.0_f32];
+    for &(label, hue) in tags {
+        let galley = egui::WidgetText::from(design::mono_bold(label, 10.0_f32)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Monospace,
+        );
+        let w = (galley.size().x + pad_x * 2.0_f32).ceil();
+        let cur_w = *row_widths.last().unwrap_or(&0.0_f32);
+        let needed = if cur_w > 0.0_f32 { cur_w + gap_x + w } else { w };
+        if cur_w > 0.0_f32 && needed > max_width {
+            rows.push(vec![(galley, hue, w)]);
+            row_widths.push(w);
+        } else {
+            if let Some(last) = rows.last_mut() {
+                last.push((galley, hue, w));
+            }
+            if let Some(last_w) = row_widths.last_mut() {
+                *last_w = needed;
+            }
+        }
+    }
+    let total_h = rows.len() as f32 * pill_h + rows.len().saturating_sub(1) as f32 * gap_y;
+    let (strip_rect, _) =
+        ui.allocate_exact_size(egui::vec2(max_width, total_h), egui::Sense::hover());
+    let painter = ui.painter().with_clip_rect(strip_rect.intersect(ui.clip_rect()));
+    for (row_idx, (row, row_w)) in rows.into_iter().zip(row_widths.into_iter()).enumerate() {
+        let mut x = strip_rect.center().x - row_w * 0.5_f32;
+        let y = strip_rect.top() + row_idx as f32 * (pill_h + gap_y);
+        for (galley, hue, w) in row {
+            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, pill_h));
+            let fill = hue.gamma_multiply(if p.dark { 0.16_f32 } else { 0.11_f32 });
+            let border = hue.gamma_multiply(0.38_f32);
+            let ink = p.ink_on(hue, fill);
+            painter.rect(
+                rect,
+                CornerRadius::same(4),
+                fill,
+                Stroke::new(0.85_f32, border),
+                egui::StrokeKind::Inside,
+            );
+            let text_pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            );
+            painter.galley(text_pos, galley, ink);
+            x += w + gap_x;
+        }
+    }
+}
+
+fn middle_elide_filename(
+    ui: &Ui,
+    name: &str,
+    font_id: egui::FontId,
+    max_width: f32,
+) -> String {
+    let measure = |s: &str| -> f32 {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if name.is_empty() || max_width <= 0.0_f32 || measure(name) <= max_width {
+        return name.to_owned();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let n = chars.len();
+    if n <= 2 {
+        return name.to_owned();
+    }
+
+    let ext_chars = name
+        .rfind('.')
+        .filter(|&dot| dot > 0 && name.len() - dot >= 2 && name.len() - dot <= 12)
+        .map(|dot| name[dot..].chars().count())
+        .unwrap_or(0);
+
+    let ellipsis_w = measure("…");
+    if ellipsis_w >= max_width {
+        return "…".to_owned();
+    }
+
+    let target_suffix_w = (max_width - ellipsis_w) * 0.42_f32;
+    let mut suffix_len = ext_chars.min(n.saturating_sub(1));
+    let max_suffix_len = n.saturating_sub(2).max(suffix_len);
+    while suffix_len < max_suffix_len {
+        let cand_len = suffix_len + 1;
+        let cand: String = chars[n - cand_len..].iter().collect();
+        if measure(&cand) <= target_suffix_w {
+            suffix_len = cand_len;
+        } else {
+            break;
+        }
+    }
+    while suffix_len > ext_chars && chars[n - suffix_len].is_whitespace() {
+        suffix_len -= 1;
+    }
+
+    let build_candidate = |p_len: usize, s_len: usize| -> String {
+        let mut p_end = p_len.min(n.saturating_sub(s_len));
+        while p_end > 1 && (chars[p_end - 1] == '.' || chars[p_end - 1].is_whitespace()) {
+            p_end -= 1;
+        }
+        let mut out = String::with_capacity(name.len());
+        for &c in &chars[..p_end] {
+            out.push(c);
+        }
+        out.push('…');
+        for &c in &chars[n - s_len..] {
+            out.push(c);
+        }
+        out
+    };
+
+    while suffix_len > 0 && measure(&build_candidate(1, suffix_len)) > max_width {
+        suffix_len -= 1;
+    }
+
+    let max_prefix = n.saturating_sub(suffix_len).saturating_sub(1);
+    let mut lo = 0usize;
+    let mut hi = max_prefix;
+    let mut best = build_candidate(0, suffix_len);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = build_candidate(mid, suffix_len);
+        if measure(&cand) <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn size_label(size: u64) -> String {
+    fmt::format_bytes(size)
 }

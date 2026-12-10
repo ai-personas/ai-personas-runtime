@@ -1,21 +1,35 @@
 //! Shared visual language for the desktop editors and their controls.
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        OnceLock,
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
     },
 };
+
+static THEME_EPOCH: AtomicU64 = AtomicU64::new(1);
+static THEME_CHANGED_PASS: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic cache key for `Arc<egui::Galley>` caches.
+/// Changes on DPI (`pixels_per_point`), zoom factor, dark/light mode, and across the
+/// delayed post-toggle font-atlas rebuild frame so cached galleys never hold stale atlas UVs.
+pub fn galley_epoch(ctx: &egui::Context) -> u64 {
+    let base = THEME_EPOCH.load(Ordering::Relaxed);
+    let changed_pass = THEME_CHANGED_PASS.load(Ordering::Relaxed);
+    let settled = u64::from(ctx.cumulative_pass_nr() > changed_pass);
+    let scale = ctx.pixels_per_point().to_bits() ^ ctx.zoom_factor().to_bits().rotate_left(7);
+    let dark_bit = u64::from(ctx.style().visuals.dark_mode);
+    (u64::from(scale) << 32) | (((base << 2) | (settled << 1) | dark_bit) & 0xFFFF_FFFF)
+}
 
 pub const ACCENT: Color32 = Color32::from_rgb(225, 139, 94);
 pub const BLUE: Color32 = Color32::from_rgb(46, 94, 163);
 pub const GREEN: Color32 = Color32::from_rgb(120, 191, 153);
-#[allow(dead_code)]
 pub const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 pub const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
-#[allow(dead_code)]
 pub const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
 pub const BODY_TEXT: f32 = 16.0;
 pub const SMALL_TEXT: f32 = 13.0;
@@ -23,7 +37,6 @@ pub const MONO_TEXT: f32 = 14.0;
 pub const MIN_ZOOM: f32 = 0.75;
 pub const MAX_ZOOM: f32 = 3.0;
 
-static ACTIVE_DARK_MODE: AtomicBool = AtomicBool::new(true);
 const INK_CACHE_LIMIT: usize = 4096;
 const WHITE_LUM: f32 = 0.2126_f32 + 0.7152_f32 + 0.0722_f32;
 const BLACK_LUM: f32 = 0.0_f32;
@@ -55,15 +68,10 @@ pub struct Palette {
     /// Warm honey amber for evolution orbits and active highlights.
     pub amber: Color32,
     /// Theme-calibrated semantic tokens guaranteeing readable contrast on Studio surfaces.
-    #[allow(dead_code)]
     pub teal: Color32,
-    #[allow(dead_code)]
     pub coral: Color32,
-    #[allow(dead_code)]
     pub green: Color32,
-    #[allow(dead_code)]
     pub purple: Color32,
-    #[allow(dead_code)]
     pub blue: Color32,
     tighter: Color32,
     text_lum: f32,
@@ -328,7 +336,6 @@ impl Palette {
     }
 
     /// Modal / sheet backdrop veil calibrated for Graphite Dark and Paper Light.
-    #[allow(dead_code)]
     pub fn backdrop_scrim(&self) -> Color32 {
         if self.dark {
             Color32::from_rgba_unmultiplied(10, 11, 13, 148)
@@ -336,18 +343,191 @@ impl Palette {
             Color32::from_rgba_unmultiplied(28, 25, 22, 64)
         }
     }
+
+    /// Contrast-safe softer muted text token (`>= 4.55:1` WCAG AA across `panel`, `field`, `canvas`, and `header`).
+    pub fn muted_subtle(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(154, 158, 162)
+        } else {
+            Color32::from_rgb(104, 105, 97)
+        }
+    }
 }
 pub fn palette(ui: &Ui) -> Palette {
     Palette::new(ui.visuals().dark_mode)
 }
-/// `Window::max_size` bounds its content, not its title, margins or border.
-pub fn titled_window_chrome(ctx: &egui::Context) -> egui::Vec2 {
-    let style = ctx.style();
-    let frame = egui::Frame::window(&style);
-    let heading = egui::TextStyle::Heading.resolve(&style);
-    let title_height = ctx.fonts_mut(|fonts| fonts.row_height(&heading)).max(style.spacing.interact_size.y);
-    frame.total_margin().sum()
-        + egui::vec2(0.0, title_height + frame.inner_margin.sum().y + frame.stroke.width)
+
+pub fn font_display() -> egui::FontFamily {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| egui::FontFamily::Name("Studio display".into()))
+        .clone()
+}
+
+pub fn font_display_italic() -> egui::FontFamily {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| egui::FontFamily::Name("Studio display italic".into()))
+        .clone()
+}
+
+pub fn font_medium() -> egui::FontFamily {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| egui::FontFamily::Name("Studio medium".into()))
+        .clone()
+}
+
+pub fn font_semibold() -> egui::FontFamily {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| egui::FontFamily::Name("Studio semibold".into()))
+        .clone()
+}
+
+pub fn font_italic() -> egui::FontFamily {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| egui::FontFamily::Name("Studio italic".into()))
+        .clone()
+}
+
+pub fn font_mono_bold() -> egui::FontFamily {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| egui::FontFamily::Name("Studio mono bold".into()))
+        .clone()
+}
+
+/// Validate that `bytes` holds a well-formed TrueType/OpenType face 0 (single
+/// SFNT or TTC collection) before handing it to `egui`/`epaint`, which panics
+/// on malformed font payloads.
+fn is_valid_sfnt_face0(bytes: &[u8]) -> bool {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let slice = bytes.get(off..off + 2)?;
+        Some(u16::from_be_bytes([slice[0], slice[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let slice = bytes.get(off..off + 4)?;
+        Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+
+    let Some(magic) = bytes.get(0..4) else {
+        return false;
+    };
+    let sfnt_offset = if magic == b"ttcf" {
+        let Some(num_faces) = read_u32(8) else {
+            return false;
+        };
+        if num_faces == 0 {
+            return false;
+        }
+        let Some(off) = read_u32(12) else {
+            return false;
+        };
+        off as usize
+    } else {
+        0
+    };
+
+    let Some(face_magic) = bytes.get(sfnt_offset..sfnt_offset + 4) else {
+        return false;
+    };
+    if !matches!(
+        face_magic,
+        b"\x00\x01\x00\x00" | b"OTTO" | b"true"
+    ) {
+        return false;
+    }
+    let Some(num_tables) = read_u16(sfnt_offset + 4).map(usize::from) else {
+        return false;
+    };
+    if !(5..=128).contains(&num_tables) {
+        return false;
+    }
+    let Some(dir_end) = sfnt_offset
+        .checked_add(12)
+        .and_then(|v| v.checked_add(num_tables.saturating_mul(16)))
+    else {
+        return false;
+    };
+    if dir_end > bytes.len() {
+        return false;
+    }
+
+    let (
+        mut has_head,
+        mut has_hhea,
+        mut has_maxp,
+        mut has_hmtx,
+        mut has_cmap,
+        mut has_glyf,
+        mut has_loca,
+        mut has_cff,
+    ) = (false, false, false, false, false, false, false, false);
+    for i in 0..num_tables {
+        let rec = sfnt_offset + 12 + i * 16;
+        let Some(tag) = bytes.get(rec..rec + 4) else {
+            return false;
+        };
+        let (Some(off), Some(len)) = (read_u32(rec + 8), read_u32(rec + 12)) else {
+            return false;
+        };
+        let Some(end) = (off as usize).checked_add(len as usize) else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+        match tag {
+            b"head" if len >= 54 => has_head = true,
+            b"hhea" if len >= 36 => has_hhea = true,
+            b"maxp" if len >= 6 => has_maxp = true,
+            b"hmtx" if len >= 4 => has_hmtx = true,
+            b"cmap" if len >= 4 => has_cmap = true,
+            b"glyf" if len > 0 => has_glyf = true,
+            b"loca" if len > 0 => has_loca = true,
+            b"CFF " | b"CFF2" if len > 0 => has_cff = true,
+            _ => {}
+        }
+    }
+    let has_outlines = (has_glyf && has_loca) || has_cff;
+    has_head && has_hhea && has_maxp && has_hmtx && has_cmap && has_outlines
+}
+
+/// Probe common system CJK fallback fonts at runtime so CJK ideographs and
+/// punctuation render cleanly when present on the host without inflating the
+/// embedded binary.
+fn probe_system_cjk_fallback() -> Option<Vec<u8>> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "C:\\Windows\\Fonts\\meiryo.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+    ];
+    const MAX_SYSTEM_FONT_BYTES: u64 = 32 * 1024 * 1024;
+    for path in CANDIDATES {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() < 1024 || meta.len() > MAX_SYSTEM_FONT_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if is_valid_sfnt_face0(&bytes) {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -359,42 +539,111 @@ pub fn install_fonts(ctx: &egui::Context) {
         return;
     }
     let mut fonts = egui::FontDefinitions::default();
-    for (name, bytes, family) in [
+    for (name, bytes) in [
+        ("Inter", ai_personas::vector_preview::INTER_REGULAR_TTF),
         (
-            "Inter",
-            include_bytes!("fonts/Inter-Regular.ttf").as_slice(),
-            egui::FontFamily::Proportional,
+            "Inter Medium",
+            include_bytes!("fonts/Inter-Medium.ttf").as_slice(),
+        ),
+        (
+            "Inter SemiBold",
+            include_bytes!("fonts/Inter-SemiBold.ttf").as_slice(),
+        ),
+        (
+            "Inter Italic",
+            include_bytes!("fonts/Inter-Italic.ttf").as_slice(),
+        ),
+        (
+            "Instrument Serif",
+            include_bytes!("fonts/InstrumentSerif-Regular.ttf").as_slice(),
+        ),
+        (
+            "Instrument Serif Italic",
+            include_bytes!("fonts/InstrumentSerif-Italic.ttf").as_slice(),
+        ),
+        (
+            "JetBrains Mono",
+            include_bytes!("fonts/JetBrainsMono-Regular.ttf").as_slice(),
+        ),
+        (
+            "JetBrains Mono SemiBold",
+            include_bytes!("fonts/JetBrainsMono-SemiBold.ttf").as_slice(),
         ),
         (
             "DejaVu Sans Mono",
-            include_bytes!("fonts/DejaVuSansMono.ttf").as_slice(),
-            egui::FontFamily::Monospace,
+            ai_personas::vector_preview::DEJAVU_SANS_MONO_TTF,
+        ),
+        (
+            "Fullwidth Fallback",
+            include_bytes!("fonts/FullwidthFallback.ttf").as_slice(),
         ),
     ] {
         fonts
             .font_data
             .insert(name.into(), egui::FontData::from_static(bytes).into());
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, name.into());
     }
-    fonts
+
+    let has_system_cjk = if let Some(cjk_bytes) = probe_system_cjk_fallback() {
+        fonts.font_data.insert(
+            "System CJK Fallback".into(),
+            egui::FontData::from_owned(cjk_bytes).into(),
+        );
+        true
+    } else {
+        false
+    };
+
+    let prop = fonts
         .families
         .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(1, "DejaVu Sans Mono".into());
-    let display = "Instrument Serif";
-    fonts.font_data.insert(display.into(), egui::FontData::from_static(include_bytes!("fonts/InstrumentSerif-Regular.ttf")).into());
-    let mut faces = fonts.families[&egui::FontFamily::Proportional].clone();
-    faces.insert(0, display.into());
-    fonts.families.insert(egui::FontFamily::Name("Studio display".into()), faces);
+        .or_default();
+    prop.insert(0, "Inter".into());
+    prop.insert(1, "DejaVu Sans Mono".into());
+    prop.insert(2, "Fullwidth Fallback".into());
+    if has_system_cjk {
+        prop.push("System CJK Fallback".into());
+    }
+
+    let mono = fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default();
+    mono.insert(0, "JetBrains Mono".into());
+    mono.insert(1, "DejaVu Sans Mono".into());
+    mono.insert(2, "Fullwidth Fallback".into());
+    if has_system_cjk {
+        mono.push("System CJK Fallback".into());
+    }
+
+    let prop_chain = fonts.families[&egui::FontFamily::Proportional].clone();
+    let mono_chain = fonts.families[&egui::FontFamily::Monospace].clone();
+
+    for (family, face) in [
+        (font_display(), "Instrument Serif"),
+        (font_display_italic(), "Instrument Serif Italic"),
+        (font_medium(), "Inter Medium"),
+        (font_semibold(), "Inter SemiBold"),
+        (font_italic(), "Inter Italic"),
+    ] {
+        let mut faces = prop_chain.clone();
+        faces.insert(0, face.into());
+        fonts.families.insert(family, faces);
+    }
+
+    let mut mono_bold_faces = mono_chain;
+    mono_bold_faces.insert(0, "JetBrains Mono SemiBold".into());
+    fonts.families.insert(font_mono_bold(), mono_bold_faces);
+
     ctx.set_fonts(fonts);
     ctx.data_mut(|d| d.insert_temp(installed_id, true));
 }
 pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
-    ACTIVE_DARK_MODE.store(dark, Ordering::Relaxed);
+    let prev_dark = ctx.style().visuals.dark_mode;
+    if prev_dark != dark {
+        THEME_EPOCH.fetch_add(1, Ordering::Relaxed);
+        THEME_CHANGED_PASS.store(ctx.cumulative_pass_nr(), Ordering::Relaxed);
+        ctx.request_repaint();
+    }
     let p = Palette::new(dark);
     let mut style = egui::Style::default();
     style.visuals = if dark {
@@ -411,19 +660,31 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     style.spacing.combo_width = 160.0;
     style.spacing.indent = 16.0;
     style.spacing.scroll.floating = true;
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.floating_width = 4.0;
+    style.spacing.scroll.bar_width = 5.0;
+    style.spacing.scroll.floating_width = 2.0;
+    style.spacing.scroll.floating_allocated_width = 0.0;
     style.spacing.scroll.bar_inner_margin = 3.0;
     style.spacing.scroll.bar_outer_margin = 2.0;
     style.spacing.scroll.handle_min_length = 28.0;
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.dormant_background_opacity = 0.0;
+    style.spacing.scroll.active_background_opacity = 0.0;
+    style.spacing.scroll.interact_background_opacity = 0.22;
+    style.spacing.scroll.dormant_handle_opacity = 0.0;
+    style.spacing.scroll.active_handle_opacity = 0.24;
+    style.spacing.scroll.interact_handle_opacity = 0.45;
     for (text, size) in [
         (egui::TextStyle::Body, BODY_TEXT),
-        (egui::TextStyle::Button, 15.0),
         (egui::TextStyle::Small, SMALL_TEXT),
     ] {
         style.text_styles.insert(text, FontId::proportional(size));
     }
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::new(28.0, egui::FontFamily::Name("Studio display".into())));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::new(14.5, font_medium()));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::new(28.0, font_display()));
     style
         .text_styles
         .insert(egui::TextStyle::Monospace, FontId::monospace(MONO_TEXT));
@@ -470,9 +731,9 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.55_f32));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
     let strong = if dark {
-        Color32::from_rgb(250, 249, 243)
+        Color32::from_rgb(252, 250, 245)
     } else {
-        Color32::from_rgb(36, 36, 31)
+        Color32::from_rgb(28, 29, 26)
     };
     v.widgets.active.weak_bg_fill = p.selection;
     v.widgets.active.bg_fill = p.selection;
@@ -508,27 +769,29 @@ pub fn header(ui: &mut Ui, icon: Icon, title: &str, detail: &str) {
     let p = palette(ui);
     let resp = egui::Frame::new()
         .fill(p.header)
-        .inner_margin(egui::Margin::symmetric(9, 6))
-        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .corner_radius(6)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 glyph(ui, icon, p.muted);
+                let title_text = RichText::new(title)
+                    .font(FontId::new(15.5_f32, font_semibold()))
+                    .color(p.text);
                 if detail.is_empty() {
-                    ui.add(
-                        egui::Label::new(RichText::new(title).size(BODY_TEXT).strong()).truncate(),
-                    );
+                    ui.add(egui::Label::new(title_text).truncate());
                 } else {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(detail).size(SMALL_TEXT).color(p.muted))
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(detail)
+                                    .font(FontId::new(12.5_f32, font_medium()))
+                                    .color(p.muted),
+                            )
+                            .truncate(),
                         );
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(title).size(BODY_TEXT).strong())
-                                    .truncate(),
-                            );
+                            ui.add(egui::Label::new(title_text).truncate());
                         });
                     });
                 }
@@ -549,12 +812,15 @@ pub fn header(ui: &mut Ui, icon: Icon, title: &str, detail: &str) {
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     let p = palette(ui);
     let tint = p.ink(color);
-    let fill = tint.gamma_multiply(0.10_f32);
+    let fill = tint.gamma_multiply(if p.dark { 0.13_f32 } else { 0.10_f32 });
     let ink = p.ink_on(color, fill);
     let rich = RichText::new(text).size(SMALL_TEXT).color(ink);
     let frame = egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.28_f32)))
+        .stroke(Stroke::new(
+            0.75_f32,
+            tint.gamma_multiply(if p.dark { 0.34_f32 } else { 0.28_f32 }),
+        ))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .corner_radius(6);
     let galley = egui::WidgetText::from(rich).into_galley(
@@ -578,67 +844,125 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
         },
     );
 }
-fn primary_button_for(label: &str, dark: bool) -> egui::Button<'_> {
-    let (fill, ink) = if dark {
-        (
-            Color32::from_rgb(235, 155, 111),
-            Color32::from_rgb(35, 29, 26),
-        )
-    } else {
-        (
-            Color32::from_rgb(185, 83, 53),
-            Color32::from_rgb(255, 253, 248),
-        )
-    };
-    egui::Button::new(RichText::new(label).color(ink).strong())
-        .fill(fill)
-        .wrap_mode(egui::TextWrapMode::Extend)
+/// High-emphasis primary action button widget that delegates to [`primary_btn`]
+/// (or [`disabled_action_btn`] when disabled), supporting `.min_size(...)`.
+pub struct PrimaryButton<'a> {
+    label: &'a str,
+    min_size: Option<egui::Vec2>,
 }
 
-/// High-emphasis primary action button.
-///
-/// Deliberately omits an explicit `.stroke(...)` so `egui::Button` inherits
-/// `visuals.bg_stroke` for hover, active, and keyboard Tab focus rings.
-pub fn primary(label: &str) -> egui::Button<'_> {
-    primary_button_for(label, ACTIVE_DARK_MODE.load(Ordering::Relaxed))
+impl<'a> PrimaryButton<'a> {
+    pub fn min_size(mut self, size: egui::Vec2) -> Self {
+        self.min_size = Some(size);
+        self
+    }
+}
+
+impl egui::Widget for PrimaryButton<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        if let Some(size) = self.min_size {
+            ui.scope(|ui| {
+                ui.set_min_size(size);
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Center), |ui| {
+                    primary_btn(ui, self.label)
+                })
+                .inner
+            })
+            .inner
+        } else {
+            primary_btn(ui, self.label)
+        }
+    }
+}
+
+/// High-emphasis primary action button widget that delegates to [`primary_btn`],
+/// automatically using live theme palette, hover/active states, and calibrated
+/// WCAG-AA neutral disabled styling when wrapped in `ui.add_enabled(...)`.
+pub fn primary<'a>(label: &'a str) -> PrimaryButton<'a> {
+    PrimaryButton {
+        label,
+        min_size: None,
+    }
+}
+
+fn disabled_action_btn(ui: &mut Ui, label: &str, p: Palette) -> egui::Response {
+    let fill = if p.dark { p.field } else { p.header };
+    let stroke = Stroke::new(1.0_f32, p.hairline);
+    let ink = p.muted_subtle();
+    ui.scope(|ui| {
+        // Keep interaction/AccessKit disabled while painting the calibrated neutral
+        // disabled palette at full opacity so ink meets >= 4.6:1 WCAG AA in both
+        // Paper Light and Graphite Dark instead of washing out under `disabled_alpha`.
+        if ui.is_visible() {
+            ui.set_opacity(1.0_f32);
+        }
+        let w = &mut ui.visuals_mut().widgets;
+        for widget in [
+            &mut w.noninteractive,
+            &mut w.inactive,
+            &mut w.hovered,
+            &mut w.active,
+        ] {
+            widget.weak_bg_fill = fill;
+            widget.bg_fill = fill;
+            widget.bg_stroke = stroke;
+            widget.fg_stroke = Stroke::new(1.0_f32, ink);
+        }
+        ui.add(
+            egui::Button::new(
+                RichText::new(label)
+                    .font(FontId::new(14.2, font_semibold()))
+                    .color(ink),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        )
+    })
+    .inner
+}
+
+fn filled_action_btn(
+    ui: &mut Ui,
+    label: &str,
+    p: Palette,
+    fill: Color32,
+    hover: Color32,
+    active: Color32,
+    ink: Color32,
+) -> egui::Response {
+    if !ui.is_enabled() {
+        return disabled_action_btn(ui, label, p);
+    }
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = fill;
+        w.inactive.bg_fill = fill;
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, fill);
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, ink);
+        w.hovered.weak_bg_fill = hover;
+        w.hovered.bg_fill = hover;
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, p.text);
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, ink);
+        w.active.weak_bg_fill = active;
+        w.active.bg_fill = active;
+        w.active.bg_stroke = Stroke::new(1.5_f32, p.text);
+        w.active.fg_stroke = Stroke::new(1.0_f32, ink);
+        ui.add(
+            egui::Button::new(
+                RichText::new(label)
+                    .font(FontId::new(14.2, font_semibold()))
+                    .color(ink),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 /// Palette-aware high-emphasis primary action button with WCAG-AA contrast and pointing-hand cursor.
-#[allow(dead_code)]
 pub fn primary_btn(ui: &mut Ui, label: &str) -> egui::Response {
     let p = palette(ui);
-    if !ui.is_enabled() {
-        let fill = if p.dark { p.field } else { p.header };
-        let stroke = Stroke::new(1.0_f32, p.border);
-        let ink = p.muted;
-        return ui
-            .scope(|ui| {
-                // Keep interaction/AccessKit disabled while painting the calibrated neutral
-                // disabled palette at full opacity so ink meets >= 4.5:1 WCAG AA in both
-                // Paper Light and Graphite Dark instead of washing out under `disabled_alpha`.
-                if ui.is_visible() {
-                    ui.set_opacity(1.0_f32);
-                }
-                let w = &mut ui.visuals_mut().widgets;
-                for widget in [
-                    &mut w.noninteractive,
-                    &mut w.inactive,
-                    &mut w.hovered,
-                    &mut w.active,
-                ] {
-                    widget.weak_bg_fill = fill;
-                    widget.bg_fill = fill;
-                    widget.bg_stroke = stroke;
-                    widget.fg_stroke = Stroke::new(1.0_f32, ink);
-                }
-                ui.add(
-                    egui::Button::new(RichText::new(label).color(ink).strong())
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                )
-            })
-            .inner;
-    }
-    let (fill, hover_fill, active_fill, ink) = if p.dark {
+    let (fill, hover, active, ink) = if p.dark {
         (
             Color32::from_rgb(235, 155, 111),
             Color32::from_rgb(244, 170, 128),
@@ -653,34 +977,13 @@ pub fn primary_btn(ui: &mut Ui, label: &str) -> egui::Response {
             Color32::from_rgb(255, 253, 248),
         )
     };
-    ui.scope(|ui| {
-        let w = &mut ui.visuals_mut().widgets;
-        w.inactive.weak_bg_fill = fill;
-        w.inactive.bg_fill = fill;
-        w.inactive.bg_stroke = Stroke::new(1.0_f32, fill);
-        w.inactive.fg_stroke = Stroke::new(1.0_f32, ink);
-        w.hovered.weak_bg_fill = hover_fill;
-        w.hovered.bg_fill = hover_fill;
-        w.hovered.bg_stroke = Stroke::new(1.0_f32, p.text);
-        w.hovered.fg_stroke = Stroke::new(1.0_f32, ink);
-        w.active.weak_bg_fill = active_fill;
-        w.active.bg_fill = active_fill;
-        w.active.bg_stroke = Stroke::new(1.5_f32, p.text);
-        w.active.fg_stroke = Stroke::new(1.0_f32, ink);
-        ui.add(
-            egui::Button::new(RichText::new(label).color(ink).strong())
-                .wrap_mode(egui::TextWrapMode::Extend),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
+    filled_action_btn(ui, label, p, fill, hover, active, ink)
 }
 
 /// Palette-aware destructive action button with WCAG-AA contrast and pointing-hand cursor.
-#[allow(dead_code)]
 pub fn danger_btn(ui: &mut Ui, label: &str) -> egui::Response {
     let p = palette(ui);
-    let (fill, hover_fill, active_fill, ink) = if p.dark {
+    let (fill, hover, active, ink) = if p.dark {
         (
             Color32::from_rgb(232, 126, 122),
             Color32::from_rgb(242, 144, 140),
@@ -695,33 +998,15 @@ pub fn danger_btn(ui: &mut Ui, label: &str) -> egui::Response {
             Color32::from_rgb(255, 253, 248),
         )
     };
-    ui.scope(|ui| {
-        let w = &mut ui.visuals_mut().widgets;
-        w.inactive.weak_bg_fill = fill;
-        w.inactive.bg_fill = fill;
-        w.inactive.bg_stroke = Stroke::new(1.0_f32, fill);
-        w.inactive.fg_stroke = Stroke::new(1.0_f32, ink);
-        w.hovered.weak_bg_fill = hover_fill;
-        w.hovered.bg_fill = hover_fill;
-        w.hovered.bg_stroke = Stroke::new(1.0_f32, p.text);
-        w.hovered.fg_stroke = Stroke::new(1.0_f32, ink);
-        w.active.weak_bg_fill = active_fill;
-        w.active.bg_fill = active_fill;
-        w.active.bg_stroke = Stroke::new(1.5_f32, p.text);
-        w.active.fg_stroke = Stroke::new(1.0_f32, ink);
-        ui.add(
-            egui::Button::new(RichText::new(label).color(ink).strong())
-                .wrap_mode(egui::TextWrapMode::Extend),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
+    filled_action_btn(ui, label, p, fill, hover, active, ink)
 }
 
 /// Subtle semantic-wash action button with WCAG-AA ink on its fill and pointing-hand cursor.
-#[allow(dead_code)]
 pub fn tinted_btn(ui: &mut Ui, label: &str, tone: Color32) -> egui::Response {
     let p = palette(ui);
+    if !ui.is_enabled() {
+        return disabled_action_btn(ui, label, p);
+    }
     let fill = p.wash(tone);
     let ink = p.ink_on(tone, fill);
     let border = p.border_for(tone);
@@ -748,7 +1033,8 @@ pub fn tinted_btn(ui: &mut Ui, label: &str, tone: Color32) -> egui::Response {
         w.active.bg_stroke = Stroke::new(1.25_f32, active_ink);
         w.active.fg_stroke = Stroke::new(1.0_f32, active_ink);
         ui.add(
-            egui::Button::new(RichText::new(label).strong()).wrap_mode(egui::TextWrapMode::Extend),
+            egui::Button::new(RichText::new(label).font(FontId::new(14.2, font_semibold())))
+                .wrap_mode(egui::TextWrapMode::Extend),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
     })
@@ -756,7 +1042,6 @@ pub fn tinted_btn(ui: &mut Ui, label: &str, tone: Color32) -> egui::Response {
 }
 
 /// Quiet borderless-at-rest Studio button that reveals a surface on hover/focus.
-#[allow(dead_code)]
 pub fn ghost_btn(ui: &mut Ui, label: &str) -> egui::Response {
     let p = palette(ui);
     ui.scope(|ui| {
@@ -771,7 +1056,7 @@ pub fn ghost_btn(ui: &mut Ui, label: &str) -> egui::Response {
         w.active.bg_stroke = Stroke::new(1.0_f32, p.border);
         w.active.fg_stroke = Stroke::new(1.0_f32, p.text);
         ui.add(
-            egui::Button::new(RichText::new(label))
+            egui::Button::new(RichText::new(label).font(FontId::new(14.2, font_medium())))
                 .frame_when_inactive(false)
                 .wrap_mode(egui::TextWrapMode::Extend),
         )
@@ -812,31 +1097,13 @@ pub enum Icon {
     Sessions,
     Refresh,
     Settings,
-    #[allow(dead_code)]
     Close,
-    #[allow(dead_code)]
     ChevronDown,
     ChevronRight,
-    #[allow(dead_code)]
-    ExternalLink,
-    #[allow(dead_code)]
     Check,
-    #[allow(dead_code)]
     Alert,
-    #[allow(dead_code)]
-    Play,
-    #[allow(dead_code)]
-    Pause,
-    #[allow(dead_code)]
     Plus,
-    #[allow(dead_code)]
     Copy,
-    #[allow(dead_code)]
-    Eye,
-    #[allow(dead_code)]
-    Tool,
-    #[allow(dead_code)]
-    Maximize,
 }
 pub fn glyph(ui: &mut Ui, icon: Icon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
@@ -997,11 +1264,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::ChevronRight => {
             line(&[(0.36, 0.20), (0.66, 0.50), (0.36, 0.80)]);
         }
-        Icon::ExternalLink => {
-            line(&[(0.46, 0.18), (0.18, 0.18), (0.18, 0.82), (0.82, 0.82), (0.82, 0.54)]);
-            line(&[(0.56, 0.18), (0.82, 0.18), (0.82, 0.44)]);
-            line(&[(0.44, 0.56), (0.82, 0.18)]);
-        }
         Icon::Check => {
             line(&[(0.18, 0.54), (0.42, 0.78), (0.84, 0.26)]);
         }
@@ -1011,13 +1273,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[(0.50, 0.38), (0.50, 0.58)]);
             painter.circle_filled(at(0.50, 0.72), (unit * 0.065).max(1.0_f32), color);
         }
-        Icon::Play => {
-            line(&[(0.26, 0.18), (0.82, 0.50), (0.26, 0.82), (0.26, 0.18)]);
-        }
-        Icon::Pause => {
-            box_at(0.24, 0.18, 0.18, 0.64);
-            box_at(0.58, 0.18, 0.18, 0.64);
-        }
         Icon::Plus => {
             line(&[(0.50, 0.18), (0.50, 0.82)]);
             line(&[(0.18, 0.50), (0.82, 0.50)]);
@@ -1025,40 +1280,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Copy => {
             box_at(0.34, 0.34, 0.50, 0.52);
             line(&[(0.16, 0.66), (0.16, 0.16), (0.66, 0.16)]);
-        }
-        Icon::Eye => {
-            let unit = rect.width().min(rect.height());
-            line(&[
-                (0.10, 0.50),
-                (0.26, 0.30),
-                (0.50, 0.24),
-                (0.74, 0.30),
-                (0.90, 0.50),
-                (0.74, 0.70),
-                (0.50, 0.76),
-                (0.26, 0.70),
-                (0.10, 0.50),
-            ]);
-            painter.circle_stroke(at(0.50, 0.50), unit * 0.14, stroke);
-        }
-        Icon::Tool => {
-            line(&[
-                (0.62, 0.16),
-                (0.52, 0.26),
-                (0.54, 0.42),
-                (0.18, 0.78),
-                (0.24, 0.84),
-                (0.60, 0.48),
-                (0.76, 0.50),
-                (0.86, 0.40),
-            ]);
-            line(&[(0.62, 0.16), (0.68, 0.32), (0.86, 0.40)]);
-        }
-        Icon::Maximize => {
-            line(&[(0.58, 0.16), (0.84, 0.16), (0.84, 0.42)]);
-            line(&[(0.56, 0.44), (0.84, 0.16)]);
-            line(&[(0.42, 0.84), (0.16, 0.84), (0.16, 0.58)]);
-            line(&[(0.44, 0.56), (0.16, 0.84)]);
         }
     }
 }
@@ -1105,4 +1326,162 @@ pub fn continuation_label(value: &str) -> &str {
         "absent" => "No choice yet",
         _ => value,
     }
+}
+
+/// Split a filename or path into `(stem, ext_with_dot)` when the leaf carries a
+/// real file extension (e.g. `.py`, `.mp3`, `.kicad_pcb`).
+fn split_filename_ext(text: &str) -> (&str, &str) {
+    let base_start = text.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let base = &text[base_start..];
+    if let Some(dot) = base.rfind('.') {
+        let ext = &base[dot..];
+        let ext_chars = ext.chars().count();
+        if dot > 0
+            && (2..=12).contains(&ext_chars)
+            && !ext[1..].chars().any(|c| c.is_whitespace() || c == '.')
+        {
+            return (&text[..base_start + dot], ext);
+        }
+    }
+    (text, "")
+}
+
+/// Middle-elide `stem_chars` to `kept_stem` characters while preserving `ext`
+/// intact and keeping `…` separated from `.` so narrow cards never render
+/// four-dot runs like `extract_instrumental.…` or `extract_instrum….py`.
+fn build_elided_filename(stem_chars: &[char], kept_stem: usize, ext: &str) -> String {
+    let n = stem_chars.len();
+    if kept_stem >= n {
+        let mut out: String = stem_chars.iter().collect();
+        out.push_str(ext);
+        return out;
+    }
+    let min_tail = if ext.is_empty() {
+        2
+    } else {
+        2.min(kept_stem.saturating_sub(1))
+    };
+    let tail_len = if kept_stem <= 2 {
+        usize::from(!ext.is_empty() && kept_stem == 2)
+    } else {
+        (kept_stem / 3).clamp(min_tail, 6).min(kept_stem - 1)
+    };
+    let head_len = kept_stem.saturating_sub(tail_len).max(1);
+
+    let mut head_end = head_len.min(n);
+    while head_end > 1 && stem_chars[head_end - 1] == '.' {
+        head_end -= 1;
+    }
+    let mut tail_start = n.saturating_sub(tail_len);
+    if tail_start < n {
+        while tail_start + 1 < n && stem_chars[tail_start] == '.' {
+            tail_start += 1;
+        }
+    }
+
+    let mut out = String::with_capacity(kept_stem + ext.len() + 4);
+    for &c in &stem_chars[..head_end] {
+        out.push(c);
+    }
+    out.push('…');
+    if tail_len > 0 && tail_start < n {
+        for &c in &stem_chars[tail_start..] {
+            out.push(c);
+        }
+    }
+    out.push_str(ext);
+    out
+}
+
+fn fit_filename_inner<'a>(
+    ui: &Ui,
+    text: &'a str,
+    max_width: f32,
+    build_rich: impl Fn(&str) -> RichText,
+) -> (Cow<'a, str>, Arc<egui::Galley>) {
+    let cap_w = max_width.max(1.0_f32);
+    let full = egui::WidgetText::from(build_rich(text)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    if full.size().x <= cap_w {
+        return (Cow::Borrowed(text), full);
+    }
+
+    let (stem, ext) = split_filename_ext(text);
+    let stem_chars: Vec<char> = stem.chars().collect();
+    if stem_chars.len() <= 2 {
+        let truncated = egui::WidgetText::from(build_rich(text)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            cap_w,
+            egui::FontSelection::Default,
+        );
+        return (Cow::Borrowed(text), truncated);
+    }
+
+    let mut lo = 2_usize;
+    let mut hi = stem_chars.len() - 1;
+    let mut best: Option<(String, Arc<egui::Galley>)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = build_elided_filename(&stem_chars, mid, ext);
+        let galley = egui::WidgetText::from(build_rich(&cand)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        if galley.size().x <= cap_w {
+            best = Some((cand, galley));
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    if let Some((cand, galley)) = best {
+        return (Cow::Owned(cand), galley);
+    }
+
+    let truncated = egui::WidgetText::from(build_rich(text)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        cap_w,
+        egui::FontSelection::Default,
+    );
+    (Cow::Borrowed(text), truncated)
+}
+
+/// Fit a filename or path into `max_width` using extension-preserving
+/// middle-elision (`extract_in…ntal.py`), avoiding `.…` / `….` four-dot runs.
+pub fn elide_filename_to_width<'a>(
+    ui: &Ui,
+    text: &'a str,
+    max_width: f32,
+    build_rich: impl Fn(&str) -> RichText,
+) -> Cow<'a, str> {
+    fit_filename_inner(ui, text, max_width, build_rich).0
+}
+
+/// Paint a single-line filename label that middle-elides cleanly within
+/// `max_width` while keeping the file extension legible.
+pub fn filename_label(
+    ui: &mut Ui,
+    text: &str,
+    max_width: f32,
+    build_rich: impl Fn(&str) -> RichText,
+) -> egui::Response {
+    let (_, galley) = fit_filename_inner(ui, text, max_width, build_rich);
+    ui.add(
+        egui::Label::new(galley)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .selectable(false)
+            .sense(egui::Sense::hover()),
+    )
 }

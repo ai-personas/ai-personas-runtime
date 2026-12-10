@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc};
 
 // Display budgets only. The inline Preview tab or full viewer can inspect either whole revision.
 const INLINE_BYTES: u64 = 1024 * 1024;
+const IMAGE_DIFF_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const KICAD_DIFF_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const ALIGNMENT_CELLS: usize = 2_000_000;
 const LINE_DISPLAY: usize = 360;
@@ -129,6 +130,7 @@ pub(super) struct File {
     pub path: String,
     pub bytes: u64,
     pub format: String,
+    media: String,
     digest: String,
     binary: bool,
 }
@@ -157,6 +159,11 @@ pub(super) enum Content {
     KicadDiff {
         diff: Arc<KicadDiff>,
         text_diff: Box<Option<Content>>,
+    },
+    ImageDiff {
+        before_bytes: Option<Arc<[u8]>>,
+        after_bytes: Arc<[u8]>,
+        is_svg: bool,
     },
 }
 
@@ -217,6 +224,7 @@ impl File {
             path: path.into(),
             bytes: u64::try_from(bytes)?,
             format,
+            media: media.into(),
             digest: digest.into(),
             binary,
         })
@@ -234,7 +242,26 @@ pub(super) fn read(
     let content = match verified_change {
         "unchanged" if before.digest == after.digest => Content::Identical,
         "changed" if before.digest != after.digest => {
-            if before.binary || after.binary {
+            if let Some(is_svg) = image_diff_kind(&after.path, &after.media) {
+                if after.bytes > IMAGE_DIFF_MAX_BYTES {
+                    Content::Summary("The retained image changed (exceeds the 16 MiB inline visual diff limit). Switch to Inline preview to inspect either revision directly.")
+                } else {
+                    let after_bytes: Arc<[u8]> = Arc::from(store::bytes(db, &after.digest)?);
+                    let before_bytes: Option<Arc<[u8]>> = if image_diff_kind(&before.path, &before.media)
+                        == Some(is_svg)
+                        && before.bytes <= IMAGE_DIFF_MAX_BYTES
+                    {
+                        store::bytes(db, &before.digest).ok().map(Arc::from)
+                    } else {
+                        None
+                    };
+                    Content::ImageDiff {
+                        before_bytes,
+                        after_bytes,
+                        is_svg,
+                    }
+                }
+            } else if before.binary || after.binary {
                 Content::Summary("The retained bytes changed. Switch to Inline preview to inspect either revision directly, or open in the full viewer.")
             } else if let Some(ext) = kicad_pair_ext(&before.path, &after.path) {
                 if before.bytes.max(after.bytes) > KICAD_DIFF_MAX_BYTES {
@@ -288,6 +315,40 @@ pub(super) fn read(
         after,
         content,
     })
+}
+
+fn image_diff_kind(path: &str, media: &str) -> Option<bool> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = media
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ext == "svg" || mime == "image/svg+xml" {
+        return Some(true);
+    }
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff"
+    ) || matches!(
+        mime.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "image/tiff"
+    ) {
+        return Some(false);
+    }
+    None
 }
 
 fn kicad_ext(path: &str) -> Option<&'static str> {

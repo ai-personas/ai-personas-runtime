@@ -47,7 +47,9 @@ pub(super) fn show(ui: &mut Ui, app: &App, event: &Value, page: &Value) -> Optio
             for r in rows {
                 let reference = s(r, "reference");
                 ui.push_id(reference, |ui| {
-                    ui.strong(s(r, "title"));
+                    ui.label(
+                        design::semibold(s(r, "title"), 14.0_f32).color(theme::palette(ui).text),
+                    );
                     ui.horizontal_wrapped(|ui| {
                         let (phase, color) = inbox::phase(s(r, "state"));
                         theme::badge(ui, phase, color);

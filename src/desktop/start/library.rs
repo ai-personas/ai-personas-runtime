@@ -6,7 +6,8 @@ impl App {
     pub(super) fn library(&mut self, ctx: &egui::Context) {
         let content_w = ctx.content_rect().width();
         let wide = content_w >= 920.0_f32;
-        let wide_bar = content_w >= 1060.0_f32;
+        let wide_bar = content_w >= 1080.0_f32;
+        let show_obs_pill = content_w >= 540.0_f32;
         let dark = self.library_dark;
         let p = theme::Palette::new(dark);
         let mut start_create_bar = false;
@@ -32,10 +33,7 @@ impl App {
                             .add_enabled(
                                 !self.busy,
                                 egui::Button::new(
-                                    RichText::new("Persona Studio")
-                                        .strong()
-                                        .size(14.0_f32)
-                                        .color(p.text),
+                                    design::semibold("Persona Studio", 14.0_f32).color(p.text),
                                 )
                                 .frame(false),
                             )
@@ -46,12 +44,7 @@ impl App {
                             self.create_mode = false;
                         }
                     } else {
-                        ui.label(
-                            RichText::new("Persona Studio")
-                                .strong()
-                                .size(14.0_f32)
-                                .color(p.text),
-                        );
+                        ui.label(design::semibold("Persona Studio", 14.0_f32).color(p.text));
                     }
                     top_bar_divider(ui, p);
                     ui.label(
@@ -65,20 +58,16 @@ impl App {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        let (theme_label, theme_hover, swatch_fill, swatch_ring) = if dark {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        let (theme_label, theme_hover) = if dark {
                             (
                                 "Graphite",
                                 "Current theme: Graphite dark — click to switch to Paper light",
-                                Color32::from_rgb(38, 40, 44),
-                                Color32::from_rgb(235, 155, 111),
                             )
                         } else {
                             (
                                 "Paper",
                                 "Current theme: Paper light — click to switch to Graphite dark",
-                                Color32::from_rgb(252, 249, 242),
-                                Color32::from_rgb(144, 63, 41),
                             )
                         };
                         let galley = egui::WidgetText::from(
@@ -114,7 +103,8 @@ impl App {
                         } else {
                             Stroke::new(
                                 1.0_f32,
-                                p.border.lerp_to_gamma(p.muted, if dark { 0.35_f32 } else { 0.45_f32 }),
+                                p.border
+                                    .lerp_to_gamma(p.muted, if dark { 0.28_f32 } else { 0.36_f32 }),
                             )
                         };
                         ui.painter().rect(
@@ -125,13 +115,20 @@ impl App {
                             egui::StrokeKind::Inside,
                         );
                         let dot_c = Pos2::new(pill_rect.left() + 11.0_f32, pill_rect.center().y);
-                        ui.painter().circle_filled(dot_c, 4.2_f32, swatch_fill);
+                        ui.painter().circle_filled(dot_c, 4.2_f32, p.panel);
                         ui.painter()
-                            .circle_stroke(dot_c, 4.2_f32, Stroke::new(1.2_f32, swatch_ring));
-                        let fg = if pill_resp.hovered() { p.text } else { p.ink_on(p.text, pill_fill) };
+                            .circle_stroke(dot_c, 4.2_f32, Stroke::new(1.2_f32, p.accent));
+                        let fg = if pill_resp.hovered() {
+                            p.text
+                        } else {
+                            p.ink_on(p.text, pill_fill)
+                        };
                         let gh = galley.size().y;
                         ui.painter().galley(
-                            Pos2::new(pill_rect.left() + 20.0_f32, pill_rect.center().y - gh * 0.5_f32),
+                            Pos2::new(
+                                pill_rect.left() + 20.0_f32,
+                                pill_rect.center().y - gh * 0.5_f32,
+                            ),
                             galley,
                             fg,
                         );
@@ -141,6 +138,85 @@ impl App {
                             .clicked()
                         {
                             toggle_theme_bar = true;
+                        }
+
+                        // Below 1080px, collapse utility actions into a quiet `⋯` menu.
+                        if !wide_bar {
+                            ui.scope(|ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
+                                let v = &mut ui.visuals_mut().widgets;
+                                v.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                v.inactive.bg_fill = Color32::TRANSPARENT;
+                                v.inactive.bg_stroke = Stroke::NONE;
+                                v.hovered.weak_bg_fill = p.hover;
+                                v.hovered.bg_fill = p.hover;
+                                v.hovered.bg_stroke = Stroke::new(1.0_f32, p.hairline);
+                                v.open.weak_bg_fill = p.hover;
+                                v.open.bg_fill = p.hover;
+                                v.open.bg_stroke = Stroke::new(1.0_f32, p.border);
+                                v.inactive.corner_radius = egui::CornerRadius::same(6);
+                                v.hovered.corner_radius = egui::CornerRadius::same(6);
+                                v.open.corner_radius = egui::CornerRadius::same(6);
+                                ui.menu_button(
+                                    design::semibold("⋯", 15.0_f32).color(p.muted),
+                                    |ui| {
+                                        ui.set_min_width(176.0_f32);
+                                        if ui
+                                            .add_enabled(!self.busy, egui::Button::new("Open folder…"))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            pick_folder_bar = true;
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(!self.busy, egui::Button::new("Open by path…"))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.open_path = true;
+                                            self.open_path_focus = true;
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new("Restore archive…"),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            open_restore_bar = true;
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if !show_obs_pill
+                                            && ui
+                                                .button("LLM Observatory")
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                        {
+                                            self.show_global_tracker = true;
+                                            self.llm_tracker.force_refresh();
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button("File viewer")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(
+                                                "Open File viewer — or drop files anywhere to inspect them",
+                                            )
+                                            .clicked()
+                                        {
+                                            file_desk::request(ctx, false);
+                                            ui.close();
+                                        }
+                                    },
+                                )
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Workspace actions");
+                            });
                         }
 
                         if !self.create_mode
@@ -159,7 +235,7 @@ impl App {
                                 ui,
                                 &self.llm_tracker.global_summary,
                                 true,
-                                content_w < 1240.0_f32,
+                                false,
                                 p,
                                 dark,
                             ) {
@@ -171,6 +247,9 @@ impl App {
                             if ui
                                 .add(top_bar_action("File viewer", p, dark))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Open File viewer — or drop files anywhere to inspect them",
+                                )
                                 .clicked()
                             {
                                 file_desk::request(ctx, false);
@@ -185,65 +264,37 @@ impl App {
                             {
                                 open_restore_bar = true;
                             }
-                            if ui
+                            let open_resp = ui
                                 .add_enabled(!self.busy, top_bar_action("Open folder…", p, dark))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                                .on_hover_text("Open a saved workspace folder (right-click to enter a path)");
+                            if open_resp.clicked() {
                                 pick_folder_bar = true;
                             }
-                        } else {
-                            ui.scope(|ui| {
-                                let v = &mut ui.visuals_mut().widgets;
-                                v.inactive.weak_bg_fill = p.field;
-                                v.inactive.bg_fill = p.field;
-                                v.inactive.bg_stroke = top_bar_button_stroke(p, dark);
-                                v.inactive.corner_radius = egui::CornerRadius::same(7);
-                                v.hovered.corner_radius = egui::CornerRadius::same(7);
-                                v.open.corner_radius = egui::CornerRadius::same(7);
-                                ui.menu_button(
-                                    RichText::new("More ▾").size(12.5_f32).color(p.text),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(!self.busy, egui::Button::new("Open folder…"))
-                                            .clicked()
-                                        {
-                                            pick_folder_bar = true;
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .add_enabled(!self.busy, egui::Button::new("Open by path…"))
-                                            .clicked()
-                                        {
-                                            self.open_path = true;
-                                            self.open_path_focus = true;
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !self.busy,
-                                                egui::Button::new("Restore archive…"),
-                                            )
-                                            .clicked()
-                                        {
-                                            open_restore_bar = true;
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Global LLM API Tracker").clicked() {
-                                            self.show_global_tracker = true;
-                                            self.llm_tracker.force_refresh();
-                                            ui.close();
-                                        }
-                                        if ui.button("File viewer").clicked() {
-                                            file_desk::request(ctx, false);
-                                            ui.close();
-                                        }
-                                    },
-                                )
-                                .response
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            open_resp.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(!self.busy, egui::Button::new("Open by path…"))
+                                    .clicked()
+                                {
+                                    self.open_path = true;
+                                    self.open_path_focus = true;
+                                    ui.close();
+                                }
                             });
+                        } else if show_obs_pill
+                            && crate::desktop::llm_tracker::ui::paint_topbar_pill(
+                                ui,
+                                &self.llm_tracker.global_summary,
+                                true,
+                                true,
+                                p,
+                                dark,
+                            )
+                        {
+                            self.show_global_tracker = !self.show_global_tracker;
+                            if self.show_global_tracker {
+                                self.llm_tracker.force_refresh();
+                            }
                         }
                     });
                 });
@@ -254,10 +305,12 @@ impl App {
                 Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5_f32),
                 Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5_f32),
             ],
-            Stroke::new(1.0_f32, p.border),
+            Stroke::new(1.0_f32, p.hairline),
         );
         if start_create_bar {
             self.create_mode = true;
+            self.expanded_persona = None;
+            self.show_folder_settings = false;
             self.error = None;
             self.refresh_default_paths();
             self.ensure_codex_probed(ctx);
@@ -271,6 +324,7 @@ impl App {
         }
         if self.create_mode {
             self.ensure_codex_probed(ctx);
+            self.create_step_strip(ctx, wide);
             self.create_launch_bar(ctx, wide);
         }
         let pad = if wide { 22 } else { 14 };
@@ -290,225 +344,9 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.set_width(width);
                                 if self.create_mode {
-                                    let p = theme::palette(ui);
-                                    let dark = ui.visuals().dark_mode;
-                                    let draft_hues: Vec<Color32> = persona_slug_ids(&self.personas)
-                                        .into_iter()
-                                        .take(5)
-                                        .map(|slug_id| neural::persona_color(&slug_id))
-                                        .collect();
-                                    let lead_hue = draft_hues.first().copied().unwrap_or(p.accent);
-                                    let lead_ink = p.ink(lead_hue);
-                                    let draft_count = self.personas.len();
-                                    let mut go_back = false;
-
-                                    let mut banner = egui::Frame::new()
-                                        .fill(p.panel)
-                                        .corner_radius(10)
-                                        .inner_margin(egui::Margin::symmetric(18, 11))
-                                        .begin(ui);
-                                    let wash_painter = banner.content_ui.painter().clone();
-                                    let wash_slot = wash_painter.add(egui::Shape::Noop);
-                                    {
-                                        let ui = &mut banner.content_ui;
-                                        ui.set_min_width(ui.available_width());
-                                        let draw_copy = |ui: &mut Ui, large: bool, go_back: &mut bool| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                                if ui
-                                                    .add_enabled(
-                                                        !self.busy,
-                                                        egui::Button::new(
-                                                            RichText::new("← Workspaces")
-                                                                .size(12.5_f32)
-                                                                .color(p.muted),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .clicked()
-                                                {
-                                                    *go_back = true;
-                                                }
-                                                ui.label(
-                                                    RichText::new("·")
-                                                        .size(12.0_f32)
-                                                        .color(p.muted),
-                                                );
-                                                ui.label(design::caption("New workspace", lead_ink));
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 12.0_f32;
-                                                ui.label(
-                                                    design::display(
-                                                        "Create a workspace",
-                                                        if large { 28.0_f32 } else { 25.0_f32 },
-                                                    )
-                                                    .color(p.text),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(
-                                                            "Seed your starting ensemble, connect a model, and pick workspace paths.",
-                                                        )
-                                                        .size(13.0_f32)
-                                                        .color(p.muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                        };
-                                        let draw_constellation_medallion = |ui: &mut Ui| {
-                                            let medallion_fill = p.field.lerp_to_gamma(
-                                                lead_hue,
-                                                if dark { 0.085_f32 } else { 0.045_f32 },
-                                            );
-                                            let medallion_ink = p.ink_on(lead_hue, medallion_fill);
-                                            let medallion_border = p.border.lerp_to_gamma(
-                                                if dark { lead_hue } else { medallion_ink },
-                                                if dark { 0.34_f32 } else { 0.24_f32 },
-                                            );
-                                            egui::Frame::new()
-                                                .fill(medallion_fill)
-                                                .stroke(Stroke::new(1.0_f32, medallion_border))
-                                                .corner_radius(8)
-                                                .inner_margin(egui::Margin::symmetric(12, 6))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                                        let (stage_rect, _) = ui
-                                                            .allocate_exact_size(
-                                                                egui::vec2(66.0_f32, 26.0_f32),
-                                                                Sense::hover(),
-                                                            );
-                                                        paint_persona_constellation(
-                                                            ui.painter(),
-                                                            stage_rect,
-                                                            &draft_hues,
-                                                            p,
-                                                            dark,
-                                                            true,
-                                                        );
-                                                        let count_text = if draft_count == 0 {
-                                                            "NO PERSONAS".to_owned()
-                                                        } else if draft_count == 1 {
-                                                            "1 PERSONA".to_owned()
-                                                        } else {
-                                                            format!("{draft_count} PERSONAS")
-                                                        };
-                                                        ui.label(
-                                                            RichText::new(count_text)
-                                                                .monospace()
-                                                                .size(10.5_f32)
-                                                                .extra_letter_spacing(0.7_f32)
-                                                                .color(if draft_count == 0 {
-                                                                    p.muted
-                                                                } else {
-                                                                    medallion_ink
-                                                                }),
-                                                        );
-                                                    });
-                                                });
-                                        };
-                                        let avail_w = ui.available_width();
-                                        let preview_w = 176.0_f32;
-                                        let gap = 14.0_f32;
-                                        if avail_w >= 620.0_f32 {
-                                            let left_w = (avail_w - preview_w - gap).max(160.0_f32);
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.set_width(left_w);
-                                                    draw_copy(ui, true, &mut go_back);
-                                                });
-                                                ui.add_space(
-                                                    (gap - ui.spacing().item_spacing.x)
-                                                        .max(0.0_f32),
-                                                );
-                                                ui.vertical(|ui| {
-                                                    ui.set_width(preview_w);
-                                                    draw_constellation_medallion(ui);
-                                                });
-                                            });
-                                        } else {
-                                            draw_copy(ui, false, &mut go_back);
-                                            ui.add_space(6.0_f32);
-                                            draw_constellation_medallion(ui);
-                                        }
-                                    }
-                                    let banner_rect = banner.end(ui).rect;
-                                    if banner_rect.width() > 26.0_f32
-                                        && banner_rect.height() > 24.0_f32
-                                    {
-                                        let wash_bands: [(f32, f32, f32); 3] = [
-                                            (24.0_f32, 0.032_f32, 0.018_f32),
-                                            (16.0_f32, 0.064_f32, 0.036_f32),
-                                            (8.0_f32, 0.098_f32, 0.056_f32),
-                                        ];
-                                        let wash_shapes: Vec<egui::Shape> = wash_bands
-                                            .into_iter()
-                                            .map(|(h, dark_t, light_t)| {
-                                                let band_rect = Rect::from_min_max(
-                                                    Pos2::new(
-                                                        banner_rect.left() + 1.0_f32,
-                                                        banner_rect.top() + 1.0_f32,
-                                                    ),
-                                                    Pos2::new(
-                                                        banner_rect.right() - 1.0_f32,
-                                                        banner_rect.top() + 1.0_f32 + h,
-                                                    ),
-                                                );
-                                                let tint = p.panel.lerp_to_gamma(
-                                                    lead_hue,
-                                                    if dark { dark_t } else { light_t },
-                                                );
-                                                egui::epaint::RectShape::filled(
-                                                    band_rect,
-                                                    egui::CornerRadius {
-                                                        nw: 9,
-                                                        ne: 9,
-                                                        sw: 0,
-                                                        se: 0,
-                                                    },
-                                                    tint,
-                                                )
-                                                .into()
-                                            })
-                                            .collect();
-                                        wash_painter.set(wash_slot, egui::Shape::Vec(wash_shapes));
-
-                                        let spec_rect = Rect::from_min_max(
-                                            Pos2::new(
-                                                banner_rect.left() + 10.0_f32,
-                                                banner_rect.top() + 1.0_f32,
-                                            ),
-                                            Pos2::new(
-                                                banner_rect.right() - 10.0_f32,
-                                                banner_rect.top() + 3.5_f32,
-                                            ),
-                                        );
-                                        paint_spectrum_bar(
-                                            ui.painter(),
-                                            spec_rect,
-                                            &draft_hues,
-                                            p.accent,
-                                            p,
-                                            dark,
-                                            false,
-                                        );
-                                    }
-                                    ui.painter().rect_stroke(
-                                        banner_rect,
-                                        10,
-                                        Stroke::new(1.0_f32, p.border),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    if go_back {
-                                        self.create_mode = false;
-                                    }
-                                    ui.add_space(10.0_f32);
                                     self.connection_status(ui);
                                     ui.add_enabled_ui(!self.busy, |ui| self.setup(ui, ctx));
-                                    ui.add_space(8.0_f32);
+                                    ui.add_space(12.0_f32);
                                 } else {
                                     if self.restore_desk.is_none() {
                                         self.connection_status(ui);
@@ -638,7 +476,7 @@ impl App {
             let mut submit_path = false;
             let scrim_id = egui::Id::new("open-path-scrim");
             let win_id = egui::Id::new("open-workspace-by-path");
-            let _scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+            let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
             ctx.set_sublayer(
                 egui::LayerId::new(egui::Order::Foreground, scrim_id),
                 egui::LayerId::new(egui::Order::Foreground, win_id),
@@ -680,10 +518,7 @@ impl App {
                         open = false;
                     }
                     let title = ui.label(
-                        RichText::new("Workspace folder")
-                            .size(13.0_f32)
-                            .strong()
-                            .color(p.text),
+                        design::semibold("Workspace folder", 13.0_f32).color(p.text),
                     );
                     ui.add_space(4.0_f32);
                     let edit = ui
@@ -742,9 +577,10 @@ impl App {
                 );
                 self.open_path = false;
             } else {
-                if !egui::Popup::is_any_open(ctx)
-                    && ctx.memory(|m| m.top_modal_layer().is_none())
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                if scrim_resp.clicked()
+                    || (!egui::Popup::is_any_open(ctx)
+                        && ctx.memory(|m| m.top_modal_layer().is_none())
+                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
                 {
                     open = false;
                 }
@@ -759,184 +595,279 @@ impl App {
     }
 
     fn welcome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let total_studios = self.saved.len();
-        let total_personas: usize = self.saved.iter().map(|entry| entry.people.len()).sum();
-        let total_works: usize = self.saved.iter().map(|entry| entry.tasks).sum();
-        let total_deliveries: usize = self.saved.iter().map(|entry| entry.deliveries).sum();
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let scanning_index = self.library_read.is_some() && self.saved.is_empty();
-        let editable_count = self.saved.iter().filter(|e| e.editable).count();
-        let archive_count = self.saved.len().saturating_sub(editable_count);
+
+        // Serene centered loading / empty states (zero boxed tutorial cards, zero duplicate CTAs)
+        if self.saved.is_empty() {
+            let mut start_create = false;
+            let mut pick_folder = false;
+            let mut open_restore = false;
+            let top_pad = ((ui.available_height() - 280.0_f32) * 0.28_f32).clamp(24.0_f32, 96.0_f32);
+            ui.add_space(top_pad);
+            ui.vertical_centered(|ui| {
+                paint_empty_astrolabe_emblem(ui, p, dark);
+                ui.add_space(16.0_f32);
+                if scanning_index {
+                    ui.label(design::safe_display("Reading your studios…", 30.0_f32, p.text));
+                    ui.add_space(8.0_f32);
+                    ui.horizontal(|ui| {
+                        let row_w = 290.0_f32.min(ui.available_width());
+                        let pad = ((ui.available_width() - row_w) * 0.5_f32).max(0.0_f32);
+                        ui.add_space(pad);
+                        design::inline_calm_spinner(ui, 14.0_f32, p.accent);
+                        ui.label(
+                            RichText::new("Scanning local studio folders on this computer.")
+                                .size(13.0_f32)
+                                .color(p.muted),
+                        );
+                    });
+                } else {
+                    ui.label(design::safe_display(
+                        "Assemble your first studio",
+                        34.0_f32,
+                        p.text,
+                    ));
+                    ui.add_space(6.0_f32);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width().min(480.0_f32), 0.0_f32),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Seed a continuing ensemble of AI personas, connect a model, and inspect deliveries locally.",
+                                    )
+                                    .size(13.5_f32)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.add_space(18.0_f32);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(18.0_f32, 8.0_f32);
+                        if ui
+                            .add_enabled_ui(!self.busy, |ui| {
+                                theme::primary_btn(ui, "+ New workspace")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            start_create = true;
+                        }
+                    });
+                    ui.add_space(10.0_f32);
+                    ui.scope(|ui| {
+                        let v = &mut ui.visuals_mut().widgets;
+                        v.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        v.inactive.bg_fill = Color32::TRANSPARENT;
+                        v.inactive.bg_stroke = Stroke::NONE;
+                        v.hovered.weak_bg_fill = p.hover;
+                        v.hovered.bg_fill = p.hover;
+                        v.hovered.bg_stroke = Stroke::new(1.0_f32, p.hairline);
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            ui.menu_button(
+                                RichText::new("Open folder or restore archive…")
+                                    .size(12.5_f32)
+                                    .color(p.muted),
+                                |ui| {
+                                    ui.set_min_width(180.0_f32);
+                                    if ui
+                                        .button("Open folder…")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        pick_folder = true;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button("Open by path…")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.open_path = true;
+                                        self.open_path_focus = true;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button("Restore archive…")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        open_restore = true;
+                                        ui.close();
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                    });
+                }
+            });
+            if start_create {
+                self.create_mode = true;
+                self.expanded_persona = None;
+                self.show_folder_settings = false;
+                self.error = None;
+                self.refresh_default_paths();
+                self.ensure_codex_probed(ctx);
+            } else if pick_folder {
+                self.choose_workspace(ctx);
+            } else if open_restore {
+                self.error = None;
+                self.restore_desk = Some(restore::Form::default());
+            }
+            return;
+        }
+
+        let totals = self.library_totals;
+        let total_studios = totals.total_studios;
+        let total_personas = totals.total_personas;
+        let total_works = totals.total_works;
+        let total_deliveries = totals.total_deliveries;
+        let editable_count = totals.editable_count;
+        let archive_count = totals.archive_count;
+        let needs_you_count = totals.needs_you_count;
         let has_both_kinds = editable_count > 0 && archive_count > 0;
         if !has_both_kinds {
             self.library_kind = LibraryKind::All;
         }
 
-        // Collect up to 5 real persona seeds (with authentic epochs) from saved workspaces.
-        let mut constellation_seeds: Vec<(String, String, u64, Color32)> = Vec::with_capacity(5);
-        for entry in &self.saved {
-            for (id, label, epoch) in &entry.people {
-                if constellation_seeds.iter().any(|(seen_id, seen_lbl, _, _)| {
-                    seen_id == id || seen_lbl.eq_ignore_ascii_case(label)
-                }) {
-                    continue;
-                }
-                constellation_seeds.push((
-                    id.clone(),
-                    label.clone(),
-                    *epoch,
-                    neural::persona_color(id),
-                ));
-                if constellation_seeds.len() >= 5 {
-                    break;
-                }
-            }
-            if constellation_seeds.len() >= 5 {
-                break;
-            }
-        }
-
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
+        let spotlight_idx = self
+            .library_hovered_studio
+            .filter(|&i| i < self.saved.len())
+            .unwrap_or(0);
         let wide_hero = ui.available_width() >= 760.0_f32;
-        let hero_hues: Vec<Color32> = constellation_seeds.iter().map(|(_, _, _, c)| *c).collect();
-        let latest_spotlight: Option<(PathBuf, String, String, Color32)> =
-            self.saved.first().map(|first| {
-                let (title, _) = workspace_display_title(&first.path);
-                let recency = format_relative_recency(first.last_activity.or(first.opened), first.editable);
-                let hue = first
-                    .people
-                    .first()
-                    .map(|(id, _, _)| neural::persona_color(id))
-                    .unwrap_or(p.accent);
-                (first.path.clone(), title, recency, hue)
-            });
-        let mut open_latest: Option<PathBuf> = None;
+        let ledger_fg = p.text.lerp_to_gamma(p.muted, 0.34_f32);
+        let mut open_hero: Option<PathBuf> = None;
+        let mut hover_latest = false;
+        let busy = self.busy;
 
-        let hero_resp = egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(11)
-            .inner_margin(egui::Margin::symmetric(20, 12))
-            .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                ui.set_min_width(avail_w);
-                let busy = self.busy;
-                let mut draw_left = |ui: &mut Ui| {
-                    ui.label(design::caption(
-                        "Workspace library",
-                        p.ink_on(p.accent, p.panel),
-                    ));
-                    ui.add_space(1.0_f32);
-                    ui.label(
-                        design::safe_display(
-                            "Your workspaces",
-                            if wide_hero { 30.0_f32 } else { 27.0_f32 },
+        // Framed Hero Atelier Plate with data-proportional top spectrum bar, Continue Latest pill,
+        // and Live Interactive Studio Spotlight optical plinth.
+        let hero_resp = {
+            let spotlight = &self.saved[spotlight_idx];
+            let latest = &self.saved[0];
+            let latest_recency =
+                format_relative_recency(latest.last_activity.or(latest.opened), latest.editable);
+            let latest_hue = latest
+                .people
+                .first()
+                .map(|person| neural::persona_color(&person.id))
+                .unwrap_or(p.accent);
+            let latest_title = latest.display_title.as_str();
+            let latest_path = &latest.path;
+
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(11)
+                .inner_margin(egui::Margin::symmetric(20, 14))
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width();
+                    ui.set_min_width(avail_w);
+                    let mut draw_folio_copy = |ui: &mut Ui, open_hero: &mut Option<PathBuf>| {
+                        ui.label(design::caption("Studio folio", p.ink_on(p.accent, p.panel)));
+                        ui.add_space(1.0_f32);
+                        ui.label(design::safe_display(
+                            "Your studios",
+                            if wide_hero { 32.0_f32 } else { 28.0_f32 },
                             p.text,
-                        ),
-                    );
-                    ui.add_space(2.0_f32);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Pick up a saved studio, inspect deliveries, or start a new workspace.",
+                        ));
+                        ui.add_space(2.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Pick up a saved studio, inspect deliveries, or launch a new workspace.",
+                                )
+                                .size(13.0_f32)
+                                .color(p.muted),
                             )
-                            .size(13.0_f32)
-                            .color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(8.0_f32);
-                    let index_fg = if dark {
-                        Color32::from_rgb(206, 203, 194)
-                    } else {
-                        Color32::from_rgb(71, 59, 47)
-                    };
-                    let warm_dot = p.ink_on(p.accent, p.panel);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        if scanning_index {
-                            paint_inline_micro_dot(ui, warm_dot, 2.5_f32);
-                            ui.label(
-                                RichText::new("INDEXING LOCAL STUDIOS…")
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .extra_letter_spacing(0.9_f32)
-                                    .color(index_fg),
-                            );
-                        } else {
-                            let items: [(String, Color32); 4] = [
-                                (
-                                    format!(
-                                        "{total_studios} {}",
-                                        if total_studios == 1 {
-                                            "STUDIO"
-                                        } else {
-                                            "STUDIOS"
-                                        }
-                                    ),
-                                    warm_dot,
+                            .wrap(),
+                        );
+                        ui.add_space(7.0_f32);
+                        let items: [(String, Color32); 4] = [
+                            (
+                                format!(
+                                    "{total_studios} {}",
+                                    if total_studios == 1 {
+                                        "STUDIO"
+                                    } else {
+                                        "STUDIOS"
+                                    }
                                 ),
-                                (
-                                    format!(
-                                        "{total_personas} {}",
-                                        if total_personas == 1 {
-                                            "PERSONA"
-                                        } else {
-                                            "PERSONAS"
-                                        }
-                                    ),
-                                    warm_dot,
+                                p.ink_on(p.accent, p.panel),
+                            ),
+                            (
+                                format!(
+                                    "{total_personas} {}",
+                                    if total_personas == 1 {
+                                        "PERSONA"
+                                    } else {
+                                        "PERSONAS"
+                                    }
                                 ),
-                                (
-                                    format!(
-                                        "{total_works} {}",
-                                        if total_works == 1 { "WORK" } else { "WORKS" }
-                                    ),
-                                    p.ink_on(theme::BLUE, p.panel),
+                                p.ink_on(p.teal, p.panel),
+                            ),
+                            (
+                                format!(
+                                    "{total_works} {}",
+                                    if total_works == 1 { "WORK" } else { "WORKS" }
                                 ),
-                                (
-                                    format!(
-                                        "{total_deliveries} {}",
-                                        if total_deliveries == 1 {
-                                            "DELIVERY"
-                                        } else {
-                                            "DELIVERIES"
-                                        }
-                                    ),
-                                    p.ink_on(theme::GREEN, p.panel),
+                                p.ink_on(p.blue, p.panel),
+                            ),
+                            (
+                                format!(
+                                    "{total_deliveries} {}",
+                                    if total_deliveries == 1 {
+                                        "DELIVERY"
+                                    } else {
+                                        "DELIVERIES"
+                                    }
                                 ),
-                            ];
+                                p.ink_on(p.green, p.panel),
+                            ),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
                             for (idx, (item, dot_col)) in items.iter().enumerate() {
                                 paint_inline_micro_dot(
                                     ui,
                                     *dot_col,
-                                    if idx == 0 { 2.5_f32 } else { 2.1_f32 },
+                                    if idx == 0 { 2.6_f32 } else { 2.1_f32 },
                                 );
                                 ui.label(
                                     RichText::new(item.as_str())
                                         .monospace()
-                                        .size(10.5_f32)
-                                        .extra_letter_spacing(0.85_f32)
-                                        .color(index_fg),
+                                        .size(11.0_f32)
+                                        .extra_letter_spacing(0.75_f32)
+                                        .color(ledger_fg),
                                 );
                             }
-                        }
-                    });
-                    if let Some((latest_path, latest_title, latest_recency, latest_hue)) =
-                        &latest_spotlight
-                    {
+                        });
                         ui.add_space(9.0_f32);
                         ui.add_enabled_ui(!busy, |ui| {
-                            let chip_fill = p.wash(*latest_hue);
-                            let chip_ink = p.ink_on(*latest_hue, chip_fill);
-                            let chip_border = p.border_for(*latest_hue);
+                            let chip_fill = p.wash(latest_hue);
+                            let chip_ink = p.ink_on(latest_hue, chip_fill);
+                            let chip_border = p.border_for(latest_hue);
                             let max_w = ui.available_width().max(120.0_f32);
                             let prefix_g = egui::WidgetText::from(
-                                RichText::new("CONTINUE LATEST")
-                                    .monospace()
-                                    .size(10.0_f32)
-                                    .strong()
+                                design::mono_bold("CONTINUE LATEST", 10.5_f32)
+                                    .extra_letter_spacing(0.45_f32)
                                     .color(chip_ink),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Body,
+                            );
+                            let sep_g = egui::WidgetText::from(
+                                RichText::new("·").size(11.5_f32).color(p.muted),
                             )
                             .into_galley(
                                 ui,
@@ -956,30 +887,30 @@ impl App {
                             );
                             let title_max = (max_w
                                 - prefix_g.size().x
+                                - sep_g.size().x
                                 - meta_g.size().x
-                                - 42.0_f32)
+                                - 44.0_f32)
                                 .max(48.0_f32);
-                            let title_g = egui::WidgetText::from(
-                                RichText::new(latest_title.as_str())
-                                    .size(12.5_f32)
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .into_galley(
+                            let title_g = fit_inline_slug_galley(
                                 ui,
-                                Some(egui::TextWrapMode::Truncate),
+                                latest_title,
                                 title_max,
-                                egui::TextStyle::Body,
+                                12.5_f32,
+                                p.text,
                             );
                             let chip_w = (prefix_g.size().x
+                                + sep_g.size().x
                                 + title_g.size().x
                                 + meta_g.size().x
-                                + 36.0_f32)
+                                + 42.0_f32)
                                 .min(max_w);
                             let chip_h = 26.0_f32;
                             let (crect, cresp) = ui
                                 .allocate_exact_size(egui::vec2(chip_w, chip_h), Sense::click());
                             let hovered = cresp.hovered() || cresp.has_focus();
+                            if cresp.hovered() {
+                                hover_latest = true;
+                            }
                             let bg = if hovered {
                                 chip_fill.lerp_to_gamma(p.hover, 0.35_f32)
                             } else {
@@ -1004,7 +935,12 @@ impl App {
                                 prefix_g,
                                 chip_ink,
                             );
-                            cx += pw + 8.0_f32;
+                            cx += pw + 6.0_f32;
+                            let sw = sep_g.size().x;
+                            let sh = sep_g.size().y;
+                            ui.painter()
+                                .galley(Pos2::new(cx, cy - sh * 0.5_f32), sep_g, p.muted);
+                            cx += sw + 6.0_f32;
                             let tw = title_g.size().x;
                             let th = title_g.size().y;
                             ui.painter()
@@ -1020,7 +956,7 @@ impl App {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     ui.is_enabled(),
-                                    format!("Continue latest workspace {latest_title}"),
+                                    format!("Continue latest studio {latest_title}"),
                                 )
                             });
                             if cresp
@@ -1028,53 +964,94 @@ impl App {
                                 .on_hover_text(format!("Resume {latest_title}"))
                                 .clicked()
                             {
-                                open_latest = Some(latest_path.clone());
+                                *open_hero = Some(latest_path.clone());
                             }
                         });
-                    }
-                };
-
-                if wide_hero {
-                    let gap = 18.0_f32;
-                    let art_w = (avail_w * 0.44_f32).clamp(300.0_f32, 520.0_f32);
-                    let left_w = (avail_w - art_w - gap).max(260.0_f32);
-                    let art_h = if latest_spotlight.is_some() {
-                        116.0_f32
-                    } else {
-                        98.0_f32
                     };
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(left_w);
-                            draw_left(ui);
-                        });
-                        ui.add_space((gap - ui.spacing().item_spacing.x).max(0.0_f32));
-                        let (art_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(art_w, art_h), Sense::hover());
-                        paint_constellation_art(ui, art_rect, &constellation_seeds, p, dark);
-                    });
-                } else {
-                    draw_left(ui);
-                    ui.add_space(10.0_f32);
-                    let (art_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(avail_w.max(120.0_f32), 88.0_f32),
-                        Sense::hover(),
-                    );
-                    paint_constellation_art(ui, art_rect, &constellation_seeds, p, dark);
-                }
-            })
-            .response;
 
-        // Multi-persona top spectrum bar along the Hero Plate
+                    if wide_hero {
+                        let gap = 18.0_f32;
+                        let art_w = (avail_w * 0.45_f32).clamp(310.0_f32, 540.0_f32);
+                        let left_w = (avail_w - art_w - gap).max(260.0_f32);
+                        let art_h = 138.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                draw_folio_copy(ui, &mut open_hero);
+                            });
+                            ui.add_space((gap - ui.spacing().item_spacing.x).max(0.0_f32));
+                            if paint_studio_spotlight(
+                                ui,
+                                egui::vec2(art_w, art_h),
+                                spotlight,
+                                spotlight_idx,
+                                busy,
+                                p,
+                                dark,
+                            ) {
+                                open_hero = Some(spotlight.path.clone());
+                            }
+                        });
+                    } else {
+                        draw_folio_copy(ui, &mut open_hero);
+                        ui.add_space(10.0_f32);
+                        if paint_studio_spotlight(
+                            ui,
+                            egui::vec2(avail_w.max(120.0_f32), 116.0_f32),
+                            spotlight,
+                            spotlight_idx,
+                            busy,
+                            p,
+                            dark,
+                        ) {
+                            open_hero = Some(spotlight.path.clone());
+                        }
+                    }
+                })
+                .response
+        };
+
+        if hover_latest {
+            self.library_hovered_studio = Some(0);
+        }
+
+        // Data-proportional top spectrum bar reflecting the spotlighted studio's accepted-turn share.
         let hr = hero_resp.rect;
         if hr.width() > 36.0_f32 {
+            let spotlight = &self.saved[spotlight_idx];
+            let hero_segments: Vec<(Color32, u64)> = spotlight
+                .people
+                .iter()
+                .take(5)
+                .map(|person| (neural::persona_color(&person.id), person.accepted_turns))
+                .collect();
+            let hero_fallback = hero_segments
+                .first()
+                .map(|&(c, _)| c)
+                .unwrap_or(p.accent);
             let spec_rect = Rect::from_min_max(
                 Pos2::new(hr.left() + 11.0_f32, hr.top() + 1.0_f32),
                 Pos2::new(hr.right() - 11.0_f32, hr.top() + 3.5_f32),
             );
-            paint_spectrum_bar(ui.painter(), spec_rect, &hero_hues, p.accent, p, dark, false);
+            paint_spectrum_bar(
+                ui.painter(),
+                spec_rect,
+                &hero_segments,
+                hero_fallback,
+                p,
+                dark,
+                false,
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(hr.left() + 11.0_f32, hr.top() + 4.0_f32),
+                    Pos2::new(hr.right() - 11.0_f32, hr.top() + 4.0_f32),
+                ],
+                Stroke::new(1.0_f32, p.specular),
+            );
         }
-        ui.add_space(10.0_f32);
+
+        ui.add_space(12.0_f32);
 
         let library_keys_allowed = !self.open_path
             && !self.show_global_tracker
@@ -1088,38 +1065,100 @@ impl App {
             self.library_search_focus = true;
         }
 
-        let filter_entries = |saved: &[SavedWorkspace], kind: LibraryKind, q: &str| -> Vec<usize> {
-            saved
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| match kind {
-                    LibraryKind::All => true,
-                    LibraryKind::Studios => entry.editable,
-                    LibraryKind::Archives => !entry.editable,
-                })
-                .filter(|(_, entry)| workspace_matches(entry, q))
-                .map(|(idx, _)| idx)
-                .collect()
-        };
-
-        let mut query = self.library_filter.trim().to_lowercase();
-        let mut match_indices = filter_entries(&self.saved, self.library_kind, &query);
-        let count_detail = if query.is_empty() && self.library_kind == LibraryKind::All {
+        self.refresh_library_filter_cache();
+        let has_active_filter = !self.library_filter.trim().is_empty()
+            || self.library_kind != LibraryKind::All
+            || self.library_needs_you;
+        let count_detail = if !has_active_filter {
             format!(
                 "{} {}",
                 self.saved.len(),
                 if self.saved.len() == 1 {
-                    "workspace"
+                    "studio"
                 } else {
-                    "workspaces"
+                    "studios"
                 }
             )
         } else {
-            format!("{} of {}", match_indices.len(), self.saved.len())
+            format!(
+                "{} of {} studios",
+                self.library_filter_cache.indices.len(),
+                self.saved.len()
+            )
         };
 
         let mut filter_changed = false;
         let search_focus_req = std::mem::take(&mut self.library_search_focus);
+        let show_needs_you_chip = |ui: &mut Ui, active: &mut bool| -> bool {
+            let label = format!("Needs you ({needs_you_count})");
+            let emphasized = *active || needs_you_count > 0;
+            let fill = if *active {
+                p.wash(p.amber)
+            } else if needs_you_count > 0 {
+                p.panel
+                    .lerp_to_gamma(p.amber, if dark { 0.10_f32 } else { 0.06_f32 })
+            } else {
+                p.field
+            };
+            let ink = if emphasized {
+                p.ink_on(p.amber, fill)
+            } else {
+                p.muted
+            };
+            let stroke = if *active {
+                Stroke::new(1.1_f32, p.ink_on(p.amber, fill))
+            } else if needs_you_count > 0 {
+                Stroke::new(0.9_f32, p.border_for(p.amber))
+            } else {
+                Stroke::new(0.9_f32, p.border)
+            };
+            let text = if emphasized {
+                design::semibold(&label, 12.0_f32).color(ink)
+            } else {
+                RichText::new(&label).size(12.0_f32).color(ink)
+            };
+            let resp = ui
+                .add(
+                    egui::Button::new(text)
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(7)
+                        .min_size(egui::vec2(0.0_f32, 28.0_f32))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(
+                    "Filter to studios with open human requests awaiting your reply",
+                );
+            if resp.clicked() {
+                *active = !*active;
+                true
+            } else {
+                false
+            }
+        };
+        let show_sort_control = |ui: &mut Ui, sort: &mut LibrarySort, salt: &str| -> bool {
+            let mut changed = false;
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(format!("Sort: {}", sort.label()))
+                .width(126.0_f32)
+                .show_ui(ui, |ui| {
+                    for choice in [
+                        LibrarySort::Recent,
+                        LibrarySort::NeedsYou,
+                        LibrarySort::Deliveries,
+                        LibrarySort::Alpha,
+                    ] {
+                        if ui
+                            .selectable_value(sort, choice, choice.label())
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            changed
+        };
         let mut show_search = |ui: &mut Ui| -> bool {
             let search_id = ui.id().with(("studio-search-field", "library-search"));
             if search_focus_req {
@@ -1128,17 +1167,16 @@ impl App {
             design::search_field(
                 ui,
                 &mut self.library_filter,
-                "Find workspace or persona… (/)",
+                "Find studio or persona… (/)",
                 "library-search",
             )
         };
-        if ui.available_width() >= 680.0_f32 {
+
+        // Clean single-row triage + sort + search bar
+        if ui.available_width() >= 780.0_f32 {
             ui.horizontal(|ui| {
-                ui.label(design::safe_display("Saved workspaces", 24.0_f32, p.text));
-                ui.add_space(4.0_f32);
-                library_count_pill(ui, &count_detail);
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
                 if has_both_kinds {
-                    ui.add_space(6.0_f32);
                     let tabs = [
                         (LibraryKind::All, "All", Some(self.saved.len())),
                         (LibraryKind::Studios, "Studios", Some(editable_count)),
@@ -1154,9 +1192,23 @@ impl App {
                         filter_changed = true;
                     }
                 }
+                if show_needs_you_chip(ui, &mut self.library_needs_you) {
+                    filter_changed = true;
+                }
+                if has_active_filter || !has_both_kinds {
+                    ui.label(
+                        RichText::new(&count_detail)
+                            .size(12.0_f32)
+                            .color(p.muted),
+                    );
+                }
                 design::action_at_right(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    if show_sort_control(ui, &mut self.library_sort, "library-sort-wide") {
+                        filter_changed = true;
+                    }
                     ui.allocate_ui_with_layout(
-                        egui::vec2(268.0_f32, ui.spacing().interact_size.y),
+                        egui::vec2(248.0_f32, ui.spacing().interact_size.y),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             if show_search(ui) {
@@ -1168,9 +1220,7 @@ impl App {
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.label(design::safe_display("Saved workspaces", 24.0_f32, p.text));
-                ui.add_space(4.0_f32);
-                library_count_pill(ui, &count_detail);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 6.0_f32);
                 if has_both_kinds {
                     let tabs = [
                         (LibraryKind::All, "All", Some(self.saved.len())),
@@ -1187,323 +1237,275 @@ impl App {
                         filter_changed = true;
                     }
                 }
+                if show_needs_you_chip(ui, &mut self.library_needs_you) {
+                    filter_changed = true;
+                }
+                if show_sort_control(ui, &mut self.library_sort, "library-sort-compact") {
+                    filter_changed = true;
+                }
+                ui.label(
+                    RichText::new(&count_detail)
+                        .size(12.0_f32)
+                        .color(p.muted),
+                );
             });
             ui.add_space(6.0_f32);
             if show_search(ui) {
                 filter_changed = true;
             }
         }
+
         if filter_changed {
-            query = self.library_filter.trim().to_lowercase();
-            match_indices = filter_entries(&self.saved, self.library_kind, &query);
-            self.library_cursor = (!match_indices.is_empty()).then_some(0);
+            self.refresh_library_filter_cache();
+            self.library_cursor = (!self.library_filter_cache.indices.is_empty()).then_some(0);
         }
 
-        let mut selected: Option<PathBuf> = open_latest;
+        let mut selected: Option<PathBuf> = open_hero;
         let mut clone_from: Option<PathBuf> = None;
+        let mut cursor_moved_by_key = false;
 
-        if match_indices.is_empty() {
+        let match_len = self.library_filter_cache.indices.len();
+        if match_len == 0 {
             self.library_cursor = None;
         } else {
             if let Some(cur) = self.library_cursor {
-                if cur >= match_indices.len() {
-                    self.library_cursor = Some(match_indices.len() - 1);
+                if cur >= match_len {
+                    self.library_cursor = Some(match_len - 1);
                 }
             }
             if library_keys_allowed {
-                let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-                let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                let down =
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                let up =
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
                 if down {
                     self.library_cursor = Some(match self.library_cursor {
                         None => 0,
-                        Some(idx) => (idx + 1).min(match_indices.len() - 1),
+                        Some(idx) => (idx + 1).min(match_len - 1),
                     });
+                    cursor_moved_by_key = true;
                 } else if up {
                     self.library_cursor = Some(match self.library_cursor {
-                        None => match_indices.len() - 1,
+                        None => match_len - 1,
                         Some(idx) => idx.saturating_sub(1),
                     });
+                    cursor_moved_by_key = true;
+                }
+                if cursor_moved_by_key {
+                    if let Some(cur) = self.library_cursor {
+                        if let Some(&saved_idx) = self.library_filter_cache.indices.get(cur) {
+                            self.library_hovered_studio = Some(saved_idx);
+                        }
+                    }
                 }
                 if !self.busy
                     && selected.is_none()
                     && (self.library_cursor.is_some() || ctx.wants_keyboard_input())
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
                 {
-                    let pick = self.library_cursor.unwrap_or(0).min(match_indices.len() - 1);
-                    selected = Some(self.saved[match_indices[pick]].path.clone());
+                    let pick = self.library_cursor.unwrap_or(0).min(match_len - 1);
+                    let saved_idx = self.library_filter_cache.indices[pick];
+                    selected = Some(self.saved[saved_idx].path.clone());
                 }
             }
         }
 
-        ui.add_space(8.0_f32);
+        ui.add_space(10.0_f32);
         let mut clear_filter = false;
-        let mut start_create_step: Option<Option<usize>> = None;
-        {
-            if match_indices.is_empty() {
-                let is_reading = self.library_read.is_some();
-                let saved_empty = self.saved.is_empty();
-                let show_quickstart = !is_reading
-                    && saved_empty
-                    && query.is_empty()
-                    && self.library_kind == LibraryKind::All;
-                let empty_card = egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(20, 20))
-                    .shadow(p.shadow())
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let header_wide = ui.available_width() >= 520.0_f32;
-                        let busy = self.busy;
-                        let has_active_filter =
-                            !query.is_empty() || self.library_kind != LibraryKind::All;
-                        let draw_header =
-                            |ui: &mut Ui,
-                             clear_filter: &mut bool,
-                             start_create: &mut Option<Option<usize>>| {
-                                if is_reading {
-                                    design::inline_calm_spinner(ui, 14.0_f32, p.accent);
-                                } else {
-                                    let icon = if has_active_filter {
-                                        Icon::Search
-                                    } else {
-                                        Icon::Workspaces
-                                    };
-                                    theme::glyph(ui, icon, p.muted);
-                                }
-                                ui.add_space(6.0_f32);
-                                ui.vertical(|ui| {
-                                    let (headline, detail) = if is_reading {
-                                        (
-                                            "Reading saved workspaces…",
-                                            "Scanning local studio folders on this computer.",
-                                        )
-                                    } else if saved_empty {
-                                        (
-                                            "No saved workspaces yet",
-                                            "Create your first workspace in three steps, or open an existing folder.",
-                                        )
-                                    } else {
-                                        (
-                                            "No matching workspaces",
-                                            "Try another folder name, persona name, brief keyword, or reset filters.",
-                                        )
-                                    };
-                                    ui.label(
-                                        RichText::new(headline)
-                                            .strong()
-                                            .size(15.5_f32)
-                                            .color(p.text),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(detail).size(13.0_f32).color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                                if has_active_filter {
-                                    design::action_at_right(ui, |ui| {
-                                        if ui.button("Clear filter").clicked() {
-                                            *clear_filter = true;
-                                        }
-                                    });
-                                } else if !is_reading && saved_empty {
-                                    design::action_at_right(ui, |ui| {
-                                        if ui
-                                            .add_enabled_ui(!busy, |ui| {
-                                                theme::primary_btn(ui, "+ New workspace")
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            *start_create = Some(None);
-                                        }
-                                    });
-                                }
-                            };
-                        if header_wide {
-                            ui.horizontal(|ui| {
-                                draw_header(ui, &mut clear_filter, &mut start_create_step)
-                            });
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                draw_header(ui, &mut clear_filter, &mut start_create_step)
-                            });
-                        }
-                        if show_quickstart {
-                            ui.add_space(16.0_f32);
-                            let steps = [
-                                (
-                                    "01",
-                                    "Seed an ensemble",
-                                    "Name your author credit and give each persona starting traits and voice.",
-                                    p.accent,
-                                ),
-                                (
-                                    "02",
-                                    "Connect a model",
-                                    "Run Google Colab (GPU/TPU), Local LLM (GGUF), OpenRouter, Codex, or OpenAI API.",
-                                    theme::BLUE,
-                                ),
-                                (
-                                    "03",
-                                    "Run & review work",
-                                    "Pick a project folder, assign tasks, and inspect deliveries locally.",
-                                    theme::GREEN,
-                                ),
-                            ];
-                            if ui.available_width() >= 680.0_f32 {
-                                let gap = ui.spacing().item_spacing.x;
-                                ui.scope(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0_f32;
-                                    ui.columns(3, |cols| {
-                                        for (step_idx, (col, (num, title, desc, tint))) in
-                                            cols.iter_mut().zip(steps).enumerate()
-                                        {
-                                            col.spacing_mut().item_spacing.x = gap;
-                                            col.add_enabled_ui(!busy, |ui| {
-                                                if quickstart_step_card(ui, num, title, desc, tint) {
-                                                    start_create_step = Some(Some(step_idx));
-                                                }
-                                            });
-                                        }
-                                    });
-                                });
-                            } else {
-                                for (step_idx, (num, title, desc, tint)) in
-                                    steps.into_iter().enumerate()
-                                {
-                                    if step_idx > 0 {
-                                        ui.add_space(8.0_f32);
-                                    }
-                                    ui.add_enabled_ui(!busy, |ui| {
-                                        if quickstart_step_card(ui, num, title, desc, tint) {
-                                            start_create_step = Some(Some(step_idx));
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    });
-                design::specimen_card_chrome(
-                    ui.painter(),
-                    empty_card.response.rect,
-                    10.0_f32,
-                    None,
-                    p,
-                    dark,
-                );
+        let mut hovered_card: Option<usize> = None;
+        if match_len == 0 {
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No matching studios",
+                "Try another folder name, persona name, brief keyword, or reset filters.",
+                |ui| {
+                    if ui
+                        .button("Clear filter")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        clear_filter = true;
+                    }
+                },
+            );
+        } else {
+            const TILE_H: f32 = 186.0_f32;
+            const ROW_GAP: f32 = 10.0_f32;
+            let row_stride = TILE_H + ROW_GAP;
+            let columns = if ui.available_width() >= 980.0_f32 && match_len != 4 {
+                3
+            } else if ui.available_width() >= 600.0_f32 {
+                2
             } else {
-                let columns = if ui.available_width() >= 980.0_f32 && match_indices.len() != 4 {
-                    3
-                } else if ui.available_width() >= 600.0_f32 {
-                    2
-                } else {
-                    1
-                };
-                let gap = ui.spacing().item_spacing.x;
-                for (row_idx, group) in match_indices.chunks(columns).enumerate() {
-                    let row_has_brief = group
-                        .iter()
-                        .any(|&idx| self.saved[idx].active_brief.is_some());
-                    let tile_h = if row_has_brief { 196.0_f32 } else { 174.0_f32 };
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0_f32;
-                        ui.columns(columns, |cells| {
-                            for (col_idx, (cell, &saved_idx)) in
-                                cells.iter_mut().zip(group).enumerate()
-                            {
-                                let match_pos = row_idx * columns + col_idx;
-                                let is_cursor = self.library_cursor == Some(match_pos);
-                                let entry = &self.saved[saved_idx];
-                                cell.spacing_mut().item_spacing.x = gap;
-                                cell.add_enabled_ui(!self.busy, |ui| {
-                                    let action = workspace_tile(ui, entry, tile_h, is_cursor);
-                                    if action.open {
-                                        selected = Some(entry.path.clone());
-                                    } else if action.clone_ensemble {
-                                        clone_from = Some(entry.path.clone());
-                                    }
-                                });
-                            }
-                        });
-                    });
-                    ui.add_space(9.0_f32);
+                1
+            };
+            let total_rows = match_len.div_ceil(columns);
+            let gap = ui.spacing().item_spacing.x;
+            let grid_origin = ui.cursor().min;
+            let avail_w = ui.available_width();
+            if cursor_moved_by_key {
+                if let Some(cur) = self.library_cursor {
+                    let row = cur / columns;
+                    let target_rect = Rect::from_min_size(
+                        Pos2::new(grid_origin.x, grid_origin.y + row as f32 * row_stride),
+                        egui::vec2(avail_w, TILE_H),
+                    );
+                    ui.scroll_to_rect(target_rect, None);
                 }
             }
+            let clip = ui.clip_rect();
+            let overscan = 1usize;
+            let rel_top = (clip.top() - grid_origin.y).max(0.0_f32);
+            let rel_bottom = (clip.bottom() - grid_origin.y).max(0.0_f32);
+            let first_row = ((rel_top / row_stride).floor() as usize)
+                .saturating_sub(overscan)
+                .min(total_rows);
+            let last_row =
+                (((rel_bottom / row_stride).ceil() as usize) + overscan).min(total_rows);
+
+            let match_indices = &self.library_filter_cache.indices;
+            let saved = &self.saved;
+            let cursor = self.library_cursor;
+            let is_busy = self.busy;
+
+            // Clip-rect virtualized grid: offscreen rows allocate ZERO `ui.columns` and ZERO widgets.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                if first_row >= last_row {
+                    let total_h =
+                        total_rows as f32 * TILE_H + total_rows.saturating_sub(1) as f32 * ROW_GAP;
+                    ui.allocate_space(egui::vec2(0.0_f32, total_h));
+                } else {
+                    if first_row > 0 {
+                        ui.allocate_space(egui::vec2(0.0_f32, first_row as f32 * row_stride));
+                    }
+                    for row_idx in first_row..last_row {
+                        let start = row_idx * columns;
+                        let end = (start + columns).min(match_indices.len());
+                        let group = &match_indices[start..end];
+                        ui.push_id(row_idx, |ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0_f32;
+                            ui.columns(columns, |cells| {
+                                for (col_idx, (cell, &saved_idx)) in
+                                    cells.iter_mut().zip(group).enumerate()
+                                {
+                                    let match_pos = start + col_idx;
+                                    let is_cursor = cursor == Some(match_pos);
+                                    let entry = &saved[saved_idx];
+                                    cell.spacing_mut().item_spacing.x = gap;
+                                    cell.add_enabled_ui(!is_busy, |ui| {
+                                        let action =
+                                            workspace_tile(ui, entry, saved_idx, TILE_H, is_cursor);
+                                        if action.hovered {
+                                            hovered_card = Some(saved_idx);
+                                        }
+                                        if action.open {
+                                            selected = Some(entry.path.clone());
+                                        } else if action.clone_ensemble {
+                                            clone_from = Some(entry.path.clone());
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                        if row_idx + 1 < total_rows {
+                            ui.allocate_space(egui::vec2(0.0_f32, ROW_GAP));
+                        }
+                    }
+                    let remaining_rows = total_rows.saturating_sub(last_row);
+                    if remaining_rows > 0 {
+                        let trailing_h = remaining_rows as f32 * TILE_H
+                            + remaining_rows.saturating_sub(1) as f32 * ROW_GAP;
+                        ui.allocate_space(egui::vec2(0.0_f32, trailing_h));
+                    }
+                }
+            });
+        }
+
+        if let Some(idx) = hovered_card {
+            self.library_hovered_studio = Some(idx);
         }
         if clear_filter {
             self.library_filter.clear();
             self.library_kind = LibraryKind::All;
+            self.library_needs_you = false;
         }
-        if let Some(step) = start_create_step {
-            self.create_mode = true;
-            self.error = None;
-            self.scroll_to_step = step;
-            self.refresh_default_paths();
-            self.ensure_codex_probed(ui.ctx());
-        }
-        ui.add_space(6.0_f32);
-        if ui.available_width() >= 480.0_f32 {
-            ui.horizontal(|ui| {
-                theme::glyph(ui, Icon::Files, p.muted);
-                ui.label(
-                    RichText::new("Drop files anywhere to inspect them in File viewer.")
-                        .size(12.0_f32)
-                        .color(p.muted),
-                );
-                design::action_at_right(ui, |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new(
-                                RichText::new("Open by path…")
-                                    .size(12.0_f32)
-                                    .color(p.muted),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.open_path = true;
-                        self.open_path_focus = true;
-                    }
-                });
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                theme::glyph(ui, Icon::Files, p.muted);
-                ui.label(
-                    RichText::new("Drop files anywhere to inspect them in File viewer.")
-                        .size(12.0_f32)
-                        .color(p.muted),
-                );
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            RichText::new("Open by path…")
-                                .size(12.0_f32)
-                                .color(p.muted),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.open_path = true;
-                    self.open_path_focus = true;
-                }
-            });
-        }
-        ui.add_space(6.0_f32);
+        ui.add_space(10.0_f32);
         if let Some(root) = clone_from {
             self.clone_ensemble(ctx, root);
         } else if let Some(root) = selected {
             self.open(ctx, root);
+        }
+    }
+
+    fn refresh_library_filter_cache(&mut self) {
+        let cache = &mut self.library_filter_cache;
+        let dirty = cache.generation != self.library_gen
+            || cache.kind != Some(self.library_kind)
+            || cache.needs_you != self.library_needs_you
+            || cache.sort != Some(self.library_sort)
+            || cache.filter != self.library_filter;
+        if !dirty {
+            return;
+        }
+        cache.filter.clear();
+        cache.filter.push_str(&self.library_filter);
+        cache.kind = Some(self.library_kind);
+        cache.needs_you = self.library_needs_you;
+        cache.sort = Some(self.library_sort);
+        cache.generation = self.library_gen;
+
+        let query = self.library_filter.trim().to_lowercase();
+        cache.indices.clear();
+        for (idx, entry) in self.saved.iter().enumerate() {
+            let kind_ok = match self.library_kind {
+                LibraryKind::All => true,
+                LibraryKind::Studios => entry.editable,
+                LibraryKind::Archives => !entry.editable,
+            };
+            if !kind_ok {
+                continue;
+            }
+            if self.library_needs_you && entry.open_human_requests == 0 {
+                continue;
+            }
+            if !query.is_empty() && !entry.search_haystack.contains(&query) {
+                continue;
+            }
+            cache.indices.push(idx);
+        }
+
+        let saved = &self.saved;
+        match self.library_sort {
+            LibrarySort::Recent => {}
+            LibrarySort::NeedsYou => {
+                cache.indices.sort_by(|&a, &b| {
+                    let ea = &saved[a];
+                    let eb = &saved[b];
+                    (eb.open_human_requests > 0)
+                        .cmp(&(ea.open_human_requests > 0))
+                        .then_with(|| eb.open_human_requests.cmp(&ea.open_human_requests))
+                        .then_with(|| eb.paused_controls.cmp(&ea.paused_controls))
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            LibrarySort::Deliveries => {
+                cache.indices.sort_by(|&a, &b| {
+                    let ea = &saved[a];
+                    let eb = &saved[b];
+                    eb.deliveries
+                        .cmp(&ea.deliveries)
+                        .then_with(|| eb.open_works.cmp(&ea.open_works))
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            LibrarySort::Alpha => {
+                cache.indices.sort_by(|&a, &b| {
+                    cmp_ignore_ascii_case(&saved[a].display_title, &saved[b].display_title)
+                        .then_with(|| a.cmp(&b))
+                });
+            }
         }
     }
 
@@ -1543,136 +1545,144 @@ impl App {
     }
 }
 
-fn library_count_pill(ui: &mut Ui, text: &str) {
-    let p = theme::palette(ui);
-    let galley = egui::WidgetText::from(RichText::new(text).size(12.0_f32).strong().color(p.muted))
-        .into_galley(
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn is_folder_slug(name: &str) -> bool {
+    !name.contains(' ') && (name.contains('-') || name.contains('_') || name.len() >= 18)
+}
+
+/// Middle-elides a string to keep `total_kept` characters (`head + "…" + tail`),
+/// preserving ~35% on the tail (and snapping to a `-`/`_` boundary when nearby)
+/// so duplicate-prefix folder slugs like `build-and-verify-…-pyt-2` stay distinct.
+fn middle_elide_chars(chars: &[char], total_kept: usize) -> String {
+    let n = chars.len();
+    if total_kept >= n {
+        return chars.iter().collect();
+    }
+    let tail_target = ((total_kept * 35) / 100)
+        .clamp(5, 11)
+        .min(total_kept.saturating_sub(2));
+    let mut tail_len = tail_target;
+    let ideal_start = n - tail_len;
+    // Snap tail start to a nearby `-` or `_` so suffixes like `-pyt-2` break cleanly.
+    for delta in [0isize, 1, -1, 2, -2] {
+        let cand = ideal_start as isize + delta;
+        if cand >= 2 && (cand as usize) < n {
+            let idx = cand as usize;
+            let cand_tail = n - idx;
+            if cand_tail >= 4
+                && cand_tail <= total_kept.saturating_sub(2)
+                && matches!(chars[idx], '-' | '_')
+            {
+                tail_len = cand_tail;
+                break;
+            }
+        }
+    }
+    let head_len = total_kept.saturating_sub(tail_len).max(1);
+    let mut out = String::with_capacity(total_kept + 4);
+    for &c in &chars[..head_len] {
+        out.push(c);
+    }
+    out.push('…');
+    for &c in &chars[n - tail_len..] {
+        out.push(c);
+    }
+    out
+}
+
+fn fit_slug_galley(
+    ui: &Ui,
+    name: &str,
+    max_width: f32,
+    build_rich: impl Fn(&str) -> RichText,
+) -> std::sync::Arc<egui::Galley> {
+    let cap_w = max_width.max(1.0_f32);
+    let full = egui::WidgetText::from(build_rich(name)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    if full.size().x <= cap_w {
+        return full;
+    }
+    if !is_folder_slug(name) {
+        return egui::WidgetText::from(build_rich(name)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            cap_w,
+            egui::TextStyle::Body,
+        );
+    }
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= 8 {
+        return egui::WidgetText::from(build_rich(name)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            cap_w,
+            egui::TextStyle::Body,
+        );
+    }
+    let mut lo = 6usize;
+    let mut hi = chars.len() - 1;
+    let mut best: Option<std::sync::Arc<egui::Galley>> = None;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let cand = middle_elide_chars(&chars, mid);
+        let g = egui::WidgetText::from(build_rich(&cand)).into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
             f32::INFINITY,
-            egui::TextStyle::Small,
+            egui::TextStyle::Body,
         );
-    let pad = egui::vec2(8.0_f32, 2.0_f32);
-    let size = egui::vec2(
-        galley.size().x.ceil() + pad.x * 2.0_f32,
-        galley.size().y.ceil() + pad.y * 2.0_f32,
-    );
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 10, p.header);
-    painter.rect_stroke(
-        rect,
-        10,
-        Stroke::new(1.0_f32, p.border),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5_f32,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        p.muted,
-    );
-}
-
-fn quickstart_step_card(
-    ui: &mut Ui,
-    number: &str,
-    title: &str,
-    detail: &str,
-    tint: Color32,
-) -> bool {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let pill_fill = p
-        .panel
-        .lerp_to_gamma(tint, if dark { 0.18_f32 } else { 0.13_f32 });
-    let tint_ink = p.ink_on(tint, pill_fill);
-    let card_id = ui.id().with(("quickstart-card", number));
-    let hovered_prev = ui.ctx().data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
-    let card_fill = if hovered_prev {
-        p.field.lerp_to_gamma(p.hover, 0.55_f32)
-    } else {
-        p.field
-    };
-    let card_border = if hovered_prev {
-        p.border_for(tint)
-    } else {
-        p.border
-    };
-    let resp = egui::Frame::new()
-        .fill(card_fill)
-        .stroke(Stroke::new(1.0_f32, card_border))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(13, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(66.0_f32);
-            ui.horizontal(|ui| {
-                let (pill, _) = ui.allocate_exact_size(egui::vec2(26.0_f32, 20.0_f32), Sense::hover());
-                ui.painter().rect(
-                    pill,
-                    6,
-                    pill_fill,
-                    Stroke::new(
-                        1.0_f32,
-                        if dark {
-                            tint.gamma_multiply(0.42_f32)
-                        } else {
-                            tint_ink.gamma_multiply(0.46_f32)
-                        },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    pill.center(),
-                    Align2::CENTER_CENTER,
-                    number,
-                    FontId::monospace(10.5_f32),
-                    tint_ink,
-                );
-                ui.label(RichText::new(title).strong().size(13.5_f32).color(p.text));
-                design::action_at_right(ui, |ui| {
-                    ui.label(
-                        RichText::new("↗")
-                            .size(12.5_f32)
-                            .color(if hovered_prev { tint_ink } else { p.muted }),
-                    );
-                });
-            });
-            ui.add_space(4.0_f32);
-            ui.add(
-                egui::Label::new(RichText::new(detail).size(12.0_f32).color(p.muted)).wrap(),
-            );
-        })
-        .response;
-    let click_resp = ui
-        .interact(resp.rect, card_id, Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Start creating a workspace at Step {number}: {title}"));
-    let is_hovered = click_resp.hovered() || click_resp.has_focus();
-    ui.ctx().data_mut(|d| d.insert_temp(card_id, is_hovered));
-    click_resp.clicked()
-}
-
-fn workspace_matches(entry: &SavedWorkspace, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
+        if g.size().x <= cap_w {
+            best = Some(g);
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
     }
-    entry.path.to_string_lossy().to_lowercase().contains(query)
-        || entry
-            .people
-            .iter()
-            .any(|(_, name, _)| name.to_lowercase().contains(query))
-        || entry
-            .active_brief
-            .as_deref()
-            .is_some_and(|b| b.to_lowercase().contains(query))
-        || entry
-            .route_tag
-            .as_deref()
-            .is_some_and(|r| r.to_lowercase().contains(query))
+    best.unwrap_or_else(|| {
+        let fallback = middle_elide_chars(&chars, 6);
+        egui::WidgetText::from(build_rich(&fallback)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            cap_w,
+            egui::TextStyle::Body,
+        )
+    })
+}
+
+fn fit_title_label(
+    ui: &Ui,
+    name: &str,
+    max_width: f32,
+    size: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    fit_slug_galley(ui, name, max_width, |s| design::safe_display(s, size, color))
+}
+
+fn fit_inline_slug_galley(
+    ui: &Ui,
+    name: &str,
+    max_width: f32,
+    size: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    fit_slug_galley(ui, name, max_width, |s| design::semibold(s, size).color(color))
 }
 
 fn format_relative_recency(time: Option<std::time::SystemTime>, editable: bool) -> String {
@@ -1698,24 +1708,6 @@ fn format_relative_recency(time: Option<std::time::SystemTime>, editable: bool) 
     } else {
         format!("{}y ago", (secs / (86_400 * 365)).max(1))
     }
-}
-
-fn workspace_display_title(path: &std::path::Path) -> (String, bool) {
-    let basename = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if basename.eq_ignore_ascii_case("state") {
-        if let Some(parent_name) = path
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|name| !name.trim().is_empty())
-        {
-            return (parent_name, true);
-        }
-    }
-    (basename, false)
 }
 
 fn abbreviate_home(path: &std::path::Path) -> String {
@@ -1831,10 +1823,78 @@ fn paint_inline_micro_dot(ui: &mut Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
+/// Calm centered Optical Astrolabe emblem for the empty / scanning folio canvas.
+fn paint_empty_astrolabe_emblem(ui: &mut Ui, p: theme::Palette, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(78.0_f32), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    let r_outer = 34.0_f32;
+    let r_mid = 23.0_f32;
+    let r_inner = 13.0_f32;
+    let ring_col = p
+        .border
+        .lerp_to_gamma(p.muted, if dark { 0.16_f32 } else { 0.28_f32 });
+
+    painter.circle_filled(
+        c,
+        r_outer,
+        p.accent.gamma_multiply(if dark { 0.055_f32 } else { 0.04_f32 }),
+    );
+    painter.circle_stroke(c, r_outer, Stroke::new(0.8_f32, ring_col.gamma_multiply(0.55_f32)));
+    painter.circle_stroke(c, r_mid, Stroke::new(0.9_f32, ring_col.gamma_multiply(0.75_f32)));
+    painter.circle_stroke(c, r_inner, Stroke::new(0.8_f32, p.hairline));
+
+    // 12 delicate calibration ticks on mid ring
+    let tick_col = p.muted.gamma_multiply(if dark { 0.45_f32 } else { 0.50_f32 });
+    for k in 0..12 {
+        let a = (k as f32) * std::f32::consts::TAU / 12.0_f32 - std::f32::consts::FRAC_PI_2;
+        let len = if k % 3 == 0 { 4.5_f32 } else { 2.2_f32 };
+        let q0 = c + egui::vec2(a.cos() * (r_mid - len), a.sin() * (r_mid - len));
+        let q1 = c + egui::vec2(a.cos() * (r_mid + 1.0_f32), a.sin() * (r_mid + 1.0_f32));
+        painter.line_segment([q0, q1], Stroke::new(0.8_f32, tick_col));
+    }
+
+    // Sweeping honey-amber orbital arc
+    let arc_steps = 20usize;
+    let mut arc_pts = Vec::with_capacity(arc_steps + 1);
+    for i in 0..=arc_steps {
+        let t = (i as f32) / (arc_steps as f32);
+        let a = -2.15_f32 + t * 1.90_f32;
+        arc_pts.push(c + egui::vec2(a.cos() * r_mid, a.sin() * r_mid));
+    }
+    painter.add(egui::Shape::line(
+        arc_pts,
+        Stroke::new(1.4_f32, p.ink(p.amber).gamma_multiply(0.82_f32)),
+    ));
+
+    // Centered warm compass-crystal star
+    let star_r = 9.0_f32;
+    let star_w = 2.8_f32;
+    let star_col = p.ink(p.amber);
+    let vert = vec![
+        Pos2::new(c.x, c.y - star_r),
+        Pos2::new(c.x + star_w, c.y),
+        Pos2::new(c.x, c.y + star_r),
+        Pos2::new(c.x - star_w, c.y),
+    ];
+    let horiz = vec![
+        Pos2::new(c.x + star_r, c.y),
+        Pos2::new(c.x, c.y + star_w),
+        Pos2::new(c.x - star_r, c.y),
+        Pos2::new(c.x, c.y - star_w),
+    ];
+    painter.add(egui::Shape::convex_polygon(vert, star_col, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(horiz, star_col, Stroke::NONE));
+    painter.circle_filled(c, 1.8_f32, p.canvas);
+}
+
 fn paint_spectrum_bar(
     painter: &egui::Painter,
     rect: Rect,
-    hues: &[Color32],
+    segments: &[(Color32, u64)],
     fallback: Color32,
     p: theme::Palette,
     dark: bool,
@@ -1843,19 +1903,44 @@ fn paint_spectrum_bar(
     if rect.width() <= 4.0_f32 || rect.height() <= 0.0_f32 {
         return;
     }
-    let count = hues.len().min(5);
+    let active_segs: Vec<(Color32, u64)> = segments
+        .iter()
+        .copied()
+        .filter(|&(_, turns)| turns > 0)
+        .take(5)
+        .collect();
+
+    // For 0-turn studios, paint a single calm hairline instead of fake equal rainbow bars.
+    if active_segs.is_empty() {
+        let calm_h = 1.5_f32.min(rect.height());
+        let calm_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right(), rect.top() + calm_h),
+        );
+        let calm_col = if active {
+            p.border.lerp_to_gamma(p.ink(fallback), 0.42_f32)
+        } else if dark {
+            p.hairline.lerp_to_gamma(p.border, 0.55_f32)
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.18_f32)
+        };
+        painter.rect_filled(calm_rect, 1.0_f32, calm_col);
+        return;
+    }
+
     let tone = |hue: Color32| {
         let ink = p.ink(hue);
         if active {
             ink
         } else if dark {
-            hue.lerp_to_gamma(p.panel, 0.16_f32)
+            hue.lerp_to_gamma(p.panel, 0.20_f32)
         } else {
-            ink.lerp_to_gamma(hue, 0.38_f32)
+            ink.lerp_to_gamma(hue, 0.35_f32)
         }
     };
-    if count <= 1 {
-        let hue = hues.first().copied().unwrap_or(fallback);
+
+    let count = active_segs.len();
+    if count == 1 {
         painter.rect_filled(
             rect,
             egui::CornerRadius {
@@ -1864,189 +1949,278 @@ fn paint_spectrum_bar(
                 sw: 2,
                 se: 2,
             },
-            tone(hue),
+            tone(active_segs[0].0),
         );
         return;
     }
+
+    // Proportional turn-share widths with exact 6% minimum floor (floor-preserving normalization).
+    const MIN_SHARE: f32 = 0.06_f32;
+    let total_turns = active_segs.iter().map(|(_, t)| *t).sum::<u64>().max(1) as f32;
+    let mut weights: Vec<f32> = active_segs
+        .iter()
+        .map(|(_, t)| *t as f32 / total_turns)
+        .collect();
+    let mut pinned = vec![false; count];
+    loop {
+        let mut pinned_sum = 0.0_f32;
+        let mut free_sum = 0.0_f32;
+        for i in 0..count {
+            if pinned[i] {
+                pinned_sum += MIN_SHARE;
+            } else {
+                free_sum += weights[i];
+            }
+        }
+        let scale = if free_sum > 0.0_f32 {
+            (1.0_f32 - pinned_sum).max(0.0_f32) / free_sum
+        } else {
+            0.0_f32
+        };
+        let mut newly_pinned = false;
+        for i in 0..count {
+            if !pinned[i] && weights[i] * scale < MIN_SHARE {
+                pinned[i] = true;
+                weights[i] = MIN_SHARE;
+                newly_pinned = true;
+            }
+        }
+        if !newly_pinned {
+            for i in 0..count {
+                if !pinned[i] {
+                    weights[i] *= scale;
+                }
+            }
+            break;
+        }
+    }
+
     let gap = if rect.width() > 90.0_f32 {
         2.0_f32
     } else {
         1.0_f32
     };
-    let total_gap = gap * (count - 1) as f32;
-    let seg_w = ((rect.width() - total_gap) / count as f32).max(1.0_f32);
-    for (idx, &hue) in hues.iter().take(count).enumerate() {
-        let left = rect.left() + idx as f32 * (seg_w + gap);
+    let usable_w = (rect.width() - gap * (count - 1) as f32).max(1.0_f32);
+    let mut cursor_x = rect.left();
+    for (idx, (&(hue, _), &share)) in active_segs.iter().zip(weights.iter()).enumerate() {
+        let left = cursor_x;
         let right = if idx + 1 == count {
             rect.right()
         } else {
-            (left + seg_w).min(rect.right())
+            (left + usable_w * share).min(rect.right())
         };
-        if right <= left {
-            continue;
+        if right > left {
+            let seg_rect =
+                Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom()));
+            let corners = egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: if idx == 0 { 2 } else { 1 },
+                se: if idx + 1 == count { 2 } else { 1 },
+            };
+            painter.rect_filled(seg_rect, corners, tone(hue));
         }
-        let seg_rect =
-            Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom()));
-        let corners = egui::CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: if idx == 0 { 2 } else { 1 },
-            se: if idx + 1 == count { 2 } else { 1 },
-        };
-        painter.rect_filled(seg_rect, corners, tone(hue));
+        cursor_x = right + gap;
     }
 }
 
-fn paint_persona_constellation(
-    painter: &egui::Painter,
-    rect: Rect,
-    hues: &[Color32],
+/// Live Interactive Studio Spotlight inside the framed Hero Optical Plinth.
+/// Renders ONLY the spotlighted studio's real personas sized/ordered by real accepted turn share
+/// (equal if 0 turns), real persona names + epoch (`e2` when > 1), subtle connecting arcs ONLY
+/// when real inter-persona interaction edges exist, hoverable crystals, and click-to-open plinth.
+fn paint_studio_spotlight(
+    ui: &mut Ui,
+    size: Vec2,
+    studio: &SavedWorkspace,
+    studio_idx: usize,
+    busy: bool,
     p: theme::Palette,
     dark: bool,
-    active: bool,
-) {
-    let count = hues.len().min(5);
-    if count == 0 {
-        let c = rect.center();
-        let ring_r = (rect.height() * 0.34_f32).clamp(6.0_f32, 10.0_f32);
-        painter.circle_stroke(
-            c,
-            ring_r,
-            Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.muted, 0.30_f32)),
+) -> bool {
+    let (rect, plinth_resp) = ui.allocate_exact_size(
+        size,
+        if busy { Sense::hover() } else { Sense::click() },
+    );
+    if rect.width() < 40.0_f32 || rect.height() < 40.0_f32 || !ui.is_rect_visible(rect) {
+        return false;
+    }
+
+    let shown = studio.people.len().min(5);
+    let extra_people = studio.people.len().saturating_sub(shown);
+    let total_turns: u64 = studio.people.iter().map(|person| person.accepted_turns).sum();
+
+    // Compute clean orbital node positions & turn-share crystal diameters.
+    let top_bar_h = 24.0_f32;
+    let label_band_h = 22.0_f32;
+    let usable_w = (rect.width() - 20.0_f32).max(40.0_f32);
+    let slot_w = if shown > 0 {
+        usable_w / shown as f32
+    } else {
+        usable_w
+    };
+    let h_scale = ((rect.height() - top_bar_h - label_band_h) / 86.0_f32).clamp(0.74_f32, 1.05_f32);
+    let crystal_mid_y =
+        rect.top() + top_bar_h + (rect.height() - top_bar_h - label_band_h) * 0.48_f32;
+
+    struct SpotlightNode<'a> {
+        pos: Pos2,
+        diameter: f32,
+        slot_rect: Rect,
+        person: &'a SavedPersona,
+        color: Color32,
+    }
+
+    let mut nodes: Vec<SpotlightNode<'_>> = Vec::with_capacity(shown);
+    for (i, person) in studio.people.iter().take(shown).enumerate() {
+        let cx = rect.left() + 10.0_f32 + slot_w * (i as f32 + 0.5_f32);
+        let lift = if shown >= 3 {
+            let u = (i as f32 / (shown - 1) as f32) * 2.0_f32 - 1.0_f32;
+            -4.0_f32 * (1.0_f32 - u * u)
+        } else {
+            0.0_f32
+        };
+        let cy = crystal_mid_y + lift;
+        let raw_d = if total_turns > 0 {
+            let share = (person.accepted_turns as f32 / total_turns as f32).clamp(0.0_f32, 1.0_f32);
+            26.0_f32 + 18.0_f32 * share.sqrt()
+        } else if shown <= 2 {
+            38.0_f32
+        } else {
+            33.0_f32
+        };
+        let max_slot_d = (slot_w - 10.0_f32).clamp(22.0_f32, 44.0_f32);
+        let diameter = (raw_d * h_scale).clamp(22.0_f32, max_slot_d);
+        let slot_rect = Rect::from_min_max(
+            Pos2::new(
+                (cx - slot_w * 0.48_f32).max(rect.left() + 4.0_f32),
+                rect.top() + top_bar_h,
+            ),
+            Pos2::new(
+                (cx + slot_w * 0.48_f32).min(rect.right() - 4.0_f32),
+                rect.bottom() - 4.0_f32,
+            ),
         );
-        painter.circle_filled(c, 2.2_f32, p.muted.gamma_multiply(0.55_f32));
-        return;
+        nodes.push(SpotlightNode {
+            pos: Pos2::new(cx, cy),
+            diameter,
+            slot_rect,
+            person,
+            color: neural::persona_color(&person.id),
+        });
     }
 
-    let lead_ink = p.ink(hues[0]);
+    // Register interactive crystal hit-targets so each crystal has its own tooltip & click opens the studio.
+    let mut hovered_node: Option<usize> = None;
+    let mut clicked_any = !busy && plinth_resp.clicked();
+    let studio_title = studio.display_title.as_str();
 
-    if count == 1 {
-        let hue = hues[0];
-        let orb_ink = p.ink(hue);
-        let c = rect.center();
-        let halo_r = (rect.height() * 0.34_f32).clamp(6.8_f32, 10.0_f32);
-        let aura_fill = if dark {
-            hue.gamma_multiply(if active { 0.22_f32 } else { 0.15_f32 })
+    for (i, node) in nodes.iter().enumerate() {
+        let cresp = ui.interact(
+            node.slot_rect,
+            ui.id().with(("spotlight-crystal", studio_idx, i)),
+            if busy { Sense::hover() } else { Sense::click() },
+        );
+        if cresp.hovered() {
+            hovered_node = Some(i);
+        }
+        if !busy && cresp.clicked() {
+            clicked_any = true;
+        }
+
+        let p_name = node.person.label.clone();
+        let p_turns = node.person.accepted_turns;
+        let p_epoch = node.person.epoch;
+        let p_col = node.color;
+        let share_pct = if total_turns > 0 {
+            Some(((p_turns as f64 / total_turns as f64) * 100.0).round() as u64)
         } else {
-            orb_ink.gamma_multiply(if active { 0.14_f32 } else { 0.09_f32 })
+            None
         };
-        let halo_stroke = p
-            .border
-            .lerp_to_gamma(orb_ink, if active { 0.62_f32 } else { 0.42_f32 });
-        let orb_fill = if dark {
-            hue.lerp_to_gamma(orb_ink, 0.35_f32)
+        let partner_summary: Vec<String> = studio
+            .interaction_edges
+            .iter()
+            .filter_map(|&(a, b, count)| {
+                let other = if a == i {
+                    Some(b)
+                } else if b == i {
+                    Some(a)
+                } else {
+                    None
+                }?;
+                let other_name = studio.people.get(other).map(|o| o.label.as_str())?;
+                Some(format!("{other_name} ({count})"))
+            })
+            .take(4)
+            .collect();
+        let open_hint = format!("Click to open {studio_title}");
+
+        let cresp = if busy {
+            cresp
         } else {
-            orb_ink
+            cresp.on_hover_cursor(egui::CursorIcon::PointingHand)
         };
-        painter.circle_filled(c, 5.4_f32, aura_fill);
-        painter.circle_stroke(c, halo_r, Stroke::new(0.85_f32, halo_stroke));
-        painter.circle_filled(c, 3.2_f32, orb_fill);
-        return;
+        cresp.on_hover_ui(move |ui| {
+            let tp = theme::palette(ui);
+            ui.set_max_width(290.0_f32);
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.horizontal(|ui| {
+                ui.label(design::semibold(&p_name, 13.0_f32).color(tp.ink(p_col)));
+                if p_epoch > 1 {
+                    ui.label(
+                        design::mono_bold(format!("e{p_epoch}"), 11.0_f32).color(tp.muted),
+                    );
+                }
+            });
+            let turns_line = match share_pct {
+                Some(pct) => format!(
+                    "{p_turns} accepted {} ({pct}% share)",
+                    if p_turns == 1 { "turn" } else { "turns" }
+                ),
+                None => "0 accepted turns".to_owned(),
+            };
+            ui.label(RichText::new(turns_line).size(12.0_f32).color(tp.text));
+            let epoch_line = if p_epoch > 0 {
+                format!("Epoch {p_epoch}")
+            } else {
+                "Epoch 0 · initial seed".to_owned()
+            };
+            ui.label(RichText::new(epoch_line).size(11.5_f32).color(tp.muted));
+            if !partner_summary.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Messages: {}", partner_summary.join(" · ")))
+                            .size(11.5_f32)
+                            .color(tp.muted),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.label(RichText::new(&open_hint).size(11.0_f32).color(tp.muted));
+        });
     }
 
-    let stage = rect.shrink2(egui::vec2(5.5_f32, 4.5_f32));
-    let at = |nx: f32, ny: f32| {
-        Pos2::new(
-            stage.left() + nx * stage.width(),
-            stage.top() + ny * stage.height(),
+    let plinth_hovered = !busy && (plinth_resp.hovered() || hovered_node.is_some());
+    plinth_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            !busy,
+            format!("Open spotlighted studio {studio_title}"),
         )
-    };
-
-    let (coords, primary_edges, secondary_edges): (
-        &[(f32, f32)],
-        &[(usize, usize)],
-        &[(usize, usize)],
-    ) = match count {
-        2 => (
-            &[(0.18_f32, 0.66_f32), (0.82_f32, 0.34_f32)],
-            &[(0, 1)],
-            &[],
-        ),
-        3 => (
-            &[
-                (0.12_f32, 0.74_f32),
-                (0.50_f32, 0.16_f32),
-                (0.88_f32, 0.70_f32),
-            ],
-            &[(0, 1), (1, 2)],
-            &[(0, 2)],
-        ),
-        4 => (
-            &[
-                (0.08_f32, 0.70_f32),
-                (0.36_f32, 0.18_f32),
-                (0.66_f32, 0.78_f32),
-                (0.92_f32, 0.26_f32),
-            ],
-            &[(0, 1), (1, 2), (2, 3)],
-            &[(1, 3)],
-        ),
-        _ => (
-            &[
-                (0.05_f32, 0.66_f32),
-                (0.28_f32, 0.16_f32),
-                (0.51_f32, 0.76_f32),
-                (0.74_f32, 0.20_f32),
-                (0.95_f32, 0.68_f32),
-            ],
-            &[(0, 1), (1, 2), (2, 3), (3, 4)],
-            &[(1, 3)],
-        ),
-    };
-
-    let points: Vec<Pos2> = coords.iter().map(|&(nx, ny)| at(nx, ny)).collect();
-
-    let chord_secondary = p
-        .border
-        .lerp_to_gamma(lead_ink, if active { 0.30_f32 } else { 0.20_f32 });
-    for &(a, b) in secondary_edges {
-        painter.line_segment([points[a], points[b]], Stroke::new(0.6_f32, chord_secondary));
+    });
+    if !busy {
+        let _ = plinth_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Click to open {studio_title}"));
     }
 
-    let chord_primary = p
-        .border
-        .lerp_to_gamma(lead_ink, if active { 0.52_f32 } else { 0.35_f32 });
-    for &(a, b) in primary_edges {
-        painter.line_segment([points[a], points[b]], Stroke::new(0.75_f32, chord_primary));
-    }
-
-    for (pos, &hue) in points.iter().copied().zip(hues.iter().take(count)) {
-        let orb_ink = p.ink(hue);
-        let aura = if dark {
-            hue.gamma_multiply(if active { 0.24_f32 } else { 0.17_f32 })
-        } else {
-            orb_ink.gamma_multiply(if active { 0.15_f32 } else { 0.10_f32 })
-        };
-        let core = if dark {
-            hue.lerp_to_gamma(orb_ink, 0.35_f32)
-        } else {
-            orb_ink
-        };
-        painter.circle_filled(pos, 5.2_f32, aura);
-        painter.circle_filled(pos, 3.0_f32, core);
-    }
-}
-
-/// Paints procedural constellation art directly via `egui::Painter` using only real
-/// saved personas (honest empty / small-team display, zero fabricated placeholders).
-fn paint_constellation_art(
-    ui: &Ui,
-    rect: Rect,
-    seeds: &[(String, String, u64, Color32)],
-    p: theme::Palette,
-    dark: bool,
-) {
-    if rect.width() < 40.0_f32 || rect.height() < 40.0_f32 {
-        return;
-    }
     let clip = ui.painter().clip_rect().intersect(rect);
     if clip.width() <= 0.0_f32 || clip.height() <= 0.0_f32 {
-        return;
+        return clicked_any;
     }
     let painter = ui.painter().with_clip_rect(clip);
     let corner = egui::CornerRadius::same(8);
 
-    // 1. Recessed optical instrument plinth + soft atmospheric glows derived from real personas.
+    // 1. Recessed optical plinth + soft ambient glow from the studio's real lead persona(s).
     let well_bg = if dark {
         p.plinth.lerp_to_gamma(Color32::from_rgb(18, 22, 27), 0.50_f32)
     } else {
@@ -2054,286 +2228,274 @@ fn paint_constellation_art(
     };
     painter.rect_filled(rect, corner, well_bg);
 
-    let base_r = rect.height().min(rect.width() * 0.5_f32);
-    if let Some(first) = seeds.first() {
-        let lead_warm = first.3;
-        let glow_warm_c = Pos2::new(
-            rect.left() + rect.width() * 0.30_f32,
-            rect.top() + rect.height() * 0.40_f32,
+    let base_r = rect.height().min(rect.width() * 0.48_f32);
+    if let Some(first) = nodes.first() {
+        let lead = first.color;
+        let glow_c = Pos2::new(
+            rect.left() + rect.width() * 0.28_f32,
+            rect.top() + rect.height() * 0.52_f32,
         );
         for (factor, alpha_dark, alpha_light) in [
-            (1.30_f32, 0.042_f32, 0.028_f32),
-            (0.88_f32, 0.064_f32, 0.040_f32),
-            (0.52_f32, 0.082_f32, 0.052_f32),
+            (1.15_f32, 0.036_f32, 0.022_f32),
+            (0.68_f32, 0.062_f32, 0.038_f32),
         ] {
             let a = if dark { alpha_dark } else { alpha_light };
-            painter.circle_filled(glow_warm_c, base_r * factor, lead_warm.gamma_multiply(a));
+            painter.circle_filled(glow_c, base_r * factor, lead.gamma_multiply(a));
         }
-        if let Some(second) = seeds.get(1) {
-            let lead_cool = second.3;
-            let glow_cool_c = Pos2::new(
+        if let Some(second) = nodes.get(1) {
+            let glow_c2 = Pos2::new(
                 rect.left() + rect.width() * 0.74_f32,
-                rect.top() + rect.height() * 0.60_f32,
+                rect.top() + rect.height() * 0.56_f32,
             );
             for (factor, alpha_dark, alpha_light) in [
-                (1.25_f32, 0.040_f32, 0.026_f32),
-                (0.84_f32, 0.060_f32, 0.038_f32),
-                (0.50_f32, 0.078_f32, 0.048_f32),
+                (1.05_f32, 0.032_f32, 0.020_f32),
+                (0.62_f32, 0.054_f32, 0.034_f32),
             ] {
                 let a = if dark { alpha_dark } else { alpha_light };
-                painter.circle_filled(glow_cool_c, base_r * factor, lead_cool.gamma_multiply(a));
+                painter.circle_filled(glow_c2, base_r * factor, second.color.gamma_multiply(a));
             }
         }
     }
 
-    // 2. Cached ultra-fine drafting micro-dot matrix (0.0 Hz idle CPU).
+    // 2. Ultra-fine cached drafting micro-dot matrix (zero crosshairs, zero fake rings/arcs/brackets).
     design::paint_cached_dot_grid(&painter, rect, p, 20.0_f32, true);
 
-    // 3. Calibration rings, vernier ticks, and subtle reticle hairlines.
-    let center = Pos2::new(rect.center().x, rect.center().y + 1.0_f32);
-    let r_inner = (rect.height() * 0.28_f32).clamp(20.0_f32, 36.0_f32);
-    let r_mid = (rect.height() * 0.54_f32).clamp(38.0_f32, 68.0_f32);
-    let r_outer = (rect.width() * 0.34_f32).clamp(72.0_f32, 156.0_f32);
+    // 3. Crisp top spotlight caption showing which studio is live-spotlighted + hover `Open ↗`.
+    let lead_col = nodes.first().map(|n| n.color).unwrap_or(p.accent);
+    let right_caption_text = if plinth_hovered {
+        "Open ↗".to_owned()
+    } else if total_turns > 0 {
+        format!(
+            "{total_turns} {}",
+            if total_turns == 1 { "turn" } else { "turns" }
+        )
+    } else {
+        format_relative_recency(studio.last_activity.or(studio.opened), studio.editable)
+    };
+    let right_caption_col = if plinth_hovered {
+        p.ink(lead_col)
+    } else {
+        p.muted
+    };
+    let right_g = egui::WidgetText::from(if plinth_hovered {
+        design::semibold(right_caption_text.as_str(), 11.0_f32).color(right_caption_col)
+    } else {
+        RichText::new(right_caption_text.as_str())
+            .monospace()
+            .size(10.5_f32)
+            .color(right_caption_col)
+    })
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let right_w = right_g.size().x;
+    let header_cy = rect.top() + 13.0_f32;
+    painter.galley(
+        Pos2::new(
+            rect.right() - 10.0_f32 - right_w,
+            header_cy - right_g.size().y * 0.5_f32,
+        ),
+        right_g,
+        right_caption_col,
+    );
 
-    let ring_col = p
-        .border
-        .lerp_to_gamma(p.muted, if dark { 0.20_f32 } else { 0.36_f32 });
-    painter.circle_stroke(center, r_inner, Stroke::new(0.8_f32, ring_col.gamma_multiply(0.55_f32)));
-    painter.circle_stroke(center, r_mid, Stroke::new(0.85_f32, ring_col.gamma_multiply(0.70_f32)));
-    painter.circle_stroke(center, r_outer, Stroke::new(0.75_f32, ring_col.gamma_multiply(0.42_f32)));
+    let title_max_w = (rect.width() - right_w - 30.0_f32).max(40.0_f32);
+    let title_g = fit_inline_slug_galley(ui, studio_title, title_max_w, 12.0_f32, p.text);
+    painter.galley(
+        Pos2::new(rect.left() + 10.0_f32, header_cy - title_g.size().y * 0.5_f32),
+        title_g,
+        p.text,
+    );
 
-    let tick_col = p.hairline.lerp_to_gamma(p.muted, 0.32_f32);
-    for k in 0..24 {
-        let a = (k as f32) * std::f32::consts::TAU / 24.0_f32;
-        let len = if k % 6 == 0 { 6.0_f32 } else { 2.8_f32 };
-        let q0 = center + egui::vec2(a.cos() * (r_mid - len), a.sin() * (r_mid - len));
-        let q1 = center + egui::vec2(a.cos() * (r_mid + 1.5_f32), a.sin() * (r_mid + 1.5_f32));
-        painter.line_segment([q0, q1], Stroke::new(0.75_f32, tick_col));
-    }
-
-    let reticle = Stroke::new(
-        0.65_f32,
-        if dark {
-            p.hairline.gamma_multiply(0.60_f32)
+    // 4. Real persona crystals + subtle connecting arcs ONLY for real inter-persona edges.
+    if nodes.is_empty() {
+        let empty_label = if studio.editable {
+            "No personas seeded yet"
         } else {
-            p.muted.gamma_multiply(0.32_f32)
-        },
-    );
-    painter.line_segment(
-        [
-            Pos2::new(rect.left() + 14.0_f32, center.y),
-            Pos2::new(rect.right() - 14.0_f32, center.y),
-        ],
-        reticle,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(center.x, rect.top() + 8.0_f32),
-            Pos2::new(center.x, rect.bottom() - 8.0_f32),
-        ],
-        reticle,
-    );
-
-    if seeds.is_empty() {
-        // Honest empty aperture when no local personas exist yet.
-        painter.circle_filled(center, 2.5_f32, p.muted.gamma_multiply(0.45_f32));
-        let empty_galley = painter.layout_no_wrap(
-            "NO PERSONAS YET".to_owned(),
-            FontId::monospace(10.5_f32),
+            "Archived session"
+        };
+        let empty_g = painter.layout_no_wrap(
+            empty_label.to_owned(),
+            FontId::proportional(12.0_f32),
             p.muted,
         );
-        let text_size = empty_galley.size();
-        let pad = egui::vec2(6.0_f32, 3.0_f32);
-        let pill_size = text_size + pad * 2.0_f32;
-        let pill_bottom = rect.bottom() - 7.0_f32;
-        let pill_rect = Rect::from_min_max(
-            Pos2::new(center.x - pill_size.x * 0.5_f32, pill_bottom - pill_size.y),
-            Pos2::new(center.x + pill_size.x * 0.5_f32, pill_bottom),
-        );
-        painter.rect(
-            pill_rect,
-            egui::CornerRadius::same(6),
-            p.panel,
-            Stroke::new(0.75_f32, p.border.gamma_multiply(0.55_f32)),
-            egui::StrokeKind::Inside,
-        );
+        let ts = empty_g.size();
         painter.galley(
-            Pos2::new(
-                pill_rect.center().x - text_size.x * 0.5_f32,
-                pill_rect.center().y - text_size.y * 0.5_f32,
-            ),
-            empty_galley,
+            Pos2::new(rect.center().x - ts.x * 0.5_f32, crystal_mid_y - ts.y * 0.5_f32),
+            empty_g,
             p.muted,
         );
     } else {
-        // Sweeping honey-amber growth arc when real personas are present.
-        let arc_steps = 28usize;
-        let mut arc_pts = Vec::with_capacity(arc_steps + 1);
-        let a0 = -2.42_f32;
-        let a1 = -0.34_f32;
-        for i in 0..=arc_steps {
-            let t = (i as f32) / (arc_steps as f32);
-            let a = a0 + (a1 - a0) * t;
-            arc_pts.push(center + egui::vec2(a.cos() * r_mid, a.sin() * r_mid));
-        }
-        painter.add(egui::Shape::line(
-            arc_pts,
-            Stroke::new(
-                1.35_f32,
-                p.ink(p.amber)
-                    .gamma_multiply(if dark { 0.65_f32 } else { 0.85_f32 }),
-            ),
-        ));
-
-        // 4. Honest per-count constellation geometry for 1..=5 real personas.
-        let count = seeds.len().min(5);
-        let (layout, edges): (&[(f32, f32, f32)], &[(usize, usize, f32)]) = match count {
-            1 => (&[(0.50_f32, 0.50_f32, 46.0_f32)], &[]),
-            2 => (
-                &[(0.34_f32, 0.52_f32, 42.0_f32), (0.66_f32, 0.48_f32, 40.0_f32)],
-                &[(0, 1, -14.0_f32)],
-            ),
-            3 => (
-                &[
-                    (0.50_f32, 0.48_f32, 44.0_f32),
-                    (0.22_f32, 0.56_f32, 34.0_f32),
-                    (0.78_f32, 0.44_f32, 34.0_f32),
-                ],
-                &[(0, 1, -14.0_f32), (0, 2, 14.0_f32), (1, 2, -18.0_f32)],
-            ),
-            4 => (
-                &[
-                    (0.50_f32, 0.48_f32, 44.0_f32),
-                    (0.20_f32, 0.36_f32, 34.0_f32),
-                    (0.28_f32, 0.74_f32, 30.0_f32),
-                    (0.80_f32, 0.50_f32, 34.0_f32),
-                ],
-                &[
-                    (0, 1, -14.0_f32),
-                    (0, 2, 12.0_f32),
-                    (0, 3, -14.0_f32),
-                    (1, 2, -10.0_f32),
-                ],
-            ),
-            _ => (
-                &[
-                    (0.52_f32, 0.50_f32, 46.0_f32),
-                    (0.16_f32, 0.34_f32, 34.0_f32),
-                    (0.28_f32, 0.76_f32, 30.0_f32),
-                    (0.84_f32, 0.30_f32, 34.0_f32),
-                    (0.75_f32, 0.74_f32, 28.0_f32),
-                ],
-                &[
-                    (0, 1, -16.0_f32),
-                    (0, 2, 14.0_f32),
-                    (0, 3, -14.0_f32),
-                    (0, 4, 16.0_f32),
-                    (1, 2, -10.0_f32),
-                    (3, 4, 10.0_f32),
-                    (1, 3, -20.0_f32),
-                ],
-            ),
-        };
-        let nodes: Vec<(Pos2, f32, &str, &str, u64, Color32)> = seeds
+        // Draw subtle connecting arcs ONLY when real inter-persona interaction edges exist.
+        let real_edges: Vec<(usize, usize, u64)> = studio
+            .interaction_edges
             .iter()
-            .take(count)
-            .zip(layout)
-            .map(|((id, label, epoch, col), &(nx, ny, raw_d))| {
-                let d = (raw_d * (rect.height() / 118.0_f32).clamp(0.72_f32, 1.02_f32))
-                    .clamp(22.0_f32, 46.0_f32);
-                let pos = Pos2::new(
-                    rect.left() + nx * rect.width(),
-                    rect.top() + ny * rect.height(),
-                );
-                (pos, d, id.as_str(), label.as_str(), *epoch, *col)
-            })
+            .copied()
+            .filter(|&(ia, ib, count)| ia < shown && ib < shown && ia != ib && count > 0)
             .collect();
-
-        for &(ia, ib, bend) in edges {
-            if let (Some(a), Some(b)) = (nodes.get(ia), nodes.get(ib)) {
-                let mid = Pos2::new((a.0.x + b.0.x) * 0.5_f32, (a.0.y + b.0.y) * 0.5_f32 + bend);
+        if !real_edges.is_empty() {
+            let max_edge = real_edges
+                .iter()
+                .map(|&(_, _, c)| c)
+                .max()
+                .unwrap_or(1) as f32;
+            for (ia, ib, count) in real_edges {
+                let a = &nodes[ia];
+                let b = &nodes[ib];
+                let span = ia.abs_diff(ib) as f32;
+                let bend = -(8.0_f32 + (span - 1.0_f32) * 8.5_f32);
+                let ctrl = Pos2::new(
+                    (a.pos.x + b.pos.x) * 0.5_f32,
+                    ((a.pos.y + b.pos.y) * 0.5_f32 + bend).max(rect.top() + top_bar_h + 2.0_f32),
+                );
+                let weight = (count as f32 / max_edge).clamp(0.0_f32, 1.0_f32);
+                let edge_lit = hovered_node == Some(ia) || hovered_node == Some(ib);
+                let base_alpha = if edge_lit {
+                    if dark { 0.72_f32 } else { 0.84_f32 }
+                } else if dark {
+                    0.26_f32 + 0.24_f32 * weight
+                } else {
+                    0.34_f32 + 0.30_f32 * weight
+                };
                 let chord_col = p
-                    .ink(a.5.lerp_to_gamma(b.5, 0.5_f32))
-                    .gamma_multiply(if dark { 0.42_f32 } else { 0.70_f32 });
-                let bloom_col = chord_col.gamma_multiply(0.32_f32);
+                    .ink(a.color.lerp_to_gamma(b.color, 0.5_f32))
+                    .gamma_multiply(base_alpha);
+                let width = if edge_lit {
+                    1.35_f32 + 0.75_f32 * weight.sqrt()
+                } else {
+                    0.85_f32 + 0.80_f32 * weight.sqrt()
+                };
                 let steps = 16usize;
                 let mut pts = Vec::with_capacity(steps + 1);
                 for s in 0..=steps {
-                    let t = (s as f32) / (steps as f32);
+                    let t = s as f32 / steps as f32;
                     let omt = 1.0_f32 - t;
-                    let x = omt * omt * a.0.x + 2.0_f32 * omt * t * mid.x + t * t * b.0.x;
-                    let y = omt * omt * a.0.y + 2.0_f32 * omt * t * mid.y + t * t * b.0.y;
+                    let x = omt * omt * a.pos.x + 2.0_f32 * omt * t * ctrl.x + t * t * b.pos.x;
+                    let y = omt * omt * a.pos.y + 2.0_f32 * omt * t * ctrl.y + t * t * b.pos.y;
                     pts.push(Pos2::new(x, y));
                 }
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.0_f32, bloom_col)));
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(0.95_f32, chord_col)));
-                if ia == 0 {
-                    let pearl = pts[steps / 2];
-                    painter.circle_filled(pearl, 2.0_f32, p.ink(b.5).gamma_multiply(0.75_f32));
-                }
+                painter.add(egui::Shape::line(pts, Stroke::new(width, chord_col)));
             }
         }
 
-        // 5. Render each real persona node as an Optical Astrolabe crystal with authentic epoch.
-        for &(pos, diameter, id, label, epoch, col) in nodes.iter().rev() {
-            let glow_r = diameter * 0.72_f32;
-            painter.circle_filled(
-                pos,
-                glow_r,
-                col.gamma_multiply(if dark { 0.14_f32 } else { 0.08_f32 }),
+        // Render each real persona crystal + cleanly legible name + epoch (`e2` when > 1) beneath.
+        for (i, node) in nodes.iter().enumerate() {
+            let is_hov = hovered_node == Some(i);
+            let glow_r = node.diameter * if is_hov { 0.80_f32 } else { 0.66_f32 };
+            let glow_a = if is_hov {
+                if dark { 0.24_f32 } else { 0.14_f32 }
+            } else if dark {
+                0.13_f32
+            } else {
+                0.075_f32
+            };
+            painter.circle_filled(node.pos, glow_r, node.color.gamma_multiply(glow_a));
+            let sigil_rect = Rect::from_center_size(node.pos, Vec2::splat(node.diameter));
+            let spec = seeded_crystal_spec(
+                &node.person.id,
+                &node.person.label,
+                node.person.epoch,
             );
-            let sigil_rect = Rect::from_center_size(pos, Vec2::splat(diameter));
-            let spec = seeded_crystal_spec(id, label, epoch);
-            design::persona_sigil(ui, sigil_rect, label, col, &spec);
+            design::persona_sigil(ui, sigil_rect, &node.person.label, node.color, &spec);
+
+            let label_max_w = (slot_w - 6.0_f32).max(28.0_f32);
+            let mut label_job = egui::text::LayoutJob::default();
+            label_job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
+            let name_col = if is_hov {
+                p.ink(node.color)
+            } else {
+                p.text
+            };
+            label_job.append(
+                node.person.label.as_str(),
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: FontId::new(
+                        11.5_f32,
+                        if is_hov {
+                            theme::font_semibold()
+                        } else {
+                            theme::font_medium()
+                        },
+                    ),
+                    color: name_col,
+                    ..Default::default()
+                },
+            );
+            if node.person.epoch > 1 {
+                label_job.append(
+                    &format!(" e{}", node.person.epoch),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::monospace(10.0_f32),
+                        color: if is_hov { p.ink(node.color) } else { p.muted },
+                        ..Default::default()
+                    },
+                );
+            }
+            let lg = painter.layout_job(label_job);
+            let lw = lg.size().x;
+            let lh = lg.size().y;
+            let label_y = (node.pos.y + node.diameter * 0.5_f32 + 4.0_f32)
+                .min(rect.bottom() - lh - 4.0_f32);
+            painter.galley(Pos2::new(node.pos.x - lw * 0.5_f32, label_y), lg, name_col);
+        }
+
+        if extra_people > 0 {
+            let more_g = painter.layout_no_wrap(
+                format!("+{extra_people}"),
+                FontId::monospace(10.0_f32),
+                p.muted,
+            );
+            let ms = more_g.size();
+            painter.galley(
+                Pos2::new(rect.right() - ms.x - 8.0_f32, rect.bottom() - ms.y - 5.0_f32),
+                more_g,
+                p.muted,
+            );
         }
     }
 
-    // 6. Corner registration brackets + crisp well frame.
-    let tick_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.ink(p.accent), 0.30_f32));
-    let ins = 6.0_f32;
-    let arm = 7.0_f32;
-    let (l, r, t, b) = (
-        rect.left() + ins,
-        rect.right() - ins,
-        rect.top() + ins,
-        rect.bottom() - ins,
-    );
-    painter.line_segment([Pos2::new(l, t), Pos2::new(l + arm, t)], tick_stroke);
-    painter.line_segment([Pos2::new(l, t), Pos2::new(l, t + arm)], tick_stroke);
-    painter.line_segment([Pos2::new(r, t), Pos2::new(r - arm, t)], tick_stroke);
-    painter.line_segment([Pos2::new(r, t), Pos2::new(r, t + arm)], tick_stroke);
-    painter.line_segment([Pos2::new(l, b), Pos2::new(l + arm, b)], tick_stroke);
-    painter.line_segment([Pos2::new(l, b), Pos2::new(l, b - arm)], tick_stroke);
-    painter.line_segment([Pos2::new(r, b), Pos2::new(r - arm, b)], tick_stroke);
-    painter.line_segment([Pos2::new(r, b), Pos2::new(r, b - arm)], tick_stroke);
-
+    // 5. Clean plinth frame (accented gently when hovered so click-to-open is clear).
+    let frame_col = if plinth_hovered {
+        p.border.lerp_to_gamma(p.ink(lead_col), 0.52_f32)
+    } else {
+        p.border.lerp_to_gamma(p.hairline, 0.5_f32)
+    };
     painter.rect_stroke(
         rect,
         corner,
-        Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.hairline, 0.5_f32)),
+        Stroke::new(if plinth_hovered { 1.15_f32 } else { 1.0_f32 }, frame_col),
         egui::StrokeKind::Inside,
     );
+
+    clicked_any
 }
 
 #[derive(Default)]
 struct TileAction {
     open: bool,
     clone_ensemble: bool,
+    hovered: bool,
 }
 
 fn workspace_tile(
     ui: &mut Ui,
     entry: &SavedWorkspace,
+    saved_idx: usize,
     tile_h: f32,
     is_cursor: bool,
 ) -> TileAction {
     let root = &entry.path;
+    let name = entry.display_title.as_str();
     let (r, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), tile_h), Sense::click());
     let enabled = ui.is_enabled();
     if !ui.is_rect_visible(r) {
         response.widget_info(|| {
-            let (name, _) = workspace_display_title(root);
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 enabled,
@@ -2344,7 +2506,6 @@ fn workspace_tile(
     }
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let (name, promoted_from_state) = workspace_display_title(root);
     let ui_ref: &Ui = ui;
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -2354,53 +2515,55 @@ fn workspace_tile(
         )
     });
 
-    // Collect up to 5 persona hues for the spectrum hairline and miniature constellation.
-    let persona_hues: Vec<Color32> = entry
+    // Data-proportional spectrum segments (already ordered by accepted turns descending).
+    let persona_segments: Vec<(Color32, u64)> = entry
         .people
         .iter()
         .take(5)
-        .map(|(id, _, _)| neural::persona_color(id))
+        .map(|person| (neural::persona_color(&person.id), person.accepted_turns))
         .collect();
 
-    // Match the workspace's lead persona color when available; otherwise use a deterministic hash accent.
-    let accent = if let Some(&lead_hue) = persona_hues.first() {
+    // Lead contributor drives the subtle accent when personas exist.
+    let accent = if let Some(&(lead_hue, _)) = persona_segments.first() {
         lead_hue
     } else {
-        let fallback_accents = [
-            Color32::from_rgb(206, 134, 96),
-            Color32::from_rgb(106, 162, 132),
-            Color32::from_rgb(104, 146, 174),
-            Color32::from_rgb(154, 124, 172),
-        ];
+        let fallback_accents = [p.accent, p.green, p.blue, p.purple];
         let hash = name
             .bytes()
             .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
         fallback_accents[hash % fallback_accents.len()]
     };
     let accent_ink = p.ink(accent);
-    let active = response.hovered() || response.has_focus() || is_cursor;
+    let pointer_on_card = response.hovered() || response.contains_pointer();
+    let active = pointer_on_card || response.has_focus() || is_cursor;
     let pressed = response.is_pointer_button_down_on();
     let painter = ui_ref.painter();
 
-    // Soft elevation shadow that deepens cleanly on hover/focus.
-    if active && !pressed {
-        painter.rect_filled(
-            r.translate(egui::vec2(0.0_f32, 3.0_f32)).expand(0.5_f32),
-            10,
-            Color32::from_black_alpha(if dark { 72 } else { 22 }),
-        );
-        painter.rect_filled(
-            r.translate(egui::vec2(0.0_f32, 1.0_f32)),
-            10,
-            Color32::from_black_alpha(if dark { 42 } else { 14 }),
-        );
+    // Subtle elevation shadow in both Graphite Dark and Paper Light that deepens on hover/focus.
+    let shadow = if active && !pressed {
+        egui::Shadow {
+            offset: [0, 4],
+            blur: if dark { 16 } else { 14 },
+            spread: 0,
+            color: if dark {
+                Color32::from_rgba_unmultiplied(4, 5, 8, 92)
+            } else {
+                Color32::from_rgba_unmultiplied(28, 25, 22, 24)
+            },
+        }
+    } else if dark {
+        egui::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(4, 5, 8, 56),
+        }
     } else {
-        painter.rect_filled(
-            r.translate(egui::vec2(0.0_f32, 1.5_f32)),
-            10,
-            Color32::from_black_alpha(if dark { 34 } else { 11 }),
-        );
-    }
+        p.shadow()
+    };
+    painter.add(egui::Shape::from(
+        shadow.as_shape(r, egui::CornerRadius::same(10)),
+    ));
 
     let fill = if pressed {
         p.panel
@@ -2418,10 +2581,10 @@ fn workspace_tile(
     };
 
     let border_stroke = if response.has_focus() || is_cursor {
-        Stroke::new(1.6_f32, p.accent)
+        Stroke::new(1.5_f32, p.accent)
     } else if active {
         Stroke::new(
-            1.5_f32,
+            1.35_f32,
             accent_ink.lerp_to_gamma(accent, if dark { 0.25_f32 } else { 0.15_f32 }),
         )
     } else {
@@ -2429,20 +2592,22 @@ fn workspace_tile(
     };
     painter.rect_filled(r, 10, fill);
 
-    // Subtle atmospheric interior top wash clipped cleanly inside the card's rounded top corners.
-    if r.width() > 24.0_f32 && r.height() > 30.0_f32 {
+    // Subtle atmospheric top wash scaled by activity (calm for 0-turn studios).
+    let has_turns = persona_segments.iter().any(|&(_, t)| t > 0);
+    if r.width() > 24.0_f32 && r.height() > 30.0_f32 && (has_turns || active) {
         let wash_bands: [(f32, f32, f32); 3] = [
-            (26.0_f32, 0.032_f32, 0.018_f32),
-            (18.0_f32, 0.066_f32, 0.038_f32),
-            (10.0_f32, 0.100_f32, 0.060_f32),
+            (26.0_f32, 0.028_f32, 0.015_f32),
+            (17.0_f32, 0.056_f32, 0.032_f32),
+            (9.0_f32, 0.085_f32, 0.050_f32),
         ];
-        let boost = if active { 1.22_f32 } else { 1.0_f32 };
+        let boost = if active { 1.24_f32 } else { 0.90_f32 };
         for (h, dark_t, light_t) in wash_bands {
             let band_rect = Rect::from_min_max(
                 Pos2::new(r.left() + 1.0_f32, r.top() + 1.0_f32),
                 Pos2::new(r.right() - 1.0_f32, r.top() + 1.0_f32 + h),
             );
-            let tint = fill.lerp_to_gamma(accent, (if dark { dark_t } else { light_t }) * boost);
+            let tint =
+                fill.lerp_to_gamma(accent, (if dark { dark_t } else { light_t }) * boost);
             painter.rect_filled(
                 band_rect,
                 egui::CornerRadius {
@@ -2456,14 +2621,22 @@ fn workspace_tile(
         }
     }
 
-    // Multi-persona top spectrum hairline nestled cleanly between the top rounded corners.
+    // Data-proportional top spectrum bar (6% floor, calm hairline for 0-turn studios).
     if r.width() > 28.0_f32 {
         let hairline_h = if active { 3.0_f32 } else { 2.5_f32 };
         let hairline_rect = Rect::from_min_max(
             Pos2::new(r.left() + 10.0_f32, r.top() + 1.0_f32),
             Pos2::new(r.right() - 10.0_f32, r.top() + 1.0_f32 + hairline_h),
         );
-        paint_spectrum_bar(painter, hairline_rect, &persona_hues, accent, p, dark, active);
+        paint_spectrum_bar(
+            painter,
+            hairline_rect,
+            &persona_segments,
+            accent,
+            p,
+            dark,
+            active,
+        );
     }
 
     painter.rect_stroke(r, 10, border_stroke, egui::StrokeKind::Inside);
@@ -2472,143 +2645,6 @@ fn workspace_tile(
     let inner_left = r.left() + pad_x;
     let inner_right = r.right() - pad_x;
     let inner_w = (inner_right - inner_left).max(1.0_f32);
-
-    // Row 1: Accent stamp + kind/recency/route metadata + Needs-You indicator + constellation + open chip.
-    let stamp = Rect::from_min_size(
-        Pos2::new(inner_left, r.top() + 12.0_f32),
-        Vec2::splat(30.0_f32),
-    );
-    let stamp_fill = p
-        .panel
-        .lerp_to_gamma(accent, if dark { 0.22_f32 } else { 0.13_f32 });
-    let stamp_ink = p.ink_on(accent, stamp_fill);
-    let stamp_stroke = Stroke::new(
-        1.0_f32,
-        if dark {
-            accent.gamma_multiply(0.36_f32)
-        } else {
-            stamp_ink.gamma_multiply(0.46_f32)
-        },
-    );
-    painter.rect(stamp, 8, stamp_fill, stamp_stroke, egui::StrokeKind::Inside);
-    theme::paint_icon(
-        painter,
-        stamp.shrink(7.0_f32),
-        if entry.editable {
-            Icon::Folder
-        } else {
-            Icon::Sessions
-        },
-        stamp_ink,
-    );
-
-    let open_chip = Rect::from_center_size(
-        Pos2::new(inner_right - 12.0_f32, stamp.center().y),
-        Vec2::splat(24.0_f32),
-    );
-    let open_chip_fill = if active {
-        p.panel
-            .lerp_to_gamma(accent, if dark { 0.22_f32 } else { 0.13_f32 })
-    } else {
-        p.panel.lerp_to_gamma(p.header, 0.65_f32)
-    };
-    let open_arrow_ink = if active {
-        p.ink_on(accent, open_chip_fill)
-    } else {
-        p.muted
-    };
-    let open_chip_stroke = if active {
-        if dark {
-            accent.gamma_multiply(0.45_f32)
-        } else {
-            open_arrow_ink.gamma_multiply(0.46_f32)
-        }
-    } else {
-        p.panel.lerp_to_gamma(p.border, 0.75_f32)
-    };
-    painter.rect(
-        open_chip,
-        7,
-        open_chip_fill,
-        Stroke::new(1.0_f32, open_chip_stroke),
-        egui::StrokeKind::Inside,
-    );
-    let arrow_pos = Pos2::new(
-        open_chip.center().x + if active { 1.0_f32 } else { 0.0_f32 },
-        open_chip.center().y + if active { -1.0_f32 } else { 0.0_f32 },
-    );
-    painter.text(
-        arrow_pos,
-        Align2::CENTER_CENTER,
-        "↗",
-        FontId::proportional(14.0_f32),
-        open_arrow_ink,
-    );
-
-    let mut right_edge = open_chip.left() - 8.0_f32;
-    let show_constellation = !persona_hues.is_empty() && inner_w >= 210.0_f32;
-    if show_constellation {
-        let constellation_rect = Rect::from_center_size(
-            Pos2::new(right_edge - 23.0_f32, stamp.center().y),
-            egui::vec2(46.0_f32, 24.0_f32),
-        );
-        paint_persona_constellation(painter, constellation_rect, &persona_hues, p, dark, active);
-        right_edge = constellation_rect.left() - 8.0_f32;
-    }
-
-    // Amber Needs-You indicator dot when operator attention is required.
-    if entry.needs_attention > 0 && right_edge > stamp.right() + 92.0_f32 {
-        let attn_text = format!("{}", entry.needs_attention);
-        let attn_fill = p.wash(p.amber);
-        let attn_ink = p.ink_on(p.amber, attn_fill);
-        let attn_g = egui::WidgetText::from(
-            RichText::new(&attn_text)
-                .monospace()
-                .size(10.5_f32)
-                .strong()
-                .color(attn_ink),
-        )
-        .into_galley(
-            ui_ref,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Body,
-        );
-        let pill_w = (attn_g.size().x + 20.0_f32).ceil();
-        let pill_rect = Rect::from_center_size(
-            Pos2::new(right_edge - pill_w * 0.5_f32, stamp.center().y),
-            egui::vec2(pill_w, 20.0_f32),
-        );
-        painter.rect(
-            pill_rect,
-            10.0_f32,
-            attn_fill,
-            Stroke::new(0.85_f32, p.border_for(p.amber)),
-            egui::StrokeKind::Inside,
-        );
-        let dot_c = Pos2::new(pill_rect.left() + 8.0_f32, pill_rect.center().y);
-        painter.circle_filled(dot_c, 3.6_f32, attn_ink.gamma_multiply(0.24_f32));
-        painter.circle_filled(dot_c, 2.2_f32, attn_ink);
-        let gh = attn_g.size().y;
-        painter.galley(
-            Pos2::new(pill_rect.left() + 14.0_f32, pill_rect.center().y - gh * 0.5_f32),
-            attn_g,
-            attn_ink,
-        );
-        right_edge = pill_rect.left() - 7.0_f32;
-    }
-
-    let kind = if entry.editable {
-        "Studio"
-    } else {
-        "Archive"
-    };
-    let recent = format_relative_recency(entry.last_activity.or(entry.opened), entry.editable);
-    let recency_line = if let Some(tag) = entry.route_tag.as_deref() {
-        format!("{recent} · {tag}")
-    } else {
-        recent.clone()
-    };
 
     let galley = |text: RichText, width: f32| {
         egui::WidgetText::from(text).into_galley(
@@ -2619,133 +2655,63 @@ fn workspace_tile(
         )
     };
 
-    let meta_x = stamp.right() + 10.0_f32;
-    let meta_w = (right_edge - meta_x).max(1.0_f32);
-    let kind_galley = galley(
-        RichText::new(kind).size(12.0_f32).strong().color(p.text),
-        meta_w,
-    );
-    let recent_galley = galley(
-        RichText::new(recency_line.as_str())
-            .size(11.5_f32)
-            .color(p.muted),
-        meta_w,
-    );
-    painter.galley(
-        Pos2::new(meta_x, stamp.top() + 1.0_f32),
-        kind_galley,
-        p.text,
-    );
-    painter.galley(
-        Pos2::new(meta_x, stamp.bottom() - recent_galley.size().y - 1.0_f32),
-        recent_galley,
-        p.muted,
-    );
+    // Row 1: Quiet recency/route (only show `Archive` badge when `!editable`), split status pills,
+    // and hover-revealed `Open ↗` affordance (zero static `[↗]` or `[📁] Studio` repetition).
+    let row1_cy = r.top() + 21.0_f32;
+    let mut right_edge = inner_right;
 
-    let divider_y = r.bottom() - 37.0_f32;
-
-    // Row 2: Editorial serif workspace title (Unicode-safe Instrument Serif).
-    let title_y = r.top() + 48.0_f32;
-    let title_galley = galley(design::safe_display(name.as_str(), 21.5_f32, p.text), inner_w);
-    let title_h = title_galley.size().y;
-    let title_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
-        Pos2::new(inner_left, title_y - 2.0_f32),
-        Pos2::new(inner_right, (title_y + title_h + 4.0_f32).min(divider_y)),
-    )));
-    title_clip.galley(Pos2::new(inner_left, title_y), title_galley, p.text);
-
-    // Row 3: Smart middle-elided directory path hint.
-    let path_y = title_y + title_h + 1.5_f32;
-    let mut content_bottom = path_y + 13.0_f32;
-    let path_hint = if promoted_from_state {
-        abbreviate_home(root)
-    } else {
-        abbreviated_parent(root)
-    };
-    if !path_hint.is_empty() {
-        let path_galley = fit_path_label(ui_ref, &path_hint, inner_w, 11.0_f32, p.muted);
-        content_bottom = path_y + path_galley.size().y;
-        painter.galley(Pos2::new(inner_left, path_y), path_galley, p.muted);
-    }
-
-    // Optional Row 3b: 1-line active brief preview when a studio has issued work.
-    if let Some(brief) = entry.active_brief.as_deref() {
-        let brief_y = content_bottom + 4.0_f32;
-        if brief_y + 15.0_f32 < divider_y - 20.0_f32 {
-            let brief_col = p.text.lerp_to_gamma(p.muted, if dark { 0.36_f32 } else { 0.28_f32 });
-            let brief_galley = galley(
-                RichText::new(brief).size(12.0_f32).italics().color(brief_col),
-                inner_w,
+    // Reveal `Open ↗` only on hover/focus/cursor.
+    if active {
+        let open_fill = p
+            .panel
+            .lerp_to_gamma(accent, if dark { 0.22_f32 } else { 0.13_f32 });
+        let open_ink = p.ink_on(accent, open_fill);
+        let open_g = egui::WidgetText::from(design::semibold("Open ↗", 11.0_f32).color(open_ink))
+            .into_galley(
+                ui_ref,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
             );
-            content_bottom = brief_y + brief_galley.size().y;
-            painter.galley(Pos2::new(inner_left, brief_y), brief_galley, brief_col);
-        }
+        let pill_w = (open_g.size().x + 14.0_f32).ceil();
+        let open_rect = Rect::from_center_size(
+            Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
+            egui::vec2(pill_w, 20.0_f32),
+        );
+        let open_stroke = if dark {
+            accent.gamma_multiply(0.45_f32)
+        } else {
+            open_ink.gamma_multiply(0.42_f32)
+        };
+        painter.rect(
+            open_rect,
+            6,
+            open_fill,
+            Stroke::new(1.0_f32, open_stroke),
+            egui::StrokeKind::Inside,
+        );
+        let ow = open_g.size().x;
+        let oh = open_g.size().y;
+        painter.galley(
+            Pos2::new(open_rect.center().x - ow * 0.5_f32, open_rect.center().y - oh * 0.5_f32),
+            open_g,
+            open_ink,
+        );
+        right_edge = open_rect.left() - 6.0_f32;
     }
 
-    // Row 4: Compact dot-separated telemetry strip (clean editorial typography, zero pill clutter).
-    let telemetry_cy = ((content_bottom + divider_y) * 0.5_f32)
-        .max(content_bottom + 9.0_f32)
-        .min(divider_y - 10.0_f32);
-    let mut metrics: Vec<(String, Color32, bool)> = Vec::with_capacity(4);
-    if entry.editable {
-        let p_n = entry.people.len();
-        metrics.push((
-            format!("{p_n} {}", if p_n == 1 { "persona" } else { "personas" }),
-            accent,
-            p_n > 0,
-        ));
-        if entry.open_works > 0 {
-            metrics.push((
-                format!("{} open", entry.open_works),
-                theme::BLUE,
-                true,
-            ));
-        } else {
-            let w_n = entry.tasks;
-            metrics.push((
-                format!("{w_n} {}", if w_n == 1 { "work" } else { "works" }),
-                theme::BLUE,
-                w_n > 0,
-            ));
-        }
-        let d_n = entry.deliveries;
-        metrics.push((
-            format!("{d_n} {}", if d_n == 1 { "delivery" } else { "deliveries" }),
-            theme::GREEN,
-            d_n > 0,
-        ));
-    } else {
-        metrics.push(("Read-only archive".to_owned(), accent, true));
-    }
-    let mut tx = inner_left;
-    for (idx, (label, hue, is_active)) in metrics.into_iter().enumerate() {
-        if idx > 0 {
-            let sep_g = egui::WidgetText::from(RichText::new("·").size(11.0_f32).color(p.muted))
-                .into_galley(
-                    ui_ref,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Body,
-                );
-            let sw = sep_g.size().x;
-            let sh = sep_g.size().y;
-            if tx + sw + 24.0_f32 > inner_right {
-                break;
-            }
-            painter.galley(Pos2::new(tx, telemetry_cy - sh * 0.5_f32), sep_g, p.muted);
-            tx += sw + 6.0_f32;
-        }
-        let dot_col = if is_active { p.ink(hue) } else { p.muted };
-        let text_col = if is_active {
-            p.text.lerp_to_gamma(p.muted, 0.20_f32)
-        } else {
-            p.muted
-        };
-        let mg = egui::WidgetText::from(
-            RichText::new(label.as_str())
+    // Track pill rects so each badge gets a crisp dedicated hover tooltip without blocking clicks.
+    let mut paused_pill_rect: Option<Rect> = None;
+    let mut awaiting_pill_rect: Option<Rect> = None;
+
+    // Muted `• N paused` pill when controls are paused.
+    if entry.paused_controls > 0 && right_edge > inner_left + 110.0_f32 {
+        let paused_text = format!("{} paused", entry.paused_controls);
+        let paused_g = egui::WidgetText::from(
+            RichText::new(&paused_text)
                 .monospace()
                 .size(10.5_f32)
-                .color(text_col),
+                .color(p.muted),
         )
         .into_galley(
             ui_ref,
@@ -2753,29 +2719,268 @@ fn workspace_tile(
             f32::INFINITY,
             egui::TextStyle::Body,
         );
-        let item_w = 10.0_f32 + mg.size().x;
-        if tx > inner_left && tx + item_w > inner_right {
-            break;
+        let pill_w = (paused_g.size().x + 18.0_f32).ceil();
+        if right_edge - pill_w > inner_left + 84.0_f32 {
+            let pill_rect = Rect::from_center_size(
+                Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
+                egui::vec2(pill_w, 19.0_f32),
+            );
+            painter.rect(
+                pill_rect,
+                9.5_f32,
+                p.header,
+                Stroke::new(0.8_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
+            let dot_c = Pos2::new(pill_rect.left() + 7.5_f32, pill_rect.center().y);
+            painter.circle_filled(dot_c, 2.1_f32, p.muted);
+            let gh = paused_g.size().y;
+            painter.galley(
+                Pos2::new(pill_rect.left() + 13.0_f32, pill_rect.center().y - gh * 0.5_f32),
+                paused_g,
+                p.muted,
+            );
+            paused_pill_rect = Some(pill_rect);
+            right_edge = pill_rect.left() - 6.0_f32;
         }
-        painter.circle_filled(Pos2::new(tx + 2.5_f32, telemetry_cy), 2.3_f32, dot_col);
-        let mh = mg.size().y;
-        let mw = mg.size().x;
-        painter.galley(Pos2::new(tx + 9.0_f32, telemetry_cy - mh * 0.5_f32), mg, text_col);
-        tx += 9.0_f32 + mw + 6.0_f32;
     }
 
-    // Divider above footer persona roster.
+    // Amber `• N awaiting you` pill when open human requests require operator reply.
+    if entry.open_human_requests > 0 && right_edge > inner_left + 92.0_f32 {
+        let attn_text = format!("{} awaiting you", entry.open_human_requests);
+        let attn_fill = p.wash(p.amber);
+        let attn_ink = p.ink_on(p.amber, attn_fill);
+        let attn_g = egui::WidgetText::from(
+            design::mono_bold(&attn_text, 10.5_f32).color(attn_ink),
+        )
+        .into_galley(
+            ui_ref,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let pill_w = (attn_g.size().x + 18.0_f32).ceil();
+        if right_edge - pill_w > inner_left + 68.0_f32 {
+            let pill_rect = Rect::from_center_size(
+                Pos2::new(right_edge - pill_w * 0.5_f32, row1_cy),
+                egui::vec2(pill_w, 19.0_f32),
+            );
+            painter.rect(
+                pill_rect,
+                9.5_f32,
+                attn_fill,
+                Stroke::new(0.85_f32, p.border_for(p.amber)),
+                egui::StrokeKind::Inside,
+            );
+            let dot_c = Pos2::new(pill_rect.left() + 7.5_f32, pill_rect.center().y);
+            painter.circle_filled(dot_c, 3.4_f32, attn_ink.gamma_multiply(0.24_f32));
+            painter.circle_filled(dot_c, 2.1_f32, attn_ink);
+            let gh = attn_g.size().y;
+            painter.galley(
+                Pos2::new(pill_rect.left() + 13.0_f32, pill_rect.center().y - gh * 0.5_f32),
+                attn_g,
+                attn_ink,
+            );
+            awaiting_pill_rect = Some(pill_rect);
+            right_edge = pill_rect.left() - 6.0_f32;
+        }
+    }
+
+    let recent = format_relative_recency(entry.last_activity.or(entry.opened), entry.editable);
+    let recency_line = if let Some(tag) = entry.route_tag.as_deref() {
+        format!("{recent} · {tag}")
+    } else {
+        recent
+    };
+    let mut meta_x = inner_left;
+    if !entry.editable {
+        // Show `Archive` badge only for read-only archives (never repeat `[📁] Studio` on editable studios).
+        let badge_fill = p
+            .panel
+            .lerp_to_gamma(accent, if dark { 0.18_f32 } else { 0.10_f32 });
+        let badge_ink = p.ink_on(accent, badge_fill);
+        let badge_g = egui::WidgetText::from(
+            design::semibold("Archive", 10.5_f32).color(badge_ink),
+        )
+        .into_galley(
+            ui_ref,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let bw = (badge_g.size().x + 24.0_f32).ceil();
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(meta_x, row1_cy - 9.5_f32),
+            egui::vec2(bw, 19.0_f32),
+        );
+        let badge_stroke = if dark {
+            accent.gamma_multiply(0.36_f32)
+        } else {
+            badge_ink.gamma_multiply(0.38_f32)
+        };
+        painter.rect(
+            badge_rect,
+            6,
+            badge_fill,
+            Stroke::new(0.85_f32, badge_stroke),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(badge_rect.left() + 10.0_f32, badge_rect.center().y),
+            Vec2::splat(11.0_f32),
+        );
+        theme::paint_icon(painter, icon_rect, Icon::Sessions, badge_ink);
+        let bh = badge_g.size().y;
+        painter.galley(
+            Pos2::new(badge_rect.left() + 18.0_f32, badge_rect.center().y - bh * 0.5_f32),
+            badge_g,
+            badge_ink,
+        );
+        meta_x = badge_rect.right() + 7.0_f32;
+    }
+
+    let meta_w = (right_edge - meta_x).max(1.0_f32);
+    let recency_g = galley(
+        RichText::new(recency_line.as_str()).size(11.5_f32).color(p.muted),
+        meta_w,
+    );
+    painter.galley(
+        Pos2::new(meta_x, row1_cy - recency_g.size().y * 0.5_f32),
+        recency_g,
+        p.muted,
+    );
+
+    let divider_y = r.bottom() - 42.0_f32;
+
+    // Row 2: Workspace title with middle-elision for long folder slugs so duplicate prefixes stay distinct.
+    let title_y = r.top() + 38.0_f32;
+    let title_galley = fit_title_label(ui_ref, name, inner_w, 21.5_f32, p.text);
+    let title_h = title_galley.size().y;
+    let title_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
+        Pos2::new(inner_left, title_y - 2.0_f32),
+        Pos2::new(inner_right, (title_y + title_h + 4.0_f32).min(divider_y)),
+    )));
+    title_clip.galley(Pos2::new(inner_left, title_y), title_galley, p.text);
+    let mut content_bottom = title_y + title_h;
+
+    // Row 3: Suppress path when parent is the default `editable-workspaces` folder; show custom paths only.
+    if !entry.is_default_parent {
+        let path_y = content_bottom + 2.0_f32;
+        let path_hint = if entry.promoted_from_state {
+            abbreviate_home(root)
+        } else {
+            abbreviated_parent(root)
+        };
+        if !path_hint.is_empty() {
+            let path_galley = fit_path_label(ui_ref, &path_hint, inner_w, 11.5_f32, p.muted);
+            content_bottom = path_y + path_galley.size().y;
+            painter.galley(Pos2::new(inner_left, path_y), path_galley, p.muted);
+        }
+    }
+
+    // Optional Row 3b: Crisp upright 1-line active brief preview when a studio has issued work.
+    if let Some(brief) = entry.active_brief.as_deref() {
+        let brief_y = content_bottom + 5.0_f32;
+        if brief_y + 16.0_f32 < divider_y - 22.0_f32 {
+            let brief_galley = galley(
+                RichText::new(brief).size(12.5_f32).color(p.muted),
+                inner_w,
+            );
+            content_bottom = brief_y + brief_galley.size().y;
+            painter.galley(Pos2::new(inner_left, brief_y), brief_galley, p.muted);
+        }
+    }
+
+    // Row 4: Merged single-LayoutJob telemetry strip (1 galley instead of 5 per card).
+    let telemetry_cy = ((content_bottom + divider_y) * 0.5_f32)
+        .max(content_bottom + 10.0_f32)
+        .min(divider_y - 11.0_f32);
+    let mut row4_job = egui::text::LayoutJob::default();
+    row4_job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+    let append_metric =
+        |job: &mut egui::text::LayoutJob, idx: usize, label: &str, hue: Color32, is_active: bool| {
+            if idx > 0 {
+                job.append(
+                    "  ·  ",
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(11.0_f32),
+                        color: p.muted,
+                        ..Default::default()
+                    },
+                );
+            }
+            let dot_col = if is_active { p.ink(hue) } else { p.muted };
+            let text_col = if is_active {
+                p.text.lerp_to_gamma(p.muted, 0.22_f32)
+            } else {
+                p.muted
+            };
+            job.append(
+                "• ",
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: FontId::proportional(11.5_f32),
+                    color: dot_col,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                label,
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: FontId::monospace(11.0_f32),
+                    color: text_col,
+                    ..Default::default()
+                },
+            );
+        };
+    if entry.editable {
+        let p_n = entry.people.len();
+        let p_lbl = format!("{p_n} {}", if p_n == 1 { "persona" } else { "personas" });
+        append_metric(&mut row4_job, 0, &p_lbl, accent, p_n > 0);
+        let w_lbl = if entry.open_works > 0 {
+            format!("{} open", entry.open_works)
+        } else {
+            let w_n = entry.tasks;
+            format!("{w_n} {}", if w_n == 1 { "work" } else { "works" })
+        };
+        append_metric(
+            &mut row4_job,
+            1,
+            &w_lbl,
+            p.blue,
+            entry.open_works > 0 || entry.tasks > 0,
+        );
+        let d_n = entry.deliveries;
+        let d_lbl = format!(
+            "{d_n} {}",
+            if d_n == 1 { "delivery" } else { "deliveries" }
+        );
+        append_metric(&mut row4_job, 2, &d_lbl, p.green, d_n > 0);
+    } else {
+        append_metric(&mut row4_job, 0, "Read-only archive", accent, true);
+    }
+    let row4_galley = painter.layout_job(row4_job);
+    painter.galley(
+        Pos2::new(inner_left, telemetry_cy - row4_galley.size().y * 0.5_f32),
+        row4_galley,
+        p.muted,
+    );
+
+    // Crisp hairline divider above the color-tinted persona identity footer.
     if r.width() > pad_x * 2.0_f32 {
         painter.hline(
             r.shrink2(egui::vec2(pad_x, 0.0_f32)).x_range(),
             divider_y,
-            Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.65_f32)),
+            Stroke::new(1.0_f32, p.hairline),
         );
     }
 
-    // Row 5: Footer evolved persona crystal chips using real epochs.
-    let chip_cy = r.bottom() - 18.5_f32;
-    let chip_h = 23.0_f32;
+    // Row 5: Color-tinted bordered persona identity pills (20px crystal + 12pt calibrated chip_ink).
+    let chip_cy = r.bottom() - 21.0_f32;
+    let chip_h = 26.0_f32;
+    let crystal_d = 20.0_f32;
     if entry.people.is_empty() {
         let empty_label = if entry.editable {
             "Ready for personas"
@@ -2796,36 +3001,36 @@ fn workspace_tile(
         let max_right = inner_right;
         let total = entry.people.len();
         let mut shown = 0usize;
-        for (idx, (id, label, epoch)) in entry.people.iter().enumerate() {
+        for (idx, person) in entry.people.iter().enumerate() {
             let remaining_after = total.saturating_sub(idx + 1);
             let overflow_reserve = if remaining_after > 0 {
-                44.0_f32
+                42.0_f32
             } else {
                 0.0_f32
             };
             let avail_for_chip = max_right - x - overflow_reserve;
-            if shown > 0 && avail_for_chip < 66.0_f32 {
+            if shown > 0 && avail_for_chip < 68.0_f32 {
                 break;
             }
-            let color = neural::persona_color(id);
+            let color = neural::persona_color(&person.id);
             let chip_fill = p
                 .panel
                 .lerp_to_gamma(color, if dark { 0.17_f32 } else { 0.10_f32 });
             let chip_ink = p.ink_on(color, chip_fill);
             let max_text_w = if remaining_after == 0 {
-                (avail_for_chip - 34.0_f32).max(1.0_f32)
+                (avail_for_chip - 36.0_f32).max(1.0_f32)
             } else if shown == 0 {
-                let fair_cap = ((inner_w - 50.0_f32) * 0.52_f32).clamp(96.0_f32, 168.0_f32);
-                (avail_for_chip - 34.0_f32).clamp(1.0_f32, fair_cap)
+                let fair_cap = ((inner_w - 48.0_f32) * 0.50_f32).clamp(90.0_f32, 160.0_f32);
+                (avail_for_chip - 36.0_f32).clamp(1.0_f32, fair_cap)
             } else {
-                let fair_cap = ((inner_w - 50.0_f32) * 0.44_f32).clamp(84.0_f32, 140.0_f32);
-                (avail_for_chip - 34.0_f32).clamp(1.0_f32, fair_cap)
+                let fair_cap = ((inner_w - 48.0_f32) * 0.42_f32).clamp(80.0_f32, 134.0_f32);
+                (avail_for_chip - 36.0_f32).clamp(1.0_f32, fair_cap)
             };
             let label_galley = galley(
-                RichText::new(label.as_str()).size(12.0_f32).color(chip_ink),
+                design::medium(person.label.as_str(), 12.0_f32).color(chip_ink),
                 max_text_w,
             );
-            let chip_w = (34.0_f32 + label_galley.size().x).min((max_right - x).max(1.0_f32));
+            let chip_w = (36.0_f32 + label_galley.size().x).min((max_right - x).max(1.0_f32));
             if shown > 0 && x + chip_w + overflow_reserve > max_right {
                 break;
             }
@@ -2834,9 +3039,9 @@ fn workspace_tile(
                 egui::vec2(chip_w, chip_h),
             );
             let chip_border = if dark {
-                color.gamma_multiply(0.36_f32)
+                color.gamma_multiply(0.38_f32)
             } else {
-                chip_ink.gamma_multiply(0.46_f32)
+                chip_ink.gamma_multiply(0.42_f32)
             };
             painter.rect(
                 chip_rect,
@@ -2846,21 +3051,19 @@ fn workspace_tile(
                 egui::StrokeKind::Inside,
             );
             let mark = Rect::from_center_size(
-                Pos2::new(chip_rect.left() + 12.5_f32, chip_cy),
-                Vec2::splat(17.0_f32),
+                Pos2::new(chip_rect.left() + 13.0_f32, chip_cy),
+                Vec2::splat(crystal_d),
             );
-            let chip_spec = seeded_crystal_spec(id, label, *epoch);
-            design::persona_sigil(ui_ref, mark, label, color, &chip_spec);
+            let spec = seeded_crystal_spec(&person.id, &person.label, person.epoch);
+            design::persona_sigil(ui_ref, mark, &person.label, color, &spec);
+            let label_h = label_galley.size().y;
             let chip_clip = painter.with_clip_rect(
                 painter
                     .clip_rect()
                     .intersect(chip_rect.shrink2(egui::vec2(2.0_f32, 0.0_f32))),
             );
             chip_clip.galley(
-                Pos2::new(
-                    chip_rect.left() + 26.0_f32,
-                    chip_cy - label_galley.size().y * 0.5_f32,
-                ),
+                Pos2::new(chip_rect.left() + 27.0_f32, chip_cy - label_h * 0.5_f32),
                 label_galley,
                 chip_ink,
             );
@@ -2871,10 +3074,7 @@ fn workspace_tile(
         if hidden > 0 && max_right - x >= 26.0_f32 {
             let more_text = format!("+{hidden}");
             let more_galley = galley(
-                RichText::new(more_text.as_str())
-                    .size(11.5_f32)
-                    .strong()
-                    .color(p.muted),
+                design::mono_bold(more_text.as_str(), 11.5_f32).color(p.muted),
                 (max_right - x - 10.0_f32).max(1.0_f32),
             );
             let more_w = (more_galley.size().x + 14.0_f32).min(max_right - x);
@@ -2889,10 +3089,12 @@ fn workspace_tile(
                 Stroke::new(1.0_f32, p.border),
                 egui::StrokeKind::Inside,
             );
+            let mw = more_galley.size().x;
+            let mh = more_galley.size().y;
             painter.galley(
                 Pos2::new(
-                    more_rect.center().x - more_galley.size().x * 0.5_f32,
-                    more_rect.center().y - more_galley.size().y * 0.5_f32,
+                    more_rect.center().x - mw * 0.5_f32,
+                    more_rect.center().y - mh * 0.5_f32,
                 ),
                 more_galley,
                 p.muted,
@@ -2900,19 +3102,96 @@ fn workspace_tile(
         }
     }
 
-    let mut action = TileAction::default();
+    let mut action = TileAction {
+        open: false,
+        clone_ensemble: false,
+        hovered: pointer_on_card,
+    };
+
+    // Dedicated crisp hover tooltips for `• N awaiting you` and `• N paused` badges.
+    if let Some(pill_rect) = awaiting_pill_rect {
+        let count = entry.open_human_requests;
+        let badge_resp = ui
+            .interact(
+                pill_rect,
+                ui.id().with(("tile-awaiting-badge", saved_idx)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(move |ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(280.0_f32);
+                ui.label(
+                    design::semibold(
+                        format!(
+                            "{count} open human {} awaiting you",
+                            if count == 1 { "request" } else { "requests" }
+                        ),
+                        12.5_f32,
+                    )
+                    .color(tp.ink(tp.amber)),
+                );
+                ui.label(
+                    RichText::new("Open this studio to answer and unblock personas.")
+                        .size(11.5_f32)
+                        .color(tp.muted),
+                );
+            });
+        if badge_resp.hovered() {
+            action.hovered = true;
+        }
+        if badge_resp.clicked() {
+            action.open = true;
+        }
+    }
+    if let Some(pill_rect) = paused_pill_rect {
+        let count = entry.paused_controls;
+        let badge_resp = ui
+            .interact(
+                pill_rect,
+                ui.id().with(("tile-paused-badge", saved_idx)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(move |ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(280.0_f32);
+                ui.label(
+                    design::semibold(
+                        format!(
+                            "{count} paused studio {}",
+                            if count == 1 { "control" } else { "controls" }
+                        ),
+                        12.5_f32,
+                    )
+                    .color(tp.text),
+                );
+                ui.label(
+                    RichText::new("Run is paused — open this studio to resume when ready.")
+                        .size(11.5_f32)
+                        .color(tp.muted),
+                );
+            });
+        if badge_resp.hovered() {
+            action.hovered = true;
+        }
+        if badge_resp.clicked() {
+            action.open = true;
+        }
+    }
+
+    let kind = if entry.editable {
+        "Studio"
+    } else {
+        "Archive"
+    };
     let response = response
         .on_hover_ui(|ui| {
             let tip_p = theme::palette(ui);
             ui.set_max_width(390.0_f32);
             ui.spacing_mut().item_spacing.y = 5.0_f32;
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(name.as_str())
-                        .strong()
-                        .size(14.5_f32)
-                        .color(tip_p.text),
-                );
+                ui.label(design::semibold(name, 14.5_f32).color(tip_p.text));
                 ui.label(
                     RichText::new(format!("·  {kind}"))
                         .size(12.0_f32)
@@ -2949,14 +3228,21 @@ fn workspace_tile(
                     );
                 });
             if entry.editable {
-                let attn_note = if entry.needs_attention > 0 {
-                    format!("  ·  {} needing you", entry.needs_attention)
-                } else {
+                let mut status_parts = Vec::new();
+                if entry.open_human_requests > 0 {
+                    status_parts.push(format!("{} awaiting you", entry.open_human_requests));
+                }
+                if entry.paused_controls > 0 {
+                    status_parts.push(format!("{} paused", entry.paused_controls));
+                }
+                let status_suffix = if status_parts.is_empty() {
                     String::new()
+                } else {
+                    format!("  ·  {}", status_parts.join("  ·  "))
                 };
                 ui.label(
                     RichText::new(format!(
-                        "{} {}  ·  {} {}  ·  {} {}{attn_note}",
+                        "{} {}  ·  {} {}  ·  {} {}{status_suffix}",
                         entry.people.len(),
                         if entry.people.len() == 1 {
                             "persona"
@@ -2984,12 +3270,16 @@ fn workspace_tile(
                 let roster = entry
                     .people
                     .iter()
-                    .map(|(_, person_name, epoch)| {
-                        if *epoch > 0 {
-                            format!("{person_name} (e{epoch})")
-                        } else {
-                            person_name.clone()
+                    .map(|person| {
+                        let mut s = person.label.clone();
+                        if person.epoch > 1 && person.accepted_turns > 0 {
+                            s.push_str(&format!(" (e{}, {}t)", person.epoch, person.accepted_turns));
+                        } else if person.epoch > 1 {
+                            s.push_str(&format!(" (e{})", person.epoch));
+                        } else if person.accepted_turns > 0 {
+                            s.push_str(&format!(" ({}t)", person.accepted_turns));
                         }
+                        s
                     })
                     .collect::<Vec<_>>()
                     .join("  ·  ");
@@ -3100,7 +3390,7 @@ fn top_bar_button_stroke(p: theme::Palette, dark: bool) -> Stroke {
 }
 
 fn top_bar_action(label: &str, p: theme::Palette, dark: bool) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(12.5_f32).color(p.text))
+    egui::Button::new(design::medium(label, 12.5_f32).color(p.text))
         .fill(p.field)
         .stroke(top_bar_button_stroke(p, dark))
         .corner_radius(7)

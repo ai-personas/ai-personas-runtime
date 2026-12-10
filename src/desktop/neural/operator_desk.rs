@@ -1,7 +1,7 @@
 //! One named operator per workspace window. Open another window rather than
 //! relabeling pending messages, field observations, findings or file pickers.
 use super::{design, s, theme, Value};
-use eframe::egui::{self, RichText, Stroke};
+use eframe::egui::{self, RichText};
 use std::{io, path::Path};
 
 pub(super) fn open_window(root: Option<&Path>, operator: &str) -> io::Result<()> {
@@ -36,56 +36,29 @@ impl Launcher {
 
     pub fn show(&mut self, ctx: &egui::Context, root: &Path, operator: &str) -> Option<String> {
         let name = self.name.as_mut()?;
-        let dark = ctx.style().visuals.dark_mode;
-        let p = theme::Palette::new(dark);
-        let bounds = ctx.content_rect().shrink(12.0_f32);
-        let room = bounds.size().max(egui::vec2(240.0_f32, 160.0_f32));
-        let size = egui::vec2(420.0_f32, 260.0_f32).min(room);
         let mut visible = true;
         let mut cancelled = false;
         let mut started = None;
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let scrim_id = egui::Id::new("operator-desk-scrim");
-        let win_id = egui::Id::new("operator-desk");
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-        let window_frame = egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(16, 14))
-            .shadow(p.elevated_shadow());
+        let field_id = egui::Id::new("operator-desk-name");
         let subtitle = format!("Current desk · {operator}");
-        let win = egui::Window::new("Operator desk")
-            .id(win_id)
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .frame(window_frame)
-            .constrain_to(bounds)
-            .min_size(egui::vec2(240.0_f32, 160.0_f32).min(room))
-            .max_size(room)
-            .default_size(size)
-            .default_pos(bounds.center() - size * 0.5_f32)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                if design::sheet_header_bar(ui, "Operator desk", Some(&subtitle), true) {
-                    visible = false;
-                }
-                ui.add(
-                    egui::Label::new(
-                        "Open this workspace in another window with its own operator name. Your drafts and any active run stay here.",
-                    )
-                    .wrap(),
-                );
-                ui.add_space(2.0_f32);
+        let needs_scroll = ctx.content_rect().height() < 314.0_f32;
+        design::modal_sheet(
+            ctx,
+            &mut visible,
+            design::ModalSheetSpec::new("operator-desk", "Operator desk")
+                .subtitle(&subtitle)
+                .surface(design::ModalSurface::Panel)
+                .accent(theme::ACCENT)
+                .viewport_margin(12.0_f32)
+                .fixed_width(420.0_f32)
+                .vscroll(needs_scroll)
+                .escape_while_typing(true),
+            |ui| {
+                let p = theme::palette(ui);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Both windows can read the workspace. A desk name attributes actions; it is not a sign-in or a task role.",
+                            "Open this workspace in another window with its own operator name. Drafts stay here; desk names attribute actions.",
                         )
                         .size(theme::SMALL_TEXT)
                         .color(p.muted),
@@ -96,6 +69,7 @@ impl Launcher {
                 ui.label(design::caption("Name for the other desk", p.muted));
                 let field = ui.add(
                     egui::TextEdit::singleline(name)
+                        .id(field_id)
                         .hint_text("Operator name")
                         .desired_width(f32::INFINITY),
                 );
@@ -139,29 +113,12 @@ impl Launcher {
                     ui.add_space(4.0_f32);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-            });
-        if let Some(resp) = win {
-            let layer_painter = ctx.layer_painter(resp.response.layer_id);
-            design::specimen_card_chrome(
-                &layer_painter,
-                resp.response.rect,
-                10.0_f32,
-                Some(theme::ACCENT),
-                p,
-                dark,
-            );
-        }
-        if visible
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim_resp.clicked()
-                || (!ctx.wants_keyboard_input()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
-        {
-            visible = false;
-        }
+            },
+        );
         if !visible || cancelled || started.is_some() {
+            if ctx.memory(|m| m.has_focus(field_id)) {
+                ctx.memory_mut(|m| m.surrender_focus(field_id));
+            }
             *self = Self::default();
         }
         started

@@ -24,7 +24,12 @@ output=$(CDPATH= cd -P "$output" && pwd -P)
 if [ "$platform" = Darwin ]; then
     app="$output/Personas.app/Contents"
     mkdir -p "$app/MacOS" "$app/Resources"
-    cp "$checkout/packaging/macos/Info.plist" "$app/Info.plist"
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$checkout/Cargo.toml" | head -n 1)
+    [ -n "$version" ] || version="0.3.0"
+    sed \
+        -e "s|\(<key>CFBundleShortVersionString</key>[[:space:]]*<string>\)[^<]*\(</string>\)|\1$version\2|" \
+        -e "s|\(<key>CFBundleVersion</key>[[:space:]]*<string>\)[^<]*\(</string>\)|\1$version\2|" \
+        "$checkout/packaging/macos/Info.plist" > "$app/Info.plist"
     cp "$checkout/packaging/personas.svg" "$app/Resources/personas.svg"
     binaries="$app/MacOS"
 else
@@ -47,7 +52,7 @@ mkdir -p "$binaries/scripts"
 cp "$checkout/scripts/personas_dialogue.py" "$checkout/scripts/personas_studio.py" "$binaries/scripts/"
 cp "$checkout/LICENSE" "$output/LICENSE"
 mkdir -p "$output/licenses/fonts"
-cp "$checkout/src/desktop/fonts/InstrumentSerif-OFL.txt" "$checkout/src/desktop/fonts/Inter-OFL.txt" "$checkout/src/desktop/fonts/DejaVu-LICENSE.txt" "$checkout/src/desktop/fonts/README.txt" "$output/licenses/fonts/"
+cp "$checkout/src/desktop/fonts/InstrumentSerif-OFL.txt" "$checkout/src/desktop/fonts/Inter-OFL.txt" "$checkout/src/desktop/fonts/JetBrainsMono-OFL.txt" "$checkout/src/desktop/fonts/DejaVu-LICENSE.txt" "$checkout/src/desktop/fonts/README.txt" "$output/licenses/fonts/"
 cat > "$output/README.md" <<'GUIDE'
 # Persona Studio
 

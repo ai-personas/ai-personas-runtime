@@ -29,13 +29,8 @@ impl<'a> Draft<'a> {
         let bg = draft_fill(p);
         let ink = p.ink_on(p.accent, bg);
         theme::glyph(ui, Icon::Conversation, ink);
-        ui.label(
-            RichText::new("Draft reply")
-                .size(13.0_f32)
-                .strong()
-                .color(ink),
-        )
-        .on_hover_text("Reply text received during this call.");
+        ui.label(design::semibold("Draft reply", 13.0_f32).color(ink))
+            .on_hover_text("Reply text received during this call.");
         if self.truncated {
             let caret_col = phosphor_caret_color(ui, p, bg);
             ui.add(
@@ -88,33 +83,43 @@ impl<'a> Draft<'a> {
             .show(ui, |ui| {
                 let p = theme::palette(ui);
                 let bg = draft_fill(p);
-                let mut job = egui::text::LayoutJob::default();
-                job.append(
-                    self.text,
-                    0.0_f32,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: p.text,
-                        ..Default::default()
-                    },
-                );
-                if !self.truncated {
-                    let caret_col = phosphor_caret_color(ui, p, bg);
-                    job.append(
-                        " ▍",
-                        0.0_f32,
-                        egui::TextFormat {
-                            font_id: egui::FontId::monospace(13.5_f32),
-                            color: caret_col,
-                            ..Default::default()
-                        },
-                    );
-                }
-                ui.add(egui::Label::new(job).wrap().selectable(true))
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    document::message_markdown(ui, self.text);
+                    if !self.truncated {
+                        let caret_col = phosphor_caret_color(ui, p, bg);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("▍")
+                                        .monospace()
+                                        .size(13.0_f32)
+                                        .color(caret_col),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("streaming")
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.ink_on(TEAL, bg)),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    }
+                })
+                .response
             });
         // Egui releases the bottom anchor on manual scroll. Hold it during text
         // selection too, so the reader can finish selecting and copying a passage.
-        if output.inner.is_pointer_button_down_on() || output.inner.clicked() {
+        let interacting_in_draft = output.inner.is_pointer_button_down_on()
+            || output.inner.clicked()
+            || (ui.rect_contains_pointer(output.inner_rect)
+                && ui.input(|i| i.pointer.primary_down()));
+        if interacting_in_draft {
             ui.data_mut(|d| d.insert_temp(selection, pane));
         } else if owns_selection
             && (!reading

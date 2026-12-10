@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::geom::BBox;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum KicadDoc {
     Schematic(SchematicDoc),
@@ -14,7 +13,6 @@ pub enum KicadDoc {
     SymbolLib(SchematicDoc),
 }
 
-#[allow(dead_code)]
 impl KicadDoc {
     pub fn bounds(&self) -> BBox {
         match self {
@@ -98,7 +96,6 @@ impl KicadDoc {
 // Schematic IR
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum SchPrim {
     Polyline {
@@ -120,7 +117,6 @@ pub enum SchPrim {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SchPin {
     pub number: String,
@@ -128,12 +124,10 @@ pub struct SchPin {
     pub elec_type: String,
     pub tip: [f64; 2],
     pub body: [f64; 2],
-    pub angle_deg: f64,
     pub hidden: bool,
     pub net_id: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SchSymbol {
     pub uuid: String,
@@ -147,16 +141,13 @@ pub struct SchSymbol {
     pub mirror_y: bool,
     pub unit: u32,
     pub dnp: bool,
-    pub in_bom: bool,
     pub prims: Vec<SchPrim>,
     pub pins: Vec<SchPin>,
     pub bbox: BBox,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SchWire {
-    pub uuid: String,
     pub pts: Vec<[f64; 2]>,
     pub is_bus: bool,
     pub width: f64,
@@ -164,7 +155,6 @@ pub struct SchWire {
     pub bbox: BBox,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LabelKind {
     Local,
@@ -172,10 +162,8 @@ pub enum LabelKind {
     Hierarchical,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SchLabel {
-    pub uuid: String,
     pub kind: LabelKind,
     pub text: String,
     pub at: [f64; 2],
@@ -184,23 +172,19 @@ pub struct SchLabel {
     pub net_id: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct SchJunction {
     pub at: [f64; 2],
     pub net_id: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct SchNoConnect {
     pub at: [f64; 2],
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SchSheet {
-    pub uuid: String,
     pub name: String,
     pub file: String,
     pub at: [f64; 2],
@@ -208,7 +192,6 @@ pub struct SchSheet {
     pub pins: Vec<(String, [f64; 2])>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SchText {
     pub text: String,
@@ -216,10 +199,8 @@ pub struct SchText {
     pub size: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SchematicDoc {
-    pub version: String,
     pub title: String,
     pub paper_size: Option<[f64; 2]>,
     pub symbols: Vec<SchSymbol>,
@@ -237,15 +218,11 @@ pub struct SchematicDoc {
 // PCB IR
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PcbLayerInfo {
-    pub id: i32,
     pub name: String,
-    pub kind: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PadShape {
     Circle,
@@ -254,7 +231,6 @@ pub enum PadShape {
     RoundRect(f64),
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PadKind {
     Smd,
@@ -263,7 +239,6 @@ pub enum PadKind {
     Connect,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PcbPad {
     pub number: String,
@@ -278,7 +253,6 @@ pub struct PcbPad {
     pub net_name: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum PcbGraphic {
     Line {
@@ -309,7 +283,6 @@ pub enum PcbGraphic {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PcbFootprint {
     pub uuid: String,
@@ -325,10 +298,8 @@ pub struct PcbFootprint {
     pub bbox: BBox,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PcbTrack {
-    pub uuid: String,
     pub pts: Vec<[f64; 2]>,
     pub width: f64,
     pub layer: String,
@@ -337,10 +308,8 @@ pub struct PcbTrack {
     pub bbox: BBox,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PcbVia {
-    pub uuid: String,
     pub at: [f64; 2],
     pub size: f64,
     pub drill: f64,
@@ -348,7 +317,6 @@ pub struct PcbVia {
     pub net_id: i32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PcbZone {
     pub uuid: String,
@@ -361,12 +329,8 @@ pub struct PcbZone {
     pub bbox: BBox,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct PcbDoc {
-    pub version: String,
-    pub title: String,
-    pub thickness_mm: f64,
     pub layers: Vec<PcbLayerInfo>,
     pub nets: BTreeMap<i32, String>,
     pub footprints: Vec<PcbFootprint>,
@@ -385,7 +349,6 @@ pub struct PcbDoc {
 const MAX_GRID_DIM: usize = 64;
 const MAX_CELLS_PER_ITEM: usize = 64;
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HitId {
     SchSymbol(usize),
@@ -399,7 +362,6 @@ pub enum HitId {
     PcbZone(usize),
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SpatialGrid {
     bounds: BBox,
@@ -411,7 +373,6 @@ pub struct SpatialGrid {
     overflow: Vec<(HitId, BBox)>,
 }
 
-#[allow(dead_code)]
 impl SpatialGrid {
     pub fn build(bounds: BBox, items: impl Iterator<Item = (HitId, BBox)>) -> Self {
         if !bounds.valid {

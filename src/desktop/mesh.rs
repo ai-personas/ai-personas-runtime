@@ -1,5 +1,5 @@
 //! Solid geometry preview for produced models. No CAD scripts are executed.
-use super::theme;
+use super::{design, theme};
 use eframe::{
     egui,
     glow::{self, HasContext},
@@ -10,6 +10,7 @@ use std::{
     io::{Cursor, Read},
     path::Path,
     sync::{Arc, Mutex, Weak},
+    thread::ThreadId,
 };
 
 const MAX_3MF_XML_BYTES: u64 = 64 * 1024 * 1024;
@@ -666,11 +667,22 @@ fn mesh_hud_btn(
     active: bool,
     active_bg: egui::Color32,
     mono: bool,
+    truncate: bool,
 ) -> egui::Response {
-    let mut rt = egui::RichText::new(label).size(11.0_f32).color(color);
-    if mono {
-        rt = rt.monospace();
-    }
+    let rt = if mono {
+        if active {
+            design::mono_bold(label, 11.0_f32).color(color)
+        } else {
+            egui::RichText::new(label)
+                .monospace()
+                .size(11.0_f32)
+                .color(color)
+        }
+    } else if active {
+        design::semibold(label, 11.5_f32).color(color)
+    } else {
+        design::medium(label, 11.5_f32).color(color)
+    };
     ui.add(
         egui::Button::new(rt)
             .fill(if active {
@@ -680,21 +692,26 @@ fn mesh_hud_btn(
             })
             .stroke(egui::Stroke::NONE)
             .corner_radius(egui::CornerRadius::same(5))
+            .wrap_mode(if truncate {
+                egui::TextWrapMode::Truncate
+            } else {
+                egui::TextWrapMode::Extend
+            })
             .min_size(egui::vec2(18.0_f32, 20.0_f32)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn mesh_hud_divider(ui: &mut egui::Ui, border: egui::Color32) {
+fn mesh_hud_divider(ui: &mut egui::Ui, hairline: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let x = rect.center().x;
         ui.painter().line_segment(
             [
-                egui::pos2(x, rect.top() + 2.5_f32),
-                egui::pos2(x, rect.bottom() - 2.5_f32),
+                egui::pos2(x, rect.top() + 3.0_f32),
+                egui::pos2(x, rect.bottom() - 3.0_f32),
             ],
-            egui::Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
+            egui::Stroke::new(1.0_f32, hairline),
         );
     }
 }
@@ -705,8 +722,48 @@ struct CachedMeshStats {
     copy_text: String,
 }
 
+enum LazyGpu {
+    Uninit,
+    Ready(Gpu),
+    Failed(String),
+    Destroyed,
+}
+
+static RETIRED_GPUS: Mutex<Vec<Gpu>> = Mutex::new(Vec::new());
+
+fn reap_retired_gpus(gl: &Arc<glow::Context>, take_one: bool) -> Option<Gpu> {
+    let mut retired = RETIRED_GPUS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if retired.is_empty() {
+        return None;
+    }
+    let current_thread = std::thread::current().id();
+    let mut reused: Option<Gpu> = None;
+    let mut remaining = Vec::new();
+    for mut g in retired.drain(..) {
+        if Arc::strong_count(&g.gl) <= 1 {
+            // The owning GL context is already torn down; drop without GL calls.
+            continue;
+        }
+        if g.gl_thread == current_thread && Arc::ptr_eq(&g.gl, gl) {
+            if take_one && reused.is_none() {
+                reused = Some(g);
+            } else {
+                unsafe {
+                    g.destroy();
+                }
+            }
+        } else {
+            remaining.push(g);
+        }
+    }
+    *retired = remaining;
+    reused
+}
+
 pub struct Viewport {
-    gpu: Option<Arc<Mutex<Gpu>>>,
+    gpu: Arc<Mutex<LazyGpu>>,
     pub error: Option<String>,
     yaw: f32,
     pitch: f32,
@@ -721,20 +778,15 @@ pub struct Viewport {
     copied_until: f64,
     cached_stats: Option<CachedMeshStats>,
 }
+impl Drop for Viewport {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
 impl Viewport {
-    pub fn new(gl: Option<&Arc<glow::Context>>) -> Self {
-        let (gpu, error) = match gl {
-            Some(gl) => match unsafe { Gpu::new(gl.clone()) } {
-                Ok(g) => (Some(Arc::new(Mutex::new(g))), None),
-                Err(e) => (None, Some(e)),
-            },
-            None => (
-                None,
-                Some("OpenGL is unavailable for model previews.".into()),
-            ),
-        };
+    fn with_gpu(gpu: LazyGpu, error: Option<String>) -> Self {
         Self {
-            gpu,
+            gpu: Arc::new(Mutex::new(gpu)),
             error,
             yaw: -0.8_f32,
             pitch: 0.55_f32,
@@ -750,6 +802,22 @@ impl Viewport {
             cached_stats: None,
         }
     }
+    pub fn new(gl: Option<&Arc<glow::Context>>) -> Self {
+        let (gpu, error) = match gl {
+            Some(gl) => match unsafe { Gpu::new(gl.clone()) } {
+                Ok(g) => (LazyGpu::Ready(g), None),
+                Err(e) => (LazyGpu::Destroyed, Some(e)),
+            },
+            None => (
+                LazyGpu::Destroyed,
+                Some("OpenGL is unavailable for model previews.".into()),
+            ),
+        };
+        Self::with_gpu(gpu, error)
+    }
+    pub(crate) fn new_lazy() -> Self {
+        Self::with_gpu(LazyGpu::Uninit, None)
+    }
     pub fn reset(&mut self) {
         self.yaw = -0.8_f32;
         self.pitch = 0.55_f32;
@@ -757,22 +825,51 @@ impl Viewport {
         self.target = Vec3::ZERO;
     }
     pub fn destroy(&mut self) {
-        if let Some(g) = self.gpu.take() {
-            let mut guard = g.lock().unwrap_or_else(|error| error.into_inner());
-            unsafe {
-                guard.destroy();
+        let mut guard = self
+            .gpu
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let prev = std::mem::replace(&mut *guard, LazyGpu::Destroyed);
+        drop(guard);
+        if let LazyGpu::Ready(mut g) = prev {
+            g.mesh = None;
+            if Arc::strong_count(&g.gl) > 1 {
+                if std::thread::current().id() == g.gl_thread {
+                    unsafe {
+                        g.destroy();
+                    }
+                } else {
+                    let mut retired = RETIRED_GPUS
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    retired.push(g);
+                }
             }
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, mesh: &Arc<Mesh>) {
+        if self.error.is_none() {
+            if let Ok(guard) = self.gpu.lock() {
+                if let LazyGpu::Failed(err) = &*guard {
+                    self.error = Some(err.clone());
+                }
+            }
+        }
         if let Some(e) = &self.error {
-            ui.label(e);
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                "3D preview unavailable",
+                e,
+                |_| {},
+            );
             return;
         }
 
         let app_dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
         let dark_stage = self.stage_dark.unwrap_or(app_dark);
+        let stage_p = theme::Palette::new(dark_stage);
 
         let stats_fresh = self.cached_stats.as_ref().is_some_and(|cached| {
             cached.mesh.strong_count() > 0 && std::ptr::eq(cached.mesh.as_ptr(), Arc::as_ptr(mesh))
@@ -877,17 +974,45 @@ impl Viewport {
         };
         let vp = proj * Mat4::look_at_rh(eye, self.target, up);
 
-        if let Some(gpu) = &self.gpu {
-            let gpu = gpu.clone();
-            let mesh = mesh.clone();
+        let can_paint = self
+            .gpu
+            .lock()
+            .is_ok_and(|g| matches!(&*g, LazyGpu::Uninit | LazyGpu::Ready(_)));
+        if can_paint {
+            let gpu = Arc::clone(&self.gpu);
+            let mesh = Arc::clone(mesh);
+            let ctx = ui.ctx().clone();
             let mode = self.mode;
             let grid = self.grid;
             ui.painter().add(egui::PaintCallback {
                 rect,
-                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, _| {
-                    if let Ok(mut gpu) = gpu.lock() {
-                        unsafe {
-                            gpu.paint(&mesh, &vp, eye, mode, grid, dark_stage);
+                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| {
+                    if let Ok(mut slot) = gpu.lock() {
+                        match &mut *slot {
+                            LazyGpu::Uninit => {
+                                let gl = painter.gl();
+                                let initialized = match reap_retired_gpus(gl, true) {
+                                    Some(reused) => Ok(reused),
+                                    None => unsafe { Gpu::new(Arc::clone(gl)) },
+                                };
+                                match initialized {
+                                    Ok(g) => *slot = LazyGpu::Ready(g),
+                                    Err(err) => {
+                                        *slot = LazyGpu::Failed(err);
+                                        ctx.request_repaint();
+                                        return;
+                                    }
+                                }
+                            }
+                            LazyGpu::Ready(_) => {
+                                let _ = reap_retired_gpus(painter.gl(), false);
+                            }
+                            LazyGpu::Failed(_) | LazyGpu::Destroyed => return,
+                        }
+                        if let LazyGpu::Ready(gpu) = &mut *slot {
+                            unsafe {
+                                gpu.paint(&mesh, &vp, eye, mode, grid, dark_stage);
+                            }
                         }
                     }
                 })),
@@ -898,104 +1023,132 @@ impl Viewport {
         painter.rect_stroke(
             rect,
             8,
-            egui::Stroke::new(1.0_f32, p.border),
+            egui::Stroke::new(1.0_f32, p.hairline),
             egui::StrokeKind::Inside,
         );
 
         let safe = super::renderers::shell::hud_safe_zones(ui.ctx());
+        let inset = 10.0_f32;
+        let gap = 8.0_f32;
+        let hud_h = 26.0_f32;
 
-        // Crisp top-right orientation triad with circular backdrop and offset labels
-        // (respects ViewerShell top-right Find overlay safe-zone inset).
+        // Crisp top-right orientation triad with circular backdrop and offset labels.
+        // Respects hosted ViewerShell top-right Find overlay inset and bottom HUD clearance.
+        let triad_radius = 34.0_f32;
         let center = rect.right_top() + egui::vec2(-44.0_f32, 44.0_f32 + safe.top_right_inset);
-        let (triad_bg, triad_ring) = if dark_stage {
-            (
-                egui::Color32::from_rgba_unmultiplied(20, 22, 26, 210),
-                egui::Color32::from_rgba_unmultiplied(84, 88, 96, 160),
-            )
-        } else {
-            (
-                egui::Color32::from_rgba_unmultiplied(249, 247, 241, 224),
-                egui::Color32::from_rgba_unmultiplied(156, 152, 142, 165),
-            )
-        };
-        painter.circle_filled(center, 34.0_f32, triad_bg);
-        painter.circle_stroke(center, 34.0_f32, egui::Stroke::new(0.75_f32, triad_ring));
-        let mut axes = if dark_stage {
-            [
-                (Vec3::X, "X", egui::Color32::from_rgb(232, 118, 112)),
-                (Vec3::Y, "Y", egui::Color32::from_rgb(134, 202, 112)),
-                (Vec3::Z, "Z", egui::Color32::from_rgb(114, 168, 236)),
-            ]
-        } else {
-            [
-                (Vec3::X, "X", egui::Color32::from_rgb(186, 56, 50)),
-                (Vec3::Y, "Y", egui::Color32::from_rgb(56, 134, 52)),
-                (Vec3::Z, "Z", egui::Color32::from_rgb(44, 102, 184)),
-            ]
-        };
-        axes.sort_by(|a, b| a.0.dot(eye_dir).total_cmp(&b.0.dot(eye_dir)));
-        for (axis, label, color) in axes {
-            let proj_2d = egui::vec2(axis.dot(right), -axis.dot(up));
-            let tip = center + proj_2d * 20.0_f32;
-            let len = proj_2d.length();
-            let label_pos = if len > 0.12_f32 {
-                center + proj_2d * 20.0_f32 + (proj_2d / len) * 8.5_f32
+        let bottom_hud_clearance =
+            if safe.bottom_right_height > 0.0_f32 && rect.width() < 460.0_f32 {
+                safe.bottom_right_height + hud_h + 12.0_f32
             } else {
-                tip + egui::vec2(0.0_f32, -8.5_f32)
+                safe.bottom_right_height.max(hud_h + 6.0_f32)
             };
-            painter.line_segment([center, tip], egui::Stroke::new(1.75_f32, color));
-            painter.circle_filled(tip, 2.0_f32, color);
-            painter.text(
-                label_pos,
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::monospace(10.5_f32),
-                color,
+        let triad_bottom_limit = rect.bottom() - inset - bottom_hud_clearance;
+        if rect.width() >= 140.0_f32 && center.y + triad_radius + 6.0_f32 <= triad_bottom_limit {
+            let triad_bg = if dark_stage {
+                egui::Color32::from_rgba_unmultiplied(22, 24, 28, 228)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(250, 248, 242, 236)
+            };
+            let triad_surface = stage_bg.blend(triad_bg);
+            painter.circle_filled(center, triad_radius, triad_bg);
+            painter.circle_stroke(
+                center,
+                triad_radius,
+                egui::Stroke::new(0.75_f32, stage_p.border),
+            );
+            let mut axes = if dark_stage {
+                [
+                    (
+                        Vec3::X,
+                        "X",
+                        stage_p.ink_on(egui::Color32::from_rgb(232, 118, 112), triad_surface),
+                    ),
+                    (
+                        Vec3::Y,
+                        "Y",
+                        stage_p.ink_on(egui::Color32::from_rgb(134, 202, 112), triad_surface),
+                    ),
+                    (
+                        Vec3::Z,
+                        "Z",
+                        stage_p.ink_on(egui::Color32::from_rgb(114, 168, 236), triad_surface),
+                    ),
+                ]
+            } else {
+                [
+                    (
+                        Vec3::X,
+                        "X",
+                        stage_p.ink_on(egui::Color32::from_rgb(186, 56, 50), triad_surface),
+                    ),
+                    (
+                        Vec3::Y,
+                        "Y",
+                        stage_p.ink_on(egui::Color32::from_rgb(46, 126, 46), triad_surface),
+                    ),
+                    (
+                        Vec3::Z,
+                        "Z",
+                        stage_p.ink_on(egui::Color32::from_rgb(44, 102, 184), triad_surface),
+                    ),
+                ]
+            };
+            axes.sort_by(|a, b| a.0.dot(eye_dir).total_cmp(&b.0.dot(eye_dir)));
+            let axis_font = egui::FontId::new(10.5_f32, theme::font_mono_bold());
+            for (axis, label, color) in axes {
+                let proj_2d = egui::vec2(axis.dot(right), -axis.dot(up));
+                let tip = center + proj_2d * 20.0_f32;
+                let len = proj_2d.length();
+                let label_pos = if len > 0.12_f32 {
+                    center + proj_2d * 20.0_f32 + (proj_2d / len) * 8.5_f32
+                } else {
+                    tip + egui::vec2(0.0_f32, -8.5_f32)
+                };
+                painter.line_segment([center, tip], egui::Stroke::new(1.75_f32, color));
+                painter.circle_filled(tip, 2.0_f32, color);
+                painter.text(
+                    label_pos,
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    axis_font.clone(),
+                    color,
+                );
+            }
+            painter.circle_filled(
+                center,
+                2.2_f32,
+                stage_p.ink_on(stage_p.muted, triad_surface),
             );
         }
-        painter.circle_filled(
-            center,
-            2.2_f32,
-            if dark_stage {
-                egui::Color32::from_rgb(200, 204, 212)
-            } else {
-                egui::Color32::from_rgb(80, 82, 78)
-            },
-        );
 
         // Floating translucent glass HUD overlays inside the 3D viewport rect.
         if rect.width() >= 140.0_f32 && rect.height() >= 76.0_f32 {
-            let inset = 10.0_f32;
-            let gap = 8.0_f32;
-            let hud_h = 26.0_f32;
             let show_copied = now < self.copied_until;
             if show_copied {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(120));
             }
 
-            let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
-                if dark_stage {
-                    (
-                        egui::Color32::from_rgba_unmultiplied(22, 24, 28, 215),
-                        egui::Color32::from_rgba_unmultiplied(92, 96, 106, 175),
-                        egui::Color32::from_rgb(236, 234, 228),
-                        egui::Color32::from_rgb(164, 166, 172),
-                        egui::Color32::from_rgb(244, 174, 139),
-                        egui::Color32::from_rgba_unmultiplied(244, 174, 139, 36),
-                        egui::Color32::from_rgba_unmultiplied(255, 252, 246, 24),
-                    )
-                } else {
-                    (
-                        egui::Color32::from_rgba_unmultiplied(248, 246, 240, 230),
-                        egui::Color32::from_rgba_unmultiplied(166, 162, 152, 190),
-                        egui::Color32::from_rgb(34, 35, 32),
-                        egui::Color32::from_rgb(96, 97, 90),
-                        egui::Color32::from_rgb(144, 63, 41),
-                        egui::Color32::from_rgba_unmultiplied(144, 63, 41, 28),
-                        egui::Color32::from_rgba_unmultiplied(34, 32, 28, 18),
-                    )
-                };
+            let (hud_bg, hud_active_bg, hud_hover_bg) = if dark_stage {
+                (
+                    egui::Color32::from_rgba_unmultiplied(24, 26, 30, 232),
+                    egui::Color32::from_rgba_unmultiplied(244, 174, 139, 34),
+                    egui::Color32::from_rgba_unmultiplied(255, 252, 246, 22),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgba_unmultiplied(251, 249, 244, 240),
+                    egui::Color32::from_rgba_unmultiplied(144, 63, 41, 26),
+                    egui::Color32::from_rgba_unmultiplied(34, 32, 28, 16),
+                )
+            };
+            let hud_surface = stage_bg.blend(hud_bg);
+            let hud_active_surface = hud_surface.blend(hud_active_bg);
+            let hud_border = stage_p.border;
+            let hud_divider = stage_p.hairline;
+            let hud_text = stage_p.ink_on(stage_p.text, hud_surface);
+            let hud_muted = stage_p.ink_on(stage_p.muted_subtle(), hud_surface);
+            let hud_accent = stage_p.ink_on(stage_p.accent, hud_active_surface);
 
             let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
             let right_reserve = if safe.bottom_right_width > 0.0_f32 {
@@ -1006,12 +1159,11 @@ impl Viewport {
             let compact_views = rect.width() < 460.0_f32;
             let prev_ctrl_w = self.prev_ctrl_rect.map(|r| r.width());
             let prev_stats_w = self.prev_stats_rect.map(|r| r.width());
-            let default_ctrl_w = if compact_views { 242.0_f32 } else { 364.0_f32 };
+            let default_ctrl_w = if compact_views { 252.0_f32 } else { 382.0_f32 };
             let ctrl_w = prev_ctrl_w.unwrap_or(default_ctrl_w).min(max_avail_w);
-            let max_stats_w = (rect.width() - inset * 2.0_f32 - 88.0_f32).max(80.0_f32);
 
             // 4-zone HUD contract:
-            // - Top-Left: clickable stats pill (`X×Y×Z · N tri`) — zero collision with bottom-right ViewerShell info pill.
+            // - Top-Left: clickable stats pill (`X×Y×Z · N tri`) — stays clear of top-right Find overlay & triad.
             // - Top-Right: 3D orientation triad (offset cleanly below Find overlay if open).
             // - Bottom-Center: camera / projection / shading / grid / stage capsule, clamped left of ViewerShell info pill
             //   or lifted cleanly onto row 2 on narrow viewports so it never overlaps the bottom-right info pill.
@@ -1043,8 +1195,25 @@ impl Viewport {
                 egui::pos2(ctrl_left, bottom_y - hud_h),
                 egui::pos2(ctrl_max_right, bottom_y),
             );
+            const FIND_OVERLAY_RESERVE_W: f32 = 314.0_f32;
+            let triad_reserve_w = 88.0_f32;
+            let (stats_top, max_stats_w) = if safe.top_right_inset > 0.0_f32 {
+                let left_of_find = rect.width() - inset * 2.0_f32 - FIND_OVERLAY_RESERVE_W;
+                if left_of_find >= 160.0_f32 {
+                    (rect.top() + inset, left_of_find)
+                } else {
+                    (
+                        rect.top() + inset + safe.top_right_inset,
+                        (rect.width() - inset * 2.0_f32 - triad_reserve_w).max(80.0_f32),
+                    )
+                }
+            } else {
+                (
+                    rect.top() + inset,
+                    (rect.width() - inset * 2.0_f32 - triad_reserve_w).max(80.0_f32),
+                )
+            };
             let stats_left = rect.left() + inset;
-            let stats_top = rect.top() + inset;
             let stats_max = egui::Rect::from_min_max(
                 egui::pos2(stats_left, stats_top),
                 egui::pos2(
@@ -1111,6 +1280,7 @@ impl Viewport {
                                     view_active,
                                     hud_active_bg,
                                     false,
+                                    false,
                                 )
                                 .on_hover_text("Cycle camera preset: Iso → Top → Front → Right")
                                 .clicked()
@@ -1139,6 +1309,7 @@ impl Viewport {
                                     is_iso,
                                     hud_active_bg,
                                     false,
+                                    false,
                                 )
                                 .on_hover_text("Isometric camera preset")
                                 .clicked()
@@ -1154,6 +1325,7 @@ impl Viewport {
                                     if is_top { hud_accent } else { hud_text },
                                     is_top,
                                     hud_active_bg,
+                                    false,
                                     false,
                                 )
                                 .on_hover_text("Top camera preset")
@@ -1171,6 +1343,7 @@ impl Viewport {
                                     is_front,
                                     hud_active_bg,
                                     false,
+                                    false,
                                 )
                                 .on_hover_text("Front camera preset")
                                 .clicked()
@@ -1187,6 +1360,7 @@ impl Viewport {
                                     is_right,
                                     hud_active_bg,
                                     false,
+                                    false,
                                 )
                                 .on_hover_text("Right side camera preset")
                                 .clicked()
@@ -1197,7 +1371,7 @@ impl Viewport {
                                     hud_changed = true;
                                 }
                             }
-                            if mesh_hud_btn(ui, "Fit", hud_text, false, hud_active_bg, false)
+                            if mesh_hud_btn(ui, "Fit", hud_text, false, hud_active_bg, false, false)
                                 .on_hover_text("Reset camera and fit model to viewport (double-click)")
                                 .clicked()
                             {
@@ -1205,7 +1379,7 @@ impl Viewport {
                                 hud_changed = true;
                             }
 
-                            mesh_hud_divider(ui, hud_border);
+                            mesh_hud_divider(ui, hud_divider);
 
                             let proj_label = if self.ortho { "Ortho" } else { "Persp" };
                             if mesh_hud_btn(
@@ -1215,6 +1389,7 @@ impl Viewport {
                                 self.ortho,
                                 hud_active_bg,
                                 false,
+                                false,
                             )
                             .on_hover_text("Toggle Perspective / Orthographic projection")
                             .clicked()
@@ -1223,7 +1398,7 @@ impl Viewport {
                                 hud_changed = true;
                             }
 
-                            mesh_hud_divider(ui, hud_border);
+                            mesh_hud_divider(ui, hud_divider);
 
                             let mode_label = match self.mode {
                                 RenderMode::Shaded => "Shaded",
@@ -1238,6 +1413,7 @@ impl Viewport {
                                 mode_alt,
                                 hud_active_bg,
                                 false,
+                                false,
                             )
                             .on_hover_text("Cycle render mode: Shaded → Edges → Wire")
                             .clicked()
@@ -1250,7 +1426,7 @@ impl Viewport {
                                 hud_changed = true;
                             }
 
-                            mesh_hud_divider(ui, hud_border);
+                            mesh_hud_divider(ui, hud_divider);
 
                             if mesh_hud_btn(
                                 ui,
@@ -1258,6 +1434,7 @@ impl Viewport {
                                 if self.grid { hud_accent } else { hud_muted },
                                 self.grid,
                                 hud_active_bg,
+                                false,
                                 false,
                             )
                             .on_hover_text("Toggle ground reference grid seated at mesh base")
@@ -1267,7 +1444,7 @@ impl Viewport {
                                 hud_changed = true;
                             }
 
-                            mesh_hud_divider(ui, hud_border);
+                            mesh_hud_divider(ui, hud_divider);
 
                             let stage_label = if dark_stage { "Dark" } else { "Paper" };
                             if mesh_hud_btn(
@@ -1276,6 +1453,7 @@ impl Viewport {
                                 hud_text,
                                 false,
                                 hud_active_bg,
+                                false,
                                 false,
                             )
                             .on_hover_text("Toggle 3D stage mat between Dark Studio and Light Paper")
@@ -1294,8 +1472,9 @@ impl Viewport {
                 prev_ctrl_w.is_none_or(|w| (w - actual_ctrl.width()).abs() > 0.5_f32);
             self.prev_ctrl_rect = Some(actual_ctrl);
 
-            // 2. Top-left compact clickable stats pill (`X×Y×Z · N tri`) — keeps bottom-right clear for ViewerShell info pill.
-            let show_stats = rect.width() >= 210.0_f32 && rect.height() >= 86.0_f32;
+            // 2. Top-left compact clickable stats pill (`X×Y×Z · N tri`) — stays clear of top-right chrome & bottom capsule.
+            let show_stats =
+                rect.width() >= 210.0_f32 && stats_top + hud_h + 6.0_f32 <= ctrl_max.top();
             let mut stats_shifted = false;
             if show_stats {
                 let stats_label = if show_copied {
@@ -1333,6 +1512,7 @@ impl Viewport {
                             .inner_margin(egui::Margin::symmetric(5, 3))
                             .show(ui, |ui| {
                                 ui.set_height(20.0_f32);
+                                ui.set_max_width((max_stats_w - 10.0_f32).max(60.0_f32));
                                 ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
                                 ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
 
@@ -1342,6 +1522,7 @@ impl Viewport {
                                     if show_copied { hud_accent } else { hud_muted },
                                     show_copied,
                                     hud_active_bg,
+                                    true,
                                     true,
                                 )
                                 .on_hover_text(stats_tip)
@@ -1376,6 +1557,7 @@ impl Viewport {
 
 struct Gpu {
     gl: Arc<glow::Context>,
+    gl_thread: ThreadId,
     program: glow::Program,
     u_matrix: Option<glow::UniformLocation>,
     u_eye_pos: Option<glow::UniformLocation>,
@@ -1491,6 +1673,7 @@ void main() {
         let grid_buffer = gl.create_buffer()?;
         Ok(Self {
             gl,
+            gl_thread: std::thread::current().id(),
             program,
             u_matrix,
             u_eye_pos,
@@ -1715,5 +1898,204 @@ fn u32_bytes(values: &[u32]) -> &[u8] {
             values.as_ptr().cast::<u8>(),
             std::mem::size_of_val(values),
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// First-class `RendererRegistry` wrapper for 3D meshes (`builtin.mesh`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn mesh_renderer() -> Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::mesh_renderer()
+}
+
+mod renderer_adapter {
+    use super::{format_count, format_dim, load, Mesh, Viewport};
+    use crate::desktop::{
+        renderers::{
+            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+        },
+        theme,
+    };
+    use eframe::egui::{self, Ui};
+    use std::{borrow::Cow, sync::Arc};
+
+    const MAX_MESH_BYTES: u64 = 128 * 1024 * 1024;
+
+    pub(super) fn mesh_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(MeshRenderer::new())
+    }
+
+    fn detect_mesh_ext(probe: &FileProbe) -> Option<&'static str> {
+        for raw in [probe.format_id.as_str(), probe.ext.as_str()] {
+            match raw.to_ascii_lowercase().as_str() {
+                "stl" => return Some("stl"),
+                "obj" => return Some("obj"),
+                "glb" => return Some("glb"),
+                "gltf" => return Some("gltf"),
+                "3mf" => return Some("3mf"),
+                _ => {}
+            }
+        }
+        let mime = probe
+            .declared_mime
+            .split(';')
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        if mime.eq_ignore_ascii_case("model/stl") || mime.eq_ignore_ascii_case("application/sla") {
+            Some("stl")
+        } else if mime.eq_ignore_ascii_case("model/obj") {
+            Some("obj")
+        } else if mime.eq_ignore_ascii_case("model/gltf-binary") {
+            Some("glb")
+        } else if mime.eq_ignore_ascii_case("model/gltf+json") {
+            Some("gltf")
+        } else if mime.eq_ignore_ascii_case("model/3mf")
+            || mime.eq_ignore_ascii_case("application/vnd.ms-package.3dmanufacturing-3dmodel+xml")
+        {
+            Some("3mf")
+        } else {
+            None
+        }
+    }
+
+    struct MeshRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl MeshRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.mesh",
+                    "3D Model",
+                    RendererGroup::Visual,
+                    92,
+                    Some(MAX_MESH_BYTES),
+                    true,
+                    "Interactive 3D OpenGL mesh inspector for STL, OBJ, glTF/GLB, and 3MF with orbit/pan/zoom, projection, shading modes, and bounding envelope",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for MeshRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            detect_mesh_ext(probe).map(|_| 92)
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let ext = detect_mesh_ext(&input.probe)
+                .ok_or_else(|| "Unsupported 3D mesh format.".to_owned())?;
+            let data: Cow<'_, [u8]> = if let Some(buf) = &input.bytes {
+                if (buf.len() as u64) > MAX_MESH_BYTES {
+                    return Err("3D model exceeds the 128 MiB preview limit.".into());
+                }
+                Cow::Borrowed(&**buf)
+            } else {
+                let (bytes, truncated) = input.read_bytes_capped(MAX_MESH_BYTES)?;
+                if truncated {
+                    return Err("3D model exceeds the 128 MiB preview limit.".into());
+                }
+                Cow::Owned(bytes)
+            };
+            let path = if input.allow_adjacent_resources {
+                input.path.as_deref()
+            } else {
+                None
+            };
+            let mesh = load(data.as_ref(), ext, path)?;
+            Ok(Box::new(MeshRenderedView {
+                mesh,
+                viewport: Viewport::new_lazy(),
+                ext,
+            }))
+        }
+    }
+
+    struct MeshRenderedView {
+        mesh: Arc<Mesh>,
+        viewport: Viewport,
+        ext: &'static str,
+    }
+
+    impl MeshRenderedView {
+        fn copy_summary(&self) -> String {
+            format!(
+                "Envelope: X {} × Y {} × Z {} {}\nTriangles: {}",
+                format_dim(self.mesh.extent[0]),
+                format_dim(self.mesh.extent[1]),
+                format_dim(self.mesh.extent[2]),
+                self.mesh.units,
+                format_count(self.mesh.triangles),
+            )
+        }
+    }
+
+    impl RenderedView for MeshRenderedView {
+        fn renderer_id(&self) -> &str {
+            "builtin.mesh"
+        }
+
+        fn label(&self) -> &str {
+            "3D Model"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: false,
+                copyable: true,
+                zoomable: true,
+                wrappable: false,
+            }
+        }
+
+        fn has_own_hud(&self) -> bool {
+            true
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::ResetZoom => {
+                    self.viewport.reset();
+                }
+                ViewCommand::Copy => {
+                    ctx.copy_text(self.copy_summary());
+                }
+                ViewCommand::Find(_) | ViewCommand::ToggleWrap => {}
+            }
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let format_tag = match self.ext {
+                "stl" => "STL",
+                "obj" => "OBJ",
+                "glb" => "GLB",
+                "gltf" => "glTF",
+                "3mf" => "3MF",
+                _ => "3D",
+            };
+            vec![
+                MetadataChip::tinted(format_tag, theme::BLUE),
+                MetadataChip::plain(format!("{} tri", format_count(self.mesh.triangles))),
+                MetadataChip::plain(format!(
+                    "{}×{}×{} {}",
+                    format_dim(self.mesh.extent[0]),
+                    format_dim(self.mesh.extent[1]),
+                    format_dim(self.mesh.extent[2]),
+                    self.mesh.units,
+                )),
+            ]
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            self.viewport.ui(ui, &self.mesh);
+        }
     }
 }

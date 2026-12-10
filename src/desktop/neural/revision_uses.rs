@@ -106,11 +106,14 @@ impl App {
                                     &format!("Epoch {}", body["epoch"]),
                                     if change == "Rollback" { PURPLE } else { TEAL },
                                 );
-                                ui.strong(change);
+                                ui.label(
+                                    design::semibold(change, 14.0_f32)
+                                        .color(theme::palette(ui).text),
+                                );
                                 ui.small(time_label(event["created"].as_i64().unwrap_or(0)));
                             });
                             if let Some(reason) = body["choice"]["reason"].as_str() {
-                                ui.label(reason);
+                                document::message_markdown(ui, reason);
                             }
                             ui.add_space(4.0_f32);
                             ui.horizontal_wrapped(|ui| {
@@ -163,7 +166,7 @@ impl App {
                                 },
                                 if active { TEAL } else { PURPLE },
                             );
-                            ui.label(s(b, "intent"));
+                            document::message_markdown(ui, s(b, "intent"));
                             ui.horizontal_wrapped(|ui| {
                                 if b["predecessor"].is_string()
                                     && ui.button("Try on recorded inputs").clicked()
@@ -615,7 +618,7 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
     let activity = relationships::work_name(status, s(row, "work"));
     ui.horizontal_wrapped(|ui| {
         theme::badge(ui, &title(s(row, "basis")), TEAL);
-        ui.strong("Selected decision");
+        ui.label(design::semibold("Selected decision", 14.0_f32).color(theme::palette(ui).text));
         ui.small(s(row, "accepted_utc"));
     });
     ui.label(excerpt(activity, 160)).on_hover_text(activity);
@@ -646,7 +649,7 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
         } else {
             ui.horizontal_wrapped(|ui| {
                 let p = theme::palette(ui);
-                ui.strong("Changed inclinations");
+                ui.label(design::semibold("Changed inclinations", 14.0_f32).color(p.text));
                 ui.colored_label(p.ink(PURPLE), "● Before");
                 ui.colored_label(
                     p.ink(TEAL),
@@ -728,7 +731,7 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
     }
     let linked = row["linked_responses"].as_array();
     ui.add_space(7.);
-    ui.strong("Replies and reviews");
+    ui.label(design::semibold("Replies and reviews", 14.0_f32).color(theme::palette(ui).text));
     if linked.is_none_or(|r| r.is_empty()) {
         ui.weak("No directly linked reply or review has been recorded.");
     }

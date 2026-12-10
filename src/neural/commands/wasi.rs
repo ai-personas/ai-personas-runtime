@@ -121,7 +121,7 @@ pub fn worker() -> Result<()> {
         ),
         host: json!({"runtime":"Wasmi","version":"2.0.0","interface":"wasi_snapshot_preview1","preopened_directory":".",
             "environment_keys":[],"build_sha256":crate::store::sha256_bytes(&[include_bytes!("wasi.rs").as_slice(),
-                include_bytes!("../../computation.rs").as_slice(),include_bytes!("../../../Cargo.lock").as_slice()].concat())}),
+                include_bytes!("../../computation.rs").as_slice(),crate::computation::CARGO_LOCK.as_bytes()].concat())}),
         ..Default::default()
     };
     for name in input.outputs {

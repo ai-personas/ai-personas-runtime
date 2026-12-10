@@ -6,11 +6,11 @@ use super::{
     stream::DockMode,
     Action, Actions, Focus, Tool, View,
 };
-use crate::desktop::{design, theme};
+use crate::desktop::{design, document, fmt::contains_ascii_ci, theme};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 pub(crate) const SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
@@ -23,45 +23,83 @@ const UNFILTERED_DELIVERIES_QUOTA: usize = 10;
 const UNFILTERED_OUTCOMES_QUOTA: usize = 8;
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
-const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
+
+#[derive(Clone, Copy)]
+enum DisplayItem {
+    Section {
+        category: Category,
+        has_divider: bool,
+    },
+    Row(usize),
+}
 
 struct SearchCache {
     generation: u64,
+    is_running: bool,
+    is_globally_paused: bool,
     query: String,
     rows: Vec<Row>,
+    items: Vec<DisplayItem>,
+    row_display_idx: Vec<usize>,
     total_matches: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     pub open: bool,
+    was_open: bool,
     query: String,
     cursor: usize,
+    last_scroll_y: f32,
+    last_viewport_h: f32,
     cache: Option<SearchCache>,
 }
 
 impl State {
     pub(crate) fn toggle(&mut self) {
         self.open = !self.open;
+        self.was_open = false;
         self.query.clear();
         self.cursor = 0;
+        self.last_scroll_y = 0.0_f32;
     }
 
     fn ensure_cache(&mut self, view: &View) {
         let generation = view.model.records_generation;
-        if self
-            .cache
-            .as_ref()
-            .is_some_and(|c| c.generation == generation && c.query == self.query)
-        {
+        let is_running = view.model.pulse.runner;
+        let is_globally_paused = is_workspace_globally_paused(view.model);
+        if self.cache.as_ref().is_some_and(|c| {
+            c.generation == generation
+                && c.is_running == is_running
+                && c.is_globally_paused == is_globally_paused
+                && c.query == self.query
+        }) {
             return;
         }
         let (rows, total_matches) = build_results(view, &self.query);
+        let mut items = Vec::with_capacity(rows.len() + 6);
+        let mut row_display_idx = Vec::with_capacity(rows.len());
+        let mut prev_cat: Option<Category> = None;
+        for (idx, row) in rows.iter().enumerate() {
+            if prev_cat != Some(row.category) {
+                items.push(DisplayItem::Section {
+                    category: row.category,
+                    has_divider: prev_cat.is_some(),
+                });
+                prev_cat = Some(row.category);
+            }
+            row_display_idx.push(items.len());
+            items.push(DisplayItem::Row(idx));
+        }
         self.cache = Some(SearchCache {
             generation,
+            is_running,
+            is_globally_paused,
             query: self.query.clone(),
             rows,
+            items,
+            row_display_idx,
             total_matches,
         });
     }
@@ -108,25 +146,14 @@ enum Category {
 }
 
 impl Category {
-    fn label(self) -> &'static str {
+    fn section_label(self) -> &'static str {
         match self {
-            Self::Persona => "persona",
-            Self::Work => "work",
-            Self::Outcome => "outcome",
-            Self::Delivery => "delivery",
-            Self::Need => "needs you",
-            Self::Command => "command",
-        }
-    }
-
-    fn tone(self, p: theme::Palette) -> Color32 {
-        match self {
-            Self::Persona => TEAL,
-            Self::Work => p.accent,
-            Self::Outcome => theme::GREEN,
-            Self::Delivery => theme::BLUE,
-            Self::Need => p.amber,
-            Self::Command => PURPLE,
+            Self::Need => "Needs you",
+            Self::Persona => "Personas",
+            Self::Work => "Works",
+            Self::Delivery => "Deliveries",
+            Self::Outcome => "Outcomes",
+            Self::Command => "Commands",
         }
     }
 }
@@ -138,6 +165,7 @@ struct Row {
     title: String,
     status: Option<(String, StatusTone)>,
     detail: String,
+    shortcut: Option<&'static str>,
     pick: Pick,
 }
 
@@ -278,27 +306,79 @@ fn command_action(kind: CommandKind) -> Action {
     }
 }
 
-fn command_available(action: &Action, has_open_work: bool, is_running: bool) -> bool {
+fn command_shortcut(kind: CommandKind) -> Option<&'static str> {
+    match kind {
+        CommandKind::Find => Some(if cfg!(target_os = "macos") {
+            "⌘F"
+        } else {
+            "Ctrl+F"
+        }),
+        CommandKind::FileViewer => Some(if cfg!(target_os = "macos") {
+            "⌘O"
+        } else {
+            "Ctrl+O"
+        }),
+        _ => None,
+    }
+}
+
+fn is_workspace_globally_paused(model: &StageModel) -> bool {
+    model
+        .needs
+        .iter()
+        .any(|n| n.kind == NeedKind::Paused && n.reference == "global")
+}
+
+fn is_dock_mode_command(kind: CommandKind) -> bool {
+    matches!(
+        kind,
+        CommandKind::DockLiveAndChanges
+            | CommandKind::DockFlowAndOutputs
+            | CommandKind::ToggleFlowStage
+            | CommandKind::DockDeltaSequence
+            | CommandKind::ToggleDeltaStage
+            | CommandKind::DockRawLog
+    )
+}
+
+fn command_available(
+    action: &Action,
+    has_open_work: bool,
+    is_running: bool,
+    is_globally_paused: bool,
+) -> bool {
     match action {
         Action::AmendBrief | Action::ResumeAll => has_open_work,
         Action::Run => has_open_work && !is_running,
         Action::FinishRun => is_running,
+        Action::Pause => has_open_work && is_running && !is_globally_paused,
         _ => true,
     }
 }
 
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
+fn title_case_status(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, word) in raw.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if word.eq_ignore_ascii_case("ok") {
+            out.push_str("OK");
+            continue;
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for ch in first.to_uppercase() {
+                out.push(ch);
+            }
+            for ch in chars {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
     }
-    if needle_lower.is_ascii() {
-        let n = needle_lower.as_bytes();
-        return haystack
-            .as_bytes()
-            .windows(n.len())
-            .any(|w| w.eq_ignore_ascii_case(n));
-    }
-    haystack.to_lowercase().contains(needle_lower)
+    out
 }
 
 fn need_title(model: &StageModel, n: &Need) -> String {
@@ -338,22 +418,35 @@ fn need_title(model: &StageModel, n: &Need) -> String {
 
 fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
     let model = view.model;
-    let query_lower = query.trim().to_lowercase();
-    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    let trimmed = query.trim();
+    let query_lower = (!trimmed.is_ascii()).then(|| trimmed.to_lowercase());
+    let search = query_lower.as_deref().unwrap_or(trimmed);
+    let tokens: Vec<&str> = search.split_whitespace().collect();
     let empty_query = tokens.is_empty();
     let matches_query = |fields: &[&str]| -> bool {
         empty_query
-            || tokens
-                .iter()
-                .all(|tok| fields.iter().any(|f| contains_ci(f, tok)))
+            || tokens.iter().all(|&tok| {
+                if tok.is_ascii() {
+                    fields.iter().any(|&f| contains_ascii_ci(f, tok))
+                } else {
+                    fields.iter().any(|&f| f.to_lowercase().contains(tok))
+                }
+            })
     };
 
     let has_open_work = model.works.iter().any(|w| w.is_open());
     let is_running = model.pulse.runner;
+    let is_globally_paused = is_workspace_globally_paused(model);
     let available_commands = COMMANDS
         .iter()
         .filter(|&&(_, _, _, kind)| {
-            command_available(&command_action(kind), has_open_work, is_running)
+            (!empty_query || !is_dock_mode_command(kind))
+                && command_available(
+                    &command_action(kind),
+                    has_open_work,
+                    is_running,
+                    is_globally_paused,
+                )
         })
         .count();
 
@@ -374,6 +467,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
     });
 
     // 1. Urgent Needs (unfiltered quota: up to 8): friendly paused labels and operator blockers.
+    let mut listed_need_deliveries: BTreeSet<&str> = BTreeSet::new();
     if !empty_query || rows.len() < MAX_RESULTS {
         let mut added = 0usize;
         for n in model.urgent_needs() {
@@ -390,10 +484,10 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                 .filter(|id| !id.is_empty() && model.work(id).is_some());
             let who = persona_id.map(|id| model.label(id));
             let kind_label = match n.kind {
-                NeedKind::Request => "request",
-                NeedKind::Paused => "paused",
-                NeedKind::RejectionLoop { .. } => "rejected",
-                NeedKind::Review => "review",
+                NeedKind::Request => "Request",
+                NeedKind::Paused => "Paused",
+                NeedKind::RejectionLoop { .. } => "Rejected",
+                NeedKind::Review => "Review",
             };
             let title = need_title(model, n);
             if matches_query(&[
@@ -431,7 +525,10 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     };
                     let pick = match n.kind {
                         NeedKind::Request => Pick::Focus(Focus::Request(n.reference.clone())),
-                        NeedKind::Review => Pick::Focus(Focus::Delivery(n.reference.clone())),
+                        NeedKind::Review => {
+                            listed_need_deliveries.insert(n.reference.as_str());
+                            Pick::Focus(Focus::Delivery(n.reference.clone()))
+                        }
                         NeedKind::RejectionLoop { seq, .. } => match (persona_id, seq) {
                             (Some(pid), Some(rej_seq)) => Pick::FocusAndAct(
                                 Focus::Persona(pid.to_owned()),
@@ -459,12 +556,21 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         title,
                         status: Some((kind_label.to_owned(), status_tone)),
                         detail,
+                        shortcut: None,
                         pick,
                     });
                     added += 1;
                 }
             }
         }
+    }
+    if empty_query && !listed_need_deliveries.is_empty() {
+        let dup_deliveries = model
+            .deliveries
+            .iter()
+            .filter(|d| listed_need_deliveries.contains(d.reference.as_str()))
+            .count();
+        total_matches = total_matches.saturating_sub(dup_deliveries);
     }
 
     // 2. Personas (unfiltered quota: up to 12): colored dot + name + live state + clipped doing.
@@ -492,7 +598,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         dot: Some(view.color(&person.id)),
                         title: clip(&person.label, 32),
                         status: Some((state_label.to_owned(), StatusTone::State(person.state))),
-                        detail: clip(&person.doing, 56),
+                        detail: document::excerpt(&person.doing, 56),
+                        shortcut: None,
                         pick: Pick::Focus(Focus::Persona(person.id.clone())),
                     });
                     added += 1;
@@ -536,7 +643,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         };
                         detail.push_str(&format!(" · {} {out_word}", w.outcomes.len()));
                     }
-                    let status = (!w.is_open()).then(|| (w.phase.replace('_', " "), StatusTone::Muted));
+                    let status = (!w.is_open())
+                        .then(|| (title_case_status(&w.phase.replace('_', " ")), StatusTone::Muted));
                     rows.push(Row {
                         category: Category::Work,
                         persona_id: None,
@@ -544,6 +652,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         title: clip(&w.title, 54),
                         status,
                         detail,
+                        shortcut: None,
                         pick: Pick::Focus(Focus::Work(w.id.clone())),
                     });
                     added += 1;
@@ -552,31 +661,38 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
         }
     }
 
-    // 4. Deliveries (unfiltered quota: up to 10): title + owner + check status.
+    // 4. Deliveries (unfiltered quota: up to 10): title + owner + non-redundant metadata.
+    // Skip deliveries already surfaced above under "Needs you" so the same delivery is never listed twice.
     if !empty_query || rows.len() < MAX_RESULTS {
         let mut added = 0usize;
+        let mut seen_delivery_refs: BTreeSet<&str> = BTreeSet::new();
         for d in &model.deliveries {
             if empty_query && (added >= UNFILTERED_DELIVERIES_QUOTA || rows.len() >= MAX_RESULTS) {
                 break;
+            }
+            if listed_need_deliveries.contains(d.reference.as_str())
+                || !seen_delivery_refs.insert(d.reference.as_str())
+            {
+                continue;
             }
             let owner_id = (!d.owner.is_empty()).then_some(d.owner.as_str());
             let owner_label = owner_id.map_or("Unknown", |id| model.label(id));
             let (status_text, status_tone): (Cow<'static, str>, StatusTone) =
                 if d.checks_failed > 0 {
-                    (Cow::Owned(format!("{} failed", d.checks_failed)), StatusTone::Coral)
+                    (Cow::Owned(format!("{} Failed", d.checks_failed)), StatusTone::Coral)
                 } else {
                     match d.accepted {
-                        Some(true) => (Cow::Borrowed("accepted"), StatusTone::Green),
-                        Some(false) => (Cow::Borrowed("returned"), StatusTone::Coral),
+                        Some(true) => (Cow::Borrowed("Accepted"), StatusTone::Green),
+                        Some(false) => (Cow::Borrowed("Returned"), StatusTone::Coral),
                         None if d.checks > 0 => {
-                            let check_word = if d.checks == 1 { "check" } else { "checks" };
+                            let check_word = if d.checks == 1 { "Check" } else { "Checks" };
                             (
-                                Cow::Owned(format!("{} {check_word} ok", d.checks)),
+                                Cow::Owned(format!("{} {check_word} OK", d.checks)),
                                 StatusTone::Green,
                             )
                         }
-                        None if d.reviewed => (Cow::Borrowed("reviewed"), StatusTone::Muted),
-                        None => (Cow::Borrowed("unreviewed"), StatusTone::Amber),
+                        None if d.reviewed => (Cow::Borrowed("Reviewed"), StatusTone::Muted),
+                        None => (Cow::Borrowed("Unreviewed"), StatusTone::Amber),
                     }
                 };
             if matches_query(&[
@@ -591,22 +707,28 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     total_matches += 1;
                 }
                 if rows.len() < MAX_RESULTS {
-                    let check_summary = if d.checks_failed > 0 {
-                        let total_checks = d.checks.max(d.checks_failed);
-                        let check_word = if total_checks == 1 { "check" } else { "checks" };
-                        format!("{}/{total_checks} {check_word} failed", d.checks_failed)
-                    } else if d.checks > 0 {
+                    let status_mentions_checks =
+                        d.checks_failed > 0 || (d.accepted.is_none() && d.checks > 0);
+                    let extra_summary = if d.checks_failed > 0 && d.checks > d.checks_failed {
+                        let check_word = if d.checks == 1 { "check" } else { "checks" };
+                        format!("{}/{} {check_word} failed", d.checks_failed, d.checks)
+                    } else if !status_mentions_checks && d.checks > 0 {
                         let check_word = if d.checks == 1 { "check" } else { "checks" };
                         format!("{} {check_word} passed", d.checks)
-                    } else if d.scope == "claimed_complete" {
+                    } else if !d.artifacts.is_empty() {
+                        let file_word = if d.artifacts.len() == 1 { "file" } else { "files" };
+                        format!("{} {file_word}", d.artifacts.len())
+                    } else if !d.work.is_empty() && model.works.len() > 1 {
+                        clip(model.work_title(&d.work), 24)
+                    } else if d.scope == "claimed_complete" || d.scope == "complete" {
                         "complete".to_owned()
                     } else {
                         d.scope.replace('_', " ")
                     };
-                    let detail = if check_summary.is_empty() {
+                    let detail = if extra_summary.is_empty() {
                         owner_label.to_owned()
                     } else {
-                        format!("{owner_label} · {check_summary}")
+                        format!("{owner_label} · {extra_summary}")
                     };
                     rows.push(Row {
                         category: Category::Delivery,
@@ -615,6 +737,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         title: clip(&d.title, 50),
                         status: Some((status_text.into_owned(), status_tone)),
                         detail,
+                        shortcut: None,
                         pick: Pick::Focus(Focus::Delivery(d.reference.clone())),
                     });
                     added += 1;
@@ -656,8 +779,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         o.short_title.as_str()
                     };
                     let state_label = match state_raw {
-                        "claimed_complete" => "complete".to_owned(),
-                        other => other.replace('_', " "),
+                        "claimed_complete" => "Complete".to_owned(),
+                        other => title_case_status(&other.replace('_', " ")),
                     };
                     let state_tone = match state_raw {
                         "withdrawn" => StatusTone::Muted,
@@ -679,6 +802,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         title: clip(title_src, 52),
                         status: (!state_label.is_empty()).then_some((state_label, state_tone)),
                         detail,
+                        shortcut: None,
                         pick: Pick::Focus(Focus::Outcome(o.reference.clone())),
                     });
                     added += 1;
@@ -690,8 +814,11 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
     // 6. Commands (available commands included in unfiltered overview inside MAX_RESULTS).
     if !empty_query || rows.len() < MAX_RESULTS {
         for &(label, keys, desc, kind) in COMMANDS {
+            if empty_query && is_dock_mode_command(kind) {
+                continue;
+            }
             let action = command_action(kind);
-            if !command_available(&action, has_open_work, is_running) {
+            if !command_available(&action, has_open_work, is_running, is_globally_paused) {
                 continue;
             }
             if empty_query && rows.len() >= MAX_RESULTS {
@@ -709,6 +836,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         title: label.to_owned(),
                         status: None,
                         detail: desc.to_owned(),
+                        shortcut: command_shortcut(kind),
                         pick: Pick::Act(action),
                     });
                 }
@@ -730,11 +858,14 @@ pub(super) fn show(
 ) -> bool {
     let input_id = egui::Id::new(INPUT);
     if !state.open {
+        state.was_open = false;
         if ctx.memory(|m| m.has_focus(input_id)) {
             ctx.memory_mut(|m| m.surrender_focus(input_id));
         }
         return false;
     }
+    let just_opened = !state.was_open;
+    state.was_open = true;
 
     let find_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
     let (enter, up, down, escape, switch_find_shortcut) = ctx.input_mut(|i| {
@@ -748,6 +879,7 @@ pub(super) fn show(
     });
     if escape {
         state.open = false;
+        state.was_open = false;
         ctx.memory_mut(|m| m.surrender_focus(input_id));
         ctx.request_repaint();
         return false;
@@ -805,41 +937,13 @@ pub(super) fn show(
             ui.set_width(modal_w);
             ui.spacing_mut().item_spacing.y = if tight { 5.0_f32 } else { 7.0_f32 };
 
-            // Precision Studio Palette Header (visual twin of workspace_find)
+            // Precision Studio Palette Header
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0_f32;
-                let (emblem_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(22.0_f32, 22.0_f32), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(emblem_rect, CornerRadius::same(5), p.plinth);
-                ui.painter().rect_stroke(
-                    emblem_rect,
-                    CornerRadius::same(5),
-                    Stroke::new(0.85_f32, p.border_for(p.accent)),
-                    StrokeKind::Inside,
-                );
-                // Crisp vector compass-chevron emblem
-                let ec = emblem_rect.center();
-                let r = 4.6_f32;
-                let diamond = vec![
-                    Pos2::new(ec.x, ec.y - r),
-                    Pos2::new(ec.x + r, ec.y),
-                    Pos2::new(ec.x, ec.y + r),
-                    Pos2::new(ec.x - r, ec.y),
-                ];
-                ui.painter()
-                    .add(Shape::closed_line(diamond, Stroke::new(1.25_f32, p.accent)));
-                ui.painter().circle_filled(ec, 1.35_f32, p.accent);
-
                 if tight {
-                    ui.label(
-                        RichText::new("Commands")
-                            .strong()
-                            .size(15.0_f32)
-                            .color(p.text),
-                    );
+                    ui.label(design::semibold("Commands", 15.0_f32).color(p.text));
                 } else {
-                    ui.label(design::safe_display("Command & Jump", 23.0_f32, p.text));
+                    ui.label(design::safe_display("Command & Jump", 22.0_f32, p.text));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -869,9 +973,7 @@ pub(super) fn show(
                             "Ctrl+F"
                         };
                         let find_btn = egui::Button::new(
-                            RichText::new(format!("{find_key} Find"))
-                                .size(11.0_f32)
-                                .color(p.muted),
+                            design::medium(format!("{find_key} Find"), 11.0_f32).color(p.muted),
                         )
                         .fill(p.field)
                         .stroke(Stroke::new(0.75_f32, p.hairline))
@@ -959,61 +1061,134 @@ pub(super) fn show(
                 chosen = enter.then_some(state.cursor).filter(|_| updated_len > 0);
             }
 
-            let (rows, total_matches): (&[Row], usize) = match state.cache.as_ref() {
-                Some(c) => (c.rows.as_slice(), c.total_matches),
-                None => (&[], 0),
-            };
+            let cursor = state.cursor;
+            let last_scroll_y = state.last_scroll_y;
+            let last_viewport_h = state.last_viewport_h;
+            let reset_scroll = just_opened || query_changed || (moved && cursor == 0);
+            let slot_h = 28.0_f32;
+            let raw_max_h = 384.0_f32.min((screen.height() - 210.0_f32).max(140.0_f32));
+            let scroll_max_h = (raw_max_h / slot_h).floor().max(4.0_f32) * slot_h;
 
-            egui::ScrollArea::vertical()
-                .id_salt("stage-palette-rows")
-                .max_height(380.0_f32.min((screen.height() - 210.0_f32).max(140.0_f32)))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0_f32;
-                    ui.style_mut().interaction.selectable_labels = false;
-                    let mut prev_category: Option<Category> = None;
-                    for (i, row) in rows.iter().enumerate() {
-                        if prev_category.is_some_and(|prev| prev != row.category) {
-                            let (sep_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 7.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(sep_rect.left() + 6.0_f32, sep_rect.center().y),
-                                    Pos2::new(sep_rect.right() - 6.0_f32, sep_rect.center().y),
-                                ],
-                                Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.85_f32)),
-                            );
-                        }
-                        prev_category = Some(row.category);
-                        let selected = i == state.cursor;
-                        let resp = paint_row(ui, view, row, selected, p, dark);
-                        if selected && moved {
-                            resp.scroll_to_me(None);
-                        }
-                        if !moved && pointer_moved && resp.hovered() {
-                            hovered_cursor = Some(i);
-                        }
-                        if resp.clicked() {
-                            chosen = Some(i);
+            let (rows_len, total_matches, next_scroll_metrics) = {
+                let query_tokens: Vec<&str> = state.query.trim().split_whitespace().collect();
+                let (rows, items, row_display_idx, total_matches): (
+                    &[Row],
+                    &[DisplayItem],
+                    &[usize],
+                    usize,
+                ) = match state.cache.as_ref() {
+                    Some(c) => (
+                        c.rows.as_slice(),
+                        c.items.as_slice(),
+                        c.row_display_idx.as_slice(),
+                        c.total_matches,
+                    ),
+                    None => (&[], &[], &[], 0),
+                };
+
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("stage-palette-rows")
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, true]);
+                if reset_scroll {
+                    scroll = scroll.vertical_scroll_offset(0.0_f32);
+                } else if moved && !items.is_empty() {
+                    if let Some(&sel_slot) = row_display_idx.get(cursor) {
+                        let sel_top = sel_slot as f32 * slot_h;
+                        let sel_bot = sel_top + slot_h;
+                        let vp_h = if last_viewport_h > slot_h {
+                            last_viewport_h
+                        } else {
+                            scroll_max_h
+                        };
+                        if sel_top < last_scroll_y {
+                            let target_y = if sel_slot > 0
+                                && matches!(items.get(sel_slot - 1), Some(DisplayItem::Section { .. }))
+                            {
+                                (sel_slot - 1) as f32 * slot_h
+                            } else {
+                                sel_top
+                            };
+                            scroll = scroll.vertical_scroll_offset(target_y);
+                        } else if sel_bot > last_scroll_y + vp_h {
+                            scroll = scroll.vertical_scroll_offset((sel_bot - vp_h).max(0.0_f32));
                         }
                     }
-                    if rows.is_empty() {
-                        ui.add_space(10.0_f32);
-                        ui.horizontal(|ui| {
-                            ui.add_space(6.0_f32);
-                            ui.label(
-                                RichText::new(
-                                    "No matching personas, works, outcomes, deliveries, or commands.",
-                                )
-                                .size(12.5_f32)
-                                .color(p.muted),
-                            );
-                        });
-                        ui.add_space(10.0_f32);
-                    }
-                });
+                }
+
+                let scroll_metrics = if items.is_empty() {
+                    ui.add_space(10.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0_f32);
+                        ui.label(
+                            RichText::new(
+                                "No matching personas, works, outcomes, deliveries, or commands.",
+                            )
+                            .size(12.5_f32)
+                            .color(p.muted),
+                        );
+                    });
+                    ui.add_space(10.0_f32);
+                    (0.0_f32, 0.0_f32)
+                } else {
+                    // Set item_spacing.y = 0 OUTSIDE show_rows so row_height_with_spacing == slot_h.
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                        ui.style_mut().interaction.selectable_labels = false;
+                        let scroll_out =
+                            scroll.show_rows(ui, slot_h, items.len(), |ui, visible_range| {
+                                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                                ui.style_mut().interaction.selectable_labels = false;
+                                for slot in visible_range {
+                                    let Some(&item) = items.get(slot) else {
+                                        continue;
+                                    };
+                                    match item {
+                                        DisplayItem::Section {
+                                            category,
+                                            has_divider,
+                                        } => {
+                                            paint_section_header(
+                                                ui,
+                                                category,
+                                                has_divider,
+                                                slot_h,
+                                                p,
+                                            );
+                                        }
+                                        DisplayItem::Row(row_idx) => {
+                                            let Some(row) = rows.get(row_idx) else {
+                                                continue;
+                                            };
+                                            let selected = row_idx == cursor;
+                                            let resp = paint_row(
+                                                ui,
+                                                view,
+                                                row,
+                                                &query_tokens,
+                                                selected,
+                                                slot_h,
+                                                p,
+                                                dark,
+                                            );
+                                            if !moved && pointer_moved && resp.hovered() {
+                                                hovered_cursor = Some(row_idx);
+                                            }
+                                            if resp.clicked() {
+                                                chosen = Some(row_idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        (scroll_out.state.offset.y, scroll_out.inner_rect.height())
+                    })
+                    .inner
+                };
+                (rows.len(), total_matches, scroll_metrics)
+            };
+            state.last_scroll_y = next_scroll_metrics.0;
+            state.last_viewport_h = next_scroll_metrics.1;
 
             let (foot_line, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), 1.0_f32),
@@ -1028,30 +1203,26 @@ pub(super) fn show(
             );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
+                let foot_col = p.muted;
                 design::paint_keycap(ui, "↑↓", p);
-                ui.label(RichText::new("navigate").size(10.5_f32).color(p.muted));
+                ui.label(design::medium("navigate", 10.5_f32).color(foot_col));
                 ui.add_space(4.0_f32);
                 design::paint_keycap(ui, "↵", p);
-                ui.label(RichText::new("select").size(10.5_f32).color(p.muted));
+                ui.label(design::medium("select", 10.5_f32).color(foot_col));
                 if modal_w >= 360.0_f32 {
                     ui.add_space(4.0_f32);
                     design::paint_keycap(ui, "Esc", p);
-                    ui.label(RichText::new("close").size(10.5_f32).color(p.muted));
+                    ui.label(design::medium("close", 10.5_f32).color(foot_col));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count_str = if total_matches > rows.len() {
-                        format!("showing {} of {}", rows.len(), total_matches)
+                    let count_str = if total_matches > rows_len {
+                        format!("showing {rows_len} of {total_matches}")
                     } else if total_matches == 1 {
                         "1 result".to_owned()
                     } else {
                         format!("{total_matches} results")
                     };
-                    ui.label(
-                        RichText::new(count_str)
-                            .monospace()
-                            .size(10.0_f32)
-                            .color(p.muted),
-                    );
+                    ui.label(design::mono_bold(count_str, 10.0_f32).color(foot_col));
                 });
             });
         });
@@ -1101,147 +1272,456 @@ pub(super) fn show(
     }
     if should_close {
         state.open = false;
+        state.was_open = false;
         ctx.memory_mut(|m| m.surrender_focus(input_id));
         ctx.request_repaint();
     }
     picked_focus
 }
 
+fn paint_section_header(
+    ui: &mut egui::Ui,
+    category: Category,
+    has_divider: bool,
+    slot_h: f32,
+    p: theme::Palette,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), slot_h),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    if has_divider {
+        let div_y = rect.top() + 5.5_f32;
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 6.0_f32, div_y),
+                Pos2::new(rect.right() - 6.0_f32, div_y),
+            ],
+            Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.85_f32)),
+        );
+    }
+    let label_g = egui::WidgetText::from(design::caption(category.section_label(), p.muted))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (rect.width() - 12.0_f32).max(20.0_f32),
+            egui::TextStyle::Small,
+        );
+    let text_y = if has_divider {
+        rect.bottom() - label_g.size().y - 3.5_f32
+    } else {
+        rect.center().y - label_g.size().y * 0.5_f32 + 2.0_f32
+    };
+    painter.galley(Pos2::new(rect.left() + 6.0_f32, text_y), label_g, p.muted);
+}
+
+fn collect_match_ranges(text: &str, tokens: &[&str]) -> Vec<(usize, usize)> {
+    if text.is_empty() || tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut lower_mapped: Option<(String, Vec<(usize, usize)>)> = None;
+    for &tok in tokens {
+        if tok.is_empty() {
+            continue;
+        }
+        if text.is_ascii() && tok.is_ascii() {
+            let hay = text.as_bytes();
+            let ned = tok.as_bytes();
+            let nlen = ned.len();
+            if nlen <= hay.len() {
+                let mut i = 0usize;
+                while i + nlen <= hay.len() {
+                    if hay[i..i + nlen].eq_ignore_ascii_case(ned) {
+                        ranges.push((i, i + nlen));
+                        i += nlen;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            let tok_lower = tok.to_lowercase();
+            if tok_lower.is_empty() {
+                continue;
+            }
+            let (low, map) = lower_mapped.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+                for (orig_start, ch) in text.char_indices() {
+                    let orig_end = orig_start + ch.len_utf8();
+                    for lc in ch.to_lowercase() {
+                        let mut buf = [0u8; 4];
+                        let enc = lc.encode_utf8(&mut buf);
+                        for _ in 0..enc.len() {
+                            byte_map.push((orig_start, orig_end));
+                        }
+                        s.push_str(enc);
+                    }
+                }
+                (s, byte_map)
+            });
+            let mut pos = 0usize;
+            while pos < low.len() {
+                if let Some(rel) = low[pos..].find(&tok_lower) {
+                    let m_start = pos + rel;
+                    let m_end = m_start + tok_lower.len();
+                    if m_start < map.len() && m_end > m_start && m_end <= map.len() {
+                        let orig_s = map[m_start].0;
+                        let orig_e = map[m_end - 1].1;
+                        if orig_s < orig_e
+                            && text.is_char_boundary(orig_s)
+                            && text.is_char_boundary(orig_e)
+                        {
+                            ranges.push((orig_s, orig_e));
+                        }
+                    }
+                    pos = m_end;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_highlighted_single_line(
+    ui: &egui::Ui,
+    text: &str,
+    tokens: &[&str],
+    max_width: f32,
+    base_font: FontId,
+    match_font: FontId,
+    base_color: Color32,
+    match_color: Color32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0_f32));
+    let base_fmt = egui::TextFormat::simple(base_font, base_color);
+    let ranges = collect_match_ranges(text, tokens);
+    if ranges.is_empty() {
+        job.append(text, 0.0_f32, base_fmt);
+    } else {
+        let match_fmt = egui::TextFormat::simple(match_font, match_color);
+        let mut cursor = 0usize;
+        for (s, e) in ranges {
+            if s > cursor {
+                job.append(&text[cursor..s], 0.0_f32, base_fmt.clone());
+            }
+            if e > s {
+                job.append(&text[s..e], 0.0_f32, match_fmt.clone());
+            }
+            cursor = e;
+        }
+        if cursor < text.len() {
+            job.append(&text[cursor..], 0.0_f32, base_fmt);
+        }
+    }
+    ui.painter().layout_job(job)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_row(
     ui: &mut egui::Ui,
     view: &View,
     row: &Row,
+    query_tokens: &[&str],
     selected: bool,
+    row_h: f32,
     p: theme::Palette,
     dark: bool,
 ) -> egui::Response {
     let bg_slot = ui.painter().add(Shape::Noop);
     let base_bg = if selected { p.selection } else { p.panel };
     let resp = ui
-        .horizontal(|ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(28.0_f32);
-            ui.spacing_mut().item_spacing.x = 7.0_f32;
-            ui.add_space(6.0_f32);
+        .allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), row_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_height(row_h);
+                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                ui.add_space(6.0_f32);
 
-            // Fixed-width category pill column for clean vertical alignment.
-            category_pill(ui, row.category, base_bg, p, dark);
+                // Consistent 22px leading icon/dot gutter so text aligns on ONE vertical axis
+                // across NEEDS YOU, PERSONAS, WORKS, DELIVERIES, OUTCOMES, and COMMANDS.
+                let (gutter_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(22.0_f32, 20.0_f32), egui::Sense::hover());
+                if let Some(pid) = row.persona_id.as_deref() {
+                    let sig_rect =
+                        Rect::from_center_size(gutter_rect.center(), egui::Vec2::splat(18.0_f32));
+                    view.paint_sigil(ui, sig_rect, pid);
+                } else if let Some(dot_color) = row.dot {
+                    ui.painter().circle_filled(
+                        gutter_rect.center(),
+                        3.5_f32,
+                        p.ink_on(dot_color, base_bg),
+                    );
+                } else if row.category == Category::Need {
+                    let tone = row
+                        .status
+                        .as_ref()
+                        .map_or(p.amber, |(_, st)| st.color(p));
+                    ui.painter().circle_filled(
+                        gutter_rect.center(),
+                        3.5_f32,
+                        p.ink_on(tone, base_bg),
+                    );
+                } else if row.category == Category::Work {
+                    // Filled semantic brief/folder glyph (never a hollow unchecked box).
+                    let c = gutter_rect.center();
+                    let accent_ink = p.ink_on(p.accent, base_bg);
+                    let fill = base_bg.lerp_to_gamma(
+                        p.accent,
+                        if dark { 0.34_f32 } else { 0.22_f32 },
+                    );
+                    let tab = Rect::from_min_size(
+                        Pos2::new(c.x - 5.5_f32, c.y - 4.8_f32),
+                        egui::vec2(4.8_f32, 2.2_f32),
+                    );
+                    let body = Rect::from_min_size(
+                        Pos2::new(c.x - 5.5_f32, c.y - 2.8_f32),
+                        egui::vec2(11.0_f32, 7.6_f32),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        tab,
+                        CornerRadius {
+                            nw: 2,
+                            ne: 2,
+                            sw: 0,
+                            se: 0,
+                        },
+                        accent_ink.gamma_multiply(0.85_f32),
+                    );
+                    painter.rect(
+                        body,
+                        CornerRadius::same(2),
+                        fill,
+                        Stroke::new(0.95_f32, accent_ink),
+                        StrokeKind::Inside,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(body.left() + 2.4_f32, body.center().y),
+                            Pos2::new(body.right() - 2.4_f32, body.center().y),
+                        ],
+                        Stroke::new(1.0_f32, accent_ink.gamma_multiply(0.85_f32)),
+                    );
+                } else {
+                    ui.painter().text(
+                        gutter_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "›",
+                        FontId::monospace(12.5_f32),
+                        p.muted,
+                    );
+                }
 
-            // 18px micro persona_sigil on persona rows, or colored dot for linked owners.
-            if let Some(pid) = row.persona_id.as_deref() {
-                let (sig_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
-                view.paint_sigil(ui, sig_rect, pid);
-            } else if let Some(dot_color) = row.dot {
-                let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(7.0_f32, 7.0_f32), egui::Sense::hover());
-                ui.painter().circle_filled(
-                    dot_rect.center(),
-                    3.5_f32,
-                    p.ink_on(dot_color, base_bg),
-                );
-            }
+                // Shape status pill ONCE (reused directly when painting below).
+                let status_pill = row.status.as_ref().map(|(status_label, tone)| {
+                    let status_tone = tone.color(p);
+                    let st_fill = base_bg.lerp_to_gamma(
+                        status_tone,
+                        if dark { 0.18_f32 } else { 0.12_f32 },
+                    );
+                    let st_ink = p.ink_on(status_tone, st_fill);
+                    let st_g = egui::WidgetText::from(
+                        design::semibold(status_label, 10.0_f32).color(st_ink),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Small,
+                    );
+                    let ssz = st_g.size();
+                    let pw = (ssz.x + 10.0_f32).ceil();
+                    let ph = (ssz.y + 4.0_f32).clamp(16.0_f32, row_h - 6.0_f32);
+                    (st_g, st_fill, st_ink, pw, ph)
+                });
+                let status_reserve = status_pill
+                    .as_ref()
+                    .map_or(0.0_f32, |(_, _, _, pw, _)| *pw + 7.0_f32);
 
-            // Primary title with responsive max width so status badge & detail never clip.
-            let mut title = RichText::new(&row.title).size(13.0_f32).color(p.text);
-            if selected {
-                title = title.strong();
-            }
-            let status_reserve = row.status.as_ref().map_or(0.0_f32, |(status_label, _)| {
-                egui::WidgetText::from(
-                    RichText::new(status_label).size(10.5_f32).strong(),
-                )
-                .into_galley(
+                // Shape bound command shortcut keycap ONCE (reused directly when painting below).
+                let shortcut_cap = row.shortcut.map(|sc| {
+                    let sc_fill = if selected {
+                        p.selection.lerp_to_gamma(p.plinth, 0.55_f32)
+                    } else {
+                        p.plinth
+                    };
+                    let sc_ink = p.ink_on(p.muted, sc_fill);
+                    let sc_g = egui::WidgetText::from(
+                        RichText::new(sc).monospace().size(10.0_f32).color(sc_ink),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Monospace,
+                    );
+                    let kw = (sc_g.size().x + 10.0_f32).ceil();
+                    let kh = (sc_g.size().y + 4.0_f32).clamp(16.0_f32, row_h - 8.0_f32);
+                    (sc_g, sc_fill, sc_ink, kw, kh)
+                });
+                let shortcut_reserve = shortcut_cap
+                    .as_ref()
+                    .map_or(0.0_f32, |(_, _, _, kw, _)| *kw + 14.0_f32);
+
+                // Shape primary title ONCE with single-pass truncation and bold match highlighting.
+                let remaining = (ui.available_width() - shortcut_reserve).max(80.0_f32);
+                let detail_reserve = if row.detail.is_empty() {
+                    0.0_f32
+                } else {
+                    (remaining * 0.34_f32).clamp(72.0_f32, 220.0_f32)
+                };
+                let title_max_w =
+                    (remaining - status_reserve - detail_reserve - 6.0_f32).max(108.0_f32);
+                let title_base_font = if selected && query_tokens.is_empty() {
+                    FontId::new(13.0_f32, theme::font_semibold())
+                } else {
+                    FontId::new(13.0_f32, theme::font_medium())
+                };
+                let title_match_font = FontId::new(13.0_f32, theme::font_semibold());
+                let title_match_col = p.ink_on(p.accent, base_bg);
+                let title_galley = layout_highlighted_single_line(
                     ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Small,
-                )
-                .size()
-                .x
-                .ceil()
-                    + 20.0_f32
-            });
-            let remaining = ui.available_width().max(80.0_f32);
-            let detail_reserve = if row.detail.is_empty() {
-                0.0_f32
-            } else {
-                (remaining * 0.32_f32).clamp(72.0_f32, 185.0_f32)
-            };
-            let title_max_w = (remaining - status_reserve - detail_reserve - 8.0_f32).max(96.0_f32);
-            let natural_title_w = egui::WidgetText::from(title.clone())
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Body,
-                )
-                .size()
-                .x
-                .ceil()
-                + 2.0_f32;
-            let title_w = natural_title_w.min(title_max_w);
-            ui.add_sized(
-                [title_w, 18.0_f32],
-                egui::Label::new(title)
-                    .truncate()
-                    .selectable(false)
-                    .halign(egui::Align::Min),
-            );
-
-            // Optional live state / check status badge.
-            if let Some((status_label, tone)) = &row.status {
-                let status_tone = tone.color(p);
-                let st_fill = base_bg.lerp_to_gamma(
-                    status_tone,
-                    if dark { 0.18_f32 } else { 0.12_f32 },
+                    &row.title,
+                    query_tokens,
+                    title_max_w,
+                    title_base_font,
+                    title_match_font,
+                    p.text,
+                    title_match_col,
                 );
-                let st_ink = p.ink_on(status_tone, st_fill);
-                egui::Frame::new()
-                    .fill(st_fill)
-                    .stroke(Stroke::new(0.65_f32, st_ink.gamma_multiply(0.35_f32)))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(5, 1))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status_label)
-                                    .size(10.5_f32)
-                                    .strong()
-                                    .color(st_ink),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .selectable(false),
+                let title_sz = title_galley.size();
+                let title_w = (title_sz.x + 2.0_f32).ceil().min(title_max_w);
+                let (title_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(title_w, 18.0_f32), egui::Sense::hover());
+                ui.painter().galley(
+                    Pos2::new(
+                        title_rect.left(),
+                        title_rect.center().y - title_sz.y * 0.5_f32,
+                    ),
+                    title_galley,
+                    p.text,
+                );
+
+                // Paint pre-shaped Title-Case status micro-pill (WCAG AA).
+                if let Some((st_g, st_fill, st_ink, pw, ph)) = status_pill {
+                    let ssz = st_g.size();
+                    let (pr, _) = ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect(
+                        pr,
+                        CornerRadius::same(4),
+                        st_fill,
+                        Stroke::new(0.65_f32, st_ink.gamma_multiply(0.38_f32)),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        Pos2::new(
+                            pr.center().x - ssz.x * 0.5_f32,
+                            pr.center().y - ssz.y * 0.5_f32,
+                        ),
+                        st_g,
+                        st_ink,
+                    );
+                }
+
+                // Shape secondary detail ONCE with single-pass truncation and bold match highlight.
+                let detail_avail = (ui.available_width() - shortcut_reserve - 4.0_f32).max(0.0_f32);
+                if !row.detail.is_empty() && detail_avail >= 24.0_f32 {
+                    let detail_ink = if selected {
+                        p.ink_on(p.muted, p.selection)
+                    } else {
+                        p.muted
+                    };
+                    let detail_galley = layout_highlighted_single_line(
+                        ui,
+                        &row.detail,
+                        query_tokens,
+                        detail_avail,
+                        FontId::proportional(11.5_f32),
+                        FontId::new(11.5_f32, theme::font_semibold()),
+                        detail_ink,
+                        p.text,
+                    );
+                    let dsz = detail_galley.size();
+                    let dw = dsz.x.ceil().min(detail_avail);
+                    let (dr, _) =
+                        ui.allocate_exact_size(egui::vec2(dw, 18.0_f32), egui::Sense::hover());
+                    ui.painter().galley(
+                        Pos2::new(dr.left(), dr.center().y - dsz.y * 0.5_f32),
+                        detail_galley,
+                        detail_ink,
+                    );
+                }
+
+                // Right-aligned bound shortcut keycap (for commands with real app shortcuts).
+                if let Some((sc_g, sc_fill, sc_ink, kw, kh)) = shortcut_cap {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0_f32);
+                        let (kr, _) =
+                            ui.allocate_exact_size(egui::vec2(kw, kh), egui::Sense::hover());
+                        let ksz = sc_g.size();
+                        let painter = ui.painter();
+                        painter.rect(
+                            kr,
+                            CornerRadius::same(4),
+                            sc_fill,
+                            Stroke::new(0.75_f32, p.border),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            Pos2::new(
+                                kr.center().x - ksz.x * 0.5_f32,
+                                kr.center().y - ksz.y * 0.5_f32,
+                            ),
+                            sc_g,
+                            sc_ink,
                         );
                     });
-            }
-
-            // Clipped secondary preview / metadata.
-            if !row.detail.is_empty() {
-                let detail_ink = p.ink_on(p.muted, base_bg);
-                ui.add(
-                    egui::Label::new(RichText::new(&row.detail).size(11.5_f32).color(detail_ink))
-                        .truncate()
-                        .selectable(false),
-                );
-            }
-        })
+                }
+            },
+        )
         .response
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
 
+    let bg_rect = resp.rect.shrink2(egui::vec2(0.0_f32, 1.0_f32));
     if selected {
         let bar = Rect::from_min_max(
-            Pos2::new(resp.rect.left(), resp.rect.top() + 3.0_f32),
-            Pos2::new(resp.rect.left() + 2.5_f32, resp.rect.bottom() - 3.0_f32),
+            Pos2::new(bg_rect.left(), bg_rect.top() + 3.0_f32),
+            Pos2::new(bg_rect.left() + 2.5_f32, bg_rect.bottom() - 3.0_f32),
         );
         ui.painter().set(
             bg_slot,
             Shape::Vec(vec![
-                egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(5), p.selection)
+                egui::epaint::RectShape::filled(bg_rect, CornerRadius::same(5), p.selection)
                     .into(),
                 egui::epaint::RectShape::stroke(
-                    resp.rect,
+                    bg_rect,
                     CornerRadius::same(5),
                     Stroke::new(0.75_f32, p.accent.gamma_multiply(0.55_f32)),
                     StrokeKind::Inside,
@@ -1258,45 +1738,9 @@ fn paint_row(
     } else if resp.hovered() {
         ui.painter().set(
             bg_slot,
-            egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(5), p.hover),
+            egui::epaint::RectShape::filled(bg_rect, CornerRadius::same(5), p.hover),
         );
     }
 
     resp
-}
-
-fn category_pill(
-    ui: &mut egui::Ui,
-    category: Category,
-    row_bg: Color32,
-    p: theme::Palette,
-    dark: bool,
-) {
-    let tone = category.tone(p);
-    let fill = row_bg.lerp_to_gamma(tone, if dark { 0.20_f32 } else { 0.13_f32 });
-    let ink = p.ink_on(tone, fill);
-    ui.allocate_ui_with_layout(
-        egui::vec2(72.0_f32, 18.0_f32),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            egui::Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(0.65_f32, ink.gamma_multiply(0.35_f32)))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(5, 1))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(category.label())
-                                .monospace()
-                                .size(9.5_f32)
-                                .strong()
-                                .color(ink),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .selectable(false),
-                    );
-                });
-        },
-    );
 }

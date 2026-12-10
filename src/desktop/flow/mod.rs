@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Live Inter-Persona & Command Execution Flow Module.
 //!
 //! Provides a 100%-data-grounded, WAL-safe, zero-polling projection of:
@@ -32,37 +30,6 @@ pub enum RelayTarget {
 }
 
 impl RelayTarget {
-    /// Human-readable destination label using caller-supplied persona display names.
-    pub fn display_label(&self, name_fn: impl Fn(&str) -> String) -> String {
-        match self {
-            Self::Peer(id) => name_fn(id),
-            Self::SelfLoop { turn, streak } => match (*turn > 0, *streak > 1) {
-                (true, true) => format!("Self \u{21bb} T{turn} (\u{00d7}{streak})"),
-                (true, false) => format!("Self \u{21bb} T{turn}"),
-                (false, true) => format!("Self \u{21bb} (\u{00d7}{streak})"),
-                (false, false) => "Self \u{21bb}".to_owned(),
-            },
-            Self::User => "User".to_owned(),
-            Self::Team(scope) => {
-                let trimmed = scope.trim();
-                if trimmed.is_empty() || trimmed == "*" || trimmed.starts_with("work-") {
-                    "Team".to_owned()
-                } else {
-                    format!("Team ({trimmed})")
-                }
-            }
-            Self::Operator(name) => {
-                let trimmed = name.strip_prefix("operator:").unwrap_or(name).trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("user") {
-                    "Operator".to_owned()
-                } else {
-                    trimmed.to_owned()
-                }
-            }
-            Self::Runtime => "Runtime".to_owned(),
-        }
-    }
-
     /// Returns the target persona ID when this relay is addressed directly to a peer persona.
     pub fn peer_id(&self) -> Option<&str> {
         match self {
@@ -82,20 +49,6 @@ pub enum FlowRelayKind {
     Delivery,
     Review,
     Agreement,
-}
-
-impl FlowRelayKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Command => "Command",
-            Self::Message => "Message",
-            Self::Handoff => "Handoff",
-            Self::FileHandoff => "File Handoff",
-            Self::Delivery => "Delivery",
-            Self::Review => "Review",
-            Self::Agreement => "Agreement",
-        }
-    }
 }
 
 /// Deterministic link from a command's output to the next accepted turn of the same persona
@@ -159,10 +112,6 @@ impl CommandRunSummary {
             stdout_object: self.stdout_object.clone(),
             stderr_object: self.stderr_object.clone(),
         }
-    }
-
-    pub fn directory_label(&self) -> String {
-        format_directory_label(&self.directory_mode, &self.working_directory)
     }
 }
 
@@ -322,6 +271,8 @@ pub struct FlowLedger {
     pub relay_indices_by_work: BTreeMap<String, Vec<usize>>,
     pub hottest_handoff: Option<HottestHandoff>,
     pub hottest_handoff_by_work: BTreeMap<String, HottestHandoff>,
+    pub hottest_peer_handoff: Option<HottestHandoff>,
+    pub hottest_peer_handoff_by_work: BTreeMap<String, HottestHandoff>,
     pub total_commands: usize,
     pub total_passing: usize,
     pub total_responses: usize,
@@ -345,11 +296,6 @@ impl FlowLedger {
         (ab, ba)
     }
 
-    pub fn relay_by_id(&self, id: u64) -> Option<&FlowRelay> {
-        let &idx = self.relay_index_by_id.get(&id)?;
-        self.relays.get(idx)
-    }
-
     pub fn relay_by_seq(&self, seq: i64) -> Option<&FlowRelay> {
         let &idx = self.relay_index_by_seq.get(&seq)?;
         self.relays.get(idx)
@@ -359,6 +305,16 @@ impl FlowLedger {
         match work {
             Some(work_id) => self.hottest_handoff_by_work.get(work_id),
             None => self.hottest_handoff.as_ref(),
+        }
+    }
+
+    /// Most recent inter-persona peer handoff (`persona -> RelayTarget::Peer(other_persona)`,
+    /// excluding commands, self-loops, broadcasts, and user/operator relays), globally or
+    /// scoped to `work`.
+    pub fn hottest_peer_handoff_for(&self, work: Option<&str>) -> Option<&HottestHandoff> {
+        match work {
+            Some(work_id) => self.hottest_peer_handoff_by_work.get(work_id),
+            None => self.hottest_peer_handoff.as_ref(),
         }
     }
 
@@ -541,16 +497,6 @@ impl FlowDetailCache {
 
     pub fn is_loading(&self, key: &FlowDetailKey) -> bool {
         self.in_flight.contains(key)
-    }
-
-    pub fn clear(&mut self) {
-        self.index.clear();
-        self.nodes.clear();
-        self.free.clear();
-        self.head = None;
-        self.tail = None;
-        self.total_bytes = 0;
-        self.in_flight.clear();
     }
 
     fn move_to_front(&mut self, idx: usize) {

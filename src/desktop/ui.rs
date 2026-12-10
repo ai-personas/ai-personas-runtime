@@ -1,6 +1,8 @@
 use super::{
     backend::{self, Action, Appearance, Event, Input, PersonaDraft, Preferences, Setup, View},
-    design,
+    design, document,
+    file_picker::AsyncFilePicker,
+    fmt::counted,
     journal::{self, CodexPaths},
     providers::{ApiProvider, Selection},
     theme::{self, Icon},
@@ -99,9 +101,7 @@ pub struct App {
     show_preferences: bool,
     auth_url: Option<String>,
     auth_code: Option<String>,
-    picker_tx: mpsc::Sender<(Folder, Option<PathBuf>)>,
-    picker_rx: mpsc::Receiver<(Folder, Option<PathBuf>)>,
-    picker_busy: bool,
+    file_picker: AsyncFilePicker<Folder>,
     closing: bool,
     allow_close: bool,
     running_since: Option<Instant>,
@@ -131,7 +131,6 @@ pub struct App {
     inspected_persona: Option<String>,
     show_session_strip: bool,
     show_persona_properties: bool,
-    initial_discovery: bool,
     initialized: bool,
 }
 impl App {
@@ -172,18 +171,15 @@ impl App {
                 }
             });
         }
-        let (picker_tx, picker_rx) = mpsc::channel();
-        let choices = journal::candidates();
-        let existing: Vec<_> = choices
-            .iter()
-            .filter(|p| p.join("progress.json").exists())
-            .collect();
-        let choose_progress =
-            progress.is_none() && std::env::var_os("PERSONAS_LAUNCHER_HOME").is_none();
-        let root = progress
-            .or_else(|| existing.first().map(|p| (*p).clone()))
-            .or_else(|| choices.first().cloned())
-            .unwrap_or_default();
+        let root = progress.unwrap_or_else(|| {
+            let choices = journal::candidates();
+            choices
+                .iter()
+                .find(|p| p.join("progress.json").exists())
+                .cloned()
+                .or_else(|| choices.into_iter().next())
+                .unwrap_or_default()
+        });
         let home = ai_personas::platform::home_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -246,13 +242,11 @@ impl App {
             show_preferences: false,
             auth_url: None,
             auth_code: None,
-            picker_tx,
-            picker_rx,
-            picker_busy: false,
+            file_picker: AsyncFilePicker::new(),
             closing: false,
             allow_close: false,
             running_since: None,
-            choose_progress,
+            choose_progress: false,
             choices: vec![],
             workspace_filter: String::new(),
             library_scope: LibraryScope::All,
@@ -276,15 +270,12 @@ impl App {
             profile_history: false,
             profile_persona: None,
             inspected_persona: None,
-            show_session_strip: true,
+            show_session_strip: false,
             show_persona_properties: false,
-            initial_discovery: choose_progress,
             initialized: false,
         };
         app.apply_style(&cc.egui_ctx);
-        if choose_progress {
-            app.discover();
-        } else if !app.progress.is_empty() {
+        if !app.progress.is_empty() {
             app.open();
         }
         app
@@ -359,23 +350,14 @@ impl App {
         );
     }
     fn picker(&mut self, ctx: &egui::Context, kind: Folder, file: bool) {
-        if self.picker_busy {
-            return;
-        }
-        self.picker_busy = true;
-        let tx = self.picker_tx.clone();
-        let ctx = ctx.clone();
         let start = PathBuf::from(&self.workspace);
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().set_directory(start);
-            let result = if file {
-                dialog.pick_file()
-            } else {
-                dialog.pick_folder()
-            };
-            let _ = tx.send((kind, result));
-            ctx.request_repaint();
-        });
+        if file {
+            self.file_picker
+                .pick_file(kind, ctx, |d| d.set_directory(start));
+        } else {
+            self.file_picker
+                .pick_folder(kind, ctx, |d| d.set_directory(start));
+        }
     }
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
@@ -389,18 +371,6 @@ impl App {
                         .any(|w| Some(&w.root) == self.browse_selected.as_ref())
                     {
                         self.browse_selected = self.choices.first().map(|w| w.root.clone());
-                    }
-                    if self.initial_discovery {
-                        self.initial_discovery = false;
-                        let ready: Vec<_> = self.choices.iter().filter(|w| w.ready).collect();
-                        if ready.len() == 1 {
-                            self.progress = ready[0].root.to_string_lossy().into_owned();
-                            self.open();
-                        } else if self.choices.is_empty() {
-                            self.open();
-                        } else if ready.is_empty() {
-                            self.library_scope = LibraryScope::Unfinished;
-                        }
                     }
                 }
                 Event::View(view) => {
@@ -516,22 +486,19 @@ impl App {
                 }
             }
         }
-        while let Ok((kind, path)) = self.picker_rx.try_recv() {
-            self.picker_busy = false;
-            if let Some(p) = path {
-                let text = p.to_string_lossy().into_owned();
-                match kind {
-                    Folder::Progress => {
-                        self.progress = text;
-                    }
-                    Folder::Helpers => self.helper_dir = text,
-                    Folder::Workspace => self.workspace = text,
-                    Folder::Runtime => self.existing_runtime = text,
-                    Folder::Codex => self.codex.executable = text,
-                    Folder::HostHome => self.codex.host_home = text,
-                    Folder::CodexHome => self.codex.codex_home = text,
-                    Folder::Export(work) => self.send(Action::Export { work, parent: p }),
+        if let Some((kind, Some(p))) = self.file_picker.poll() {
+            let text = p.to_string_lossy().into_owned();
+            match kind {
+                Folder::Progress => {
+                    self.progress = text;
                 }
+                Folder::Helpers => self.helper_dir = text,
+                Folder::Workspace => self.workspace = text,
+                Folder::Runtime => self.existing_runtime = text,
+                Folder::Codex => self.codex.executable = text,
+                Folder::HostHome => self.codex.host_home = text,
+                Folder::CodexHome => self.codex.codex_home = text,
+                Folder::Export(work) => self.send(Action::Export { work, parent: p }),
             }
         }
     }
@@ -547,15 +514,18 @@ impl App {
             });
         }
         if let Some(error) = self.error.clone() {
-            egui::Frame::group(ui.style())
-                .fill(if ui.visuals().dark_mode {
-                    Color32::from_rgb(70, 32, 34)
-                } else {
-                    Color32::from_rgb(255, 238, 234)
-                })
+            let p = theme::palette(ui);
+            let fill = p.wash(theme::CORAL);
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_for(theme::CORAL)))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(error);
+                        theme::glyph(ui, Icon::Alert, p.ink_on(theme::CORAL, fill));
+                        ui.label(RichText::new(error).color(p.ink_on(p.text, fill)));
                         if ui.small_button("Dismiss").clicked() {
                             self.error = None;
                         }
@@ -836,9 +806,13 @@ impl App {
                 let mut remove = None;
                 for (i, p) in self.personas.iter_mut().enumerate() {
                     ui.push_id(i, |ui| {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                        card_frame(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.strong(format!("Persona {}", i + 1));
+                                ui.label(
+                                    design::semibold(format!("Persona {}", i + 1), 14.5_f32)
+                                        .color(theme::palette(ui).text),
+                                );
                                 if i > 0 && ui.small_button("Remove").clicked() {
                                     remove = Some(i);
                                 }
@@ -899,6 +873,7 @@ impl App {
                             });
                         });
                     });
+                    ui.add_space(6.0_f32);
                 }
                 if let Some(i) = remove {
                     self.personas.remove(i);
@@ -993,10 +968,14 @@ impl App {
             s(&preview["setup"], "working_directory")
         ));
         if let Some(seeds) = preview["persona_seeds"].as_object() {
-            for (id, p) in seeds {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.strong(s(p, "label"));
-                    ui.label(s(p, "text"));
+            for (id, seed) in seeds {
+                card_frame(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        design::semibold(s(seed, "label"), 14.5_f32)
+                            .color(theme::palette(ui).text),
+                    );
+                    document::message_markdown(ui, s(seed, "text"));
                     let choice = &preview["persona_models"][id];
                     ui.label(
                         RichText::new(format!(
@@ -1008,6 +987,7 @@ impl App {
                         .small(),
                     );
                 });
+                ui.add_space(6.0_f32);
             }
         }
         ui.label("Starting a task shares its context with the selected providers and participating personas. Creating the workspace makes no model call.");
@@ -1090,14 +1070,39 @@ impl App {
                     Some("not_recorded" | "outcome_unrecorded")
                 )
             {
-                egui::Frame::group(ui.style()).show(ui,|ui|{ui.label(if self.view.read_only {
-                    "The controlling launcher has not recorded a final session outcome yet."
-                } else {
-                    "The previous session has no recorded final outcome. Opening this window has not repeated it."
-                });
-                    ui.collapsing("Review retained session",|ui|{json_view(ui,&self.view.session_status);});
-                    if !self.view.read_only && ui.add_enabled(!self.busy,egui::Button::new("Keep unresolved session in history; allow a new session")).clicked(){self.send(Action::ArchiveSession);}
-                });
+                let pal = theme::palette(ui);
+                let fill = pal.wash(theme::CORAL);
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border_for(theme::CORAL)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(if self.view.read_only {
+                                "The controlling launcher has not recorded a final session outcome yet."
+                            } else {
+                                "The previous session has no recorded final outcome. Opening this window has not repeated it."
+                            })
+                            .color(pal.ink_on(pal.text, fill)),
+                        );
+                        ui.collapsing("Review retained session", |ui| {
+                            json_view(ui, &self.view.session_status);
+                        });
+                        if !self.view.read_only
+                            && ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(
+                                        "Keep unresolved session in history; allow a new session",
+                                    ),
+                                )
+                                .clicked()
+                        {
+                            self.send(Action::ArchiveSession);
+                        }
+                    });
             }
         }
     }
@@ -1118,7 +1123,7 @@ impl App {
                         },
                     ))
                     .inner_margin(10)
-                    .corner_radius(3)
+                    .corner_radius(8)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
@@ -1133,7 +1138,12 @@ impl App {
                             }
                         });
                         if !s(m, "subject").is_empty() {
-                            ui.add(egui::Label::new(RichText::new(s(m, "subject")).strong()).wrap());
+                            ui.add(
+                                egui::Label::new(
+                                    design::semibold(s(m, "subject"), 14.5_f32).color(colors.text),
+                                )
+                                .wrap(),
+                            );
                         }
                         theme::message_body(ui, s(m, "text"));
                         ui.horizontal_wrapped(|ui| {
@@ -1145,13 +1155,26 @@ impl App {
                                     self.open_task(origin.to_owned(), 0, None);
                                 }
                             }
-                            if (!models_at(m, "file_references").is_empty()
-                                || !models_at(m, "history_references").is_empty())
+                            let has_citations = !models_at(m, "file_references").is_empty()
+                                || !models_at(m, "history_references").is_empty();
+                            if has_citations
                                 && self.view.selected.as_deref() == Some(origin)
-                                && models_at(&self.view.result, "messages").iter().any(|reply| s(reply, "id") == id)
                                 && ui.small_button("Inspect cited files").clicked()
                             {
-                                self.file_viewer.focus_citation(id.to_owned());
+                                let exported_reply = models_at(&self.view.result, "messages")
+                                    .iter()
+                                    .any(|reply| s(reply, "id") == id)
+                                    || self
+                                        .view
+                                        .progress
+                                        .as_ref()
+                                        .and_then(|p| p.operator.as_deref())
+                                        == Some(s(m, "recipient"));
+                                if exported_reply {
+                                    self.file_viewer.focus_citation(id.to_owned());
+                                } else {
+                                    self.file_viewer.workspace_mode();
+                                }
                                 self.tab = 1;
                             }
                         });
@@ -1204,7 +1227,7 @@ impl App {
     }
     fn files(&mut self, ui: &mut Ui, work: &str) {
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.busy && !self.picker_busy, egui::Button::new("Export recorded files…")).on_hover_text("Export exact delivered files and eligible message citations with their source records").clicked() {
+            if ui.add_enabled(!self.busy && !self.file_picker.is_busy(), egui::Button::new("Export recorded files…")).on_hover_text("Export exact delivered files and eligible message citations with their source records").clicked() {
                 self.picker(ui.ctx(), Folder::Export(work.into()), false);
             }
             if ui.button(if self.focus_files { "Restore panels" } else { "Expand viewer" }).clicked() {
@@ -1227,7 +1250,6 @@ impl App {
         );
     }
     fn questions(&mut self, ui: &mut Ui, work: &str) {
-        theme::header(ui, Icon::Questions, "Shared questions", "RETAINED RECORDS");
         if self.view.questions.is_null() {
             if self.busy {
                 ui.label("Loading question records…");
@@ -1248,29 +1270,55 @@ impl App {
             if text.is_empty() {
                 continue;
             }
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(self.persona_label(s(&item, "owner")));
-                ui.add(egui::Label::new(text).wrap().selectable(true));
+            card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let p = theme::palette(ui);
+                ui.label(
+                    design::semibold(self.persona_label(s(&item, "owner")), 14.5_f32)
+                        .color(p.text),
+                );
+                document::message_markdown(ui, text);
                 for reply in models_at(&item, "replies") {
-                    ui.label(format!("Reply: {}", s(&reply["input"], "text")));
-                    ui.label(
-                        RichText::new(format!("Basis: {}", s(&reply["input"], "basis"))).small(),
-                    );
+                    ui.add_space(6.0_f32);
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(design::caption("Reply", p.muted));
+                            document::message_markdown(ui, s(&reply["input"], "text"));
+                            let basis = s(&reply["input"], "basis");
+                            if !basis.is_empty() {
+                                ui.add_space(4.0_f32);
+                                ui.label(design::caption("Basis", p.muted));
+                                document::message_markdown(ui, basis);
+                            }
+                        });
                 }
                 for conclusion in models_at(&item, "conclusions") {
                     ui.collapsing("Owner's conclusion", |ui| {
                         json_view(ui, conclusion);
                     });
                 }
+                ui.add_space(4.0_f32);
                 if ui
-                    .add_enabled(!self.busy && !self.view.read_only, egui::Button::new("Answer question"))
+                    .add_enabled(
+                        !self.busy && !self.view.read_only,
+                        egui::Button::new("Answer question"),
+                    )
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Answer { work: work.to_owned(), question: item.clone() });
+                    self.dialog = Some(Dialog::Answer {
+                        work: work.to_owned(),
+                        question: item.clone(),
+                    });
                     self.text.clear();
                     self.basis.clear();
                 }
             });
+            ui.add_space(6.0_f32);
         }
         for delivery in models_at(&self.view.questions, "answer_delivery") {
             ui.collapsing("Answer delivery", |ui| {
@@ -1279,7 +1327,6 @@ impl App {
         }
     }
     fn activity(&mut self, ui: &mut Ui, work: &Value) {
-        theme::header(ui, Icon::Activity, "Activity", "RETAINED RECORDS");
         if self.view.result["work_id"].as_str() != Some(s(work, "id")) {
             if self.busy {
                 ui.label("Loading activity records…");
@@ -1296,10 +1343,15 @@ impl App {
                 "{} in this runtime",
                 counted(steps, "recorded call attempt", "recorded call attempts")
             ));
+            ui.add_space(4.0_f32);
         }
-        for (index, a) in models_at(&self.view.result, "persona_activity").iter().enumerate() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(s(a, "label"));
+        for (index, a) in models_at(&self.view.result, "persona_activity")
+            .iter()
+            .enumerate()
+        {
+            card_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let p = theme::palette(ui);
                 let judgment = &a["judgment"];
                 let label = match s(judgment, "kind") {
                     "ongoing" => "Continuing",
@@ -1309,20 +1361,27 @@ impl App {
                     "closed" => "Reports work closed",
                     _ => "Recorded work update",
                 };
-                ui.label(label);
-                ui.add(
-                    egui::Label::new(s(judgment, "reason"))
-                        .wrap()
-                        .selectable(true),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(design::semibold(s(a, "label"), 14.5_f32).color(p.text));
+                    ui.label(RichText::new(label).small().color(p.muted));
+                });
+                document::message_markdown(ui, s(judgment, "reason"));
                 if a["origin"]["mandate_revision"] != a["current_mandate_revision"] {
-                    ui.label("This account was recorded before the current task amendment.");
+                    ui.label(
+                        RichText::new(
+                            "This account was recorded before the current task amendment.",
+                        )
+                        .small()
+                        .color(p.muted),
+                    );
                 }
                 egui::CollapsingHeader::new("Attribution and input time")
-                    .id_salt(("activity-origin", s(work, "id"), index)).show(ui, |ui| {
-                    json_view(ui, &a["origin"]);
-                });
+                    .id_salt(("activity-origin", s(work, "id"), index))
+                    .show(ui, |ui| {
+                        json_view(ui, &a["origin"]);
+                    });
             });
+            ui.add_space(6.0_f32);
         }
         if self
             .view
@@ -1420,7 +1479,13 @@ impl App {
                 } else {
                     outcome["stop"].as_str().unwrap_or("returned")
                 };
-                ui.strong(format!("Recorded outcome: {}", stop.replace('_', " ")));
+                ui.label(
+                    design::semibold(
+                        format!("Recorded outcome: {}", stop.replace('_', " ")),
+                        14.5_f32,
+                    )
+                    .color(theme::palette(ui).text),
+                );
                 if let (Some(before), Some(after)) = (
                     status["claim"]["steps_before"].as_u64(),
                     outcome["steps_after"].as_u64(),
@@ -1591,7 +1656,15 @@ impl App {
                             }
                             Dialog::Answer { work, question: q } => {
                                 ui.label(RichText::new(format!("Task: {work}")).color(p.muted));
-                                ui.add(egui::Label::new(s(&q["question"], "text")).wrap());
+                                egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        document::message_markdown(ui, s(&q["question"], "text"));
+                                    });
                                 field(ui, "Your answer", &mut self.text, true);
                                 field(
                                     ui,
@@ -2083,7 +2156,10 @@ impl App {
         }
         if self.view.ready {
             ui.separator();
-            ui.strong("Apply a connection to existing personas");
+            ui.label(
+                design::semibold("Apply a connection to existing personas", 14.5_f32)
+                    .color(p.text),
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new(
@@ -2274,15 +2350,20 @@ impl eframe::App for App {
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .shadow(pal.elevated_shadow());
-            egui::Window::new("Finishing current operation")
+            let win_resp = egui::Window::new("Finishing current operation")
                 .id(win_id)
                 .order(egui::Order::Foreground)
+                .title_bar(false)
                 .frame(modal_frame)
                 .collapsible(false)
                 .resizable(false)
                 .constrain_to(ctx.content_rect().shrink(14.0_f32))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0_f32, 0.0_f32])
                 .show(ctx, |ui| {
+                    if design::sheet_header_bar(ui, "Finishing current operation", None, false) {
+                        self.closing = false;
+                        self.send(Action::CancelClose);
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
                         design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
@@ -2307,6 +2388,17 @@ impl eframe::App for App {
                         });
                     });
                 });
+            if let Some(resp) = win_resp {
+                let layer_painter = ctx.layer_painter(resp.response.layer_id);
+                design::specimen_card_chrome(
+                    &layer_painter,
+                    resp.response.rect,
+                    10.0_f32,
+                    Some(pal.accent),
+                    pal,
+                    dark,
+                );
+            }
         }
         // Backend, picker and preview completions request their own frames.
         // Waiting for them alone does not change the visible window.
@@ -2360,19 +2452,34 @@ fn models_at<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
-fn counted(n: u64, singular: &str, plural: &str) -> String {
-    format!("{n} {}", if n == 1 { singular } else { plural })
-}
 fn short(text: &str, max: usize) -> String {
     super::document::truncate_words(text, max)
 }
+fn card_frame(ui: &Ui) -> egui::Frame {
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
 fn json_view(ui: &mut Ui, v: &Value) {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
-    ui.add(
-        egui::Label::new(RichText::new(text).monospace().size(theme::BODY_TEXT))
-            .wrap()
-            .selectable(true),
-    );
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::both()
+                .max_height(320.0_f32)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    super::document::code(ui, &text, "json");
+                });
+        });
 }
 fn model_picker(
     ui: &mut Ui,
@@ -2399,15 +2506,37 @@ fn model_picker(
             )
             .width(combo_w)
             .show_ui(ui, |ui| {
-            for m in choices{ui.selectable_value(model,s(m,"slug").into(),s(m,"display_name")).on_hover_text(s(m,"description"));}
+            for m in choices {
+                let desc = document::excerpt(s(m, "description"), 280);
+                let resp = ui.selectable_value(model, s(m, "slug").into(), s(m, "display_name"));
+                if !desc.is_empty() {
+                    resp.on_hover_text(desc);
+                }
+            }
         });
-        if let Some(m)=choices.iter().find(|m|m["slug"]==*model){
-            if *model!=before||effort.is_empty(){*effort=m["default_effort"].as_str().unwrap_or("medium").into();}
-            ui.label(RichText::new(s(m,"description")).small().weak());
-            let efforts=models_at(m,"efforts");
-            egui::ComboBox::from_label("Reasoning").selected_text(effort.clone()).show_ui(ui,|ui|{
-                if efforts.is_empty(){for label in ["default","none","low","medium","high","xhigh","max","ultra"]{ui.selectable_value(effort,label.into(),label);}}
-                else{for e in efforts{ui.selectable_value(effort,s(e,"label").into(),s(e,"label")).on_hover_text(s(e,"description"));}}
+        if let Some(m) = choices.iter().find(|m| m["slug"] == *model) {
+            if *model != before || effort.is_empty() {
+                *effort = m["default_effort"].as_str().unwrap_or("medium").into();
+            }
+            let desc = document::excerpt(s(m, "description"), 280);
+            if !desc.is_empty() {
+                ui.add(egui::Label::new(RichText::new(desc).small().weak()).wrap());
+            }
+            let efforts = models_at(m, "efforts");
+            egui::ComboBox::from_label("Reasoning").selected_text(effort.clone()).show_ui(ui, |ui| {
+                if efforts.is_empty() {
+                    for label in ["default", "none", "low", "medium", "high", "xhigh", "max", "ultra"] {
+                        ui.selectable_value(effort, label.into(), label);
+                    }
+                } else {
+                    for e in efforts {
+                        let e_desc = document::excerpt(s(e, "description"), 200);
+                        let resp = ui.selectable_value(effort, s(e, "label").into(), s(e, "label"));
+                        if !e_desc.is_empty() {
+                            resp.on_hover_text(e_desc);
+                        }
+                    }
+                }
             });
             if efforts.is_empty(){ui.label(RichText::new("Reasoning suggestions; this catalogue does not advertise supported levels.").small());}
         }

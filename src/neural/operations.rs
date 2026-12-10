@@ -1839,13 +1839,239 @@ fn is_boilerplate_effect(text: &str) -> bool {
     !text.chars().any(char::is_alphanumeric)
 }
 
+const MAX_LEADING_DRIVES: usize = 4;
+const MAX_RESTRAINED_AXES: usize = 6;
+const MEANINGFUL_SHIFT: f64 = 0.03;
+const STRONG_DRIVE_THRESHOLD: f64 = 0.65;
+
+pub(crate) struct CharacterStancePolicy<'a> {
+    values: BTreeMap<&'a str, f64>,
+    highest: f64,
+    mean: f64,
+    nth_high: f64,
+    third_low: f64,
+    dominant_poles: BTreeSet<&'a str>,
+    restrained_poles: BTreeSet<&'a str>,
+    situational: BTreeMap<&'a str, f64>,
+    recent: BTreeMap<&'a str, f64>,
+    strong_drives: Vec<(&'a str, f64)>,
+}
+
+impl<'a> CharacterStancePolicy<'a> {
+    pub(crate) fn from_snapshot(snapshot: &'a Snapshot) -> Option<Self> {
+        fn pole_axes<'s>(state: &'s Value, key: &str) -> BTreeSet<&'s str> {
+            state
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("axis").and_then(Value::as_str))
+                .collect()
+        }
+
+        fn shift_deltas<'s>(state: &'s Value, key: &str) -> BTreeMap<&'s str, f64> {
+            state
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let axis = item.get("axis").and_then(Value::as_str)?;
+                    let delta = item.get("delta").and_then(Value::as_f64)?;
+                    Some((axis, delta))
+                })
+                .collect()
+        }
+
+        let state = snapshot
+            .data
+            .get("character_state")
+            .filter(|v| v.is_object())?;
+        let inclinations = state.get("inclinations").and_then(Value::as_object)?;
+        let values: BTreeMap<&'a str, f64> = inclinations
+            .iter()
+            .filter_map(|(k, v)| v.as_f64().map(|n| (k.as_str(), n)))
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        let mut sorted_desc: Vec<f64> = values.values().copied().collect();
+        sorted_desc.sort_by(|a, b| b.total_cmp(a));
+        let highest = sorted_desc[0];
+        let lowest = sorted_desc[sorted_desc.len() - 1];
+        let mean = sorted_desc.iter().sum::<f64>() / sorted_desc.len() as f64;
+        // Relative-rank escapes: a persona whose whole profile sits low may still
+        // lead with its strongest axes (as many as it may list), and one whose
+        // whole profile sits high may still be restrained by its weakest ones.
+        let nth_high = sorted_desc
+            .get(MAX_LEADING_DRIVES - 1)
+            .copied()
+            .unwrap_or(lowest);
+        let third_low = sorted_desc
+            .len()
+            .checked_sub(3)
+            .and_then(|idx| sorted_desc.get(idx).copied())
+            .unwrap_or(highest);
+        let dominant_poles = pole_axes(state, "dominant_poles");
+        let restrained_poles = pole_axes(state, "restrained_poles");
+        let situational = shift_deltas(state, "situational_shifts");
+        let recent = shift_deltas(state, "recent_shifts");
+        let strong_drives = if snapshot.development_version >= 20 {
+            let mut strong: Vec<(&'a str, f64)> = values
+                .iter()
+                .filter(|(_, &val)| val >= STRONG_DRIVE_THRESHOLD)
+                .map(|(&axis, &val)| (axis, val))
+                .collect();
+            strong.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            strong
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            values,
+            highest,
+            mean,
+            nth_high,
+            third_low,
+            dominant_poles,
+            restrained_poles,
+            situational,
+            recent,
+            strong_drives,
+        })
+    }
+
+    fn shifted_up(&self, axis: &str) -> bool {
+        // Matches the |delta| >= 0.03 band at which projection surfaces recent_shifts;
+        // tanh compression keeps meaningful situational movement small.
+        self.situational
+            .get(axis)
+            .is_some_and(|&d| d >= MEANINGFUL_SHIFT)
+            || self.recent.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
+    }
+
+    fn shifted_down(&self, axis: &str) -> bool {
+        self.situational
+            .get(axis)
+            .is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
+            || self
+                .recent
+                .get(axis)
+                .is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
+    }
+
+    pub(crate) fn validate_leading_axis(&self, axis: &str) -> Result<()> {
+        let Some(&val) = self.values.get(axis) else {
+            return Ok(());
+        };
+        // An upward shift excuses a restrained axis only while it is no
+        // longer deeply restrained relative to genuine positive drives.
+        let excused_by_shift = self.shifted_up(axis) && !(val <= -0.50 && self.highest >= 0.20);
+        let is_relative_high = val >= self.nth_high - 1e-9;
+        if val < 0.0 && self.restrained_poles.contains(axis) && !excused_by_shift {
+            return Err(failure(format!(
+                "character_stance.leading_drives names '{axis}' ({val:+.2}), which is one of your restrained_poles in character_state without a meaningful upward shift; cite dominant or positively shifted axes instead"
+            )));
+        }
+        if val <= -0.20 && !is_relative_high && !excused_by_shift {
+            return Err(failure(format!(
+                "character_stance.leading_drives names '{axis}' ({val:+.2}), which is currently restrained in character_state without a meaningful positive shift; cite active leading or positively shifted axes instead"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_restrained_axis(&self, axis: &str) -> Result<()> {
+        let Some(&val) = self.values.get(axis) else {
+            return Ok(());
+        };
+        let down = self.shifted_down(axis);
+        if self.dominant_poles.contains(axis) && !down {
+            return Err(failure(format!(
+                "character_stance.restrained_axes names '{axis}' ({val:+.2}), which is one of your dominant_poles in character_state without a downward shift; cite low/restrained or downward-shifted axes instead (or [])"
+            )));
+        }
+        let is_relative_low = self.restrained_poles.contains(axis)
+            || (val <= self.third_low + 1e-9 && self.highest - val >= 0.15)
+            || (val <= self.mean - 0.15
+                && self.highest - val >= 0.30
+                && !self.dominant_poles.contains(axis));
+        if val >= 0.45 && !is_relative_low && !down {
+            return Err(failure(format!(
+                "character_stance.restrained_axes names '{axis}' ({val:+.2}), which is currently a dominant positive drive in character_state without a downward shift; cite low/restrained or downward-shifted axes instead (or [])"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_strong_drives(&self, leading: &BTreeSet<&str>) -> Result<()> {
+        if !self.strong_drives.is_empty()
+            && !self
+                .strong_drives
+                .iter()
+                .any(|&(axis, _)| leading.contains(axis))
+        {
+            let top_list = self
+                .strong_drives
+                .iter()
+                .take(MAX_LEADING_DRIVES)
+                .map(|(axis, val)| format!("{axis} ({val:+.2})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(failure(format!(
+                "character_stance.leading_drives omits all of your strongest active drives in character_state ({top_list}); include at least one active drive >= +0.65 in leading_drives"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn legal_axes(&self, contract: &FeatureContract) -> (Vec<String>, Vec<String>) {
+        let mut leading_scored: Vec<(&str, f64)> = Vec::new();
+        let mut restrained_scored: Vec<(&str, f64)> = Vec::new();
+        for axis_def in &contract.outputs {
+            let axis = axis_def.id.as_str();
+            let Some(&val) = self.values.get(axis) else {
+                continue;
+            };
+            if self.validate_leading_axis(axis).is_ok() {
+                leading_scored.push((axis, val));
+            }
+            if self.validate_restrained_axis(axis).is_ok() {
+                restrained_scored.push((axis, val));
+            }
+        }
+        // Under development_version >= 20, at least one strong drive (>= +0.65)
+        // must appear in leading_drives. Restrict legal_leading_axes to strong
+        // drives when any exist so local-LLM constrained decoding cannot omit them.
+        if !self.strong_drives.is_empty() {
+            let strong_leading: Vec<(&str, f64)> = leading_scored
+                .iter()
+                .copied()
+                .filter(|&(axis, _)| self.strong_drives.iter().any(|&(s, _)| s == axis))
+                .collect();
+            if !strong_leading.is_empty() {
+                leading_scored = strong_leading;
+            }
+        }
+        leading_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        restrained_scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        let legal_leading_axes = leading_scored
+            .into_iter()
+            .map(|(axis, _)| axis.to_owned())
+            .collect();
+        let legal_restrained_axes = restrained_scored
+            .into_iter()
+            .map(|(axis, _)| axis.to_owned())
+            .collect();
+        (legal_leading_axes, legal_restrained_axes)
+    }
+}
+
 fn validate_character_stance(
     snapshot: &Snapshot,
     decision: &DecisionV4,
     stance: &CharacterStance,
 ) -> Result<()> {
-    const MAX_LEADING_DRIVES: usize = 4;
-    const MAX_RESTRAINED_AXES: usize = 6;
     let contract = FeatureContract::standard();
     if stance.leading_drives.is_empty() || stance.leading_drives.len() > MAX_LEADING_DRIVES {
         return Err(failure(
@@ -1910,131 +2136,14 @@ fn validate_character_stance(
             "character_stance.discretionary_effect must describe the concrete discretionary effect on this turn rather than merely repeating an axis label",
         ));
     }
-    if let Some(state) = snapshot.data.get("character_state").filter(|v| v.is_object()) {
-        if let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) {
-            let values: BTreeMap<&str, f64> = inclinations
-                .iter()
-                .filter_map(|(k, v)| v.as_f64().map(|n| (k.as_str(), n)))
-                .collect();
-            if !values.is_empty() {
-                let mut sorted_desc: Vec<f64> = values.values().copied().collect();
-                sorted_desc.sort_by(|a, b| b.total_cmp(a));
-                let highest = sorted_desc[0];
-                let lowest = sorted_desc[sorted_desc.len() - 1];
-                let mean = sorted_desc.iter().sum::<f64>() / sorted_desc.len() as f64;
-                // Relative-rank escapes: a persona whose whole profile sits low may still
-                // lead with its strongest axes (as many as it may list), and one whose
-                // whole profile sits high may still be restrained by its weakest ones.
-                let nth_high = sorted_desc
-                    .get(MAX_LEADING_DRIVES - 1)
-                    .copied()
-                    .unwrap_or(lowest);
-                let third_low = sorted_desc
-                    .len()
-                    .checked_sub(3)
-                    .and_then(|idx| sorted_desc.get(idx).copied())
-                    .unwrap_or(highest);
-                // Matches the |delta| >= 0.03 band at which projection surfaces recent_shifts;
-                // tanh compression keeps meaningful situational movement small.
-                const MEANINGFUL_SHIFT: f64 = 0.03;
-
-                let pole_axes = |key: &str| -> BTreeSet<&str> {
-                    state
-                        .get(key)
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|item| item.get("axis").and_then(Value::as_str))
-                        .collect()
-                };
-                let dominant_poles = pole_axes("dominant_poles");
-                let restrained_poles = pole_axes("restrained_poles");
-
-                let shift_deltas = |key: &str| -> BTreeMap<&str, f64> {
-                    state
-                        .get(key)
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|item| {
-                            let axis = item.get("axis").and_then(Value::as_str)?;
-                            let delta = item.get("delta").and_then(Value::as_f64)?;
-                            Some((axis, delta))
-                        })
-                        .collect()
-                };
-                let situational = shift_deltas("situational_shifts");
-                let recent = shift_deltas("recent_shifts");
-                let shifted_up = |axis: &str| {
-                    situational.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
-                        || recent.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
-                };
-                let shifted_down = |axis: &str| {
-                    situational.get(axis).is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
-                        || recent.get(axis).is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
-                };
-
-                for &axis in &leading {
-                    if let Some(&val) = values.get(axis) {
-                        // An upward shift excuses a restrained axis only while it is no
-                        // longer deeply restrained relative to genuine positive drives.
-                        let excused_by_shift = shifted_up(axis) && !(val <= -0.50 && highest >= 0.20);
-                        let is_relative_high = val >= nth_high - 1e-9;
-                        if val < 0.0 && restrained_poles.contains(axis) && !excused_by_shift {
-                            return Err(failure(format!(
-                                "character_stance.leading_drives names '{axis}' ({val:+.2}), which is one of your restrained_poles in character_state without a meaningful upward shift; cite dominant or positively shifted axes instead"
-                            )));
-                        }
-                        if val <= -0.20 && !is_relative_high && !excused_by_shift {
-                            return Err(failure(format!(
-                                "character_stance.leading_drives names '{axis}' ({val:+.2}), which is currently restrained in character_state without a meaningful positive shift; cite active leading or positively shifted axes instead"
-                            )));
-                        }
-                    }
-                }
-                for &axis in &restrained {
-                    if let Some(&val) = values.get(axis) {
-                        let down = shifted_down(axis);
-                        if dominant_poles.contains(axis) && !down {
-                            return Err(failure(format!(
-                                "character_stance.restrained_axes names '{axis}' ({val:+.2}), which is one of your dominant_poles in character_state without a downward shift; cite low/restrained or downward-shifted axes instead (or [])"
-                            )));
-                        }
-                        let is_relative_low = restrained_poles.contains(axis)
-                            || (val <= third_low + 1e-9 && highest - val >= 0.15)
-                            || (val <= mean - 0.15
-                                && highest - val >= 0.30
-                                && !dominant_poles.contains(axis));
-                        if val >= 0.45 && !is_relative_low && !down {
-                            return Err(failure(format!(
-                                "character_stance.restrained_axes names '{axis}' ({val:+.2}), which is currently a dominant positive drive in character_state without a downward shift; cite low/restrained or downward-shifted axes instead (or [])"
-                            )));
-                        }
-                    }
-                }
-                if snapshot.development_version >= 20 {
-                    let mut strong_drives: Vec<(&str, f64)> = values
-                        .iter()
-                        .filter(|(_, &val)| val >= 0.65)
-                        .map(|(&axis, &val)| (axis, val))
-                        .collect();
-                    strong_drives.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                    if !strong_drives.is_empty()
-                        && !strong_drives.iter().any(|(axis, _)| leading.contains(axis))
-                    {
-                        let top_list = strong_drives
-                            .iter()
-                            .take(MAX_LEADING_DRIVES)
-                            .map(|(axis, val)| format!("{axis} ({val:+.2})"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Err(failure(format!(
-                            "character_stance.leading_drives omits all of your strongest active drives in character_state ({top_list}); include at least one active drive >= +0.65 in leading_drives"
-                        )));
-                    }
-                }
-            }
+    if let Some(policy) = CharacterStancePolicy::from_snapshot(snapshot) {
+        for &axis in &leading {
+            policy.validate_leading_axis(axis)?;
         }
+        for &axis in &restrained {
+            policy.validate_restrained_axis(axis)?;
+        }
+        policy.validate_strong_drives(&leading)?;
     }
     Ok(())
 }
@@ -2129,11 +2238,7 @@ fn validate_wait_can_end(
             false
         } else {
             let mandates = store::delivery_mandates(db, Some(&snapshot.work))?;
-            let rejected_deliveries: BTreeSet<String> = store::list(db, "acceptance")?
-                .into_iter()
-                .filter(|a| a.body["accepted"].as_bool() == Some(false))
-                .filter_map(|a| a.body["delivery"].as_str().map(str::to_owned))
-                .collect();
+            let reviews = store::delivery_reviews(db)?;
             let mut valid = false;
             for delivery in deliveries {
                 let handle = delivery.reference.handle();
@@ -2146,7 +2251,11 @@ fn validate_wait_can_end(
                             == Some(current_work_handle.as_str())
                     }
                 };
-                if !mandate_matches || rejected_deliveries.contains(&handle) {
+                let rejected_by_operator = reviews
+                    .get(&handle)
+                    .and_then(|v| v["accepted"].as_bool())
+                    == Some(false);
+                if !mandate_matches || rejected_by_operator {
                     continue;
                 }
                 let delivery_seq: Option<i64> = db.query_row(

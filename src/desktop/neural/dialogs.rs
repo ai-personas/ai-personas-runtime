@@ -37,7 +37,6 @@ impl Action {
 struct ModalChrome {
     window_id: &'static str,
     category: &'static str,
-    icon: Option<Icon>,
     accent: Color32,
     default_w: f32,
     default_h: f32,
@@ -133,6 +132,7 @@ impl Dialog {
             } => id.with((work, expected, reopen)),
             Self::Activity { edition, .. } => id.with(edition.as_ref().map(|e| &e.reference)),
             Self::Agreement(form) => id.with(form.title()),
+            Self::Settings(form) => id.with(form.active_tab),
             _ => id,
         }
     }
@@ -163,36 +163,32 @@ impl Dialog {
             Self::Settings(_) => ModalChrome {
                 window_id: "studio-workspace-settings",
                 category: "STUDIO",
-                icon: Some(Icon::Settings),
                 accent: theme::ACCENT,
-                default_w: 700.0_f32,
-                default_h: 680.0_f32,
+                default_w: 680.0_f32,
+                default_h: 660.0_f32,
             },
             Self::Activity { social: true, .. } => ModalChrome {
                 window_id: "studio-invitation",
                 category: "CONVERSATION",
-                icon: Some(Icon::Conversation),
                 accent: TEAL,
                 default_w: 560.0_f32,
-                default_h: 600.0_f32,
+                default_h: 580.0_f32,
             },
             Self::Activity {
                 edition: Some(_), ..
             } => ModalChrome {
                 window_id: "studio-invitation",
                 category: "EDITION BRIEF",
-                icon: Some(Icon::Files),
                 accent: theme::ACCENT,
                 default_w: 560.0_f32,
-                default_h: 620.0_f32,
+                default_h: 600.0_f32,
             },
             Self::Activity { .. } => ModalChrome {
                 window_id: "studio-invitation",
                 category: "BRIEF",
-                icon: Some(Icon::Task),
                 accent: theme::ACCENT,
                 default_w: 560.0_f32,
-                default_h: 610.0_f32,
+                default_h: 590.0_f32,
             },
             Self::Participation {
                 action: Action::Message,
@@ -200,10 +196,9 @@ impl Dialog {
             } => ModalChrome {
                 window_id: "studio-message",
                 category: "MESSAGE",
-                icon: Some(Icon::Conversation),
                 accent: TEAL,
                 default_w: 520.0_f32,
-                default_h: 470.0_f32,
+                default_h: 460.0_f32,
             },
             Self::Participation {
                 action: Action::Invite,
@@ -211,15 +206,13 @@ impl Dialog {
             } => ModalChrome {
                 window_id: "studio-invite",
                 category: "INVITATION",
-                icon: Some(Icon::Activity),
                 accent: theme::ACCENT,
                 default_w: 510.0_f32,
-                default_h: 430.0_f32,
+                default_h: 420.0_f32,
             },
             Self::Resume(_) => ModalChrome {
                 window_id: "studio-participation-choice",
                 category: "CONTROL",
-                icon: Some(Icon::Sessions),
                 accent: pal.amber,
                 default_w: 520.0_f32,
                 default_h: 500.0_f32,
@@ -227,15 +220,13 @@ impl Dialog {
             Self::ResumeAll(_) => ModalChrome {
                 window_id: "studio-resume-all",
                 category: "CONTROL",
-                icon: Some(Icon::Refresh),
                 accent: pal.amber,
                 default_w: 520.0_f32,
                 default_h: 500.0_f32,
             },
             Self::Persona { name, .. } => ModalChrome {
                 window_id: "studio-new-persona",
-                category: "ENSEMBLE",
-                icon: None,
+                category: "CASTING STUDIO",
                 accent: if name.trim().is_empty() {
                     PURPLE
                 } else {
@@ -246,21 +237,19 @@ impl Dialog {
                         persona_color(&slug)
                     }
                 },
-                default_w: 530.0_f32,
+                default_w: 540.0_f32,
                 default_h: 580.0_f32,
             },
             Self::ActivityState { reopen, .. } => ModalChrome {
                 window_id: "studio-activity-state",
                 category: "LIFECYCLE",
-                icon: Some(Icon::Activity),
                 accent: if *reopen { theme::GREEN } else { theme::CORAL },
                 default_w: 510.0_f32,
-                default_h: 450.0_f32,
+                default_h: 440.0_f32,
             },
             Self::Review(_) => ModalChrome {
                 window_id: "studio-delivery-review",
                 category: "DELIVERY",
-                icon: Some(Icon::Files),
                 accent: theme::GREEN,
                 default_w: 540.0_f32,
                 default_h: 580.0_f32,
@@ -268,7 +257,6 @@ impl Dialog {
             Self::Amendment(_) => ModalChrome {
                 window_id: "studio-amendment",
                 category: "BRIEF",
-                icon: Some(Icon::Task),
                 accent: theme::ACCENT,
                 default_w: 540.0_f32,
                 default_h: 580.0_f32,
@@ -276,7 +264,6 @@ impl Dialog {
             Self::Agreement(_) => ModalChrome {
                 window_id: "studio-agreement",
                 category: "AGREEMENT",
-                icon: Some(Icon::Task),
                 accent: TEAL,
                 default_w: 540.0_f32,
                 default_h: 580.0_f32,
@@ -284,7 +271,6 @@ impl Dialog {
             Self::Render(_) => ModalChrome {
                 window_id: "studio-render",
                 category: "RENDER",
-                icon: Some(Icon::Files),
                 accent: PURPLE,
                 default_w: 530.0_f32,
                 default_h: 560.0_f32,
@@ -364,7 +350,7 @@ fn human_crest(ui: &mut Ui, size: f32) {
         ui.painter(),
         rect.shrink((size * 0.22_f32).max(2.5_f32)),
         Icon::People,
-        p.muted,
+        p.ink_on(p.muted, p.header),
     );
 }
 
@@ -380,115 +366,70 @@ fn provider_route_label(settings: &Value) -> Option<&'static str> {
         })
 }
 
-/// Crisp tracked monospace micro-badge with WCAG AA ink in both Dark Graphite and Light Paper.
+/// Editorial form field label in real Inter SemiBold sized cleanly beneath the 22px display header.
+fn form_label(ui: &mut Ui, text: &str) -> egui::Response {
+    let p = theme::palette(ui);
+    ui.label(design::semibold(text, 13.5_f32).color(p.text))
+}
+
+/// Crisp tracked monospace micro-badge with calibrated opaque surface wash and WCAG AA ink.
 fn modal_pill(ui: &mut Ui, text: &str, tone: Color32) {
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let tint = p.ink(tone);
-    let fill = tint.gamma_multiply(if dark { 0.12_f32 } else { 0.09_f32 });
+    let fill = p.wash(tone);
     let ink = p.ink_on(tone, fill);
+    let border = p.border_for(tone);
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.36_f32)))
+        .stroke(Stroke::new(0.75_f32, border))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .corner_radius(4)
         .show(ui, |ui| {
             ui.label(
-                RichText::new(text)
-                    .monospace()
-                    .size(10.5_f32)
-                    .extra_letter_spacing(0.4_f32)
+                design::mono_bold(text, 11.0_f32)
+                    .extra_letter_spacing(0.35_f32)
                     .color(ink),
             );
         });
 }
 
-/// Tactile modal close button with `>= 3:1` boundary, explicit accessible name,
-/// and high-contrast inset keyboard focus ring inside its existing bounds.
-fn modal_close_button(ui: &mut Ui, label: &str) -> bool {
+/// Frameless editorial context callout with a crisp left accent rule (no nested box chrome).
+fn editorial_quote(ui: &mut Ui, accent: Color32, body: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let enabled = ui.is_enabled();
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), sense);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
-    });
-    if ui.is_rect_visible(rect) {
-        let hovered = enabled && response.hovered();
-        let pressed = enabled && response.is_pointer_button_down_on();
-        let focused = enabled && response.has_focus();
-        let fill = if pressed {
-            p.selection
-        } else if hovered || focused {
-            p.hover
-        } else {
-            p.field
-        };
-        let border = if focused || pressed {
-            Stroke::new(1.5_f32, p.accent)
-        } else if hovered {
-            Stroke::new(1.0_f32, p.muted)
-        } else {
-            Stroke::new(
-                1.0_f32,
-                p.border
-                    .lerp_to_gamma(p.muted, if dark { 0.55_f32 } else { 0.65_f32 }),
-            )
-        };
-        let icon_color = if enabled {
-            p.text
-        } else {
-            p.muted.gamma_multiply(0.55_f32)
-        };
-        ui.painter().rect_filled(rect, 5, fill);
-        ui.painter()
-            .rect_stroke(rect, 5, border, egui::StrokeKind::Inside);
-        theme::paint_icon(ui.painter(), rect.shrink(8.0_f32), Icon::Close, icon_color);
-    }
-    if enabled {
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{label} (Esc)"))
-            .clicked()
-    } else {
-        response.on_hover_text("Please wait for the current operation to finish.");
-        false
-    }
-}
-
-/// Recessed Blender Studio section plate with subtle specular sheen and optional accent hairline.
-fn modal_plate(ui: &mut Ui, accent: Option<Color32>, body: impl FnOnce(&mut Ui)) {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
     let resp = egui::Frame::new()
-        .fill(p.field)
-        .stroke(Stroke::new(0.85_f32, p.border))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 2,
+            top: 2,
+            bottom: 2,
+        })
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width((ui.available_width() - 14.0_f32).max(1.0_f32));
             body(ui);
-        });
-    design::specimen_card_chrome(ui.painter(), resp.response.rect, 6.0_f32, accent, p, dark);
+        })
+        .response;
+    let r = resp.rect;
+    if r.height() > 2.0_f32 {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(r.left() + 1.0_f32, r.top() + 2.0_f32),
+            egui::pos2(r.left() + 3.5_f32, r.bottom() - 2.0_f32),
+        );
+        ui.painter()
+            .rect_filled(bar, 1.5_f32, p.ink_on(accent, p.panel));
+    }
 }
 
-/// Tinted inline alert / warning plate with guaranteed WCAG AA contrast in both themes.
+/// Tinted inline alert / warning strip with opaque surface wash and guaranteed WCAG AA contrast.
 fn modal_notice(ui: &mut Ui, tone: Color32, text: &str) {
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let tint = p.ink(tone);
-    let fill = tint.gamma_multiply(if dark { 0.11_f32 } else { 0.08_f32 });
+    let fill = p.wash(tone);
     let ink = p.ink_on(tone, fill);
+    let border = p.border_for(tone);
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(0.8_f32, tint.gamma_multiply(0.42_f32)))
+        .stroke(Stroke::new(0.8_f32, border))
         .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(9, 6))
+        .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.add(
@@ -638,7 +579,10 @@ impl App {
         }
         let review = &self.snapshot.status["delivery_reviews"][reference];
         if edition_review::summary(ui, review) {
-            ui.add(egui::Label::new(s(review, "reason")).wrap());
+            let reason = s(review, "reason");
+            if !reason.trim().is_empty() {
+                document::message_markdown(ui, reason);
+            }
         } else {
             ui.small("No operator review recorded");
         }
@@ -682,15 +626,15 @@ impl App {
         let mut close_clicked = false;
         let mut command = None;
         let mut start_workspace = false;
-        let popup_open_before = egui::Popup::is_any_open(ctx);
 
-        let dark = ctx.style().visuals.dark_mode;
-        let pal = theme::Palette::new(dark);
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
         let chrome = draft.chrome(pal);
-        const MODAL_FRAME_MARGIN: i8 = 12;
+        const MODAL_FRAME_MARGIN: i8 = 16;
         let frame_pad = f32::from(MODAL_FRAME_MARGIN) * 2.0_f32 + 2.0_f32;
         let bounds = ctx.content_rect();
         let invitation = matches!(draft, Dialog::Activity { .. });
+        let is_settings = matches!(draft, Dialog::Settings(_));
+        let show_invitation_address_bar = invitation && self.records("personas").len() > 8;
         let max_w = (bounds.width() - 28.0_f32).max(1.0_f32);
         let max_outer_h = (bounds.height() - 48.0_f32)
             .max((bounds.height() - 16.0_f32).min(160.0_f32))
@@ -700,24 +644,19 @@ impl App {
             &draft,
             Dialog::Settings(form) if form.has_colab_action_required()
         );
-        let footer_reserve = 60.0_f32
-            + if invitation { 58.0_f32 } else { 0.0_f32 }
+        let footer_reserve = 58.0_f32
+            + if show_invitation_address_bar {
+                56.0_f32
+            } else if invitation {
+                26.0_f32
+            } else {
+                0.0_f32
+            }
             + if self.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
             + if self.error.is_some() { 52.0_f32 } else { 0.0_f32 }
             + if settings_colab_action { 42.0_f32 } else { 0.0_f32 };
-        let scroll_max_h = (max_content_h - 62.0_f32 - footer_reserve).max(72.0_f32);
-        let initial_w = chrome.default_w.min(max_w);
-        let initial_h = if matches!(draft, Dialog::Settings(_)) {
-            max_content_h
-        } else {
-            chrome.default_h.min(max_content_h)
-        };
-
-        let bounds_key = (bounds.width().round() as i32, bounds.height().round() as i32);
-        let bounds_mem_id = egui::Id::new(("studio-dialog-bounds", chrome.window_id));
-        let prev_bounds = ctx.data(|d| d.get_temp::<(i32, i32)>(bounds_mem_id));
-        let recenter = fresh || prev_bounds != Some(bounds_key);
-        ctx.data_mut(|d| d.insert_temp(bounds_mem_id, bounds_key));
+        let header_reserve = if is_settings { 96.0_f32 } else { 62.0_f32 };
+        let scroll_max_h = (max_content_h - header_reserve - footer_reserve).max(72.0_f32);
 
         let title: String = if max_w < 360.0_f32 {
             match &draft {
@@ -746,24 +685,6 @@ impl App {
             draft.title()
         }
         .to_owned();
-
-        let scrim_id = egui::Id::new("studio-dialog-scrim");
-        let win_id = egui::Id::new(chrome.window_id);
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-
-        let modal_frame = egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(Stroke::new(
-                1.0_f32,
-                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
-            ))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(MODAL_FRAME_MARGIN))
-            .shadow(pal.elevated_shadow());
 
         struct FooterState {
             primary_label: Option<String>,
@@ -796,114 +717,41 @@ impl App {
             cancel_label: "Cancel",
         };
 
-        let outer_w = (initial_w + frame_pad).min(bounds.width());
-        let outer_h = (initial_h + frame_pad).min(max_outer_h);
-        let centered_x = (bounds.center().x - outer_w * 0.5_f32).max(bounds.left());
-        let max_y = (bounds.bottom() - 16.0_f32 - outer_h).max(bounds.top() + 8.0_f32);
-        let centered_y = (bounds.center().y - outer_h * 0.5_f32)
-            .min(max_y)
-            .max(bounds.top() + 8.0_f32);
-        let centered_pos = egui::pos2(centered_x, centered_y);
-        let mut window = egui::Window::new(title.as_str())
-            .id(win_id)
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .frame(modal_frame)
-            .constrain_to(bounds)
-            .min_width(1.0_f32)
+        let allow_scrim = draft.is_clean_for_scrim_dismiss() && !self.workspace_find.open;
+        let allow_escape = !self.workspace_find.open;
+        let spec = design::ModalSheetSpec::new(chrome.window_id, title.as_str())
+            .subtitle(chrome.category)
+            .surface(design::ModalSurface::Panel)
+            .accent(chrome.accent)
+            .inner_margin(egui::Margin::same(MODAL_FRAME_MARGIN))
+            .default_size(egui::vec2(chrome.default_w, chrome.default_h))
+            .min_size(egui::vec2(1.0_f32, 1.0_f32))
             .max_size(egui::vec2(max_w, max_content_h))
-            .default_pos(centered_pos)
-            .default_width(initial_w)
-            .default_height(initial_h)
-            .resizable(true);
-        if recenter {
-            window = window.current_pos(centered_pos);
-        }
-        window.show(ctx, |ui| {
+            .dismissible(!self.busy)
+            .close_on_scrim(allow_scrim)
+            .close_on_escape(allow_escape)
+            .escape_while_typing(true);
+
+        let mut active_scroll_identity = scroll_identity;
+        design::modal_sheet(ctx, &mut open, spec, |ui| {
                 let p = theme::palette(ui);
-                let show_badge = ui.available_width() >= 270.0_f32;
-                let hdr = egui::Frame::new()
-                    .fill(p.header)
-                    .stroke(Stroke::new(0.85_f32, p.border))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0_f32;
-                            match &draft {
-                                Dialog::Persona { name, .. } => {
-                                    let (sig_rect, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(20.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    let seed_key = if name.trim().is_empty() {
-                                        "new-persona"
-                                    } else {
-                                        name.trim()
-                                    };
-                                    let spec = design::PersonaSigilSpec::seeded(seed_key);
-                                    design::persona_sigil(
-                                        ui,
-                                        sig_rect,
-                                        seed_key,
-                                        chrome.accent,
-                                        &spec,
-                                    );
-                                }
-                                _ => {
-                                    if let Some(icon) = chrome.icon {
-                                        theme::glyph(ui, icon, p.ink(chrome.accent));
-                                    }
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_enabled_ui(!self.busy, |ui| {
-                                        if modal_close_button(ui, &format!("Close {title}")) {
-                                            close_clicked = true;
-                                        }
-                                    });
-                                    if show_badge {
-                                        modal_pill(ui, chrome.category, chrome.accent);
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(title.as_str())
-                                                        .size(15.0_f32)
-                                                        .strong()
-                                                        .color(p.text),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(title.as_str());
-                                        },
-                                    );
-                                },
-                            );
-                        });
-                    });
-                design::specimen_card_chrome(
-                    ui.painter(),
-                    hdr.response.rect,
-                    6.0_f32,
-                    Some(chrome.accent),
-                    p,
-                    dark,
-                );
-                ui.add_space(8.0_f32);
+
+                let tab_changed = if let Dialog::Settings(form) = &mut draft {
+                    form.show_tabs(ui)
+                } else {
+                    false
+                };
+                if tab_changed {
+                    active_scroll_identity = draft.scroll_identity();
+                }
+                let body_fresh = fresh || tab_changed;
 
                 let body_max_h = (ui.available_height() - footer_reserve)
                     .min(scroll_max_h)
                     .max(72.0_f32);
-                dialog_contents(ui, true, scroll_identity, fresh, body_max_h, |ui| {
+                dialog_contents(ui, true, active_scroll_identity, body_fresh, body_max_h, |ui| {
                     if let Dialog::Settings(form) = &mut draft {
-                        let outcome = self.workspace_settings(ui, ctx, form);
+                        let outcome = form.show_body(ui, ctx, self);
                         command = outcome.immediate_command;
                         if let Some(archive) = outcome.backup_path {
                             self.command(ctx, Command::Backup { archive });
@@ -958,16 +806,20 @@ impl App {
                             seed,
                             provider,
                         } => {
-                            let preview_key = if name.trim().is_empty() {
-                                "new-persona"
+                            let trimmed_name = name.trim();
+                            let preview_slug =
+                                crate::desktop::start::slugify_persona_name(trimmed_name);
+                            let preview_key = if !preview_slug.is_empty() {
+                                preview_slug.as_str()
+                            } else if !trimmed_name.is_empty() {
+                                trimmed_name
                             } else {
-                                name.trim()
+                                "new-persona"
                             };
-                            let preview_slug = crate::desktop::start::slugify_persona_name(name);
-                            let preview_hue = if name.trim().is_empty() {
+                            let preview_hue = if trimmed_name.is_empty() {
                                 PURPLE
                             } else if preview_slug.is_empty() {
-                                persona_color(&name.trim().to_ascii_lowercase())
+                                persona_color(&trimmed_name.to_ascii_lowercase())
                             } else {
                                 persona_color(&preview_slug)
                             };
@@ -978,142 +830,207 @@ impl App {
                             let shortcut_submit = consume_submit_shortcut(
                                 ui,
                                 self,
-                                !name.trim().is_empty()
+                                !trimmed_name.is_empty()
                                     && !seed.trim().is_empty()
                                     && has_provider_before,
                             );
-                            modal_plate(ui, Some(preview_hue), |ui| {
-                                let p = theme::palette(ui);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0_f32;
-                                    let (sig_rect, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(34.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    let spec = design::PersonaSigilSpec::seeded(preview_key);
-                                    design::persona_sigil(
-                                        ui,
-                                        sig_rect,
-                                        preview_key,
-                                        preview_hue,
-                                        &spec,
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                        ui.label(
-                                            RichText::new(if name.trim().is_empty() {
-                                                "Untitled persona"
-                                            } else {
-                                                name.trim()
-                                            })
-                                            .size(15.0_f32)
-                                            .strong()
-                                            .color(if name.trim().is_empty() {
-                                                p.muted
-                                            } else {
-                                                p.ink(preview_hue)
-                                            }),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                "Seed crystal preview · evolves with character traits and epochs",
-                                            )
-                                            .size(11.5_f32)
-                                            .color(p.muted),
-                                        );
+                            let matched_preset = crate::desktop::start::preset_for_profile(seed);
+                            let p = theme::palette(ui);
+                            let hue_ink = p.ink_on(preview_hue, p.panel);
+
+                            // Live Optical Astrolabe Casting Stage (frameless, zero nested boxes)
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0_f32;
+                                let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(64.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                let spec = design::PersonaSigilSpec::seeded(preview_key);
+                                design::persona_sigil(
+                                    ui,
+                                    sig_rect,
+                                    preview_key,
+                                    preview_hue,
+                                    &spec,
+                                );
+                                sig_resp.on_hover_text(
+                                    "Live Optical Astrolabe sigil · shifts deterministically with the persona name and evolves across character epochs",
+                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                        ui.label(design::caption(
+                                            "Live astrolabe sigil",
+                                            p.muted_subtle(),
+                                        ));
+                                        if !preview_slug.is_empty() {
+                                            ui.label(
+                                                design::mono_bold(
+                                                    format!("@{preview_slug}"),
+                                                    11.0_f32,
+                                                )
+                                                .color(hue_ink),
+                                            );
+                                        }
                                     });
+                                    let display_name = if trimmed_name.is_empty() {
+                                        design::safe_display_italic(
+                                            "Untitled persona",
+                                            24.0_f32,
+                                            p.muted_subtle(),
+                                        )
+                                    } else {
+                                        design::safe_display(trimmed_name, 24.0_f32, hue_ink)
+                                    };
+                                    ui.add(egui::Label::new(display_name).truncate());
+                                    let trait_line = if let Some(preset) = matched_preset {
+                                        format!("{} · {}", preset.archetype, preset.traits)
+                                    } else {
+                                        "Deterministic seed crystal · reshapes with name and character epochs"
+                                            .to_owned()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(trait_line)
+                                                .size(12.0_f32)
+                                                .color(p.muted_subtle()),
+                                        )
+                                        .wrap(),
+                                    );
                                 });
                             });
-                            ui.add_space(6.0_f32);
-                            let matched_preset = crate::desktop::start::preset_for_profile(seed);
-                            ui.horizontal_wrapped(|ui| {
-                                let p = theme::palette(ui);
-                                let dark = ui.visuals().dark_mode;
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
-                                ui.label(
-                                    RichText::new("Start from archetype:")
-                                        .size(12.0_f32)
-                                        .strong()
-                                        .color(p.muted),
-                                );
-                                for preset in crate::desktop::start::ARCHETYPE_PRESETS {
-                                    let selected =
-                                        matched_preset.is_some_and(|m| m.name == preset.name);
-                                    let slug =
-                                        crate::desktop::start::slugify_persona_name(preset.name);
-                                    let hue = persona_color(&slug);
-                                    let fill = p.field.lerp_to_gamma(
-                                        hue,
-                                        if dark {
-                                            if selected { 0.24_f32 } else { 0.08_f32 }
-                                        } else if selected {
-                                            0.16_f32
+
+                            ui.add_space(10.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(10.0_f32);
+
+                            // Editorial name field with quiet "Start from archetype ▾" menu
+                            let mut name_label_id = None;
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let menu_label = if let Some(preset) = matched_preset {
+                                            format!("Archetype: {} ▾", preset.name)
                                         } else {
-                                            0.05_f32
-                                        },
-                                    );
-                                    let ink = p.ink_on(hue, fill);
-                                    let stroke = p.border.lerp_to_gamma(
-                                        hue,
-                                        if selected { 0.65_f32 } else { 0.28_f32 },
-                                    );
-                                    let label = if selected {
-                                        format!("✓ {}", preset.name)
-                                    } else {
-                                        preset.name.to_owned()
-                                    };
-                                    let btn = egui::Button::new(
-                                        RichText::new(&label)
-                                            .size(12.0_f32)
-                                            .strong()
-                                            .color(if selected { p.text } else { ink }),
-                                    )
-                                    .fill(fill)
-                                    .stroke(Stroke::new(
-                                        if selected { 1.25_f32 } else { 0.9_f32 },
-                                        stroke,
-                                    ))
-                                    .corner_radius(12);
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!(
-                                            "{} ({}) — {}",
-                                            preset.name, preset.archetype, preset.traits
-                                        ))
-                                        .clicked()
-                                    {
-                                        *name = preset.name.to_owned();
-                                        *seed = preset.profile.to_owned();
-                                    }
-                                }
-                            });
-                            if let Some(preset) = crate::desktop::start::preset_for_profile(seed) {
-                                let p = theme::palette(ui);
-                                ui.add_space(2.0_f32);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {}",
-                                        preset.archetype, preset.traits
-                                    ))
-                                    .size(11.5_f32)
-                                    .color(p.muted),
+                                            "Start from archetype ▾".to_owned()
+                                        };
+                                        ui.menu_button(
+                                            design::medium(menu_label, 12.5_f32)
+                                                .color(p.muted),
+                                            |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::LEFT),
+                                                    |ui| {
+                                                        ui.set_min_width(270.0_f32);
+                                                        design::quiet_section_label(
+                                                            ui,
+                                                            "Built-in archetypes",
+                                                        );
+                                                        ui.add_space(4.0_f32);
+                                                        for preset in
+                                                            crate::desktop::start::ARCHETYPE_PRESETS
+                                                        {
+                                                            let selected = matched_preset
+                                                                .is_some_and(|m| {
+                                                                    m.name == preset.name
+                                                                });
+                                                            let slug = crate::desktop::start::slugify_persona_name(
+                                                                preset.name,
+                                                            );
+                                                            let hue = persona_color(&slug);
+                                                            let preset_ink = p.ink(hue);
+                                                            let mut picked = false;
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    7.0_f32;
+                                                                let (sr, sr_resp) = ui
+                                                                    .allocate_exact_size(
+                                                                        egui::Vec2::splat(20.0_f32),
+                                                                        egui::Sense::click(),
+                                                                    );
+                                                                let spec =
+                                                                    design::PersonaSigilSpec::seeded(
+                                                                        &slug,
+                                                                    );
+                                                                design::persona_sigil(
+                                                                    ui, sr, &slug, hue, &spec,
+                                                                );
+                                                                let entry = if selected {
+                                                                    format!(
+                                                                        "✓ {} · {}",
+                                                                        preset.name,
+                                                                        preset.archetype
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "{} · {}",
+                                                                        preset.name,
+                                                                        preset.archetype
+                                                                    )
+                                                                };
+                                                                let resp = ui
+                                                                    .selectable_label(
+                                                                        selected,
+                                                                        design::semibold(
+                                                                            entry,
+                                                                            13.0_f32,
+                                                                        )
+                                                                        .color(if selected {
+                                                                            p.text
+                                                                        } else {
+                                                                            preset_ink
+                                                                        }),
+                                                                    )
+                                                                    .on_hover_cursor(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    )
+                                                                    .on_hover_text(preset.traits);
+                                                                if sr_resp
+                                                                    .on_hover_cursor(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    )
+                                                                    .clicked()
+                                                                    || resp.clicked()
+                                                                {
+                                                                    picked = true;
+                                                                }
+                                                            });
+                                                            if picked {
+                                                                *name = preset.name.to_owned();
+                                                                *seed = preset.profile.to_owned();
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                name_label_id =
+                                                    Some(form_label(ui, "Persona name").id);
+                                            },
+                                        );
+                                    },
                                 );
+                            });
+                            let mut name_resp = ui.add(
+                                egui::TextEdit::singleline(name)
+                                    .hint_text("Name this persona…")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if let Some(id) = name_label_id {
+                                name_resp = name_resp.labelled_by(id);
                             }
-                            ui.add_space(6.0_f32);
-                            let name_label = ui.strong("Persona name");
-                            let name_resp = ui
-                                .add(
-                                    egui::TextEdit::singleline(name)
-                                        .hint_text("Name this persona…")
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .labelled_by(name_label.id);
                             if fresh {
                                 name_resp.request_focus();
                             }
-                            ui.add_space(5.0_f32);
-                            let char_label = ui.strong("Starting character");
+
+                            ui.add_space(8.0_f32);
+                            let char_label = form_label(ui, "Starting character");
                             ui.add(
                                 egui::TextEdit::multiline(seed)
                                     .hint_text(
@@ -1123,8 +1040,9 @@ impl App {
                                     .desired_width(f32::INFINITY),
                             )
                             .labelled_by(char_label.id);
-                            ui.add_space(5.0_f32);
-                            ui.strong("Use the provider settings of");
+
+                            ui.add_space(8.0_f32);
+                            form_label(ui, "Use the provider settings of");
                             let has_provider = self.choose_person(ui, provider, None, |_| true);
                             if let Some(person) = self
                                 .records("personas")
@@ -1137,7 +1055,7 @@ impl App {
                                 let route = provider_route_label(settings).unwrap_or("");
                                 if !model.is_empty() || !effort.is_empty() || !route.is_empty() {
                                     let p = theme::palette(ui);
-                                    ui.add_space(2.0_f32);
+                                    ui.add_space(4.0_f32);
                                     ui.horizontal_wrapped(|ui| {
                                         if !model.is_empty() {
                                             modal_pill(ui, model, TEAL);
@@ -1153,8 +1071,8 @@ impl App {
                                         if !route.is_empty() {
                                             ui.label(
                                                 RichText::new(route)
-                                                    .size(11.5_f32)
-                                                    .color(p.muted),
+                                                    .size(12.0_f32)
+                                                    .color(p.muted_subtle()),
                                             );
                                         }
                                     });
@@ -1178,14 +1096,16 @@ impl App {
                             } else {
                                 theme::CORAL
                             };
-                            modal_plate(ui, Some(tone), |ui| {
+                            editorial_quote(ui, tone, |ui| {
                                 let p = theme::palette(ui);
                                 if !activity_name.is_empty() && activity_name != *work {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(widgets::short_text(&activity_name, 80))
-                                                .strong()
-                                                .color(p.text),
+                                            design::semibold(
+                                                document::excerpt(&activity_name, 96),
+                                                14.5_f32,
+                                            )
+                                            .color(p.text),
                                         )
                                         .wrap(),
                                     )
@@ -1222,14 +1142,17 @@ impl App {
                                 }
                             });
                             if !*reopen {
-                                ui.add_space(4.0_f32);
+                                ui.add_space(6.0_f32);
                                 self.responsibilities.closing_outside(ui, work);
                             }
-                            ui.add_space(6.0_f32);
-                            ui.strong("Reason");
+                            ui.add_space(8.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(8.0_f32);
+                            let reason_label = form_label(ui, "Reason");
                             let shortcut_submit =
                                 consume_submit_shortcut(ui, self, !reason.trim().is_empty());
-                            let reason_resp = multiline(ui, reason, "Reason for this change…");
+                            let reason_resp = multiline(ui, reason, "Reason for this change…")
+                                .labelled_by(reason_label.id);
                             if fresh {
                                 reason_resp.request_focus();
                             }
@@ -1255,98 +1178,93 @@ impl App {
                             reply_to,
                             sources,
                         } => {
-                            let tone = match action {
-                                Action::Message => TEAL,
-                                Action::Invite => theme::ACCENT,
-                            };
-                            modal_plate(ui, Some(tone), |ui| {
-                                let p = theme::palette(ui);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title.as_str()).strong().color(p.text),
-                                    )
-                                    .wrap(),
+                            let p = theme::palette(ui);
+                            ui.add(
+                                egui::Label::new(
+                                    design::semibold(document::excerpt(title.as_str(), 96), 14.5_f32)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(title.as_str());
+                            ui.add_space(3.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                human_crest(ui, 18.0_f32);
+                                ui.label(
+                                    RichText::new(format!("Writing as {}", self.operator))
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.muted_subtle()),
                                 );
-                                ui.add_space(3.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    human_crest(ui, 18.0_f32);
-                                    ui.label(
-                                        RichText::new(format!("Writing as {}", self.operator))
-                                            .size(theme::SMALL_TEXT)
-                                            .color(p.muted),
-                                    );
-                                    modal_pill(ui, "OPERATOR", theme::ACCENT);
-                                });
                             });
-                            ui.add_space(6.0_f32);
+                            ui.add_space(8.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(8.0_f32);
                             let mut address_valid = true;
                             if let Some((_, quote)) = reply_to.as_ref() {
                                 let p = theme::palette(ui);
                                 let recipient_label = self.label(person);
                                 let is_ai = self.is_persona(person);
+                                let quote_accent = if is_ai {
+                                    persona_color(person)
+                                } else {
+                                    TEAL
+                                };
                                 let recipient_color = if is_ai {
-                                    p.ink(persona_color(person))
+                                    p.ink_on(quote_accent, p.panel)
                                 } else {
                                     p.text
                                 };
-                                modal_plate(
-                                    ui,
-                                    if is_ai {
-                                        Some(persona_color(person))
-                                    } else {
-                                        None
-                                    },
-                                    |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 7.0_f32;
-                                            if is_ai {
-                                                let (sig_rect, _) = ui.allocate_exact_size(
-                                                    egui::Vec2::splat(22.0_f32),
-                                                    egui::Sense::hover(),
-                                                );
-                                                self.paint_persona_sigil(
-                                                    ui,
-                                                    sig_rect,
-                                                    person,
-                                                    Some(work.as_str()),
-                                                );
-                                            } else {
-                                                human_crest(ui, 22.0_f32);
-                                            }
-                                            ui.label(
-                                                RichText::new("Replying to")
-                                                    .size(theme::SMALL_TEXT)
-                                                    .color(p.muted),
+                                editorial_quote(ui, quote_accent, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                        if is_ai {
+                                            let (sig_rect, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(22.0_f32),
+                                                egui::Sense::hover(),
                                             );
-                                            ui.label(
-                                                RichText::new(recipient_label)
-                                                    .strong()
-                                                    .color(recipient_color),
+                                            self.paint_persona_sigil(
+                                                ui,
+                                                sig_rect,
+                                                person,
+                                                Some(work.as_str()),
                                             );
-                                        });
-                                        if !quote.trim().is_empty() {
-                                            ui.add_space(4.0_f32);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(quote.as_str())
-                                                        .italics()
-                                                        .size(theme::SMALL_TEXT)
-                                                        .color(p.muted),
-                                                )
-                                                .wrap(),
-                                            );
+                                        } else {
+                                            human_crest(ui, 22.0_f32);
                                         }
-                                    },
-                                );
+                                        ui.label(
+                                            RichText::new("Replying to")
+                                                .size(theme::SMALL_TEXT)
+                                                .color(p.muted_subtle()),
+                                        );
+                                        ui.label(
+                                            design::semibold(recipient_label, 13.5_f32)
+                                                .color(recipient_color),
+                                        );
+                                    });
+                                    if !quote.trim().is_empty() {
+                                        ui.add_space(4.0_f32);
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::italic(
+                                                    document::excerpt(quote.as_str(), 220),
+                                                    theme::SMALL_TEXT,
+                                                )
+                                                .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
                             } else {
-                                ui.label(design::caption(
+                                design::quiet_section_label(
+                                    ui,
                                     match action {
                                         Action::Message => "Recipient persona",
                                         Action::Invite => "Persona to invite",
                                     },
-                                    theme::palette(ui).muted,
-                                ));
+                                );
+                                ui.add_space(3.0_f32);
                                 address_valid = self.choose_person(
                                     ui,
                                     person,
@@ -1354,7 +1272,7 @@ impl App {
                                     |id| self.can_address(work, *action, id),
                                 );
                             }
-                            ui.add_space(6.0_f32);
+                            ui.add_space(8.0_f32);
                             let (hint, label) = match action {
                                 Action::Message => {
                                     ("Write a message or attach a file…", "Send message")
@@ -1430,11 +1348,20 @@ impl App {
                 design::divider_h(ui);
                 ui.add_space(6.0_f32);
                 if let Dialog::Activity { roster, .. } = &mut draft {
-                    ui.add_enabled_ui(!self.busy, |ui| {
-                        roster.address_line(ui, self);
-                    });
+                    if show_invitation_address_bar {
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            roster.address_line(ui, self);
+                        });
+                    }
                     if let Some(detail) = footer.invitation_detail {
-                        ui.label(RichText::new(detail).small().color(p.muted));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail)
+                                    .size(12.0_f32)
+                                    .color(p.muted_subtle()),
+                            )
+                            .wrap(),
+                        );
                     }
                     ui.add_space(5.0_f32);
                 }
@@ -1480,10 +1407,7 @@ impl App {
                                 modal_pill(ui, "ACTION NEEDED", theme::CORAL);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(msg)
-                                            .size(theme::SMALL_TEXT)
-                                            .strong()
-                                            .color(ink),
+                                        design::semibold(msg, theme::SMALL_TEXT).color(ink),
                                     )
                                     .wrap(),
                                 )
@@ -1523,7 +1447,10 @@ impl App {
                         }
                         if let Some(sec) = footer.secondary_label {
                             let enabled = !self.busy && footer.secondary_enabled;
-                            let mut resp = ui.add_enabled(enabled, egui::Button::new(sec));
+                            let mut resp = ui.add_enabled(
+                                enabled,
+                                egui::Button::new(design::medium(sec, 13.5_f32)),
+                            );
                             if enabled {
                                 resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             }
@@ -1552,8 +1479,8 @@ impl App {
                                                     "{} {hint}",
                                                     ui.ctx().format_shortcut(&SUBMIT_SHORTCUT)
                                                 ))
-                                                .size(11.0_f32)
-                                                .color(p.muted),
+                                                .size(11.5_f32)
+                                                .color(p.muted_subtle()),
                                             )
                                             .truncate(),
                                         );
@@ -1673,13 +1600,7 @@ impl App {
                 }
             });
 
-        let escape_pressed = !self.workspace_find.open
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let scrim_dismiss = scrim_resp.clicked() && draft.is_clean_for_scrim_dismiss();
-        if !self.busy && (close_clicked || escape_pressed || scrim_dismiss) {
+        if !self.busy && close_clicked {
             open = false;
         }
         if open {
@@ -1721,6 +1642,7 @@ impl App {
                     let label = match cmd {
                         Command::ConnectLocalLlm { .. } => "Starting Local LLM…",
                         Command::ConnectColab { .. } => "Connecting Google Colab…",
+                        Command::Configure { .. } => "Updating persona model…",
                         _ => "Applying connection…",
                     };
                     ctx.data_mut(|d| {
@@ -1728,6 +1650,7 @@ impl App {
                     });
                 }
             }
+            self.dialog_scroll_identity = Some(active_scroll_identity);
             self.dialog = Some(draft);
             if let Some(command) = command {
                 self.submitting_dialog = true;
@@ -1793,8 +1716,7 @@ impl App {
                             self.paint_persona_sigil(ui, sig_rect, id, work_filter);
                             let label_resp = ui.selectable_label(
                                 selected,
-                                RichText::new(label)
-                                    .strong()
+                                design::semibold(label, 13.5_f32)
                                     .color(if selected { pal.text } else { ink }),
                             );
                             if epoch > 0 {
@@ -1823,170 +1745,5 @@ impl App {
             );
         }
         eligible
-    }
-
-    fn workspace_settings(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &egui::Context,
-        connection: &mut connection::Form,
-    ) -> connection::SettingsBodyOutcome {
-        modal_plate(ui, Some(theme::ACCENT), |ui| {
-            let p = theme::palette(ui);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0_f32;
-                human_crest(ui, 22.0_f32);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Open another desk…").clicked() {
-                        self.operator_desk.open();
-                    }
-                    modal_pill(ui, "OPERATOR", theme::ACCENT);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Writing as {}", self.operator))
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&self.operator);
-                    });
-                });
-            });
-            ui.add_space(2.0_f32);
-            ui.label(
-                RichText::new(
-                    "This window keeps its operator name. Open a separate desk to work under another name.",
-                )
-                .size(11.5_f32)
-                .color(p.muted),
-            );
-        });
-        ui.add_space(8.0_f32);
-
-        let outcome = connection.show_body(ui, self);
-        ui.add_space(8.0_f32);
-
-        modal_plate(ui, None, |ui| {
-            let p = theme::palette(ui);
-            ui.label(design::caption("Appearance", p.muted));
-            ui.add_space(5.0_f32);
-            let dark = design::segmented_tabs(
-                ui,
-                "settings-appearance-theme",
-                &mut self.layout.dark,
-                &[(true, "Graphite", None), (false, "Paper", None)],
-                None,
-            );
-            ui.add_space(5.0_f32);
-            let mut scale_reset = false;
-            let (zoom_resp, zoom_changed) = ui
-                .horizontal_wrapped(|ui| {
-                    let resp = ui.add(
-                        egui::Slider::new(
-                            &mut self.layout.scale,
-                            theme::MIN_ZOOM..=theme::MAX_ZOOM,
-                        )
-                        .text(if ui.available_width() < 360.0_f32 {
-                            "Scale"
-                        } else {
-                            "Interface scale"
-                        })
-                        .step_by(0.05_f64),
-                    );
-                    let at_default = (self.layout.scale - 1.0_f32).abs() < 0.005_f32;
-                    let mut reset_btn =
-                        ui.add_enabled(!at_default, egui::Button::new("Reset scale").small());
-                    if !at_default {
-                        reset_btn = reset_btn.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    }
-                    if reset_btn
-                        .on_hover_text("Restore 100% interface scale")
-                        .clicked()
-                    {
-                        self.layout.scale = 1.0_f32;
-                        scale_reset = true;
-                    }
-                    let ch = resp.changed();
-                    (resp, ch)
-                })
-                .inner;
-            if dark || zoom_changed || scale_reset {
-                theme::apply(ctx, self.layout.dark, self.layout.scale);
-            }
-            if dark
-                || scale_reset
-                || zoom_resp.drag_stopped()
-                || (zoom_changed && !zoom_resp.dragged())
-            {
-                self.save_layout();
-            }
-            ui.add_space(4.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Reset layout").clicked() {
-                    self.layout = Layout::default();
-                    theme::apply(ctx, self.layout.dark, self.layout.scale);
-                    self.save_layout();
-                }
-            });
-        });
-        ui.add_space(8.0_f32);
-
-        modal_plate(ui, None, |ui| {
-            let p = theme::palette(ui);
-            let wide = ui.available_width() >= 380.0_f32;
-            let backup_label = if connection.is_picking_backup() {
-                "Choosing…"
-            } else {
-                "Back up workspace…"
-            };
-            if wide {
-                ui.horizontal(|ui| {
-                    ui.label(design::caption("Workspace location", p.muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.busy && !connection.is_picking_backup(),
-                                egui::Button::new(backup_label).small(),
-                            )
-                            .clicked()
-                        {
-                            connection.pick_backup_archive(ctx);
-                        }
-                        if ui.small_button("Copy location").clicked() {
-                            ctx.copy_text(self.root.display().to_string());
-                        }
-                    });
-                });
-            } else {
-                ui.label(design::caption("Workspace location", p.muted));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Copy location").clicked() {
-                        ctx.copy_text(self.root.display().to_string());
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && !connection.is_picking_backup(),
-                            egui::Button::new(backup_label).small(),
-                        )
-                        .clicked()
-                    {
-                        connection.pick_backup_archive(ctx);
-                    }
-                });
-            }
-            ui.add_space(3.0_f32);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(self.root.display().to_string())
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                )
-                .wrap(),
-            );
-        });
-        outcome
     }
 }

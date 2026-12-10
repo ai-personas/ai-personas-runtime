@@ -121,7 +121,8 @@ impl LoadedPlan {
                         unreachable!("ready participants are not resumable")
                     }
                 };
-                let reason_excerpt = (!reason.trim().is_empty()).then(|| excerpt(&reason, 64));
+                let reason_excerpt =
+                    (!reason.trim().is_empty()).then(|| document::excerpt(&reason, 96));
                 LoadedMember {
                     persona: member.persona,
                     handle,
@@ -271,9 +272,11 @@ impl Form {
         let open_works = open_work_options(app);
         if open_works.is_empty() {
             ui.add_space(6.0_f32);
-            modal_plate(ui, None, |ui| {
-                ui.label("No open activities are available to resume.");
-            });
+            ui.label(
+                RichText::new("No open activities are available to resume.")
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            );
             return BodyState {
                 confirm_label: None,
                 can_submit: false,
@@ -289,17 +292,21 @@ impl Form {
         let mut refresh_clicked = false;
         let mut next_work: Option<String> = None;
         if show_selector {
-            ui.label(design::caption("Open activity", p.muted));
-            ui.add_space(2.0_f32);
+            design::quiet_section_label(ui, "Open activity");
+            ui.add_space(3.0_f32);
         }
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let refresh_lbl = if loading {
+                    "Checking…"
+                } else {
+                    "Refresh list"
+                };
                 if ui
-                    .add_enabled(
-                        current_is_open && !loading,
-                        egui::Button::new(if loading { "Checking..." } else { "Refresh list" })
-                            .small(),
-                    )
+                    .add_enabled_ui(current_is_open && !loading, |ui| {
+                        theme::ghost_btn(ui, refresh_lbl)
+                    })
+                    .inner
                     .clicked()
                 {
                     refresh_clicked = true;
@@ -308,9 +315,9 @@ impl Form {
                     if show_selector {
                         let combo_w = (ui.available_width() - 6.0_f32).clamp(160.0_f32, 360.0_f32);
                         let selected_label = if current_is_open {
-                            excerpt(&self.short_title, 44)
+                            document::excerpt(&self.short_title, 44)
                         } else {
-                            "Choose an open activity...".to_owned()
+                            "Choose an open activity…".to_owned()
                         };
                         egui::ComboBox::from_id_salt("resume-all-work")
                             .width(combo_w)
@@ -319,13 +326,13 @@ impl Form {
                                 let pal = theme::palette(ui);
                                 for opt in &open_works {
                                     let selected = opt.id == self.work;
-                                    let opt_label = excerpt(&opt.title, 46);
+                                    let opt_label = document::excerpt(&opt.title, 46);
                                     let text = if selected {
-                                        RichText::new(opt_label).strong().color(pal.text)
+                                        design::semibold(opt_label, 13.5_f32).color(pal.text)
                                     } else if opt.resumable > 0 {
-                                        RichText::new(opt_label).color(pal.text)
+                                        design::medium(opt_label, 13.5_f32).color(pal.text)
                                     } else {
-                                        RichText::new(opt_label).color(pal.muted)
+                                        RichText::new(opt_label).size(13.5_f32).color(pal.muted)
                                     };
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -346,9 +353,7 @@ impl Form {
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&self.short_title)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(self.short_title.as_str(), 14.5_f32).color(p.text),
                             )
                             .truncate(),
                         )
@@ -379,18 +384,17 @@ impl Form {
         }
         let plan = match &self.plan {
             PlanState::Loading => {
-                ui.add_space(6.0_f32);
-                modal_plate(ui, Some(p.amber), |ui| {
-                    let pal = theme::palette(ui);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0_f32;
-                        design::inline_calm_spinner(ui, 14.0_f32, pal.accent);
-                        ui.label(
-                            RichText::new("Checking waiting and stopped participants...")
-                                .size(theme::SMALL_TEXT)
-                                .color(pal.muted),
-                        );
-                    });
+                ui.add_space(8.0_f32);
+                design::divider_h(ui);
+                ui.add_space(8.0_f32);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    design::inline_calm_spinner(ui, 14.0_f32, p.accent);
+                    ui.label(
+                        RichText::new("Checking waiting and stopped participants…")
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                    );
                 });
                 return BodyState {
                     confirm_label: None,
@@ -406,9 +410,14 @@ impl Form {
                     theme::ACCENT,
                     "The participants could not be verified. Nothing was requested.",
                 );
-                ui.add_space(3.0_f32);
+                ui.add_space(4.0_f32);
                 ui.add(
-                    egui::Label::new(RichText::new(e).small().color(p.muted)).wrap(),
+                    egui::Label::new(
+                        RichText::new(e)
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                    )
+                    .wrap(),
                 );
                 return BodyState {
                     confirm_label: None,
@@ -418,91 +427,112 @@ impl Form {
             }
         };
         if plan.members.is_empty() {
-            ui.add_space(6.0_f32);
-            modal_plate(ui, None, |ui| {
-                ui.label("No waiting or stopped participants are available to resume.");
-            });
+            ui.add_space(8.0_f32);
+            design::divider_h(ui);
+            ui.add_space(8.0_f32);
+            ui.label(
+                RichText::new("No waiting or stopped participants are available to resume.")
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            );
             return BodyState {
                 confirm_label: None,
                 can_submit: false,
                 shortcut_submit: false,
             };
         }
-        ui.add_space(6.0_f32);
-        modal_plate(ui, Some(p.amber), |ui| {
-            let pal = theme::palette(ui);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                ui.label(design::caption("Resumable ensemble", pal.muted));
-                if let Some(badge) = &plan.waiting_badge {
-                    modal_pill(ui, badge, TEAL);
-                }
-                if let Some(badge) = &plan.stopped_badge {
-                    modal_pill(ui, badge, theme::ACCENT);
-                }
-            });
-            ui.add_space(3.0_f32);
-            ui.label(
+
+        // Flat, hairline-separated resumable ensemble list (no boxed wrapper and no nested ScrollArea;
+        // the outer dialog body handles scrolling cleanly without scroll-wheel trapping).
+        ui.add_space(8.0_f32);
+        design::divider_h(ui);
+        ui.add_space(8.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            design::quiet_section_label(ui, "Resumable ensemble");
+            if let Some(badge) = &plan.waiting_badge {
+                modal_pill(ui, badge, TEAL);
+            }
+            if let Some(badge) = &plan.stopped_badge {
+                modal_pill(ui, badge, theme::ACCENT);
+            }
+        });
+        ui.add_space(3.0_f32);
+        ui.add(
+            egui::Label::new(
                 RichText::new(
                     "Each persona listed will be woken for a fresh decision and can continue, wait, or stop again.",
                 )
-                .size(11.5_f32)
-                .color(pal.muted),
-            );
-            ui.add_space(6.0_f32);
-            egui::ScrollArea::vertical()
-                .id_salt(("resume-all-members", self.generation))
-                .max_height(180.0_f32)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (idx, member) in plan.members.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(4.0_f32);
-                        }
-                        let label = app.label(&member.persona);
-                        let hue = persona_color(&member.persona);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0_f32;
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::Vec2::splat(22.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            app.paint_persona_sigil(
-                                ui,
-                                rect,
-                                &member.persona,
-                                Some(self.work.as_str()),
-                            );
-                            ui.label(RichText::new(label).strong().color(pal.ink(hue)))
-                                .on_hover_text(&member.handle);
-                            ui.scope(|ui| {
-                                modal_pill(ui, member.state, member.tone);
-                            })
-                            .response
-                            .on_hover_text(&member.reason);
-                            if let Some(short) = &member.reason_excerpt {
-                                ui.label(
-                                    RichText::new(short)
-                                        .size(11.5_f32)
-                                        .color(pal.muted),
-                                )
-                                .on_hover_text(&member.reason);
-                            }
-                        });
-                    }
-                });
-            if let Some(note) = &plan.other_note {
-                ui.add_space(5.0_f32);
-                ui.label(
-                    RichText::new(note)
-                        .size(11.5_f32)
-                        .color(pal.muted),
-                );
+                .size(12.5_f32)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0_f32);
+        for (idx, member) in plan.members.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(4.0_f32);
+                design::divider_h(ui);
+                ui.add_space(4.0_f32);
             }
-        });
+            let label = app.label(&member.persona);
+            let hue = persona_color(&member.persona);
+            let reason_full = member.reason.as_str();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::Vec2::splat(24.0_f32),
+                    egui::Sense::hover(),
+                );
+                app.paint_persona_sigil(
+                    ui,
+                    rect,
+                    &member.persona,
+                    Some(self.work.as_str()),
+                );
+                ui.label(design::semibold(label, 13.5_f32).color(p.ink_on(hue, p.panel)))
+                    .on_hover_text(&member.handle);
+                let state_resp = ui
+                    .scope(|ui| {
+                        modal_pill(ui, member.state, member.tone);
+                    })
+                    .response;
+                if !reason_full.trim().is_empty() {
+                    state_resp.on_hover_ui(|ui| {
+                        ui.set_max_width(340.0_f32);
+                        document::markdown(ui, reason_full);
+                    });
+                }
+                if let Some(short) = &member.reason_excerpt {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(short)
+                                .size(12.5_f32)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    )
+                    .on_hover_ui(|ui| {
+                        ui.set_max_width(340.0_f32);
+                        document::markdown(ui, reason_full);
+                    });
+                }
+            });
+        }
+        if let Some(note) = &plan.other_note {
+            ui.add_space(6.0_f32);
+            ui.label(
+                RichText::new(note)
+                    .size(12.0_f32)
+                    .color(p.muted_subtle()),
+            );
+        }
+
         let confirm = plan.confirm_label.clone();
+        ui.add_space(10.0_f32);
+        design::divider_h(ui);
         ui.add_space(8.0_f32);
-        let dir_label = ui.strong("Direction or follow-up for waking personas");
+        let dir_label = form_label(ui, "Direction or follow-up for waking personas");
         let shortcut_submit = consume_submit_shortcut(ui, app, true);
         let reason_resp = ui
             .add(

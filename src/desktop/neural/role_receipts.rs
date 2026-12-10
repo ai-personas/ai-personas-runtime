@@ -169,19 +169,19 @@ impl Window {
                     ui.add_space(6.0_f32);
                     egui::Frame::new()
                         .fill(p.field)
-                        .stroke(Stroke::new(0.8_f32, p.hairline))
+                        .stroke(Stroke::NONE)
                         .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(note).wrap());
+                            document::message_markdown(ui, note);
                         });
                 }
                 let need = r["original_need"].as_str().unwrap_or(work);
                 if !need.is_empty() {
                     ui.add_space(5.0_f32);
                     ui.label(
-                        RichText::new(excerpt(need, 96))
+                        RichText::new(document::excerpt(need, 96))
                             .size(12.0_f32)
                             .color(p.muted),
                     )
@@ -253,10 +253,11 @@ impl Window {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 theme::glyph(ui, Icon::Alert, warn_ink);
                                 ui.label(
-                                    RichText::new("Input unavailable · not counted as received")
-                                        .size(12.5_f32)
-                                        .strong()
-                                        .color(warn_ink),
+                                    design::semibold(
+                                        "Input unavailable · not counted as received",
+                                        12.5_f32,
+                                    )
+                                    .color(warn_ink),
                                 );
                             });
                             let reason = s(row, "reason");
@@ -307,9 +308,7 @@ impl Window {
                                             ui.spacing_mut().item_spacing =
                                                 egui::vec2(6.0_f32, 2.0_f32);
                                             ui.label(
-                                                RichText::new(display_name)
-                                                    .size(13.5_f32)
-                                                    .strong()
+                                                design::semibold(display_name, 13.5_f32)
                                                     .color(p.ink_on(persona_color(actor), p.panel)),
                                             )
                                             .on_hover_text(actor);
@@ -463,14 +462,14 @@ fn action_chip(ui: &mut Ui, label: &str, tone: Option<Color32>, hover: &str) -> 
     let btn = if let Some(col) = tone {
         let fill = p.wash(col);
         let ink = p.ink_on(col, fill);
-        egui::Button::new(RichText::new(label).size(11.5_f32).color(ink))
+        egui::Button::new(design::medium(label, 11.5_f32).color(ink))
             .small()
             .fill(fill)
             .stroke(Stroke::new(0.75_f32, p.border_for(col)))
             .corner_radius(5)
             .wrap_mode(egui::TextWrapMode::Extend)
     } else {
-        egui::Button::new(RichText::new(label).size(11.5_f32).color(p.text))
+        egui::Button::new(design::medium(label, 11.5_f32).color(p.text))
             .small()
             .fill(p.field)
             .stroke(Stroke::new(0.8_f32, p.border))
@@ -501,65 +500,29 @@ impl App {
         let Some(mut w) = self.role_receipts.take() else {
             return;
         };
-        let (mut open, mut jumped) = (true, false);
-        if !ctx.wants_keyboard_input()
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            open = false;
-        }
-        let scrim_id = egui::Id::new("task-role-receipts-scrim");
-        let win_id = egui::Id::new("task-role-receipts");
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        if scrim_resp.clicked() {
-            open = false;
-        }
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let viewport = ctx.content_rect().shrink(14.0_f32);
-        let bounds = viewport.size().max(egui::vec2(1.0_f32, 1.0_f32));
-        let default_size = egui::vec2(680.0_f32, 500.0_f32).min(bounds);
-        let min_size = egui::vec2(320.0_f32, 220.0_f32).min(bounds);
-        let window_frame = egui::Frame::new()
-            .fill(p.canvas)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(16, 14))
-            .shadow(p.elevated_shadow());
-        egui::Window::new("Who received this role?")
-            .id(win_id)
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(true)
-            .constrain_to(viewport)
-            .frame(window_frame)
-            .default_size(default_size)
-            .default_pos(viewport.center() - default_size * 0.5_f32)
-            .min_size(min_size)
-            .max_size(bounds)
-            .show(ctx, |ui| {
-                if design::sheet_header_bar(
-                    ui,
-                    "Who received this role?",
-                    Some("Responsibility board · Role receipts"),
-                    true,
-                ) {
-                    open = false;
-                }
-                let scroll_id = egui::Id::new(("role-receipts-body", &w.role));
-                egui::ScrollArea::vertical()
-                    .id_salt(scroll_id)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        jumped = w.draw(ui, self);
-                    });
-            });
+        let mut open = true;
+        let allow_dismiss = !self.workspace_find.open;
+        let spec = design::ModalSheetSpec::new("task-role-receipts", "Who received this role?")
+            .subtitle("Responsibility board · Role receipts")
+            .chrome(design::ModalChrome::None)
+            .default_size(egui::vec2(680.0_f32, 500.0_f32))
+            .min_size(egui::vec2(320.0_f32, 220.0_f32))
+            .close_on_scrim(allow_dismiss)
+            .close_on_escape(allow_dismiss)
+            .show_esc_hint(true);
+        let jumped = design::modal_sheet(ctx, &mut open, spec, |ui| {
+            let scroll_id = egui::Id::new(("role-receipts-body", &w.role));
+            egui::ScrollArea::vertical()
+                .id_salt(scroll_id)
+                .auto_shrink([false, false])
+                .show(ui, |ui| w.draw(ui, self))
+                .inner
+        })
+        .unwrap_or(false);
         if open && !jumped {
             self.role_receipts = Some(w);
+        } else {
+            ctx.request_repaint();
         }
     }
 }

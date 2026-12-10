@@ -148,7 +148,7 @@ pub fn revision() -> String {
         &[
             include_bytes!("host_command.rs").as_slice(),
             include_bytes!("../Cargo.toml").as_slice(),
-            include_bytes!("../Cargo.lock").as_slice(),
+            crate::computation::CARGO_LOCK.as_bytes(),
         ]
         .concat(),
     )

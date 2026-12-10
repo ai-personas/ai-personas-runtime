@@ -292,7 +292,7 @@ impl Stream {
                 r.stream_progress = Some(c.progress_receipt());
             }
             Self::Messages(c) => {
-                r.stream_bytes_observed = c.observed;
+                r.stream_bytes_observed = c.frame.observed_bytes() as u64;
                 r.event_count = c.events;
                 r.response_completed = c.stopped && c.stop_reason.as_deref() == Some("tool_use");
                 r.reported_terminal_status = c.stop_reason.as_ref().map(|reason| if reason == "tool_use" {
@@ -316,43 +316,13 @@ impl Stream {
     }
 }
 
-const ERROR_TYPES: &[&str] = &[
-    "overloaded_error",
-    "api_error",
-    "rate_limit_error",
-    "invalid_request_error",
-    "authentication_error",
-    "permission_error",
-    "not_found_error",
-    "request_too_large",
-    "billing_error",
-    "server_error",
-    "service_unavailable_error",
-    "insufficient_quota",
-];
-
-fn sanitize_error_type(value: Option<&Value>) -> (Option<&'static str>, Option<String>) {
-    match value {
-        None | Some(Value::Null) => (None, None),
-        Some(Value::String(s)) => match ERROR_TYPES.iter().copied().find(|label| *label == s.as_str()) {
-            Some(label) => (Some(label), None),
-            None => (Some("unrecognized"), Some(digest(s.as_bytes()))),
-        },
-        Some(_) => (Some("non_string"), None),
-    }
-}
-
 pub(super) struct Messages {
     model: String,
     reported_model: Option<String>,
     id: Option<String>,
-    line: Vec<u8>,
-    data: Vec<u8>,
-    event: Option<String>,
-    observed: u64,
+    frame: sse_frame::SseFrameParser,
     events: u64,
     substantive_events: u64,
-    frame_bytes: usize,
     blocks: BTreeMap<u64, Value>,
     partial: BTreeMap<u64, String>,
     text_buffers: BTreeMap<u64, String>,
@@ -396,12 +366,14 @@ impl Messages {
             item
         }).collect();
         json!({"profile":"provider-stream-progress-v1","wire":"messages","items":items,
-            "buffered_line_bytes":self.line.len(),"buffered_data_bytes":self.data.len()})
+            "buffered_line_bytes":self.frame.buffered_line_bytes(),
+            "buffered_data_bytes":self.frame.buffered_data_bytes()})
     }
 
     fn new(model: &str) -> Self {
-        Self { model:model.into(), reported_model:None, id:None, line:vec![], data:vec![], event:None,
-            observed:0, events:0, substantive_events:0, frame_bytes:0, blocks:BTreeMap::new(),
+        Self { model:model.into(), reported_model:None, id:None,
+            frame:sse_frame::SseFrameParser::new(),
+            events:0, substantive_events:0, blocks:BTreeMap::new(),
             partial:BTreeMap::new(), text_buffers:BTreeMap::new(), thinking_buffers:BTreeMap::new(),
             signature_buffers:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
             stop_reason:None, stopped:false,
@@ -416,78 +388,63 @@ impl Messages {
         } else {
             self.events
         };
-        self.diagnostic = Some(StreamDiagnostic {
-            stage,
-            event_index: Some(event_index),
-            event_type,
-            event_type_sha256: None,
-            remote_error_type: None,
-            remote_error_code: None,
-            remote_error_type_sha256: None,
-            remote_error_code_sha256: None,
-            incomplete_reason: None,
-            incomplete_reason_sha256: None,
-            item_status: None,
-            rule: "resource_limit",
-            field: Some(field),
-        });
+        self.diagnostic = Some(
+            StreamDiagnostic::new(stage, Some(event_index), "resource_limit")
+                .with_event_type(event_type)
+                .with_field(field),
+        );
         Failure::Limit
     }
-    fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
-        self.observed = self.observed.checked_add(bytes.len() as u64).ok_or(Failure::Unrepresentable)?;
-        if self.observed > sse::MAX_STREAM_BYTES as u64 {
-            return Err(self.limit("sse_frame", None, "stream_bytes"));
-        }
-        for &byte in bytes {
-            self.frame_bytes += 1;
-            if self.frame_bytes > sse::MAX_FRAME_BYTES {
-                return Err(self.limit("sse_frame", None, "frame_bytes"));
+    fn map_frame_error(&mut self, err: sse_frame::SseFrameError) -> Failure {
+        match err {
+            sse_frame::SseFrameError::StreamByteCountOverflow => Failure::Unrepresentable,
+            sse_frame::SseFrameError::StreamLimitExceeded => {
+                self.limit("sse_frame", None, "stream_bytes")
             }
-            if byte != b'\n' { self.line.push(byte); continue; }
-            let mut line = std::mem::take(&mut self.line);
-            if line.last() == Some(&b'\r') { line.pop(); }
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    let data = std::mem::take(&mut self.data);
-                    let value = crate::files::parse_json_unique(&data).map_err(|_| Failure::Protocol)?;
-                    if self.event.as_deref().is_some_and(|event| value["type"].as_str() != Some(event)) { return Err(Failure::Protocol); }
-                    self.consume(value, data)?;
-                }
-                self.event = None;
-                self.frame_bytes = 0;
-            } else if let Some(data) = line.strip_prefix(b"data:") {
-                if !self.data.is_empty() { self.data.push(b'\n'); }
-                self.data.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
-            } else if let Some(event) = line.strip_prefix(b"event:") {
-                self.event = Some(std::str::from_utf8(event.strip_prefix(b" ").unwrap_or(event)).map_err(|_| Failure::Protocol)?.into());
-            } else if !line.starts_with(b":") && !line.starts_with(b"id:") && !line.starts_with(b"retry:") {
+            sse_frame::SseFrameError::FrameLimitExceeded => {
+                self.limit("sse_frame", None, "frame_bytes")
+            }
+            sse_frame::SseFrameError::InvalidUtf8
+            | sse_frame::SseFrameError::UnsupportedField
+            | sse_frame::SseFrameError::EventWithoutData => Failure::Protocol,
+        }
+    }
+    fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        self.frame
+            .observe_chunk(bytes.len())
+            .map_err(|err| self.map_frame_error(err))?;
+        let mut remaining = bytes;
+        while let Some(event) = self
+            .frame
+            .next_event(&mut remaining)
+            .map_err(|err| self.map_frame_error(err))?
+        {
+            let raw = event.data.into_bytes();
+            let value = crate::files::parse_json_unique(&raw).map_err(|_| Failure::Protocol)?;
+            if event
+                .event
+                .as_deref()
+                .is_some_and(|name| value["type"].as_str() != Some(name))
+            {
                 return Err(Failure::Protocol);
             }
+            self.consume(value, raw)?;
         }
         Ok(())
     }
     fn observe_error(&mut self, v: &Value, raw: Vec<u8>) {
         self.remote_error_event = Some(raw);
-        let error_type = v
-            .get("error")
-            .filter(|error| error.is_object())
-            .and_then(|error| error.get("type"));
-        let (remote_error_type, remote_error_type_sha256) = sanitize_error_type(error_type);
-        self.diagnostic = Some(StreamDiagnostic {
-            stage: "event",
-            event_index: Some(self.events),
-            event_type: Some("error"),
-            event_type_sha256: None,
-            remote_error_type,
-            remote_error_code: None,
-            remote_error_type_sha256,
-            remote_error_code_sha256: None,
-            incomplete_reason: None,
-            incomplete_reason_sha256: None,
-            item_status: None,
-            rule: "provider_error",
-            field: None,
-        });
+        let error = v.get("error").filter(|error| error.is_object());
+        let classified = error_classify::classify_remote_error(
+            error.and_then(|e| e.get("type")),
+            error.and_then(|e| e.get("code")),
+            error.and_then(|e| e.get("message")).and_then(Value::as_str),
+        );
+        self.diagnostic = Some(
+            StreamDiagnostic::new("event", Some(self.events), "provider_error")
+                .with_event_type(Some("error"))
+                .with_remote_error(classified),
+        );
     }
     fn consume(&mut self, v: Value, raw: Vec<u8>) -> Result<(), Failure> {
         self.events = self.events.checked_add(1).ok_or(Failure::Unrepresentable)?;
@@ -703,22 +660,12 @@ impl Messages {
         Ok(())
     }
     fn finish(&mut self) -> Result<String, Failure> {
-        if !self.line.is_empty() || !self.data.is_empty() || self.event.is_some() || !self.stopped {
-            self.diagnostic = Some(StreamDiagnostic {
-                stage: "stream_eof",
-                event_index: None,
-                event_type: None,
-                event_type_sha256: None,
-                remote_error_type: None,
-                remote_error_code: None,
-                remote_error_type_sha256: None,
-                remote_error_code_sha256: None,
-                incomplete_reason: None,
-                incomplete_reason_sha256: None,
-                item_status: None,
-                rule: "eof_unfinished_or_uncompleted",
-                field: None,
-            });
+        if self.frame.has_pending() || !self.stopped {
+            self.diagnostic = Some(StreamDiagnostic::new(
+                "stream_eof",
+                None,
+                "eof_unfinished_or_uncompleted",
+            ));
             return Err(Failure::Protocol);
         }
         if self.stop_reason.as_deref() != Some("tool_use") { return Err(Failure::RemoteFailure); }

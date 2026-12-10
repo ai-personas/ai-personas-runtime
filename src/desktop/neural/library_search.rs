@@ -155,28 +155,16 @@ impl Window {
             "Search retained library"
         };
 
-        let viewport = ctx.content_rect().shrink(8.0_f32);
-        let available =
-            (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(220.0_f32, 180.0_f32));
-        let scrim = design::backdrop_scrim(
+        design::modal_sheet(
             ctx,
-            egui::Id::new("neural-library-search-scrim"),
-            egui::Order::Middle,
-        );
-
-        egui::Window::new(title)
-            .id(egui::Id::new("neural-library-search"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .collapsible(false)
-            .default_size(egui::vec2(660.0_f32, 540.0_f32).min(available))
-            .min_size(egui::vec2(300.0_f32, 220.0_f32).min(available))
-            .max_size(available)
-            .constrain_to(viewport)
-            .resizable(true)
-            .show(ctx, |ui| {
+            &mut open,
+            design::ModalSheetSpec::new("neural-library-search", title)
+                .accent(theme::ACCENT)
+                .default_size(egui::vec2(660.0_f32, 540.0_f32))
+                .min_size(egui::vec2(300.0_f32, 220.0_f32))
+                .escape_while_typing(true),
+            |ui| {
                 let p = theme::palette(ui);
-                let dark = ui.visuals().dark_mode;
 
                 if let Some(reference) = self.document.as_ref().or(self.same_content.as_ref()) {
                     ui.label(
@@ -354,11 +342,11 @@ impl Window {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     ui.label(
-                                        RichText::new(format!("Bytes {}–{}", base, text["range"][1]))
-                                            .monospace()
-                                            .size(11.5_f32)
-                                            .strong()
-                                            .color(p.text),
+                                        design::mono_bold(
+                                            format!("Bytes {}–{}", base, text["range"][1]),
+                                            11.5_f32,
+                                        )
+                                        .color(p.text),
                                     );
                                     if ui
                                         .small_button("Copy selection")
@@ -426,7 +414,7 @@ impl Window {
                             6.0_f32,
                             None,
                             p,
-                            dark,
+                            p.dark,
                         );
                     }
                 }
@@ -496,11 +484,20 @@ impl Window {
                                                 let selection = &item["selection"];
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                                    ui.strong(if line[0] == line[1] {
-                                                        format!("Line {}", line[0])
-                                                    } else {
-                                                        format!("Lines {}–{}", line[0], line[1])
-                                                    });
+                                                    ui.label(
+                                                        design::semibold(
+                                                            if line[0] == line[1] {
+                                                                format!("Line {}", line[0])
+                                                            } else {
+                                                                format!(
+                                                                    "Lines {}–{}",
+                                                                    line[0], line[1]
+                                                                )
+                                                            },
+                                                            13.5_f32,
+                                                        )
+                                                        .color(p.text),
+                                                    );
                                                     ui.label(
                                                         RichText::new(format!(
                                                             "bytes {}–{}",
@@ -549,9 +546,7 @@ impl Window {
                                                         false,
                                                     );
                                                     ui.label(
-                                                        RichText::new(path)
-                                                            .strong()
-                                                            .size(13.5_f32)
+                                                        design::semibold(path, 13.5_f32)
                                                             .color(p.text),
                                                     );
                                                     if item["retired"] == true {
@@ -618,7 +613,7 @@ impl Window {
                                         6.0_f32,
                                         None,
                                         p,
-                                        dark,
+                                        p.dark,
                                     );
                                     ui.add_space(5.0_f32);
                                 });
@@ -672,15 +667,8 @@ impl Window {
                         ))
                     });
                 }
-            });
-
-        if open
-            && !egui::Popup::is_any_open(ctx)
-            && (scrim.clicked()
-                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
-        {
-            open = false;
-        }
+            },
+        );
         // Keep the search window open when opening a result so search results & scroll position persist.
         self.open = open;
         open_reference

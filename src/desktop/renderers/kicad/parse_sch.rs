@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::geom::{
-    dist_point_to_segment, sch_lib_to_sheet, tessellate_arc_3pt, tessellate_cubic_bezier, BBox,
+    bbox_of_pts, dist_point_to_segment, extract_stroke_width, is_right_angle, sch_lib_to_sheet,
+    tessellate_arc_3pt, tessellate_bezier_chain, BBox,
 };
 use super::model::{
     LabelKind, SchJunction, SchLabel, SchNoConnect, SchPin, SchPrim, SchSheet, SchSymbol, SchText,
@@ -52,7 +53,6 @@ struct LibPin {
     elec_type: String,
     tip: [f64; 2],
     body: [f64; 2],
-    angle_deg: f64,
     hidden: bool,
 }
 
@@ -82,7 +82,6 @@ struct SymbolInstanceOverride {
 }
 
 /// Parse a KiCad 6/7/8/9 schematic (`.kicad_sch`) into a [`SchematicDoc`].
-#[allow(dead_code)]
 pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
     let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad schematic".to_owned())?;
     if root.tag() != Some("kicad_sch") {
@@ -92,7 +91,6 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
         ));
     }
 
-    let version = root.child_atom("version").unwrap_or("").to_owned();
     let root_uuid = root.extract_uuid().unwrap_or("").to_owned();
     let paper_size = parse_paper_size(&root);
     let title = root
@@ -110,7 +108,6 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
     let sym_instances = parse_symbol_instances_map(&root);
 
     let mut doc = SchematicDoc {
-        version,
         title,
         paper_size,
         ..SchematicDoc::default()
@@ -148,7 +145,6 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
                     if pts.len() >= 2 {
                         let bbox = bbox_of_pts(&pts);
                         doc.wires.push(SchWire {
-                            uuid: child.extract_uuid().unwrap_or("").to_owned(),
                             pts,
                             is_bus: false,
                             width: extract_stroke_width(child, DEFAULT_WIRE_WIDTH_MM),
@@ -163,7 +159,6 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
                     if pts.len() >= 2 {
                         let bbox = bbox_of_pts(&pts);
                         doc.wires.push(SchWire {
-                            uuid: child.extract_uuid().unwrap_or("").to_owned(),
                             pts,
                             is_bus: true,
                             width: extract_stroke_width(child, DEFAULT_BUS_WIDTH_MM),
@@ -180,7 +175,6 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
                         let pts = vec![[x, y], [x + dx, y + dy]];
                         let bbox = bbox_of_pts(&pts);
                         doc.wires.push(SchWire {
-                            uuid: child.extract_uuid().unwrap_or("").to_owned(),
                             pts,
                             is_bus: false,
                             width: extract_stroke_width(child, DEFAULT_WIRE_WIDTH_MM),
@@ -255,7 +249,6 @@ pub fn parse_schematic(src: &str) -> Result<SchematicDoc, String> {
 
 /// Parse a standalone KiCad symbol library (`.kicad_sym`) into a catalog [`SchematicDoc`]
 /// laid out in a clean non-overlapping grid.
-#[allow(dead_code)]
 pub fn parse_symbol_lib(src: &str) -> Result<SchematicDoc, String> {
     let root = parse_root(src).ok_or_else(|| "Empty or invalid KiCad symbol library".to_owned())?;
     if root.tag() != Some("kicad_symbol_lib") {
@@ -265,7 +258,6 @@ pub fn parse_symbol_lib(src: &str) -> Result<SchematicDoc, String> {
         ));
     }
 
-    let version = root.child_atom("version").unwrap_or("").to_owned();
     let (order, raw_defs) = parse_lib_symbol_map(&root);
     let mut resolved_cache: HashMap<String, LibSymbolDef> = HashMap::new();
 
@@ -300,7 +292,6 @@ pub fn parse_symbol_lib(src: &str) -> Result<SchematicDoc, String> {
             unit,
             1,
             false,
-            true,
             resolved.as_ref(),
         );
         local_symbols.push(sym);
@@ -354,7 +345,6 @@ pub fn parse_symbol_lib(src: &str) -> Result<SchematicDoc, String> {
     }
 
     let mut doc = SchematicDoc {
-        version,
         title: format!("Symbol Library ({total_syms} symbols)"),
         paper_size: None,
         symbols: local_symbols,
@@ -576,7 +566,6 @@ fn parse_lib_pin(pin: &Sexpr<'_>) -> Option<LibPin> {
         elec_type,
         tip,
         body,
-        angle_deg,
         hidden: pin.has_flag("hide"),
     })
 }
@@ -786,7 +775,6 @@ fn parse_placed_symbol(
         .unwrap_or(1);
 
     let dnp = node.has_flag("dnp");
-    let in_bom = child_bool_default(node, "in_bom", true);
     let uuid = node.extract_uuid().unwrap_or("").to_owned();
 
     let mut reference = node.extract_property("Reference").unwrap_or("").to_owned();
@@ -876,7 +864,6 @@ fn parse_placed_symbol(
         unit,
         convert,
         dnp,
-        in_bom,
         lib_def.as_ref(),
     )
 }
@@ -895,7 +882,6 @@ fn instantiate_symbol(
     unit: u32,
     convert: u32,
     dnp: bool,
-    in_bom: bool,
     lib_def: Option<&LibSymbolDef>,
 ) -> SchSymbol {
     let mut prims = Vec::new();
@@ -956,7 +942,6 @@ fn instantiate_symbol(
         mirror_y,
         unit,
         dnp,
-        in_bom,
         prims,
         pins,
         bbox,
@@ -989,16 +974,12 @@ fn collect_transformed_sub_symbols(
         for lpin in &sub.pins {
             let tip = sch_lib_to_sheet(lpin.tip, at, angle_deg, mirror_x, mirror_y);
             let body = sch_lib_to_sheet(lpin.body, at, angle_deg, mirror_x, mirror_y);
-            let (sin, cos) = lpin.angle_deg.to_radians().sin_cos();
-            let dir_end = sch_lib_to_sheet([cos, sin], [0.0, 0.0], angle_deg, mirror_x, mirror_y);
-            let sheet_angle = (-dir_end[1]).atan2(dir_end[0]).to_degrees().rem_euclid(360.0);
             pins.push(SchPin {
                 number: lpin.number.clone(),
                 name: lpin.name.clone(),
                 elec_type: lpin.elec_type.clone(),
                 tip,
                 body,
-                angle_deg: sheet_angle,
                 hidden: lpin.hidden,
                 net_id: None,
             });
@@ -1112,7 +1093,6 @@ fn parse_label(node: &Sexpr<'_>, kind: LabelKind) -> Option<SchLabel> {
     let (x, y, angle_deg) = node.child_at()?;
     let shape = node.child_atom("shape").unwrap_or("").to_owned();
     Some(SchLabel {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         kind,
         text,
         at: [x, y],
@@ -1145,7 +1125,6 @@ fn parse_sheet(node: &Sexpr<'_>) -> Option<SchSheet> {
     }
 
     Some(SchSheet {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         name,
         file,
         at: [x, y],
@@ -1184,7 +1163,6 @@ fn parse_text_box_frame(node: &Sexpr<'_>) -> Option<SchWire> {
     let pts = vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]];
     let bbox = bbox_of_pts(&pts);
     Some(SchWire {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         pts,
         is_bus: false,
         width: extract_stroke_width(node, DEFAULT_WIRE_WIDTH_MM),
@@ -1234,42 +1212,12 @@ fn parse_top_level_graphic_as_wire(node: &Sexpr<'_>) -> Option<SchWire> {
     }
     let bbox = bbox_of_pts(&pts);
     Some(SchWire {
-        uuid: node.extract_uuid().unwrap_or("").to_owned(),
         pts,
         is_bus: false,
         width: extract_stroke_width(node, DEFAULT_WIRE_WIDTH_MM),
         net_id: None,
         bbox,
     })
-}
-
-fn tessellate_bezier_chain(raw: &[[f64; 2]], steps: usize) -> Vec<[f64; 2]> {
-    if raw.len() < 4 {
-        return raw.to_vec();
-    }
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while idx + 3 < raw.len() {
-        let seg = tessellate_cubic_bezier(raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3], steps);
-        for pt in seg {
-            let dup = out.last().is_some_and(|p: &[f64; 2]| {
-                (p[0] - pt[0]).abs() <= 1e-9 && (p[1] - pt[1]).abs() <= 1e-9
-            });
-            if !dup {
-                out.push(pt);
-            }
-        }
-        idx += 3;
-    }
-    out
-}
-
-fn extract_stroke_width(node: &Sexpr<'_>, default_w: f64) -> f64 {
-    node.child_by_tag("stroke")
-        .and_then(|s| s.child_f64("width"))
-        .or_else(|| node.child_f64("width"))
-        .filter(|&w| w > 0.0)
-        .unwrap_or(default_w)
 }
 
 fn extract_fill(node: &Sexpr<'_>) -> bool {
@@ -1289,19 +1237,6 @@ fn extract_font_size(node: &Sexpr<'_>, default_sz: f64) -> f64 {
         .map(|[sx, sy]| sx.abs().max(sy.abs()))
         .filter(|&s| s > 0.0)
         .unwrap_or(default_sz)
-}
-
-fn child_bool_default(node: &Sexpr<'_>, tag: &str, default: bool) -> bool {
-    if node.child_by_tag(tag).is_some() {
-        node.has_flag(tag)
-    } else {
-        default
-    }
-}
-
-fn is_right_angle(deg: f64) -> bool {
-    let rem = deg.rem_euclid(90.0);
-    rem.min(90.0 - rem) < 1e-4
 }
 
 fn is_power_symbol(sym: &SchSymbol) -> bool {
@@ -1354,14 +1289,6 @@ fn translate_sch_symbol(sym: &mut SchSymbol, dx: f64, dy: f64) {
         sym.bbox.min = [sym.bbox.min[0] + dx, sym.bbox.min[1] + dy];
         sym.bbox.max = [sym.bbox.max[0] + dx, sym.bbox.max[1] + dy];
     }
-}
-
-fn bbox_of_pts(pts: &[[f64; 2]]) -> BBox {
-    let mut b = BBox::empty();
-    for pt in pts {
-        b.include(*pt);
-    }
-    b
 }
 
 // ---------------------------------------------------------------------------

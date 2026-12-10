@@ -88,6 +88,7 @@ pub struct FileProbe {
     pub encoding: &'static str,
     pub line_ending: &'static str,
     pub is_text: bool,
+    pub is_animated: bool,
     pub size: u64,
     pub presentation: FormatPresentation,
 }
@@ -121,6 +122,11 @@ pub fn probe_path(path: &str, media: Option<&str>) -> FormatPresentation {
         display_name: "File",
         color: COLOR_BINARY,
     }
+}
+
+/// Zero-I/O stat probe producing a full `FileProbe` from display name, byte size, and declared MIME.
+pub fn probe_stat(display_name: &str, size: u64, declared_mime: Option<&str>) -> FileProbe {
+    probe_with_head(display_name, &[], size, declared_mime, None)
 }
 
 /// Probe an in-memory byte slice (or leading head bytes) alongside its display name and MIME.
@@ -203,15 +209,47 @@ pub fn is_numbered_gerber_ext(ext: &str) -> bool {
     rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Detect encoding (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`, `Binary`),
-/// line ending (`LF`, `CRLF`, `CR`, `Mixed`, `—`), and whether the bytes are text.
-pub fn detect_encoding_and_line_ending(bytes: &[u8]) -> (&'static str, &'static str, bool) {
-    let (encoding, is_text, decoded) = decode_sniff_sample(bytes);
-    if !is_text {
-        return ("Binary", "—", false);
+/// Detect animated WebP (`RIFF....WEBPVP8X` with animation flag `0x02`) or
+/// multi-frame APNG (`acTL` chunk before `IDAT` with `num_frames > 1`) from
+/// the leading sniff bytes without full decoding.
+fn detect_animated_raster(bytes: &[u8]) -> bool {
+    if bytes.len() >= 21
+        && bytes.starts_with(b"RIFF")
+        && &bytes[8..12] == b"WEBP"
+        && &bytes[12..16] == b"VP8X"
+    {
+        let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        return chunk_size >= 10 && (bytes[20] & 0x02) != 0;
     }
-    let line_ending = detect_line_ending(&decoded);
-    (encoding, line_ending, true)
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut pos = 8usize;
+        while pos + 12 <= bytes.len() {
+            let len =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let chunk_type = &bytes[pos + 4..pos + 8];
+            if chunk_type == b"acTL" {
+                if len >= 8 {
+                    let num_frames = u32::from_be_bytes([
+                        bytes[pos + 8],
+                        bytes[pos + 9],
+                        bytes[pos + 10],
+                        bytes[pos + 11],
+                    ]);
+                    return num_frames > 1;
+                }
+                return false;
+            }
+            if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+                return false;
+            }
+            let Some(next) = pos.checked_add(12).and_then(|n| n.checked_add(len)) else {
+                return false;
+            };
+            pos = next;
+        }
+    }
+    false
 }
 
 fn probe_with_head(
@@ -341,6 +379,7 @@ fn probe_with_head(
     };
 
     let presentation = custom_pres.unwrap_or_else(|| presentation_for_format(&format_id));
+    let is_animated = detect_animated_raster(head);
 
     FileProbe {
         filename: display_name.to_owned(),
@@ -352,6 +391,7 @@ fn probe_with_head(
         encoding,
         line_ending,
         is_text,
+        is_animated,
         size,
         presentation,
     }
@@ -627,44 +667,6 @@ fn scan_top_level_notebook_keys(s: &str) -> bool {
     has_nbformat && has_cells
 }
 
-fn decode_windows_1252(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        let ch = match b {
-            0x80 => '\u{20AC}',
-            0x82 => '\u{201A}',
-            0x83 => '\u{0192}',
-            0x84 => '\u{201E}',
-            0x85 => '\u{2026}',
-            0x86 => '\u{2020}',
-            0x87 => '\u{2021}',
-            0x88 => '\u{02C6}',
-            0x89 => '\u{2030}',
-            0x8A => '\u{0160}',
-            0x8B => '\u{2039}',
-            0x8C => '\u{0152}',
-            0x8E => '\u{017D}',
-            0x91 => '\u{2018}',
-            0x92 => '\u{2019}',
-            0x93 => '\u{201C}',
-            0x94 => '\u{201D}',
-            0x95 => '\u{2022}',
-            0x96 => '\u{2013}',
-            0x97 => '\u{2014}',
-            0x98 => '\u{02DC}',
-            0x99 => '\u{2122}',
-            0x9A => '\u{0161}',
-            0x9B => '\u{203A}',
-            0x9C => '\u{0153}',
-            0x9E => '\u{017E}',
-            0x9F => '\u{0178}',
-            _ => char::from(b),
-        };
-        out.push(ch);
-    }
-    out
-}
-
 fn detect_magic_bytes(
     bytes: &[u8],
     ext: &str,
@@ -888,7 +890,7 @@ fn decode_sniff_sample(bytes: &[u8]) -> (&'static str, bool, String) {
         Err(_) => {
             // Single-byte Latin-1 / Windows-1252 text (°, µ, ±, smart quotes) with
             // zero NULs and < 2% control bytes still classifies cleanly as text.
-            ("Latin-1", true, decode_windows_1252(body))
+            ("Latin-1", true, super::decode_latin1_fallback(body))
         }
     }
 }
@@ -1902,6 +1904,7 @@ fn is_known_binary_ext(ext: &str) -> bool {
             | "dll"
             | "blend"
             | "fcstd"
+            | "dst"
     )
 }
 

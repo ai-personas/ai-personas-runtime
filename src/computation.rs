@@ -6,6 +6,7 @@ use wasmi::{Config, Engine, Linker, Module, ResourceLimiter, Store, StoreLimits,
 
 pub const PROFILE: &str = "compute.wasm.v1";
 pub const OUTPUT_ESTIMATE_BYTES: usize = 8_192;
+pub(crate) const CARGO_LOCK: &str = include_str!("../Cargo.lock");
 const FUEL_BUDGET: u64 = 500_000_000;
 const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 100_000;
@@ -21,7 +22,7 @@ pub fn engine_revision() -> String {
         &[
             include_bytes!("computation.rs").as_slice(),
             include_bytes!("../Cargo.toml").as_slice(),
-            include_bytes!("../Cargo.lock").as_slice(),
+            CARGO_LOCK.as_bytes(),
         ]
         .concat(),
     )

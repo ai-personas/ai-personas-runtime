@@ -1293,10 +1293,10 @@ fn parse_decision_document(bytes: &[u8], recorded: bool) -> Result<Decision, Pro
         bytes,
         position: 0,
         path: Vec::new(),
+        depth: 0,
     }
     .document()?;
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
     let decision: Decision = serde_path_to_error::deserialize(&mut deserializer)
     .map_err(|error| {
         let hint = diagnostics::hint(error.path(), bytes);
@@ -1307,7 +1307,6 @@ fn parse_decision_document(bytes: &[u8], recorded: bool) -> Result<Decision, Pro
     // cannot bypass the advertised object-only boundaries. Preflight rejects
     // duplicate keys before either tree is constructed.
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
     let received = Value::deserialize(&mut deserializer).map_err(shape_error)?;
     let typed = serde_json::to_value(&decision)
         .expect("a deserialized Decision contains only JSON-serializable fields");
@@ -1644,6 +1643,7 @@ struct Preflight<'a> {
     bytes: &'a [u8],
     position: usize,
     path: Vec<diagnostics::JsonPathSegment>,
+    depth: usize,
 }
 
 impl Preflight<'_> {
@@ -1699,6 +1699,17 @@ impl Preflight<'_> {
     }
 
     fn object(&mut self) -> Result<(), ProtocolError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            self.depth -= 1;
+            return self.syntax("JSON nesting depth exceeds maximum");
+        }
+        let result = self.object_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn object_body(&mut self) -> Result<(), ProtocolError> {
         let object_offset = self.position;
         self.position += 1;
         self.whitespace();
@@ -1743,6 +1754,17 @@ impl Preflight<'_> {
     }
 
     fn array(&mut self) -> Result<(), ProtocolError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            self.depth -= 1;
+            return self.syntax("JSON nesting depth exceeds maximum");
+        }
+        let result = self.array_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn array_body(&mut self) -> Result<(), ProtocolError> {
         self.position += 1;
         self.whitespace();
         if self.take(b']') {

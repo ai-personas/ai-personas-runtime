@@ -25,6 +25,8 @@ mod comparisons;
 mod explorer;
 pub(crate) mod data;
 mod home_index;
+mod geom;
+mod radar;
 mod widgets;
 mod overview;
 mod home_live;
@@ -136,6 +138,39 @@ struct RequestedActivitiesSigilCache {
     work_filter: Option<String>,
     sigils: BTreeMap<String, design::PersonaSigilSpec>,
 }
+const PERSONA_SIGIL_CACHE_MAX_WORKS: usize = 16;
+#[derive(Default)]
+struct PersonaSigilCache {
+    key: (u64, usize, usize, u64),
+    global: BTreeMap<String, design::PersonaSigilSpec>,
+    by_work: BTreeMap<String, BTreeMap<String, design::PersonaSigilSpec>>,
+}
+fn runner_workers_sig(obs: &ai_personas::neural::live::RunnerObservation) -> u64 {
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut acc = *h;
+        for &b in bytes {
+            acc ^= u64::from(b);
+            acc = acc.wrapping_mul(PRIME);
+        }
+        acc ^= 0xff;
+        acc = acc.wrapping_mul(PRIME);
+        *h = acc;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    match obs {
+        ai_personas::neural::live::RunnerObservation::Unobserved => mix(&mut h, &[0]),
+        ai_personas::neural::live::RunnerObservation::Unavailable { .. } => mix(&mut h, &[1]),
+        ai_personas::neural::live::RunnerObservation::Observed { workers, .. } => {
+            mix(&mut h, &[2]);
+            for (pid, work) in workers {
+                mix(&mut h, pid.as_bytes());
+                mix(&mut h, work.as_bytes());
+            }
+        }
+    }
+    h
+}
 fn write_layout_atomic(root: &std::path::Path, bytes: &[u8]) {
     use std::io::Write;
     let path = root.join("desktop-layout.json");
@@ -227,6 +262,7 @@ pub struct App {
     layout_save_tx: mpsc::Sender<(PathBuf, Vec<u8>)>,
     snapshot_generation: u64,
     requested_activities_sigils: Option<RequestedActivitiesSigilCache>,
+    persona_sigil_cache: std::cell::RefCell<PersonaSigilCache>,
     exiting_to_workspace_or_library: bool,
     events: Vec<Value>,
     home_index: Arc<home_index::Index>,
@@ -418,6 +454,7 @@ impl App {
             layout_save_tx,
             snapshot_generation: 0,
             requested_activities_sigils: None,
+            persona_sigil_cache: Default::default(),
             exiting_to_workspace_or_library: false,
             events: vec![],
             home_index: Arc::new(Default::default()),
@@ -1135,38 +1172,85 @@ impl App {
             }
         }
         if !pending_decisions.is_empty() {
-            let chunks = std::mem::take(pending_decisions);
-            let total_new: usize = chunks.iter().map(Vec::len).sum();
-            self.character_decisions.reserve(total_new);
-            let mut last_key = self.character_decisions.last().map(|d| {
+            fn decision_sort_key(d: &Value) -> (i64, i64) {
                 (
                     d["accepted"].as_i64().unwrap_or(0),
                     d["order"].as_i64().unwrap_or(0),
                 )
-            });
-            let mut monotonic = true;
-            for chunk in chunks.into_iter().rev() {
-                for decision in chunk {
-                    let key = (
-                        decision["accepted"].as_i64().unwrap_or(0),
-                        decision["order"].as_i64().unwrap_or(0),
-                    );
-                    if let Some(prev) = last_key {
-                        if key < prev {
-                            monotonic = false;
-                        }
-                    }
-                    last_key = Some(key);
-                    self.character_decisions.push(decision);
-                }
             }
-            if !monotonic {
-                self.character_decisions.sort_by_key(|d| {
-                    (
-                        d["accepted"].as_i64().unwrap_or(0),
-                        d["order"].as_i64().unwrap_or(0),
-                    )
-                });
+            let chunks = std::mem::take(pending_decisions);
+            let total_new: usize = chunks.iter().map(Vec::len).sum();
+            if total_new > 0 {
+                let mut incoming = if chunks.len() == 1 {
+                    chunks.into_iter().next().unwrap()
+                } else {
+                    let mut buf = Vec::with_capacity(total_new);
+                    for mut chunk in chunks.into_iter().rev() {
+                        buf.append(&mut chunk);
+                    }
+                    buf
+                };
+                let incoming_sorted = incoming
+                    .windows(2)
+                    .all(|w| decision_sort_key(&w[0]) <= decision_sort_key(&w[1]));
+                if !incoming_sorted {
+                    incoming.sort_by_key(decision_sort_key);
+                }
+                if self.character_decisions.is_empty() {
+                    self.character_decisions = incoming;
+                } else {
+                    let existing_first = decision_sort_key(&self.character_decisions[0]);
+                    let existing_last = decision_sort_key(
+                        self.character_decisions
+                            .last()
+                            .expect("character_decisions is non-empty"),
+                    );
+                    let incoming_first = decision_sort_key(&incoming[0]);
+                    let incoming_last = decision_sort_key(
+                        incoming.last().expect("incoming decisions is non-empty"),
+                    );
+                    if incoming_first >= existing_last {
+                        self.character_decisions.append(&mut incoming);
+                    } else if incoming_last <= existing_first {
+                        let mut merged = Vec::with_capacity(
+                            incoming.len() + self.character_decisions.len(),
+                        );
+                        merged.append(&mut incoming);
+                        merged.append(&mut self.character_decisions);
+                        let prev = std::mem::replace(&mut self.character_decisions, merged);
+                        if prev.capacity() > 0 {
+                            self.defer_drop(prev);
+                        }
+                    } else {
+                        let mut merged = Vec::with_capacity(
+                            incoming.len() + self.character_decisions.len(),
+                        );
+                        let mut existing_it = std::mem::take(&mut self.character_decisions)
+                            .into_iter()
+                            .peekable();
+                        let mut incoming_it = incoming.into_iter().peekable();
+                        loop {
+                            let take_existing = match (existing_it.peek(), incoming_it.peek()) {
+                                (Some(a), Some(b)) => decision_sort_key(a) <= decision_sort_key(b),
+                                (Some(_), None) => {
+                                    merged.extend(existing_it);
+                                    break;
+                                }
+                                (None, Some(_)) => {
+                                    merged.extend(incoming_it);
+                                    break;
+                                }
+                                (None, None) => break,
+                            };
+                            if take_existing {
+                                merged.push(existing_it.next().unwrap());
+                            } else {
+                                merged.push(incoming_it.next().unwrap());
+                            }
+                        }
+                        self.character_decisions = merged;
+                    }
+                }
             }
         }
     }
@@ -1738,6 +1822,64 @@ impl App {
         id: &str,
         work_filter: Option<&str>,
     ) -> design::PersonaSigilSpec {
+        if self.error.is_none() && self.stage.model.generation > 0 {
+            if let Some(person) = self.stage.model.persona(id) {
+                if work_filter.is_none() || person.work.as_deref() == work_filter {
+                    return person.sigil;
+                }
+            }
+        }
+        let cache_key = (
+            self.home_index.generation,
+            self.snapshot.active.len(),
+            self.snapshot.active_effects.len(),
+            runner_workers_sig(&self.runner_observation),
+        );
+        {
+            let cache = self.persona_sigil_cache.borrow();
+            if cache.key == cache_key {
+                let hit = match work_filter {
+                    None => cache.global.get(id).copied(),
+                    Some(work) => cache.by_work.get(work).and_then(|m| m.get(id)).copied(),
+                };
+                if let Some(spec) = hit {
+                    return spec;
+                }
+            }
+        }
+        let spec = self.compute_persona_sigil_spec(id, work_filter);
+        {
+            let mut cache = self.persona_sigil_cache.borrow_mut();
+            if cache.key != cache_key {
+                cache.global.clear();
+                cache.by_work.clear();
+                cache.key = cache_key;
+            }
+            match work_filter {
+                None => {
+                    cache.global.insert(id.to_owned(), spec);
+                }
+                Some(work) => {
+                    if !cache.by_work.contains_key(work)
+                        && cache.by_work.len() >= PERSONA_SIGIL_CACHE_MAX_WORKS
+                    {
+                        cache.by_work.clear();
+                    }
+                    cache
+                        .by_work
+                        .entry(work.to_owned())
+                        .or_default()
+                        .insert(id.to_owned(), spec);
+                }
+            }
+        }
+        spec
+    }
+    fn compute_persona_sigil_spec(
+        &self,
+        id: &str,
+        work_filter: Option<&str>,
+    ) -> design::PersonaSigilSpec {
         let eval_axes = |eval: &ai_personas::persona_model::Evaluation| -> Option<[f32; 12]> {
             let mut out = [0.0_f32; 12];
             let mut count = 0usize;
@@ -2132,7 +2274,7 @@ fn title(s: &str) -> String {
     c.into_iter().collect()
 }
 fn excerpt(text: &str, max: usize) -> String {
-    document::truncate_words(text, max)
+    document::excerpt(text, max)
 }
 fn number(value: u64) -> String {
     let s = value.to_string();
@@ -2237,7 +2379,7 @@ fn eyebrow(ui: &mut Ui, text: &str) {
 }
 fn section(ui: &mut Ui, label: &str, detail: &str) {
     ui.horizontal(|ui| {
-        ui.strong(label);
+        ui.label(design::semibold(label, theme::BODY_TEXT).color(theme::palette(ui).text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.small(detail);
         });

@@ -1,29 +1,18 @@
-#![allow(dead_code)]
-
 pub mod ledger;
 pub mod engines;
 pub mod service;
 pub mod ui;
 
+use crate::desktop::renderers::probe::FileProbe;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-pub type Digest32 = [u8; 32];
-
-pub fn parse_digest_hex(hex_str: &str) -> Option<Digest32> {
-    let trimmed = hex_str.trim();
-    if trimmed.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    hex::decode_to_slice(trimmed, &mut out).ok()?;
-    Some(out)
-}
-
-pub fn format_digest_hex(d: &Digest32) -> String {
-    hex::encode(d)
-}
+/// Inline byte caps for `PreviewPayload` stored inside `Arc<DeltaResult>`.
+/// Larger revisions fall back to `PreviewBytes::Deferred` and are fetched on
+/// demand via `DeltaService::get_or_request_blob_state`.
+pub const PREVIEW_INLINE_AFTER_MAX_BYTES: usize = 1_536 * 1024;
+pub const PREVIEW_INLINE_BEFORE_MAX_BYTES: usize = 1_024 * 1024;
 
 #[inline]
 pub fn revision_id_for_asset(version_rowid: i64) -> u64 {
@@ -75,8 +64,6 @@ pub struct FileRevision {
     pub persona_id: String,
     pub content_author: String,
     pub work_id: String,
-    pub invocation_id: Option<String>,
-    pub event_seq: Option<i64>,
     pub source: RevisionSource,
     pub change_kind: ChangeKind,
     pub previous: Option<FileSnapshotRef>,
@@ -155,9 +142,6 @@ impl FileRevision {
 #[derive(Clone, Debug)]
 pub struct FileRevisionLedger {
     pub generation: u64,
-    pub max_version_rowid: i64,
-    pub max_event_seq: i64,
-    pub is_complete: bool,
     pub revisions: Arc<Vec<FileRevision>>,
     pub by_persona: BTreeMap<String, Vec<usize>>,
     pub by_path: BTreeMap<String, Vec<usize>>,
@@ -172,9 +156,6 @@ impl Default for FileRevisionLedger {
     fn default() -> Self {
         Self {
             generation: 0,
-            max_version_rowid: 0,
-            max_event_seq: 0,
-            is_complete: true,
             revisions: Arc::new(Vec::new()),
             by_persona: BTreeMap::new(),
             by_path: BTreeMap::new(),
@@ -190,17 +171,6 @@ impl Default for FileRevisionLedger {
 impl FileRevisionLedger {
     pub fn latest_revisions(&self, limit: usize) -> Vec<&FileRevision> {
         self.revisions.iter().rev().take(limit).collect()
-    }
-
-    pub fn persona_revisions(&self, persona_id: &str) -> Vec<&FileRevision> {
-        self.by_persona
-            .get(persona_id)
-            .map(|idxs| {
-                idxs.iter()
-                    .filter_map(|&idx| self.revisions.get(idx))
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     pub fn latest_for_persona(&self, persona_id: &str) -> Option<&FileRevision> {
@@ -223,16 +193,6 @@ impl FileRevisionLedger {
 
     pub fn persona_revision_count(&self, persona_id: &str) -> usize {
         self.by_persona.get(persona_id).map_or(0, Vec::len)
-    }
-
-    pub fn persona_tail_indices(&self, persona_id: &str, max: usize) -> &[usize] {
-        match self.by_persona.get(persona_id) {
-            Some(idxs) => {
-                let start = idxs.len().saturating_sub(max);
-                &idxs[start..]
-            }
-            None => &[],
-        }
     }
 
     pub fn work_revision_indices(&self, work_id: &str) -> &[usize] {
@@ -277,6 +237,17 @@ pub struct DeltaKey {
     pub curr_digest: String,
 }
 
+impl DeltaKey {
+    /// Zero-allocation check verifying this key corresponds to `rev`.
+    #[inline]
+    pub fn matches_rev(&self, rev: &FileRevision) -> bool {
+        self.curr_digest == rev.current.blob_digest
+            && self.prev_digest.as_deref()
+                == rev.previous.as_ref().map(|p| p.blob_digest.as_str())
+            && self.path == rev.current.path
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MetricDeltaRow {
     pub key: String,
@@ -306,6 +277,90 @@ pub struct CodeDeltaData {
     pub truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultInspectMode {
+    #[default]
+    PreviewFirst,
+    DiffFirst,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PreviewSide {
+    #[default]
+    After,
+    Before,
+}
+
+#[derive(Clone, Debug)]
+pub enum PreviewBytes {
+    Inline(Arc<[u8]>),
+    Deferred { digest: String, byte_len: u64 },
+}
+
+impl PreviewBytes {
+    pub fn from_bounded(bytes: &Arc<[u8]>, digest: &str, inline_cap: usize) -> Self {
+        if bytes.len() <= inline_cap {
+            Self::Inline(Arc::clone(bytes))
+        } else {
+            Self::Deferred {
+                digest: digest.to_owned(),
+                byte_len: bytes.len() as u64,
+            }
+        }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Inline(b) => b.len() + 32,
+            Self::Deferred { digest, .. } => digest.len() + 32,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreviewPayload {
+    pub probe: FileProbe,
+    pub default_mode: DefaultInspectMode,
+    pub after: PreviewBytes,
+    pub before: Option<PreviewBytes>,
+    pub preferred_renderer: Option<String>,
+    pub thumb_rgba: Option<Arc<eframe::egui::ColorImage>>,
+}
+
+impl PreviewPayload {
+    pub fn approx_bytes(&self) -> usize {
+        let probe_bytes = self.probe.filename.len()
+            + self.probe.ext.len()
+            + self.probe.compound_ext.len()
+            + self.probe.declared_mime.len()
+            + self.probe.format_id.len()
+            + 96;
+        let thumb_bytes = self
+            .thumb_rgba
+            .as_ref()
+            .map_or(0, |ci| ci.pixels.len().saturating_mul(4) + 64);
+        probe_bytes
+            + self.after.approx_bytes()
+            + self.before.as_ref().map_or(0, PreviewBytes::approx_bytes)
+            + self.preferred_renderer.as_ref().map_or(0, String::len)
+            + thumb_bytes
+            + 64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionChangeKind {
+    Added,
+    Modified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionChangeMarker {
+    pub ordinal: usize,
+    pub title: String,
+    pub kind: SectionChangeKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct MetricsDeltaData {
     pub format_label: String,
@@ -314,6 +369,7 @@ pub struct MetricsDeltaData {
     pub modified_keys: usize,
     pub row_delta: Option<(usize, usize)>,
     pub rows: Vec<MetricDeltaRow>,
+    pub preview: Option<PreviewPayload>,
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +382,7 @@ pub struct ImageDeltaData {
     pub heatmap_light_rgba: Option<Arc<eframe::egui::ColorImage>>,
     pub changed_pct: Option<f32>,
     pub changed_bbox_norm: Option<[f32; 4]>,
+    pub preview: Option<PreviewPayload>,
 }
 
 #[derive(Clone, Debug)]
@@ -334,9 +391,12 @@ pub struct DocumentDeltaData {
     pub added_sections: Vec<String>,
     pub removed_sections: Vec<String>,
     pub modified_sections: Vec<String>,
+    pub section_markers: Vec<SectionChangeMarker>,
     pub added_lines: usize,
     pub removed_lines: usize,
     pub hunks: Vec<CodeHunkLine>,
+    pub truncated: bool,
+    pub preview: PreviewPayload,
 }
 
 #[derive(Clone, Debug)]
@@ -348,6 +408,15 @@ pub struct ArchiveDeltaData {
 }
 
 #[derive(Clone, Debug)]
+pub struct RichPreviewDeltaData {
+    pub format_label: String,
+    pub detail: String,
+    pub preview: PreviewPayload,
+    pub secondary_hunks: Option<CodeDeltaData>,
+    pub secondary_archive: Option<ArchiveDeltaData>,
+}
+
+#[derive(Clone, Debug)]
 pub enum DeltaVisual {
     Kicad(Arc<crate::desktop::renderers::kicad::diff::KicadDiff>),
     Metrics(MetricsDeltaData),
@@ -355,7 +424,20 @@ pub enum DeltaVisual {
     Code(CodeDeltaData),
     Document(DocumentDeltaData),
     Archive(ArchiveDeltaData),
+    RichPreview(RichPreviewDeltaData),
     SummaryOnly { detail: String },
+}
+
+impl DeltaVisual {
+    pub fn preview(&self) -> Option<&PreviewPayload> {
+        match self {
+            DeltaVisual::Metrics(m) => m.preview.as_ref(),
+            DeltaVisual::Image(img) => img.preview.as_ref(),
+            DeltaVisual::Document(doc) => Some(&doc.preview),
+            DeltaVisual::RichPreview(r) => Some(&r.preview),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -365,4 +447,16 @@ pub struct DeltaResult {
     pub chips: Vec<(String, eframe::egui::Color32)>,
     pub visual: DeltaVisual,
     pub heap_bytes: usize,
+}
+
+impl DeltaResult {
+    /// Returns `true` when this delta carries genuine visual media (raster/SVG image,
+    /// KiCad vector diff, or an embedded raster preview such as PDF page 1).
+    #[inline]
+    pub fn is_visual(&self) -> bool {
+        match &self.visual {
+            DeltaVisual::Image(_) | DeltaVisual::Kicad(_) => true,
+            visual => visual.preview().is_some_and(|p| p.thumb_rgba.is_some()),
+        }
+    }
 }

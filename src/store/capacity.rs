@@ -3,7 +3,6 @@
 use super::*;
 
 const KIND: &str = "runtime-store-capacity-extension-v1";
-const RECEIPT_BYTES: u64 = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,10 +130,11 @@ fn decode_extension(object: &StoredObject, reference: &ObjectRef) -> Result<Exte
 /// metered after opening, and a concurrent migration fails the strict open check.
 fn approved_limits(path: &Path, base: &Limits) -> Result<Limits> {
     let path = canonical_existing_database_path(path)?;
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     install_busy_handler(&db, base.busy_timeout_ms)?;
     db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")?;
-    let meta = load_meta(&db)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let meta = load_meta(&tx)?;
     if !supported_schema(meta.schema_version) {
         return Err(StoreError::Unsupported("database schema version"));
     }
@@ -146,7 +146,7 @@ fn approved_limits(path: &Path, base: &Limits) -> Result<Limits> {
         if !seen.insert(reference.id.clone()) {
             return Err(StoreError::Corrupt("capacity extension cycle".into()));
         }
-        let bytes: Vec<u8> = db.query_row(
+        let bytes: Vec<u8> = tx.query_row(
             "SELECT data FROM store_cells WHERE ns='capacity_extension' AND k=?1",
             params![reference.id], |row| row.get(0),
         )?;
@@ -164,6 +164,7 @@ fn approved_limits(path: &Path, base: &Limits) -> Result<Limits> {
     if current != *base || (first && meta.runtime_control_plan.is_some()) {
         return Err(StoreError::LimitsMismatch);
     }
+    tx.commit()?;
     Ok(meta.limits)
 }
 
@@ -333,8 +334,7 @@ impl Store {
         work.meta
             .check_dimension(Resource::RetainedBytes, BudgetClass::Ordinary)?;
         if ordinary_added > 0 {
-            work.pending
-                .insert(("object".into(), RUNTIME_CONTROL_STATE_ID.into()), head);
+            work.stage_cell("object", RUNTIME_CONTROL_STATE_ID, head);
         }
         let mut added = 0u64;
         for (key, mut cell, mut slot) in slots {
@@ -390,7 +390,6 @@ impl Store {
             kind: KIND.into(),
             body: serde_json::to_value(extension)?,
         };
-        encode(&object, RECEIPT_BYTES)?;
         work.insert_exact(
             "capacity_extension",
             &object.id,

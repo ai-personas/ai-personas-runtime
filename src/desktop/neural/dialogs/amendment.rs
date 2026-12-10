@@ -20,12 +20,12 @@ impl BasisView {
         let title = if need.is_empty() {
             "Open conversation".to_owned()
         } else {
-            widgets::short_text(need, 80)
+            document::excerpt(need, 96)
         };
         let last_excerpt = body["amendments"]
             .as_array()
             .and_then(|a| a.last())
-            .map(|change| excerpt(s(change, "text"), 240));
+            .map(|change| document::excerpt(s(change, "text"), 280));
         Self {
             brief,
             revision,
@@ -56,36 +56,46 @@ fn current<'a>(app: &'a App, work: &str) -> Option<&'a Value> {
     })
 }
 
-fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value, summary: &str) {
+fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value, fallback_summary: &str) {
     let author = s(change, "author");
     let is_ai = app.is_persona(author);
     let accent = if is_ai {
-        Some(persona_color(author))
+        persona_color(author)
     } else {
-        None
+        theme::ACCENT
     };
-    modal_plate(ui, accent, |ui| {
+    editorial_quote(ui, accent, |ui| {
         let p = theme::palette(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0_f32;
-            ui.label(design::caption("Latest amendment", p.muted));
+            ui.label(design::caption("Latest amendment", p.muted_subtle()));
             if is_ai {
                 let (sig_rect, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
                 app.paint_persona_sigil(ui, sig_rect, author, Some(work));
                 ui.label(
-                    RichText::new(app.label(author))
-                        .strong()
-                        .color(p.ink(persona_color(author))),
+                    design::semibold(app.label(author), 13.5_f32)
+                        .color(p.ink_on(persona_color(author), p.panel)),
                 );
             } else {
                 human_crest(ui, 18.0_f32);
-                ui.label(RichText::new(author).strong().color(p.text));
-                modal_pill(ui, "OPERATOR", theme::ACCENT);
+                ui.label(design::semibold(author, 13.5_f32).color(p.text));
             }
         });
-        ui.add_space(3.0_f32);
-        ui.add(egui::Label::new(summary).wrap());
+        ui.add_space(4.0_f32);
+        let raw = s(change, "text").trim();
+        if !raw.is_empty() && raw.chars().count() <= 420 {
+            document::markdown(ui, raw);
+        } else if !fallback_summary.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(fallback_summary)
+                        .size(theme::SMALL_TEXT)
+                        .color(p.text),
+                )
+                .wrap(),
+            );
+        }
     });
 }
 
@@ -123,31 +133,31 @@ impl Form {
             };
         };
         let mut inspect = None;
-        modal_plate(ui, Some(theme::ACCENT), |ui| {
-            let p = theme::palette(ui);
-            eyebrow(ui, "Activity  /  Change of terms");
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&self.basis_view.title)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap(),
+        let p = theme::palette(ui);
+        design::quiet_section_label(ui, "Activity  /  Change of terms");
+        ui.add_space(2.0_f32);
+        ui.add(
+            egui::Label::new(
+                design::semibold(self.basis_view.title.as_str(), 15.0_f32).color(p.text),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            human_crest(ui, 18.0_f32);
+            ui.label(
+                RichText::new(format!("Writing as {}", app.operator))
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted_subtle()),
             );
-            ui.add_space(3.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                human_crest(ui, 18.0_f32);
-                ui.label(
-                    RichText::new(format!("Writing as {}", app.operator))
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
-                );
-                modal_pill(ui, "OPERATOR", theme::ACCENT);
+            if !self.basis_view.brief_pill.is_empty() {
                 modal_pill(ui, &self.basis_view.brief_pill, theme::ACCENT);
-            });
+            }
         });
-        ui.add_space(5.0_f32);
+        ui.add_space(8.0_f32);
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
         brief_terms::show(ui, &self.basis_view.brief, body, "Draft basis", &mut inspect);
 
         let mut ready = false;
@@ -197,11 +207,17 @@ impl Form {
                             .strip_prefix(prior.as_slice())
                             .and_then(|added| added.last())
                         {
-                            ui.add_space(5.0_f32);
-                            latest_change(ui, app, work_id, last, &excerpt(s(last, "text"), 240));
+                            ui.add_space(6.0_f32);
+                            latest_change(
+                                ui,
+                                app,
+                                work_id,
+                                last,
+                                &document::excerpt(s(last, "text"), 280),
+                            );
                         }
                     }
-                    ui.add_space(4.0_f32);
+                    ui.add_space(6.0_f32);
                     brief_terms::show(
                         ui,
                         &inbox::handle(now),
@@ -209,10 +225,13 @@ impl Form {
                         "Current terms",
                         &mut inspect,
                     );
-                    ui.add_space(4.0_f32);
-                    if ui
-                        .button(format!("Use brief {next} for this draft"))
-                        .clicked()
+                    ui.add_space(6.0_f32);
+                    if theme::tinted_btn(
+                        ui,
+                        &format!("Use brief {next} for this draft"),
+                        theme::ACCENT,
+                    )
+                    .clicked()
                     {
                         rebase_to = Some(now.clone());
                     }
@@ -242,19 +261,25 @@ impl Form {
         if let Some(link) = inspect {
             link.open(app, ui.ctx());
         }
+        ui.add_space(10.0_f32);
+        design::divider_h(ui);
         ui.add_space(8.0_f32);
-        ui.strong("Your amendment");
+        let amend_label = form_label(ui, "Your amendment");
         let can_submit_before =
             ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
         let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
-        multiline(ui, &mut self.text, "What should change?");
+        multiline(ui, &mut self.text, "What should change?").labelled_by(amend_label.id);
         self.sources.picker.show(ui, &mut self.sources.files);
-        ui.label(
-            RichText::new(
-                "Adds to the brief. Does not replace the original request or resume a stopped persona.",
+        ui.add_space(2.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Adds to the brief. Does not replace the original request or resume a stopped persona.",
+                )
+                .size(theme::SMALL_TEXT)
+                .color(theme::palette(ui).muted_subtle()),
             )
-            .size(theme::SMALL_TEXT)
-            .color(theme::palette(ui).muted),
+            .wrap(),
         );
         let can_submit = ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
         BodyState {

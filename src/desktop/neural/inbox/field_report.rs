@@ -86,7 +86,7 @@ impl Reader {
                     ui.set_max_width(inner_w);
                     ui.horizontal_wrapped(|ui| {
                         design::pill_tag(ui, "Field report", TEAL, false, true);
-                        ui.strong(report.observer())
+                        ui.label(design::semibold(report.observer(), 14.5_f32).color(p.text))
                             .on_hover_text("Name entered by the observer on the returned form");
                         ui.small(
                             RichText::new(format!(
@@ -98,24 +98,23 @@ impl Reader {
                         .on_hover_text(report.request());
                     });
                     ui.add_space(4.0_f32);
-                    ui.add(
-                        egui::Label::new(excerpt(report.observations(), 480))
-                            .wrap()
-                            .selectable(true),
-                    );
-                    if report.observations().chars().nth(480).is_some() {
+                    let observations = report.observations();
+                    if observations.chars().nth(480).is_some() {
+                        ui.add(
+                            egui::Label::new(excerpt(observations, 480))
+                                .wrap()
+                                .selectable(true),
+                        );
                         ui.collapsing("Read full field report", |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt(("field-observations", reference))
                                 .max_height(180.0_f32)
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(report.observations())
-                                            .wrap()
-                                            .selectable(true),
-                                    );
+                                    document::message_markdown(ui, observations);
                                 });
                         });
+                    } else if !observations.trim().is_empty() {
+                        document::message_markdown(ui, observations);
                     }
                     let missing = report.missing_evidence(files);
                     ui.add_space(5.0_f32);
@@ -130,16 +129,17 @@ impl Reader {
                                 ui.set_width(box_w);
                                 ui.set_max_width(box_w);
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Attach {} before sending",
-                                        counted(
-                                            missing.len() as u64,
-                                            "original evidence file",
-                                            "original evidence files",
-                                        )
-                                    ))
-                                    .size(theme::SMALL_TEXT)
-                                    .strong()
+                                    design::semibold(
+                                        format!(
+                                            "Attach {} before sending",
+                                            counted(
+                                                missing.len() as u64,
+                                                "original evidence file",
+                                                "original evidence files",
+                                            )
+                                        ),
+                                        theme::SMALL_TEXT,
+                                    )
                                     .color(p.ink(theme::ACCENT)),
                                 );
                                 ui.add_space(3.0_f32);

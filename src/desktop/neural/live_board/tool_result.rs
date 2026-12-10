@@ -56,10 +56,14 @@ impl App {
         ui.push_id(("latest-tool", seq), |ui| {
             ui.add_space(3.0_f32);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Last tool result").small().strong());
+                ui.label(design::semibold("Last tool result", theme::SMALL_TEXT).color(p.text));
                 if !time.is_empty() {
-                    ui.label(RichText::new(&time).small().weak())
-                        .on_hover_text(&stamp);
+                    ui.label(
+                        RichText::new(&time)
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted_subtle()),
+                    )
+                    .on_hover_text(&stamp);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -116,9 +120,18 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExcerptFormat {
+    Plain,
+    Json,
+    Diff,
+}
+
 struct OutputExcerpt {
     is_stderr: bool,
+    format: ExcerptFormat,
     lines: Vec<String>,
+    truncated_lines: bool,
     hover: String,
 }
 
@@ -203,6 +216,98 @@ fn is_command_tool(tool: &str, receipt: &Value) -> bool {
         || stream_excerpt(&receipt["stderr"]).is_some()
 }
 
+const JSON_EXCERPT_CACHE_CAP: usize = 128;
+
+fn fnv64_excerpt_key(trimmed_primary: &str, max_lines: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    for b in (max_lines as u64).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    for b in (trimmed_primary.len() as u64).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    for &b in trimmed_primary.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+type CachedJsonExcerpt = Option<(Vec<String>, bool)>;
+
+struct JsonExcerptCache {
+    map: std::collections::HashMap<u64, CachedJsonExcerpt>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl JsonExcerptCache {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::with_capacity(JSON_EXCERPT_CACHE_CAP),
+            order: std::collections::VecDeque::with_capacity(JSON_EXCERPT_CACHE_CAP),
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<CachedJsonExcerpt> {
+        self.map.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: u64, value: CachedJsonExcerpt) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.map.len() >= JSON_EXCERPT_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                self.map.clear();
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+}
+
+thread_local! {
+    static JSON_EXCERPT_CACHE: std::cell::RefCell<JsonExcerptCache> =
+        std::cell::RefCell::new(JsonExcerptCache::new());
+}
+
+fn format_json_excerpt_cached(
+    trimmed_primary: &str,
+    max_lines: usize,
+) -> Option<(Vec<String>, bool)> {
+    let key = fnv64_excerpt_key(trimmed_primary, max_lines);
+    if let Some(hit) = JSON_EXCERPT_CACHE.with(|c| c.borrow().get(key)) {
+        return hit;
+    }
+    let formatted = serde_json::from_str::<Value>(trimmed_primary).ok().map(|v| {
+        let pretty =
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| trimmed_primary.to_owned());
+        let mut out = Vec::with_capacity(max_lines);
+        let mut more = false;
+        for raw_line in pretty.lines() {
+            let t = raw_line.trim_end();
+            if t.trim().is_empty() {
+                continue;
+            }
+            if out.len() == max_lines {
+                more = true;
+                break;
+            }
+            out.push(excerpt(t, 120));
+        }
+        (out, more)
+    });
+    JSON_EXCERPT_CACHE.with(|c| c.borrow_mut().insert(key, formatted.clone()));
+    formatted
+}
+
 fn extract_output_excerpt(receipt: &Value, failed: bool) -> Option<OutputExcerpt> {
     let stdout = stream_excerpt(&receipt["stdout"]);
     let stderr = stream_excerpt(&receipt["stderr"]);
@@ -215,17 +320,44 @@ fn extract_output_excerpt(receipt: &Value, failed: bool) -> Option<OutputExcerpt
             .map(|s| (false, s))
             .or_else(|| stderr.map(|s| (true, s)))?
     };
-    let mut lines = Vec::with_capacity(2);
-    for raw_line in primary.lines() {
-        let trimmed = raw_line.trim_end();
-        if trimmed.trim().is_empty() {
-            continue;
+    let trimmed_primary = primary.trim();
+    let (format, lines, truncated_lines) = if let Some((out, more)) =
+        (trimmed_primary.starts_with('{') || trimmed_primary.starts_with('['))
+            .then(|| format_json_excerpt_cached(trimmed_primary, 6))
+            .flatten()
+    {
+        (ExcerptFormat::Json, out, more)
+    } else if looks_like_diff_excerpt(primary) {
+        let mut out = Vec::with_capacity(6);
+        let mut more = false;
+        for raw_line in primary.lines() {
+            let t = raw_line.trim_end();
+            if t.trim().is_empty() {
+                continue;
+            }
+            if out.len() == 6 {
+                more = true;
+                break;
+            }
+            out.push(excerpt(t, 120));
         }
-        lines.push(excerpt(trimmed, 120));
-        if lines.len() == 2 {
-            break;
+        (ExcerptFormat::Diff, out, more)
+    } else {
+        let mut out = Vec::with_capacity(2);
+        let mut more = false;
+        for raw_line in primary.lines() {
+            let trimmed = raw_line.trim_end();
+            if trimmed.trim().is_empty() {
+                continue;
+            }
+            if out.len() == 2 {
+                more = true;
+                break;
+            }
+            out.push(excerpt(trimmed, 120));
         }
-    }
+        (ExcerptFormat::Plain, out, more)
+    };
     if lines.is_empty() {
         return None;
     }
@@ -251,7 +383,9 @@ fn extract_output_excerpt(receipt: &Value, failed: bool) -> Option<OutputExcerpt
     };
     Some(OutputExcerpt {
         is_stderr,
+        format,
         lines,
+        truncated_lines,
         hover,
     })
 }
@@ -395,23 +529,82 @@ impl CommandSummary {
                     }
                 }
                 if let Some(output) = &self.output {
-                    let color = if output.is_stderr && self.failed {
-                        p.ink(PEER_CONCERN_COLOR)
-                    } else {
-                        p.muted
-                    };
-                    for line in &output.lines {
-                        let resp = ui.add(
-                            egui::Label::new(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(color),
-                            )
-                            .truncate(),
-                        );
-                        if !output.hover.is_empty() {
-                            resp.on_hover_text(&output.hover);
+                    match output.format {
+                        ExcerptFormat::Diff => {
+                            for line in &output.lines {
+                                let (color, strong) = if line.starts_with("diff --git ")
+                                    || line.starts_with("+++ ")
+                                    || line.starts_with("--- ")
+                                {
+                                    (p.text, true)
+                                } else if line.starts_with("@@ ") {
+                                    (p.ink(theme::BLUE), false)
+                                } else if line.starts_with('+') {
+                                    (p.ink(theme::GREEN), false)
+                                } else if line.starts_with('-') {
+                                    (p.ink(PEER_CONCERN_COLOR), false)
+                                } else {
+                                    (p.muted, false)
+                                };
+                                let rich = if strong {
+                                    design::mono_bold(line, 10.5_f32).color(color)
+                                } else {
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(color)
+                                };
+                                let resp = ui.add(egui::Label::new(rich).truncate());
+                                if !output.hover.is_empty() {
+                                    resp.on_hover_text(&output.hover);
+                                }
+                            }
+                            if output.truncated_lines {
+                                ui.label(
+                                    RichText::new("… (diff excerpt)")
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        }
+                        ExcerptFormat::Json => {
+                            for line in &output.lines {
+                                let job = colorize_json_line(line, p);
+                                let resp = ui.add(egui::Label::new(job).truncate());
+                                if !output.hover.is_empty() {
+                                    resp.on_hover_text(&output.hover);
+                                }
+                            }
+                            if output.truncated_lines {
+                                ui.label(
+                                    RichText::new("… (JSON excerpt)")
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        }
+                        ExcerptFormat::Plain => {
+                            let color = if output.is_stderr && self.failed {
+                                p.ink(PEER_CONCERN_COLOR)
+                            } else {
+                                p.muted
+                            };
+                            for line in &output.lines {
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                );
+                                if !output.hover.is_empty() {
+                                    resp.on_hover_text(&output.hover);
+                                }
+                            }
                         }
                     }
                 }
@@ -587,4 +780,131 @@ fn result_status(receipt: &Value) -> Option<(&'static str, StatusSeverity)> {
         _ if receipt["problem"] == true => Some(("Check result", StatusSeverity::Warn)),
         _ => None,
     }
+}
+
+fn looks_like_diff_excerpt(text: &str) -> bool {
+    if crate::desktop::renderers::diff::is_unified_diff(text) {
+        return true;
+    }
+    let mut has_old = false;
+    let mut has_new = false;
+    let mut has_hunk = false;
+    let mut plus_or_minus = 0usize;
+    for raw in text.lines().take(24) {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("diff --git ") {
+            return true;
+        }
+        if line.starts_with("--- ") {
+            has_old = true;
+        } else if line.starts_with("+++ ") {
+            has_new = true;
+        } else if line.starts_with("@@ ") && line.contains(" @@") {
+            has_hunk = true;
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            plus_or_minus += 1;
+        }
+    }
+    (has_old && has_new) || (has_hunk && plus_or_minus > 0)
+}
+
+fn colorize_json_line(line: &str, p: theme::Palette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(10.5_f32);
+    let append = |job: &mut egui::text::LayoutJob, text: &str, color: Color32| {
+        if !text.is_empty() {
+            job.append(
+                text,
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+    };
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < len {
+                let c = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let mut look = i;
+            while look < len && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let is_key = look < len && bytes[look] == b':';
+            let color = if is_key {
+                p.ink(theme::BLUE)
+            } else {
+                p.ink(TEAL)
+            };
+            append(&mut job, &line[start..i], color);
+        } else if b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            i += 1;
+            while i < len
+                && matches!(
+                    bytes[i],
+                    b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                )
+            {
+                i += 1;
+            }
+            append(&mut job, &line[start..i], p.ink(theme::ACCENT));
+        } else if line[i..].starts_with("true")
+            || line[i..].starts_with("false")
+            || line[i..].starts_with("null")
+        {
+            let kw_len = if line[i..].starts_with("false") { 5 } else { 4 };
+            let after = bytes.get(i + kw_len).copied();
+            if after.is_none_or(|c| !c.is_ascii_alphanumeric() && c != b'_') {
+                append(&mut job, &line[i..i + kw_len], p.ink(PURPLE));
+                i += kw_len;
+            } else {
+                append(&mut job, &line[i..i + 1], p.muted);
+                i += 1;
+            }
+        } else {
+            let start = i;
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            i += ch.len_utf8();
+            while i < len {
+                let nb = bytes[i];
+                if nb == b'"'
+                    || nb.is_ascii_digit()
+                    || (nb == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit())
+                    || line[i..].starts_with("true")
+                    || line[i..].starts_with("false")
+                    || line[i..].starts_with("null")
+                {
+                    break;
+                }
+                let nch = line[i..].chars().next().unwrap_or(' ');
+                i += nch.len_utf8();
+            }
+            append(&mut job, &line[start..i], p.muted);
+        }
+    }
+    job
 }

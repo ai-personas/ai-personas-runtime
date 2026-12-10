@@ -80,13 +80,13 @@ impl App {
         let label = self.persona_label(id);
         let known = self.persona_catalog().contains_key(id)
             || self.view.conversation["persona_labels"].get(id).is_some();
+        let p = theme::palette(ui);
         if known {
-            let p = theme::palette(ui);
             let ink = p.ink(p.accent);
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Button::new(RichText::new(label).strong().color(ink)).frame(false),
+                    egui::Button::new(design::semibold(label, 14.0_f32).color(ink)).frame(false),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{id} · open persona profile"))
@@ -95,7 +95,7 @@ impl App {
                 self.open_profile(id.to_owned());
             }
         } else {
-            ui.strong(label);
+            ui.label(design::semibold(label, 14.0_f32).color(p.text));
         }
     }
 
@@ -104,9 +104,9 @@ impl App {
         let active_bar = p.ink_on(p.accent, p.header);
         let nav_tab = |ui: &mut Ui, active: bool, label: &str| -> bool {
             let text = if active {
-                RichText::new(label).strong().color(p.text)
+                design::semibold(label, 13.5_f32).color(p.text)
             } else {
-                RichText::new(label).color(p.muted)
+                design::medium(label, 13.5_f32).color(p.muted)
             };
             let resp = ui
                 .selectable_label(active, text)
@@ -121,8 +121,9 @@ impl App {
             }
             resp.clicked()
         };
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0_f32;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             for (tab, label) in [(5, "Overview"), (6, "Personas")] {
                 if nav_tab(ui, self.tab == tab, label) {
                     self.tab = tab;

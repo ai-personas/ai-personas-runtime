@@ -1,10 +1,12 @@
 use super::*;
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap},
+    collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     hash::{Hash, Hasher},
+    path::Path,
 };
 
 const LIFE_PAGE_SIZE: usize = 40;
+const LIFE_CACHE_MAX: usize = 8;
 
 const FLAG_SOCIAL: u8 = 1 << 0;
 const FLAG_CHARACTER: u8 = 1 << 1;
@@ -54,6 +56,99 @@ struct LifeCache {
     filter: usize,
     needle: String,
     filtered_indices: Arc<Vec<usize>>,
+}
+
+fn life_cache_id() -> egui::Id {
+    egui::Id::new("persona-life-cache")
+}
+
+fn life_ui_state_id() -> egui::Id {
+    egui::Id::new("persona-life-ui-state")
+}
+
+#[derive(Clone, Default)]
+struct LifeCacheStore {
+    root: PathBuf,
+    entries: VecDeque<(String, LifeCache)>,
+}
+
+impl LifeCacheStore {
+    fn get(&mut self, root: &Path, persona: &str) -> Option<LifeCache> {
+        if self.root.as_path() != root {
+            self.root = root.to_path_buf();
+            self.entries.clear();
+            return None;
+        }
+        let pos = self
+            .entries
+            .iter()
+            .position(|(id, _)| id.as_str() == persona)?;
+        let cached = self.entries[pos].1.clone();
+        if pos + 1 != self.entries.len() {
+            if let Some(item) = self.entries.remove(pos) {
+                self.entries.push_back(item);
+            }
+        }
+        Some(cached)
+    }
+
+    fn put(&mut self, root: &Path, persona: String, cache: LifeCache) {
+        if self.root.as_path() != root {
+            self.root = root.to_path_buf();
+            self.entries.clear();
+        }
+        if let Some(pos) = self.entries.iter().position(|(id, _)| id == &persona) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= LIFE_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((persona, cache));
+    }
+}
+
+#[derive(Clone, Default)]
+struct LifeUiStateStore {
+    root: PathBuf,
+    entries: VecDeque<(String, (String, usize))>,
+}
+
+impl LifeUiStateStore {
+    fn get(&mut self, root: &Path, persona: &str) -> (String, usize) {
+        if self.root.as_path() != root {
+            self.root = root.to_path_buf();
+            self.entries.clear();
+            return (String::new(), 0);
+        }
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(id, _)| id.as_str() == persona)
+        else {
+            return (String::new(), 0);
+        };
+        let state = self.entries[pos].1.clone();
+        if pos + 1 != self.entries.len() {
+            if let Some(item) = self.entries.remove(pos) {
+                self.entries.push_back(item);
+            }
+        }
+        state
+    }
+
+    fn put(&mut self, root: &Path, persona: String, query: String, page: usize) {
+        if self.root.as_path() != root {
+            self.root = root.to_path_buf();
+            self.entries.clear();
+        }
+        if let Some(pos) = self.entries.iter().position(|(id, _)| id == &persona) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= LIFE_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((persona, (query, page)));
+    }
 }
 
 fn stance_for<'a>(base: &'a LifeBaseData, e: &Value) -> Option<&'a str> {
@@ -265,14 +360,14 @@ impl App {
 
     pub(super) fn life_history(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui);
-        let search_id = egui::Id::new(("persona-life-search", self.persona.as_str()));
-        let page_id = egui::Id::new(("persona-life-page", self.persona.as_str()));
-        let cache_id = egui::Id::new(("persona-life-cache", self.persona.as_str()));
-        let (mut search_query, mut page, cached) = ui.ctx().data(|d| {
+        let ui_state_id = life_ui_state_id();
+        let cache_id = life_cache_id();
+        let ((mut search_query, mut page), cached) = ui.ctx().data_mut(|d| {
             (
-                d.get_temp::<String>(search_id).unwrap_or_default(),
-                d.get_temp::<usize>(page_id).unwrap_or(0),
-                d.get_temp::<LifeCache>(cache_id),
+                d.get_temp_mut_or_default::<LifeUiStateStore>(ui_state_id)
+                    .get(&self.root, &self.persona),
+                d.get_temp_mut_or_default::<LifeCacheStore>(cache_id)
+                    .get(&self.root, &self.persona),
             )
         });
 
@@ -324,23 +419,59 @@ impl App {
         let counts = base.counts;
 
         let mut next_filter = self.life_filter;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-            for (idx, label) in LIFE_FILTERS {
-                let active = next_filter == idx;
-                if life_filter_pill(ui, label, counts[idx], active) && !active {
-                    next_filter = idx;
-                }
-            }
-        });
+        let filter_items: [(usize, &str, Option<usize>); 6] = [
+            (LIFE_FILTERS[0].0, LIFE_FILTERS[0].1, Some(counts[0])),
+            (LIFE_FILTERS[1].0, LIFE_FILTERS[1].1, Some(counts[1])),
+            (LIFE_FILTERS[2].0, LIFE_FILTERS[2].1, Some(counts[2])),
+            (LIFE_FILTERS[3].0, LIFE_FILTERS[3].1, Some(counts[3])),
+            (LIFE_FILTERS[4].0, LIFE_FILTERS[4].1, Some(counts[4])),
+            (LIFE_FILTERS[5].0, LIFE_FILTERS[5].1, Some(counts[5])),
+        ];
+        let mut search_changed = false;
+        let avail_bar = ui.available_width();
+        if avail_bar >= 760.0_f32 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0_f32;
+                design::segmented_tabs(
+                    ui,
+                    ("persona-life-filters", self.persona.as_str()),
+                    &mut next_filter,
+                    &filter_items,
+                    Some(TEAL),
+                );
+                let search_w = ui.available_width().clamp(180.0_f32, 320.0_f32);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(search_w, 28.0_f32),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            search_changed = design::search_field(
+                                ui,
+                                &mut search_query,
+                                "Filter timeline…",
+                                ("persona-life-search-input", self.persona.as_str()),
+                            );
+                        },
+                    );
+                });
+            });
+        } else {
+            design::segmented_tabs(
+                ui,
+                ("persona-life-filters", self.persona.as_str()),
+                &mut next_filter,
+                &filter_items,
+                Some(TEAL),
+            );
+            ui.add_space(4.0_f32);
+            search_changed = design::search_field(
+                ui,
+                &mut search_query,
+                "Filter timeline by event, activity, participant, or text…",
+                ("persona-life-search-input", self.persona.as_str()),
+            );
+        }
         let filter_changed = next_filter != self.life_filter;
-        ui.add_space(5.0_f32);
-        let search_changed = design::search_field(
-            ui,
-            &mut search_query,
-            "Filter timeline by event, activity, participant, or text…",
-            ("persona-life-search-input", self.persona.as_str()),
-        );
         if filter_changed || search_changed {
             page = 0;
         }
@@ -366,7 +497,11 @@ impl App {
                 filtered_indices: Arc::clone(&filtered_indices),
             };
             ui.ctx().data_mut(|d| {
-                d.insert_temp(cache_id, next_cache);
+                d.get_temp_mut_or_default::<LifeCacheStore>(cache_id).put(
+                    &self.root,
+                    self.persona.clone(),
+                    next_cache,
+                );
             });
         }
 
@@ -399,8 +534,12 @@ impl App {
             });
             self.life_filter = next_filter;
             ui.ctx().data_mut(|d| {
-                d.insert_temp(search_id, search_query);
-                d.insert_temp(page_id, page);
+                d.get_temp_mut_or_default::<LifeUiStateStore>(ui_state_id).put(
+                    &self.root,
+                    self.persona.clone(),
+                    search_query,
+                    page,
+                );
             });
             return;
         }
@@ -519,7 +658,10 @@ impl App {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing =
                                                     egui::vec2(7.0_f32, 2.0_f32);
-                                                ui.strong(&heading);
+                                                ui.label(
+                                                    design::semibold(heading.as_str(), 14.0_f32)
+                                                        .color(p.text),
+                                                );
                                                 ui.label(
                                                     RichText::new(s(e, "created_utc"))
                                                         .monospace()
@@ -537,16 +679,19 @@ impl App {
                                                 }
                                             });
                                             if !text.is_empty() {
-                                                ui.add(egui::Label::new(&text).truncate())
-                                                    .on_hover_text(&text);
+                                                let preview = document::excerpt(&text, 220);
+                                                let hover = document::excerpt(&text, 520);
+                                                ui.add(egui::Label::new(&preview).truncate())
+                                                    .on_hover_text(hover);
                                             }
                                             if let Some(effect) = stance_quote {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format!("↳ “{effect}”"))
-                                                            .italics()
-                                                            .small()
-                                                            .color(p.ink(TEAL)),
+                                                        design::italic(
+                                                            format!("↳ “{effect}”"),
+                                                            theme::SMALL_TEXT,
+                                                        )
+                                                        .color(p.ink(TEAL)),
                                                     )
                                                     .truncate(),
                                                 )
@@ -623,8 +768,12 @@ impl App {
 
         self.life_filter = next_filter;
         ui.ctx().data_mut(|d| {
-            d.insert_temp(search_id, search_query);
-            d.insert_temp(page_id, page_next);
+            d.get_temp_mut_or_default::<LifeUiStateStore>(ui_state_id).put(
+                &self.root,
+                self.persona.clone(),
+                search_query,
+                page_next,
+            );
         });
         if let Some(reference) = selected {
             self.open_resource(ui.ctx(), reference);
@@ -806,88 +955,4 @@ fn life_event_heading(kind: &str, b: &Value) -> String {
         .to_owned(),
         _ => title(kind),
     }
-}
-
-fn life_filter_pill(ui: &mut Ui, label: &str, count: usize, active: bool) -> bool {
-    let p = theme::palette(ui);
-    let label_rt = if active {
-        RichText::new(label).size(12.0_f32).strong()
-    } else {
-        RichText::new(label).size(12.0_f32)
-    };
-    let label_g = egui::WidgetText::from(label_rt).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::FontSelection::Default,
-    );
-    let count_text = count.to_string();
-    let count_g = egui::WidgetText::from(RichText::new(&count_text).monospace().size(10.5_f32))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        );
-    let pad_x = 9.0_f32;
-    let pad_y = 3.5_f32;
-    let gap = 5.0_f32;
-    let badge_w = count_g.size().x + 8.0_f32;
-    let total_w = (pad_x * 2.0_f32 + label_g.size().x + gap + badge_w).ceil();
-    let total_h = (label_g.size().y.max(count_g.size().y) + pad_y * 2.0_f32)
-        .max(24.0_f32)
-        .ceil();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hovered = resp.hovered() || resp.has_focus();
-
-    let (fill, border, text_col, count_fill, count_col) = if active {
-        let f = p.wash(TEAL);
-        let ink = p.ink_on(TEAL, f);
-        let cf = p
-            .panel
-            .lerp_to_gamma(TEAL, if p.dark { 0.26_f32 } else { 0.16_f32 });
-        let ci = p.ink_on(TEAL, cf);
-        (f, p.border_for(TEAL), ink, cf, ci)
-    } else if hovered {
-        (p.hover, p.border, p.text, p.header, p.text)
-    } else {
-        (p.field, p.border, p.muted, p.header, p.muted)
-    };
-
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        12.0_f32,
-        fill,
-        Stroke::new(if active { 1.1_f32 } else { 0.85_f32 }, border),
-        egui::StrokeKind::Inside,
-    );
-    let label_x = rect.left() + pad_x;
-    let label_w = label_g.size().x;
-    let label_h = label_g.size().y;
-    painter.galley(
-        egui::pos2(label_x, rect.center().y - label_h * 0.5_f32),
-        label_g,
-        text_col,
-    );
-    let badge_h = (count_g.size().y + 2.0_f32).min(rect.height() - 5.0_f32);
-    let badge_rect = egui::Rect::from_center_size(
-        egui::pos2(label_x + label_w + gap + badge_w * 0.5_f32, rect.center().y),
-        egui::vec2(badge_w, badge_h),
-    );
-    painter.rect_filled(badge_rect, 6.0_f32, count_fill);
-    let cg_sz = count_g.size();
-    painter.galley(
-        egui::pos2(
-            badge_rect.center().x - cg_sz.x * 0.5_f32,
-            badge_rect.center().y - cg_sz.y * 0.5_f32,
-        ),
-        count_g,
-        count_col,
-    );
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
-    });
-    resp.clicked()
 }

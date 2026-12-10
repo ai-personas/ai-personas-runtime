@@ -157,13 +157,7 @@ impl Capture {
             Some("NotFoundError") => Some("not_found_error"),
             Some("InternalServerError") => Some("server_error"),
             Some("compute_units_exhausted") if is_colab => Some("insufficient_quota"),
-            other => known(other, &[
-                "invalid_request_error", "authentication_error", "permission_error",
-                "not_found_error", "request_too_large", "billing_error",
-                "rate_limit_error", "insufficient_quota", "server_error",
-                "service_unavailable_error", "overloaded_error", "api_error",
-                "exceed_context_size_error",
-            ]),
+            other => error_classify::classify_error_type_str(other),
         };
 
         let raw_code_str = error["code"]
@@ -171,12 +165,7 @@ impl Capture {
             .or_else(|| raw_error.and_then(|e| e["code"].as_str()));
         result.error_code = match raw_code_str {
             Some("compute_units_exhausted") if is_colab => Some("insufficient_quota"),
-            other => known(other, &[
-                "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",
-                "model_not_found", "context_length_exceeded", "exceed_context_size_error",
-                "rate_limit_exceeded", "insufficient_quota", "server_error",
-                "invalid_encrypted_content",
-            ]),
+            other => error_classify::classify_error_code_str(other),
         };
 
         // OpenRouter and some gateways emit integer error codes (402, 429, 502, 503, etc.).
@@ -184,59 +173,13 @@ impl Capture {
             .as_u64()
             .or_else(|| raw_error.and_then(|e| e["code"].as_u64()));
         if let Some(code) = int_code {
-            match code {
-                402 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("billing_error");
-                    }
-                    if result.error_code.is_none() {
-                        result.error_code = Some("insufficient_quota");
-                    }
+            if let Some((mapped_type, mapped_code)) = error_classify::classify_http_status(code) {
+                if result.error_type.is_none() {
+                    result.error_type = Some(mapped_type);
                 }
-                429 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("rate_limit_error");
-                    }
-                    if result.error_code.is_none() {
-                        result.error_code = Some("rate_limit_exceeded");
-                    }
+                if result.error_code.is_none() {
+                    result.error_code = mapped_code;
                 }
-                502 | 503 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("service_unavailable_error");
-                    }
-                }
-                400 | 422 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("invalid_request_error");
-                    }
-                }
-                401 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("authentication_error");
-                    }
-                }
-                403 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("permission_error");
-                    }
-                }
-                404 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("not_found_error");
-                    }
-                }
-                413 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("request_too_large");
-                    }
-                }
-                500..=599 => {
-                    if result.error_type.is_none() {
-                        result.error_type = Some("server_error");
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -256,8 +199,7 @@ impl Capture {
             .iter()
             .copied()
             .any(is_context_length_exceeded_message);
-        if result.error_type == Some("exceed_context_size_error")
-            || result.error_code == Some("exceed_context_size_error")
+        if error_classify::is_context_length_overflow(result.error_type, result.error_code, None)
             || context_exceeded_msg
         {
             result.error_code = Some("context_length_exceeded");
@@ -348,7 +290,7 @@ impl Capture {
             "max_output_tokens", "temperature", "top_p",
         ];
         if matches!(result.error_code, Some("unsupported_parameter" | "unknown_parameter")) {
-            result.unsupported_parameter = known(
+            result.unsupported_parameter = error_classify::known_label(
                 error["param"]
                     .as_str()
                     .or_else(|| raw_error.and_then(|e| e["param"].as_str())),
@@ -376,24 +318,12 @@ impl Capture {
     }
 }
 
-fn known(value: Option<&str>, labels: &[&'static str]) -> Option<&'static str> {
-    value.map(|value| labels.iter().copied().find(|label| *label == value).unwrap_or("unrecognized"))
-}
-
 pub(super) fn is_context_length_exceeded_message(message: &str) -> bool {
+    if error_classify::is_context_length_overflow_message(message) {
+        return true;
+    }
     let lower = message.to_ascii_lowercase();
-    lower.contains("prompt is too long")
-        || lower.contains("maximum context length")
-        || lower.contains("maximum model length")
-        || lower.contains("max_model_len")
-        || lower.contains("context_length_exceeded")
-        || lower.contains("context length exceeded")
-        || lower.contains("exceeds the available context size")
-        || lower.contains("exceed_context_size_error")
-        || lower.contains("exceeds the model's maximum context")
-        || (lower.contains("context window") && lower.contains("exceed"))
-        || (lower.contains("token limit") && lower.contains("exceed"))
-        || lower.contains("input is too long")
+    lower.contains("maximum model length") || lower.contains("max_model_len")
 }
 
 pub(super) fn is_colab_quota_exhausted_message(message: &str) -> bool {

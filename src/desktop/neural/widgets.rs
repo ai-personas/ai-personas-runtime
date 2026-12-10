@@ -135,7 +135,73 @@ fn cached_toolchain_text(directories: &[String]) -> (Arc<str>, Arc<str>, usize) 
     })
 }
 
+fn has_markdown_syntax(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Single-token file paths or identifiers (e.g. `pkg/__init__.py`) should not be stripped.
+    let has_ws = trimmed.bytes().any(|b| b.is_ascii_whitespace());
+    if !has_ws
+        && (trimmed.contains('/') || trimmed.contains('\\'))
+        && !trimmed.contains("](")
+        && !trimmed.contains('`')
+    {
+        return false;
+    }
+    if trimmed.contains("**")
+        || trimmed.contains("~~")
+        || trimmed.contains('`')
+        || trimmed.contains("](")
+    {
+        return true;
+    }
+    if has_ws && trimmed.contains("__") {
+        return true;
+    }
+    for line in trimmed.lines() {
+        let l = line.trim_start();
+        let hashes = l.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && l.as_bytes().get(hashes) == Some(&b' ') {
+            return true;
+        }
+        if l.starts_with("> ")
+            || l.starts_with("- ")
+            || l.starts_with("* ")
+            || l.starts_with("+ ")
+        {
+            return true;
+        }
+    }
+    if has_ws {
+        let bytes = trimmed.as_bytes();
+        let mut star_count = 0usize;
+        let mut under_boundary = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'*' {
+                star_count += 1;
+            } else if b == b'_' {
+                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                let next_ws = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
+                if prev_ws != next_ws {
+                    under_boundary += 1;
+                }
+            }
+        }
+        if star_count >= 2 || under_boundary >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn short_text(value: &str, limit: usize) -> String {
+    if has_markdown_syntax(value) {
+        let cleaned = document::excerpt(value, limit);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
     let mut head = String::with_capacity(value.len().min(limit).saturating_add(4));
     let mut count = 0usize;
     let mut next_char = None;
@@ -174,31 +240,47 @@ pub(super) fn short_text(value: &str, limit: usize) -> String {
 }
 
 pub(super) fn pager(ui: &mut Ui, page: &mut usize, total: usize, size: usize, noun: &str) {
-    if total <= size {
+    if size == 0 || total <= size {
         return;
     }
+    let p = theme::palette(ui);
     ui.add_space(6.0_f32);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
         let start = *page * size;
         let first = start + 1;
         let last = (start + size).min(total);
-        ui.small(if first == last {
+        let range_text = if first == last {
             format!("{first} of {total}")
         } else {
             format!("{first}–{last} of {total}")
-        });
-        let mut go = |direction: &str, enabled: bool| {
-            let response = ui.add_enabled(enabled, egui::Button::new(direction).small());
+        };
+        ui.label(
+            RichText::new(range_text)
+                .monospace()
+                .size(11.5_f32)
+                .color(p.muted),
+        );
+        let mut go = |text: &str, direction: &str, enabled: bool| {
+            let mut response = ui.add_enabled(
+                enabled,
+                egui::Button::new(design::medium(text, 12.0_f32))
+                    .small()
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            if enabled {
+                response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
             let label = format!("{direction} {noun}");
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label)
             });
             response.on_hover_text(label).clicked()
         };
-        if go("Previous", *page > 0) {
+        if go("‹ Prev", "Previous", *page > 0) {
             *page -= 1;
         }
-        if go("Next", *page < last_page(total, size)) {
+        if go("Next ›", "Next", *page < last_page(total, size)) {
             *page += 1;
         }
     });
@@ -207,15 +289,23 @@ pub(super) fn pager(ui: &mut Ui, page: &mut usize, total: usize, size: usize, no
 /// Color-coded short format tag for deliverables and artifacts.
 pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
     let mut stack = [0u8; 24];
-    let ext = path
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = file_name
         .rsplit_once('.')
         .map(|(_, e)| lowercase_ascii_stack(e, &mut stack))
         .unwrap_or(Cow::Borrowed(""));
     match ext.as_ref() {
-        "md" | "txt" | "rst" => ("MD", TEAL),
+        "md" | "markdown" | "mdown" | "mkd" | "mdx" | "txt" | "rst" => ("MD", TEAL),
+        "ipynb" => ("NB", PURPLE),
+        "mmd" | "mermaid" | "dot" | "gv" => ("DIAG", TEAL),
         "py" | "rs" | "js" | "ts" | "sh" | "c" | "cpp" | "h" => ("CODE", theme::BLUE),
-        "json" | "csv" | "tsv" | "yaml" | "yml" | "toml" => ("DATA", PURPLE),
-        "pdf" | "html" | "htm" => ("DOC", theme::ACCENT),
+        "json" | "jsonl" | "ndjson" | "xml" | "csv" | "tsv" | "yaml" | "yml" | "toml" => {
+            ("DATA", PURPLE)
+        }
+        "pdf" | "html" | "htm" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => {
+            ("DOC", theme::ACCENT)
+        }
+        "diff" | "patch" => ("DIFF", Color32::from_rgb(232, 178, 94)),
         "stl" | "scad" | "obj" | "step" | "stp" | "dxf" => ("CAD", theme::GREEN),
         "gbr" | "ger" | "gerber" | "gbrjob" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo"
         | "gtp" | "gbp" | "gko" | "gml" | "gm1" | "drl" | "xln" | "exc" => {
@@ -224,7 +314,8 @@ pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
         other if is_numbered_gerber_ext(other) => ("CAM", Color32::from_rgb(82, 206, 152)),
         "kicad_sch" | "kicad_pcb" | "kicad_pro" | "kicad_mod" | "kicad_sym" | "cir" | "spice"
         | "net" => ("EDA", Color32::from_rgb(238, 178, 88)),
-        "png" | "jpg" | "jpeg" | "svg" | "webp" => ("IMG", Color32::from_rgb(219, 134, 158)),
+        "png" | "jpg" | "jpeg" | "svg" | "webp" | "tif" | "tiff" | "gif" | "avif" | "qoi"
+        | "bmp" | "ico" => ("IMG", Color32::from_rgb(219, 134, 158)),
         "zip" | "tar" | "gz" => ("ZIP", Color32::from_rgb(230, 180, 96)),
         _ => {
             let probed = crate::desktop::renderers::probe_path(path, None);
@@ -237,14 +328,7 @@ pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
     }
 }
 
-/// Inner copper / plane Gerber layer extensions (`g1`, `g2`, `gp1`, `gl2`, …).
-pub(super) fn is_numbered_gerber_ext(ext: &str) -> bool {
-    let rest = ext
-        .strip_prefix("gp")
-        .or_else(|| ext.strip_prefix("gl"))
-        .or_else(|| ext.strip_prefix('g'));
-    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-}
+pub(crate) use crate::desktop::renderers::probe::is_numbered_gerber_ext;
 
 /// Paint a crisp 12-axis radial Character Compass / Radar Star.
 pub(super) fn paint_radar(
@@ -258,7 +342,7 @@ pub(super) fn paint_radar(
     p: theme::Palette,
     show_labels: bool,
 ) {
-    let cull_margin = radius + if show_labels { 80.0_f32 } else { 4.0_f32 };
+    let cull_margin = radius + if show_labels { 84.0_f32 } else { 4.0_f32 };
     if !painter.clip_rect().intersects(Rect::from_center_size(
         center,
         vec2(cull_margin * 2.0_f32, cull_margin * 2.0_f32),
@@ -276,18 +360,24 @@ pub(super) fn paint_radar(
         &mut heap_dirs
     };
     let label_pad = if radius <= 56.0_f32 { 8.0_f32 } else { 10.0_f32 };
-    let label_size = if radius <= 56.0_f32 { 9.0_f32 } else { 9.5_f32 };
+    let label_size = if radius <= 56.0_f32 { 10.0_f32 } else { 10.5_f32 };
+    // Calibrate against the tightest radar background (`p.panel` dark, `p.plinth` light)
+    // so spoke labels guarantee WCAG AA contrast across all Studio surfaces.
+    let label_surface = if dark { p.panel } else { p.plinth };
+    let label_col = p.ink_on(p.muted, label_surface);
+    let accent_label_col = p.ink_on(hue, label_surface);
     let spoke_stroke = if dark {
-        Stroke::new(0.5_f32, p.border.gamma_multiply(0.5_f32))
+        Stroke::new(0.6_f32, p.hairline)
     } else {
-        Stroke::new(0.65_f32, p.muted.gamma_multiply(0.28_f32))
+        Stroke::new(0.65_f32, p.border.lerp_to_gamma(p.muted, 0.14_f32))
     };
     let label_font = FontId::monospace(label_size);
+    let strong_label_font = FontId::new(label_size, theme::font_mono_bold());
     for (i, dir) in dirs.iter_mut().enumerate() {
-        let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
-        let (sin_a, cos_a) = angle.sin_cos();
+        let v = super::radar::radar_dir(i, n);
+        let (cos_a, sin_a) = (v.x, v.y);
         *dir = (cos_a, sin_a);
-        let tip = center + vec2(cos_a * radius, sin_a * radius);
+        let tip = center + v * radius;
         painter.line_segment([center, tip], spoke_stroke);
         if show_labels {
             if let Some(axis) = contract.outputs.get(i) {
@@ -296,20 +386,26 @@ pub(super) fn paint_radar(
                         cos_a * (radius + label_pad),
                         sin_a * (radius + label_pad),
                     );
+                let pronounced = live
+                    .and_then(|eval| eval.outputs.get(&axis.id))
+                    .is_some_and(|o| o.value.abs() >= 0.55_f64);
                 painter.text(
                     label_pos,
-                    radar_label_align(cos_a, sin_a),
+                    super::radar::radar_label_align(cos_a, sin_a),
                     radar_axis_label(axis.id.as_str()),
-                    label_font.clone(),
-                    p.muted,
+                    if pronounced {
+                        strong_label_font.clone()
+                    } else {
+                        label_font.clone()
+                    },
+                    if pronounced { accent_label_col } else { label_col },
                 );
             }
         }
     }
     let point_for = |i: usize, val: f64| -> Pos2 {
         let (cos_a, sin_a) = dirs[i];
-        let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
-        let r = radius * (0.14_f32 + 0.86_f32 * norm);
+        let r = super::radar::radar_val_radius(radius, val);
         center + vec2(cos_a * r, sin_a * r)
     };
     // Concentric guide rings (−1 at 0.14r inner floor, 0 at dashed 0.57r neutral ring, +1 at outer rim)
@@ -371,20 +467,14 @@ pub(super) fn paint_radar(
         let len = pts.len();
         if len >= 3 {
             // Single (n + 1)-vertex triangle-fan Mesh from center for clean translucent fill even for concave stars
-            let ink = p.ink(hue);
+            let ink = p.ink_on(hue, label_surface);
             let fill = ink.gamma_multiply(if dark { 0.24_f32 } else { 0.20_f32 });
-            let mut mesh = egui::Mesh::default();
-            mesh.reserve_vertices(len + 1);
-            mesh.reserve_triangles(len);
-            mesh.colored_vertex(center, fill);
-            for &pt in &pts {
-                mesh.colored_vertex(pt, fill);
-            }
-            let len_u32 = len as u32;
-            for i in 0..len_u32 {
-                mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % len_u32));
-            }
-            painter.add(mesh);
+            super::radar::paint_radar_polygon_mesh(
+                painter,
+                center,
+                fill,
+                pts.iter().map(|&pt| Some((pt, fill))),
+            );
             if show_labels {
                 if len <= 16 {
                     let mut dots = [Pos2::ZERO; 16];
@@ -489,8 +579,8 @@ pub(super) fn toolchain_strip(
     }
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let teal = p.ink(TEAL);
-    let emerald = p.ink(PULSE_EMERALD);
+    let fill = if compact { p.field } else { p.panel };
+    let teal = p.ink_on(TEAL, fill);
     let (env_tooltip, path_joined, visible_dir_count) = cached_toolchain_text(&tc.directories);
     let count_badge = if tc.total_tools > 0 {
         counted(tc.total_tools as u64, "tool", "tools")
@@ -511,129 +601,103 @@ pub(super) fn toolchain_strip(
     let hidden_count = tc.total_tools.saturating_sub(shown_count);
     let unshown_cap = tc.total_tools.saturating_sub(tc.tools.len());
 
-    let fill = if compact { p.field } else { p.panel };
     let radius = if compact { 6.0_f32 } else { 8.0_f32 };
     let margin = if compact {
-        egui::Margin {
-            left: 12,
-            right: 9,
-            top: 7,
-            bottom: 7,
-        }
+        egui::Margin::symmetric(10, 7)
     } else {
-        egui::Margin {
-            left: 14,
-            right: 12,
-            top: 9,
-            bottom: 9,
-        }
+        egui::Margin::symmetric(12, 9)
     };
 
     let frame_resp = egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(1.0_f32, p.hairline))
+        .shadow(if compact {
+            egui::Shadow::NONE
+        } else {
+            p.shadow()
+        })
         .corner_radius(radius)
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-                let (beacon_r, beacon_resp) =
-                    ui.allocate_exact_size(vec2(13.0_f32, 13.0_f32), Sense::hover());
-                if ui.is_rect_visible(beacon_r.expand(2.0_f32)) {
-                    paint_hex_socket_beacon(ui.painter(), beacon_r, TEAL, teal, emerald, p, dark);
-                }
-                beacon_resp.on_hover_text(env_tooltip.as_ref());
-
-                ui.label(design::caption("Autonomous toolchain", teal))
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(design::mono_bold(count_badge, 10.5_f32).color(teal))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
                     .on_hover_text(env_tooltip.as_ref());
-                theme::badge(ui, &count_badge, TEAL);
-
-                if visible_dir_count > 0 {
-                    let dir_size = if compact { 9.5_f32 } else { 10.5_f32 };
-                    let pad_x = 6.5_f32;
-                    let pad_y = 2.5_f32;
-                    let tag_g = egui::WidgetText::from(
-                        RichText::new("PATH").monospace().size(9.0_f32),
-                    )
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        48.0_f32,
-                        egui::TextStyle::Small,
-                    );
-                    let max_rail_w = ui.max_rect().width().max(110.0_f32);
-                    let prefix_w = pad_x + tag_g.size().x + 11.0_f32;
-                    let max_dirs_w = (max_rail_w - prefix_w - pad_x).max(40.0_f32);
-                    let dirs_g = egui::WidgetText::from(
-                        RichText::new(path_joined.as_ref()).monospace().size(dir_size),
-                    )
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Truncate),
-                        max_dirs_w,
-                        egui::TextStyle::Small,
-                    );
-                    let rail_w = (prefix_w + dirs_g.size().x + pad_x).ceil().min(max_rail_w);
-                    let rail_h = (tag_g.size().y.max(dirs_g.size().y) + pad_y * 2.0_f32).ceil();
-                    let (rail_r, rail_resp) =
-                        ui.allocate_exact_size(vec2(rail_w, rail_h), Sense::hover());
-                    if ui.is_rect_visible(rail_r.expand(2.0_f32)) {
-                        let rp = ui.painter();
-                        rp.rect_filled(rail_r, 4.5_f32, if dark { p.plinth } else { p.field });
-                        rp.rect_stroke(
-                            rail_r,
-                            4.5_f32,
-                            Stroke::new(0.8_f32, p.hairline),
-                            egui::StrokeKind::Inside,
-                        );
-                        let tag_x = rail_r.left() + pad_x;
-                        let tag_w = tag_g.size().x;
-                        let tag_h = tag_g.size().y;
-                        rp.galley(
-                            pos2(tag_x, rail_r.center().y - tag_h * 0.5_f32),
-                            tag_g,
-                            teal.gamma_multiply(0.88_f32),
-                        );
-                        let sep_x = tag_x + tag_w + 5.5_f32;
-                        rp.line_segment(
-                            [
-                                pos2(sep_x, rail_r.top() + 3.0_f32),
-                                pos2(sep_x, rail_r.bottom() - 3.0_f32),
-                            ],
-                            Stroke::new(0.8_f32, p.hairline),
-                        );
-                        let dirs_h = dirs_g.size().y;
-                        rp.galley(
-                            pos2(sep_x + 5.5_f32, rail_r.center().y - dirs_h * 0.5_f32),
-                            dirs_g,
-                            p.text.lerp_to_gamma(p.muted, 0.34_f32),
-                        );
-                    }
-                    rail_resp.on_hover_text(env_tooltip.as_ref());
-                }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let (beacon_r, beacon_resp) =
+                            ui.allocate_exact_size(vec2(12.0_f32, 12.0_f32), Sense::hover());
+                        if ui.is_rect_visible(beacon_r.expand(2.0_f32)) {
+                            paint_hex_socket_beacon(
+                                ui.painter(),
+                                beacon_r,
+                                TEAL,
+                                teal,
+                                PULSE_EMERALD,
+                                p,
+                            );
+                        }
+                        beacon_resp.on_hover_text(env_tooltip.as_ref());
+                        design::quiet_section_label(ui, "Autonomous toolchain");
+                    });
+                });
             });
 
+            if visible_dir_count > 0 {
+                let tag_size = if compact { 10.0_f32 } else { 10.5_f32 };
+                let dir_size = if compact { 10.5_f32 } else { 11.0_f32 };
+                ui.add_space(2.0_f32);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.add(
+                        egui::Label::new(design::mono_bold("PATH", tag_size).color(teal))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text(env_tooltip.as_ref());
+                    design::divider_v(ui, 11.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(path_joined.as_ref())
+                                .monospace()
+                                .size(dir_size)
+                                .color(p.muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(env_tooltip.as_ref());
+                });
+            }
+
             if !tc.tools.is_empty() {
-                ui.add_space(if compact { 5.0_f32 } else { 7.0_f32 });
+                ui.add_space(if compact { 4.0_f32 } else { 5.0_f32 });
+                design::divider_h(ui);
+                ui.add_space(if compact { 5.0_f32 } else { 6.0_f32 });
                 let pill_font = if compact { 10.5_f32 } else { 11.0_f32 };
                 let mut toggle_clicked = false;
                 let mut domain_styles: [Option<ToolchainChipStyle>; 6] = [None; 6];
-                let fill_t = if dark { 0.10_f32 } else { 0.06_f32 };
-                let stroke_t = if dark { 0.40_f32 } else { 0.32_f32 };
-                let fg_t = if dark { 0.24_f32 } else { 0.18_f32 };
+                let fill_t = if dark { 0.11_f32 } else { 0.07_f32 };
+                let stroke_t = if dark { 0.30_f32 } else { 0.24_f32 };
+                let fg_t = if dark { 0.20_f32 } else { 0.16_f32 };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
                     for tool in tc.tools.iter().take(shown_count) {
                         let domain = toolchain_domain_index(tool);
                         let style = *domain_styles[domain].get_or_insert_with(|| {
-                            let dom_col = p.ink(TOOLCHAIN_DOMAIN_COLORS[domain]);
+                            let raw_dom = TOOLCHAIN_DOMAIN_COLORS[domain];
+                            let chip_fill = fill.lerp_to_gamma(raw_dom, fill_t);
+                            let dom_ink = p.ink_on(raw_dom, chip_fill);
                             ToolchainChipStyle {
-                                fg: p.text.lerp_to_gamma(dom_col, fg_t),
-                                fill: p.field.lerp_to_gamma(dom_col, fill_t),
-                                stroke: p.border.lerp_to_gamma(dom_col, stroke_t),
-                                dot: Some(dom_col),
+                                fg: p.ink_on(p.text.lerp_to_gamma(dom_ink, fg_t), chip_fill),
+                                fill: chip_fill,
+                                stroke: p.hairline.lerp_to_gamma(dom_ink, stroke_t),
+                                dot: Some(dom_ink),
                                 font_size: pill_font,
+                                bold: false,
                             }
                         });
                         toolchain_pill(ui, tool, style, None, None);
@@ -655,15 +719,18 @@ pub(super) fn toolchain_strip(
                                 counted(tc.tools.len() as u64, "workspace tool", "workspace tools")
                             )
                         };
+                        let toggle_fill = p.wash(TEAL);
+                        let toggle_fg = p.ink_on(TEAL, toggle_fill);
                         if toolchain_pill(
                             ui,
                             toggle_label.as_ref(),
                             ToolchainChipStyle {
-                                fg: p.text,
-                                fill: p.header,
-                                stroke: p.border,
+                                fg: toggle_fg,
+                                fill: toggle_fill,
+                                stroke: p.border_for(TEAL),
                                 dot: None,
                                 font_size: pill_font,
+                                bold: true,
                             },
                             Some(expand_id.with("toggle")),
                             Some(&toggle_tip),
@@ -696,8 +763,6 @@ pub(super) fn toolchain_strip(
     let rect = frame_resp.response.rect;
     if ui.is_rect_visible(rect.expand(2.0_f32)) {
         design::specimen_card_chrome(ui.painter(), rect, radius, None, p, dark);
-        let inset = 6.0_f32.min((rect.height() * 0.25_f32).max(2.0_f32));
-        paint_workbench_spine(ui.painter(), rect, teal, emerald, inset);
     }
 }
 
@@ -734,9 +799,9 @@ pub(super) fn top_drives(eval: &Evaluation, count: usize) -> Vec<(String, f64)> 
     }
 }
 
-pub(super) const PEER_CONCERN_COLOR: Color32 = Color32::from_rgb(237, 133, 130);
+pub(super) const PEER_CONCERN_COLOR: Color32 = theme::CORAL;
 
-/// Framed monospace verification stamp paired with a `14.0_f32` concentric vector medallion.
+/// Framed monospace verification stamp paired with a `14.0_f32` vector medallion.
 pub(super) fn verification_seal_stamp(
     ui: &mut Ui,
     label: &str,
@@ -750,11 +815,7 @@ pub(super) fn verification_seal_stamp(
     let max_text_w =
         (ui.max_rect().width() - medallion_d - gap - pad.x * 2.0_f32).max(40.0_f32);
     let galley = egui::WidgetText::from(
-        RichText::new(label)
-            .monospace()
-            .size(10.0_f32)
-            .strong()
-            .extra_letter_spacing(0.6_f32),
+        design::mono_bold(label, 10.5_f32).extra_letter_spacing(0.6_f32),
     )
     .into_galley(
         ui,
@@ -772,16 +833,14 @@ pub(super) fn verification_seal_stamp(
     if ui.is_rect_visible(rect.expand(2.0_f32)) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let ink = p.ink(color);
-        let wash = dual_wash(p, dark, color);
-        let stroke_col = p
-            .border
-            .lerp_to_gamma(ink, if dark { 0.58_f32 } else { 0.48_f32 });
+        let wash = p.wash(color);
+        let ink = p.ink_on(color, wash);
+        let stroke_col = p.border_for(color);
         ui.painter().rect(
             rect,
             5,
             wash,
-            Stroke::new(1.0_f32, stroke_col),
+            Stroke::new(0.85_f32, stroke_col),
             egui::StrokeKind::Inside,
         );
         let center = egui::pos2(rect.left() + pad.x + medallion_d * 0.5_f32, rect.center().y);
@@ -815,11 +874,7 @@ pub(super) fn operator_accepted_stamp(
     let max_text_w =
         (ui.max_rect().width() - mark_d - gap - pad.x * 2.0_f32).max(40.0_f32);
     let galley = egui::WidgetText::from(
-        RichText::new(label)
-            .monospace()
-            .size(10.0_f32)
-            .strong()
-            .extra_letter_spacing(0.5_f32),
+        design::mono_bold(label, 10.5_f32).extra_letter_spacing(0.5_f32),
     )
     .into_galley(
         ui,
@@ -842,29 +897,24 @@ pub(super) fn operator_accepted_stamp(
     if ui.is_rect_visible(rect.expand(2.0_f32)) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let hovered = clickable && resp.hovered();
+        let hovered = clickable && (resp.hovered() || resp.has_focus());
         let wash = if hovered {
             p.panel
                 .lerp_to_gamma(color, if dark { 0.22_f32 } else { 0.14_f32 })
         } else {
-            dual_wash(p, dark, color)
+            p.wash(color)
         };
         let ink = p.ink_on(color, wash);
-        let stroke_col = p.border.lerp_to_gamma(
-            ink,
-            if hovered {
-                if dark { 0.72_f32 } else { 0.62_f32 }
-            } else if dark {
-                0.52_f32
-            } else {
-                0.44_f32
-            },
-        );
+        let stroke_col = if hovered {
+            p.border_for(color).lerp_to_gamma(ink, 0.45_f32)
+        } else {
+            p.border_for(color)
+        };
         ui.painter().rect(
             rect,
             5,
             wash,
-            Stroke::new(1.0_f32, stroke_col),
+            Stroke::new(if hovered { 1.0_f32 } else { 0.85_f32 }, stroke_col),
             egui::StrokeKind::Inside,
         );
         let center = egui::pos2(rect.left() + pad.x + mark_d * 0.5_f32, rect.center().y);
@@ -909,7 +959,7 @@ pub(super) fn folio_shadow(dark: bool) -> egui::Shadow {
     theme::Palette::new(dark).shadow()
 }
 
-/// Paints a concentric vector double-circle blueprint seal medallion (`diameter` px)
+/// Paints a crisp vector blueprint seal medallion (`diameter` px)
 /// with either a vector checkmark (verified) or exclamation mark (issue).
 pub(super) fn paint_seal_medallion(
     painter: &egui::Painter,
@@ -920,8 +970,8 @@ pub(super) fn paint_seal_medallion(
     dark: bool,
     is_issue: bool,
 ) {
-    let ink = p.ink(color);
-    let wash = dual_wash(p, dark, color);
+    let wash = p.wash(color);
+    let ink = p.ink_on(color, wash);
     paint_seal_medallion_styled(painter, center, diameter, ink, wash, p, dark, is_issue);
 }
 
@@ -939,16 +989,18 @@ fn paint_seal_medallion_styled(
     let inner_r = (outer_r - 2.1_f32).max(2.5_f32);
     painter.circle_filled(center, outer_r, wash);
     painter.circle_stroke(center, outer_r, Stroke::new(1.1_f32, ink));
-    painter.circle_stroke(
-        center,
-        inner_r,
-        Stroke::new(
-            0.65_f32,
-            p.border
-                .lerp_to_gamma(ink, if dark { 0.65_f32 } else { 0.55_f32 }),
-        ),
-    );
-    let s = inner_r * 0.62_f32;
+    if diameter >= 16.0_f32 {
+        painter.circle_stroke(
+            center,
+            inner_r,
+            Stroke::new(
+                0.65_f32,
+                p.hairline
+                    .lerp_to_gamma(ink, if dark { 0.45_f32 } else { 0.38_f32 }),
+            ),
+        );
+    }
+    let s = (outer_r - 1.6_f32).max(2.5_f32) * 0.62_f32;
     if is_issue {
         painter.line_segment(
             [
@@ -977,34 +1029,8 @@ pub(super) fn palette_is_dark(p: theme::Palette) -> bool {
     p.dark
 }
 
-/// Stroke a symmetric dashed reference circle aligned with radial spokes so the
-/// neutral `0.0` boundary separates positive (`> 0`) from restrained (`< 0`) poles.
-pub fn paint_dashed_circle(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    stroke: Stroke,
-    dashes: usize,
-) {
-    let dashes = dashes.max(8);
-    let step = std::f32::consts::TAU / dashes as f32;
-    let half_span = step * 0.275_f32;
-    let (hs_sin, hs_cos) = half_span.sin_cos();
-    painter.extend((0..dashes).map(|i| {
-        let mid = std::f32::consts::TAU * i as f32 / dashes as f32 - std::f32::consts::FRAC_PI_2;
-        let (sin_m, cos_m) = mid.sin_cos();
-        let cos_0 = cos_m * hs_cos + sin_m * hs_sin;
-        let sin_0 = sin_m * hs_cos - cos_m * hs_sin;
-        let cos_1 = cos_m * hs_cos - sin_m * hs_sin;
-        let sin_1 = sin_m * hs_cos + cos_m * hs_sin;
-        let p0 = center + vec2(cos_0 * radius, sin_0 * radius);
-        let pm = center + vec2(cos_m * radius, sin_m * radius);
-        let p1 = center + vec2(cos_1 * radius, sin_1 * radius);
-        egui::Shape::line(vec![p0, pm, p1], stroke)
-    }));
-}
-
-pub(super) const RADAR_ZERO_RATIO: f32 = 0.57_f32;
+pub(super) use super::geom::paint_dashed_circle;
+pub(super) use super::radar::RADAR_ZERO_RATIO;
 
 const PULSE_EMERALD: Color32 = Color32::from_rgb(82, 206, 152);
 
@@ -1015,32 +1041,7 @@ struct ToolchainChipStyle {
     stroke: Color32,
     dot: Option<Color32>,
     font_size: f32,
-}
-
-/// Perimeter text anchor matching a spoke's unit direction `(cos_a, sin_a)` so
-/// labels project cleanly outward without clipping against card edges.
-fn radar_label_align(cos_a: f32, sin_a: f32) -> egui::Align2 {
-    if cos_a.abs() < 0.2_f32 {
-        if sin_a < 0.0_f32 {
-            egui::Align2::CENTER_BOTTOM
-        } else {
-            egui::Align2::CENTER_TOP
-        }
-    } else if cos_a > 0.0_f32 {
-        if sin_a < -0.75_f32 {
-            egui::Align2::LEFT_BOTTOM
-        } else if sin_a > 0.75_f32 {
-            egui::Align2::LEFT_TOP
-        } else {
-            egui::Align2::LEFT_CENTER
-        }
-    } else if sin_a < -0.75_f32 {
-        egui::Align2::RIGHT_BOTTOM
-    } else if sin_a > 0.75_f32 {
-        egui::Align2::RIGHT_TOP
-    } else {
-        egui::Align2::RIGHT_CENTER
-    }
+    bold: bool,
 }
 
 fn canonical_axis_abbr(id: &str) -> Option<&'static str> {
@@ -1062,7 +1063,6 @@ fn canonical_axis_abbr(id: &str) -> Option<&'static str> {
 }
 
 /// Canonical compact `'static` label for the 12 behavioral inclination axes.
-#[allow(dead_code)]
 pub fn short_axis_label(id: &str) -> &'static str {
     canonical_axis_abbr(id).unwrap_or("Axis")
 }
@@ -1093,7 +1093,7 @@ const HEX_UNIT: [(f32, f32); 6] = [
     (0.0_f32, -1.0_f32),
 ];
 
-/// Paint a crisp `13×13px` 6-sided machined hex-socket workbench beacon.
+/// Paint a crisp `12×12px` single-walled hex-socket workbench beacon.
 fn paint_hex_socket_beacon(
     painter: &egui::Painter,
     rect: Rect,
@@ -1101,40 +1101,21 @@ fn paint_hex_socket_beacon(
     ink: Color32,
     pin_col: Color32,
     p: theme::Palette,
-    dark: bool,
 ) {
     let center = rect.center();
     let outer_r = (rect.width().min(rect.height()) * 0.46_f32).max(3.5_f32);
-    let inner_r = outer_r * 0.56_f32;
-    let hex_pts = |r: f32| -> Vec<Pos2> {
-        HEX_UNIT
-            .iter()
-            .map(|&(cx, cy)| center + vec2(cx * r, cy * r))
-            .collect()
-    };
-    let outer = hex_pts(outer_r);
-    let inner = hex_pts(inner_r);
-    let body_fill = p
-        .plinth
-        .lerp_to_gamma(color, if dark { 0.28_f32 } else { 0.16_f32 });
+    let outer: Vec<Pos2> = HEX_UNIT
+        .iter()
+        .map(|&(cx, cy)| center + vec2(cx * outer_r, cy * outer_r))
+        .collect();
+    let body_fill = p.wash(color);
+    let pin_ink = p.ink_on(pin_col, body_fill);
     painter.add(egui::Shape::convex_polygon(
         outer,
         body_fill,
-        Stroke::new(1.15_f32, ink),
+        Stroke::new(1.1_f32, ink),
     ));
-    painter.add(egui::Shape::convex_polygon(
-        inner,
-        p.plinth,
-        Stroke::new(0.7_f32, p.hairline.lerp_to_gamma(ink, 0.35_f32)),
-    ));
-    painter.circle_filled(center, (outer_r * 0.27_f32).max(1.3_f32), pin_col);
-    if dark {
-        painter.circle_filled(
-            center + vec2(0.45_f32, -0.45_f32),
-            0.75_f32,
-            Color32::from_rgb(245, 255, 248),
-        );
-    }
+    painter.circle_filled(center, (outer_r * 0.29_f32).max(1.3_f32), pin_ink);
 }
 
 const TOOLCHAIN_DOMAIN_COLORS: [Color32; 6] = [
@@ -1284,13 +1265,15 @@ fn toolchain_pill(
         clip_cap
     };
     let max_text_w = (max_row_w - pad_l - pad_r).max(28.0_f32);
-    let natural = egui::WidgetText::from(
+    let rich = if style.bold {
+        design::mono_bold(text, style.font_size).color(style.fg)
+    } else {
         RichText::new(text)
             .monospace()
             .size(style.font_size)
-            .color(style.fg),
-    )
-    .into_galley(
+            .color(style.fg)
+    };
+    let natural = egui::WidgetText::from(rich.clone()).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
@@ -1298,13 +1281,7 @@ fn toolchain_pill(
     );
     let clipped = natural.size().x > max_text_w;
     let galley = if clipped {
-        egui::WidgetText::from(
-            RichText::new(text)
-                .monospace()
-                .size(style.font_size)
-                .color(style.fg),
-        )
-        .into_galley(
+        egui::WidgetText::from(rich).into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
             max_text_w,
@@ -1331,15 +1308,14 @@ fn toolchain_pill(
             rect,
             5.0_f32,
             Stroke::new(
-                if hovered { 1.0_f32 } else { 0.8_f32 },
+                if hovered { 1.0_f32 } else { 0.75_f32 },
                 if hovered { style.fg } else { style.stroke },
             ),
             egui::StrokeKind::Inside,
         );
         if let Some(dot_col) = style.dot {
             let dot_c = pos2(rect.left() + 7.5_f32, rect.center().y);
-            painter.circle_filled(dot_c, 3.6_f32, dot_col.gamma_multiply(0.20_f32));
-            painter.circle_filled(dot_c, 2.2_f32, dot_col);
+            painter.circle_filled(dot_c, 2.1_f32, dot_col);
         }
         painter.galley(
             pos2(
@@ -1356,34 +1332,6 @@ fn toolchain_pill(
         resp = resp.on_hover_text(text);
     }
     resp
-}
-
-/// Paint a `3px` vertical Teal → Emerald workbench spine via a 4-vertex GPU mesh.
-fn paint_workbench_spine(
-    painter: &egui::Painter,
-    rect: Rect,
-    top_col: Color32,
-    bot_col: Color32,
-    inset: f32,
-) {
-    let x0 = rect.left() + 1.5_f32;
-    let x1 = x0 + 3.0_f32;
-    let y0 = rect.top() + inset;
-    let y1 = rect.bottom() - inset;
-    if y1 <= y0 + 2.0_f32 {
-        return;
-    }
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(pos2(x0, y0), top_col);
-    mesh.colored_vertex(pos2(x1, y0), top_col);
-    mesh.colored_vertex(pos2(x1, y1), bot_col);
-    mesh.colored_vertex(pos2(x0, y1), bot_col);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
-    let cap_x = (x0 + x1) * 0.5_f32;
-    painter.circle_filled(pos2(cap_x, y0), 1.5_f32, top_col);
-    painter.circle_filled(pos2(cap_x, y1), 1.5_f32, bot_col);
 }
 
 #[derive(Clone)]
@@ -1615,45 +1563,10 @@ const PULSE_SKY: Color32 = Color32::from_rgb(121, 166, 230);
 
 const PULSE_GOLD: Color32 = Color32::from_rgb(238, 178, 88);
 
-/// Atomic pill badge that measures its text before allocation so `horizontal_wrapped`
-/// always wraps cleanly onto the next row with zero right-edge overflow.
+/// Atomic pill badge calibrated with `p.ink_on` and `Inter-Medium` via `design::pill_tag`,
+/// wrapping cleanly inside `horizontal_wrapped` with zero right-edge overflow.
 pub(super) fn micro_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
-    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
-    let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
-    let pad = egui::vec2(6.0_f32, 2.5_f32);
-    let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
-        galley.size().y + pad.y * 2.0_f32,
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if ui.is_rect_visible(rect.expand(2.0_f32)) {
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
-        let ink = p.ink(color);
-        let border_col = p
-            .border
-            .lerp_to_gamma(ink, if dark { 0.42_f32 } else { 0.34_f32 });
-        ui.painter().rect(
-            rect,
-            5,
-            dual_wash(p, dark, color),
-            Stroke::new(0.8_f32, border_col),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().galley(
-            egui::pos2(
-                rect.left() + pad.x,
-                rect.center().y - galley.size().y * 0.5_f32,
-            ),
-            galley,
-            ink,
-        );
-    }
+    let resp = design::pill_tag(ui, text, color, false, false);
     if !hover.is_empty() {
         resp.on_hover_text(hover);
     }

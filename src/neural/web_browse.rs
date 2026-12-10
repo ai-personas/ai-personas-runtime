@@ -156,6 +156,9 @@ pub(super) fn browse(
                 if parsed["bot_challenge_detected"] == true {
                     receipt["bot_challenge_detected"] = json!(true);
                 }
+                if parsed["sandbox_fallback"] == true {
+                    receipt["sandbox_fallback"] = json!(true);
+                }
                 if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
                     receipt["error"] = err.clone();
                 }

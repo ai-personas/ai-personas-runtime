@@ -1,8 +1,7 @@
 //! Read and answer shared field reports while keeping the source revision and
 //! reporting activity attached to the draft.
 use super::{
-    activity_title, card, data, design, excerpt, eyebrow, persona_color, s, theme, time_label,
-    title, TEAL,
+    activity_title, data, design, document, persona_color, s, theme, time_label, title, TEAL,
 };
 use ai_personas::neural::{
     self,
@@ -163,77 +162,48 @@ impl Window {
         }
         let busy = self.pending.is_some();
         let mut visible = true;
-        let popup_open_before = egui::Popup::is_any_open(ctx);
         let mut inspect = None;
         let mut next_page = None;
         let mut send = false;
+        let subtitle = self
+            .page
+            .as_ref()
+            .and_then(|page| page["path"].as_str())
+            .map(|path| {
+                let path_obj = Path::new(path);
+                let file_name = path_obj
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or(path);
+                match path_obj
+                    .parent()
+                    .and_then(|d| d.to_str())
+                    .filter(|d| !d.is_empty())
+                {
+                    Some(parent) => format!("{file_name}  ·  {parent}"),
+                    None => file_name.to_owned(),
+                }
+            });
+        let spec = design::ModalSheetSpec::new("studio-resource-feedback", "Resource feedback")
+            .maybe_subtitle(subtitle.as_deref())
+            .default_size(egui::vec2(580.0_f32, 548.0_f32))
+            .min_size(egui::vec2(260.0_f32, 200.0_f32))
+            .close_on_scrim(!self.composing && !self.publishing)
+            .close_on_escape(!self.publishing);
 
-        let scrim_id = egui::Id::new("studio-resource-feedback-scrim");
-        let win_id = egui::Id::new("studio-resource-feedback");
-        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        if scrim.clicked() && !self.composing && !popup_open_before && !egui::Popup::is_any_open(ctx)
-        {
-            visible = false;
-        }
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-
-        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let viewport = ctx.content_rect().shrink(12.0_f32);
-        let room = (viewport.size() - theme::titled_window_chrome(ctx))
-            .max(egui::vec2(260.0_f32, 200.0_f32));
-        let win_frame = egui::Frame::window(&ctx.style())
-            .fill(pal.canvas)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(14))
-            .shadow(pal.elevated_shadow());
-
-        egui::Window::new("Resource feedback")
-            .open(&mut visible)
-            .id(win_id)
-            .order(egui::Order::Foreground)
-            .frame(win_frame)
-            .collapsible(false)
-            .constrain_to(viewport)
-            .default_size(egui::vec2(580.0_f32, 548.0_f32).min(room))
-            .min_size(egui::vec2(260.0_f32, 200.0_f32).min(room))
-            .max_size(room)
-            .vscroll(true)
-            .show(ctx, |ui| {
+        design::modal_sheet(ctx, &mut visible, spec, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("studio-resource-feedback-scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
                 let p = theme::palette(ui);
                 let page = self.page.as_ref().unwrap_or(&Value::Null);
-                if let Some(path) = page["path"].as_str() {
-                    let path_obj = Path::new(path);
-                    let file_name = path_obj
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .unwrap_or(path);
-                    let parent_dir = path_obj
-                        .parent()
-                        .and_then(|d| d.to_str())
-                        .filter(|d| !d.is_empty());
-                    eyebrow(ui, parent_dir.unwrap_or("Resource revision"));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(file_name)
-                                .size(18.0_f32)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(path);
-                }
-                ui.add_space(2.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(&self.reference)
                             .monospace()
                             .size(11.5_f32)
-                            .color(p.muted),
+                            .color(p.muted_subtle()),
                     );
                     if ui
                         .small_button("Copy")
@@ -267,7 +237,7 @@ impl Window {
                             next_page = Some(0);
                         }
                         if busy {
-                            design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
+                            design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             design::segmented_tabs(
@@ -303,7 +273,7 @@ impl Window {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Report published").strong().color(ink));
+                                ui.label(design::semibold("Report published", 13.5_f32).color(ink));
                                 if ui
                                     .small_button("Open record")
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -333,9 +303,23 @@ impl Window {
                 ui.add_enabled_ui(!self.publishing, |ui| {
                     if !self.composing {
                         if total == 0 && self.page.is_some() {
-                            ui.weak("No reports on this revision yet.");
+                            ui.label(
+                                RichText::new("No reports on this revision yet.")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted_subtle()),
+                            );
                         }
-                        for entry in page["reports"].as_array().into_iter().flatten() {
+                        for (idx, entry) in page["reports"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .enumerate()
+                        {
+                            if idx > 0 {
+                                ui.add_space(4.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(6.0_f32);
+                            }
                             let report = &entry["report"];
                             match report_card(
                                 ui,
@@ -383,7 +367,8 @@ impl Window {
                     }
                     if let Some((handle, who)) = draft.reply.clone() {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("Reply to {who}")).on_hover_text(handle);
+                            ui.label(design::semibold(format!("Reply to {who}"), 14.5_f32).color(p.text))
+                                .on_hover_text(handle);
                             if ui
                                 .small_button("Cancel reply")
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -396,24 +381,36 @@ impl Window {
                         let owner = page["content_author"]
                             .as_str()
                             .unwrap_or("the content author");
-                        ui.strong(format!(
-                            "Report to {}",
-                            person_name(status, owner, "persona")
-                        ));
+                        ui.label(
+                            design::semibold(
+                                format!(
+                                    "Report to {}",
+                                    person_name(status, owner, "persona")
+                                ),
+                                14.5_f32,
+                            )
+                            .color(p.text),
+                        );
                     }
-                    ui.weak(format!(
-                        "Published as {operator} · Visible to this workspace"
-                    ));
-                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new(format!(
+                            "Published as {operator} · Visible to this workspace"
+                        ))
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted_subtle()),
+                    );
+                    ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Reporting activity");
+                        ui.label(
+                            design::medium("Reporting activity", theme::SMALL_TEXT).color(p.muted),
+                        );
                         let current_work = work_title(&draft.work);
                         egui::ComboBox::from_id_salt("reporting-activity")
                             .width(272.)
                             .selected_text(if current_work.is_empty() {
                                 "Choose an activity".into()
                             } else {
-                                excerpt(&current_work, 36)
+                                document::excerpt(&current_work, 36)
                             })
                             .show_ui(ui, |ui| {
                                 for w in works {
@@ -422,21 +419,21 @@ impl Window {
                                     ui.selectable_value(
                                         &mut draft.work,
                                         s(body, "id").to_owned(),
-                                        excerpt(act_title, 52),
+                                        document::excerpt(act_title, 52),
                                     )
                                     .on_hover_text(format!("{act_title}\n{}", s(body, "id")));
                                 }
                             });
                     });
-                    ui.add_space(4.0_f32);
+                    ui.add_space(5.0_f32);
                     ui.add(
                         egui::TextEdit::multiline(&mut draft.text)
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
                             .hint_text("What happened when you used this revision?"),
                     );
-                    ui.add_space(4.0_f32);
-                    ui.label("Evidence");
+                    ui.add_space(6.0_f32);
+                    design::quiet_section_label(ui, "Evidence");
                     ui.add(
                         egui::TextEdit::multiline(&mut draft.evidence)
                             .desired_rows(1)
@@ -470,15 +467,8 @@ impl Window {
                     };
                     send = can_publish && pub_resp.clicked();
                 });
-            });
-        if visible
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            visible = false;
-        }
+                });
+        });
         self.visible = visible;
         if let Some(offset) = next_page {
             self.load(ctx, root, offset);
@@ -598,156 +588,157 @@ fn report_card(
     let author_name = person_name(status, author_id, author_kind);
     let is_persona = author_kind == "persona";
     let author_color = if is_persona {
-        p.ink(persona_color(author_id))
+        p.ink_on(persona_color(author_id), p.canvas)
     } else {
-        p.ink(theme::BLUE)
+        p.ink_on(theme::BLUE, p.canvas)
     };
-    card(ui)
-        .corner_radius(7)
-        .shadow(p.shadow())
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let (sig_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(24.0_f32, 24.0_f32), egui::Sense::hover());
-                if is_persona {
-                    let mut spec = design::PersonaSigilSpec::seeded(author_id);
-                    spec.epoch = status["personas"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|item| item["body"]["id"] == author_id)
-                        .and_then(|item| item["body"]["epoch"].as_u64())
-                        .unwrap_or(0);
-                    design::persona_sigil(
-                        ui,
-                        sig_rect,
-                        author_name,
-                        persona_color(author_id),
-                        &spec,
-                    );
-                } else {
-                    let c = sig_rect.center();
-                    let r = 12.0_f32;
-                    let blue = p.ink(theme::BLUE);
-                    ui.painter().circle_filled(c, r, p.plinth);
-                    ui.painter().circle_stroke(
-                        c,
-                        r - 0.75_f32,
-                        Stroke::new(1.2_f32, blue.gamma_multiply(0.70_f32)),
-                    );
-                    theme::paint_icon(
-                        ui.painter(),
-                        egui::Rect::from_center_size(c, egui::Vec2::splat(13.5_f32)),
-                        theme::Icon::People,
-                        blue,
-                    );
-                }
-                ui.label(RichText::new(author_name).strong().color(author_color))
-                    .on_hover_text(author_id);
-                let role_label = title(author_kind);
-                let role_tone = if is_persona { TEAL } else { theme::BLUE };
-                design::pill_tag(ui, &role_label, role_tone, false, false);
-                ui.label(
-                    RichText::new(
-                        entry["time_utc"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| time_label(entry["time"].as_i64().unwrap_or(0))),
-                    )
-                    .monospace()
-                    .size(11.0_f32)
-                    .color(p.muted),
+    ui.vertical(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let (sig_rect, _) =
+                ui.allocate_exact_size(egui::vec2(24.0_f32, 24.0_f32), egui::Sense::hover());
+            if is_persona {
+                let mut spec = design::PersonaSigilSpec::seeded(author_id);
+                spec.epoch = status["personas"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|item| item["body"]["id"] == author_id)
+                    .and_then(|item| item["body"]["epoch"].as_u64())
+                    .unwrap_or(0);
+                design::persona_sigil(
+                    ui,
+                    sig_rect,
+                    author_name,
+                    persona_color(author_id),
+                    &spec,
                 );
-            });
-            ui.add_space(2.0_f32);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(excerpt(activity, 72))
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
-                )
-                .truncate(),
-            )
-            .on_hover_text(format!("{activity}\n{}", s(report, "work")));
-            if let Some(parent) = report["reply_to"].as_str() {
-                ui.add_space(3.0_f32);
-                if ui
-                    .small_button(format!(
-                        "In reply to {}",
-                        person_name(status, s(report, "recipient"), s(report, "recipient_kind"))
-                    ))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(parent)
-                    .clicked()
-                {
-                    inspect = Some(ReportAction::Inspect(parent.to_owned()));
-                }
-            }
-            ui.add_space(4.0_f32);
-            let text = s(report, "text");
-            if text.chars().count() > 320 {
-                let id = ui.id().with(("full-report", s(report, "reference")));
-                let expanded = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-                if expanded {
-                    theme::message_body(ui, text);
-                } else {
-                    ui.add(egui::Label::new(excerpt(text, 320)).wrap());
-                }
-                if ui
-                    .small_button(if expanded {
-                        "Show less"
-                    } else {
-                        "Read full report"
-                    })
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    ui.data_mut(|d| d.insert_temp(id, !expanded));
-                }
             } else {
-                theme::message_body(ui, text);
+                let c = sig_rect.center();
+                let r = 12.0_f32;
+                let blue = p.ink_on(theme::BLUE, p.plinth);
+                ui.painter().circle_filled(c, r, p.plinth);
+                ui.painter().circle_stroke(
+                    c,
+                    r - 0.75_f32,
+                    Stroke::new(1.2_f32, blue.gamma_multiply(0.70_f32)),
+                );
+                theme::paint_icon(
+                    ui.painter(),
+                    egui::Rect::from_center_size(c, egui::Vec2::splat(13.5_f32)),
+                    theme::Icon::People,
+                    blue,
+                );
             }
-            let evidence: Vec<&str> = report["evidence"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if !evidence.is_empty() {
-                ui.add_space(4.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    for reference in evidence {
-                        let label = evidence_labels[reference].as_str().unwrap_or(reference);
-                        if ui
-                            .link(label)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(reference)
-                            .clicked()
-                        {
-                            inspect = Some(ReportAction::Inspect(reference.into()));
-                        }
-                    }
-                });
+            ui.label(design::semibold(author_name, 14.0_f32).color(author_color))
+                .on_hover_text(author_id);
+            let role_label = title(author_kind);
+            let role_tone = if is_persona { TEAL } else { theme::BLUE };
+            design::pill_tag(ui, &role_label, role_tone, false, false);
+            ui.label(
+                RichText::new(
+                    entry["time_utc"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| time_label(entry["time"].as_i64().unwrap_or(0))),
+                )
+                .monospace()
+                .size(11.0_f32)
+                .color(p.muted_subtle()),
+            );
+        });
+        ui.add_space(2.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(document::excerpt(activity, 72))
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted_subtle()),
+            )
+            .truncate(),
+        )
+        .on_hover_text(format!("{activity}\n{}", s(report, "work")));
+        if let Some(parent) = report["reply_to"].as_str() {
+            ui.add_space(3.0_f32);
+            if ui
+                .small_button(format!(
+                    "In reply to {}",
+                    person_name(status, s(report, "recipient"), s(report, "recipient_kind"))
+                ))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(parent)
+                .clicked()
+            {
+                inspect = Some(ReportAction::Inspect(parent.to_owned()));
             }
+        }
+        ui.add_space(4.0_f32);
+        let text = s(report, "text");
+        if text.chars().count() > 320 {
+            let id = ui.id().with(("full-report", s(report, "reference")));
+            let expanded = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+            if expanded {
+                document::message_markdown(ui, text);
+            } else {
+                ui.add(
+                    egui::Label::new(document::excerpt(text, 320))
+                        .wrap()
+                        .selectable(true),
+                );
+            }
+            if ui
+                .small_button(if expanded {
+                    "Show less"
+                } else {
+                    "Read full report"
+                })
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(id, !expanded));
+            }
+        } else if !text.trim().is_empty() {
+            document::message_markdown(ui, text);
+        }
+        let evidence: Vec<&str> = report["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !evidence.is_empty() {
             ui.add_space(4.0_f32);
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button("Reply")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    inspect = Some(ReportAction::Reply);
-                }
-                if ui
-                    .small_button("Record")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    inspect = Some(ReportAction::Inspect(s(report, "reference").into()));
+            ui.horizontal_wrapped(|ui| {
+                for reference in evidence {
+                    let label = evidence_labels[reference].as_str().unwrap_or(reference);
+                    if ui
+                        .link(label)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(reference)
+                        .clicked()
+                    {
+                        inspect = Some(ReportAction::Inspect(reference.into()));
+                    }
                 }
             });
+        }
+        ui.add_space(4.0_f32);
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("Reply")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                inspect = Some(ReportAction::Reply);
+            }
+            if ui
+                .small_button("Record")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                inspect = Some(ReportAction::Inspect(s(report, "reference").into()));
+            }
         });
-    ui.add_space(6.0_f32);
+    });
+    ui.add_space(4.0_f32);
     inspect
 }

@@ -5,18 +5,12 @@
 
 use eframe::egui::Color32;
 
-#[allow(dead_code)]
 pub const PCB_BG: Color32 = Color32::from_rgb(16, 25, 31);
-#[allow(dead_code)]
 pub const PCB_SUBSTRATE: Color32 = Color32::from_rgb(22, 34, 40);
 
-#[allow(dead_code)]
 pub const DIFF_ADDED: Color32 = Color32::from_rgb(76, 209, 128);
-#[allow(dead_code)]
 pub const DIFF_REMOVED: Color32 = Color32::from_rgb(236, 98, 96);
-#[allow(dead_code)]
 pub const DIFF_MODIFIED: Color32 = Color32::from_rgb(244, 192, 76);
-#[allow(dead_code)]
 pub const DIFF_UNCHANGED_ALPHA: f32 = 0.28;
 
 const INNER_COPPER_PALETTE: [[u8; 3]; 4] = [
@@ -26,7 +20,6 @@ const INNER_COPPER_PALETTE: [[u8; 3]; 4] = [
     [232, 138, 174],
 ];
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerStyle {
     pub color: Color32,
@@ -35,7 +28,6 @@ pub struct LayerStyle {
     pub short_label: &'static str,
 }
 
-#[allow(dead_code)]
 pub fn pcb_layer_style(layer: &str) -> LayerStyle {
     if let Some(inner_num) = parse_inner_copper(layer) {
         let [r, g, b] = INNER_COPPER_PALETTE[(inner_num.saturating_sub(1)) % INNER_COPPER_PALETTE.len()];
@@ -208,7 +200,6 @@ fn parse_inner_copper(layer: &str) -> Option<usize> {
     (1..=30).contains(&n).then_some(n)
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct SchPalette {
     pub bg: Color32,
@@ -231,7 +222,6 @@ pub struct SchPalette {
     pub note_text: Color32,
 }
 
-#[allow(dead_code)]
 impl SchPalette {
     pub fn for_theme(dark: bool) -> Self {
         if dark {
@@ -269,7 +259,7 @@ impl SchPalette {
                 no_connect: Color32::from_rgb(36, 78, 164),
                 label_local: Color32::from_rgb(32, 36, 42),
                 label_global: Color32::from_rgb(156, 34, 34),
-                label_hier: Color32::from_rgb(154, 108, 14),
+                label_hier: Color32::from_rgb(138, 94, 8),
                 sheet_stroke: Color32::from_rgb(122, 34, 128),
                 sheet_fill: Color32::from_rgba_unmultiplied(122, 34, 128, 18),
                 refdes: Color32::from_rgb(0, 102, 114),

@@ -60,18 +60,18 @@ pub(crate) fn register_repaint_ctx(ctx: &egui::Context) {
 }
 
 fn request_tracker_repaint(local_ctx: &Arc<Mutex<Option<egui::Context>>>) {
-    if let Ok(guard) = local_ctx.lock() {
-        if let Some(ctx) = guard.as_ref() {
-            ctx.request_repaint();
-            return;
-        }
-    }
-    if let Some(lock) = SHARED_REPAINT_CTX.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
-            }
-        }
+    let ctx = local_ctx
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| {
+            SHARED_REPAINT_CTX
+                .get()
+                .and_then(|lock| lock.lock().ok())
+                .and_then(|guard| guard.clone())
+        });
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
     }
 }
 
@@ -131,6 +131,10 @@ pub struct CallFilterCache {
     pub filter: CallFilter,
     pub query_lower: String,
     pub indices: Vec<usize>,
+    pub width_bucket: i32,
+    pub heights: Vec<f32>,
+    pub prefix_y: Vec<f32>,
+    pub prefix_dirty: bool,
 }
 
 /// Actions emitted by the LLM API Tracker UI for its host (Stage or Library) to execute.
@@ -171,7 +175,7 @@ enum LocalCmd {
         filter_account: Option<String>,
         filter_day_utc: Option<u64>,
         workspaces: Vec<Arc<WorkspaceTelemetry>>,
-        catalog: PricingCatalogCache,
+        catalog: Arc<PricingCatalogCache>,
         config: EconomicsConfig,
         plan_store: AccountPlanStore,
         openrouter_quotas: Vec<OpenRouterKeyQuota>,
@@ -211,7 +215,7 @@ enum WorkerEvent {
         resolved_scope: Option<TrackerScope>,
     },
     ConfigSaved(Result<(), String>),
-    PricingLoaded(Option<PricingCatalogCache>),
+    PricingLoaded(Option<Arc<PricingCatalogCache>>),
     QuotaLoaded(Vec<OpenRouterKeyQuota>),
     CodexAccountLoaded(Vec<CodexAccountInfo>),
     ColabAccountLoaded(Option<ColabLiveSnapshot>),
@@ -540,7 +544,10 @@ fn spawn_net_worker(
                                 models,
                             };
                             cache.save();
-                            if ev_tx.send(WorkerEvent::PricingLoaded(Some(cache))).is_ok() {
+                            if ev_tx
+                                .send(WorkerEvent::PricingLoaded(Some(Arc::new(cache))))
+                                .is_ok()
+                            {
                                 request_tracker_repaint(&repaint_ctx);
                             }
                         } else {
@@ -738,7 +745,7 @@ pub struct TrackerController {
     /// Interactive day filter (UTC midnight unix) set by clicking a Day cell in the Activity Strip.
     pub filter_day_utc: Option<u64>,
     pub config: EconomicsConfig,
-    pub catalog: PricingCatalogCache,
+    pub catalog: Arc<PricingCatalogCache>,
     /// Persisted store of live-retrieved account plan snapshots per provider & billing month (`YYYY-MM`).
     pub plan_store: AccountPlanStore,
     /// All live-fetched OpenRouter key quotas (matched to accounts via `account_sha256`).
@@ -805,6 +812,7 @@ pub struct TrackerController {
     codex_attempted_once: bool,
     colab_attempted_once: bool,
     was_console_open: bool,
+    was_on_audit: bool,
     has_full_scan: bool,
     needs_full_scan: bool,
     force_emit_next_scan: bool,
@@ -848,7 +856,7 @@ impl TrackerController {
             (hardware::placeholder_profile(), false)
         };
 
-        let catalog = PricingCatalogCache::load();
+        let catalog = Arc::new(PricingCatalogCache::load());
         let plan_store = AccountPlanStore::load();
         let canon_ws = current_workspace
             .as_deref()
@@ -932,6 +940,7 @@ impl TrackerController {
             codex_attempted_once: false,
             colab_attempted_once: false,
             was_console_open: false,
+            was_on_audit: false,
             has_full_scan: false,
             needs_full_scan: false,
             force_emit_next_scan: false,
@@ -952,11 +961,6 @@ impl TrackerController {
                 *guard = Some(ctx.clone());
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_scanning(&self) -> bool {
-        self.scan_in_flight || self.rollup_in_flight
     }
 
     pub fn set_context(&mut self, workspace: Option<&Path>, focused_work: Option<&str>) {
@@ -1076,13 +1080,13 @@ impl TrackerController {
         for c in &ws.calls {
             let is_colab = c.transport_profile.to_ascii_lowercase().contains("colab")
                 || c.provider_label.to_ascii_lowercase().contains("colab");
-            if is_colab && !c.account_sha256.is_empty() {
-                if self
+            if is_colab
+                && !c.account_sha256.is_empty()
+                && self
                     .seen_colab_account_hashes
                     .insert(c.account_sha256.clone())
-                {
-                    discovered = true;
-                }
+            {
+                discovered = true;
             }
         }
         discovered
@@ -1091,9 +1095,13 @@ impl TrackerController {
     pub fn poll(&mut self, live_activity: bool, console_open: bool) -> bool {
         let mut changed = false;
 
+        let on_audit_tab = console_open && self.tab == TrackerTab::Audit;
+        let active_console = console_open && !on_audit_tab;
         let console_just_opened = console_open && !self.was_console_open;
+        let left_audit_tab = active_console && self.was_on_audit;
         self.was_console_open = console_open;
-        if console_just_opened {
+        self.was_on_audit = on_audit_tab;
+        if (console_just_opened && !on_audit_tab) || left_audit_tab {
             self.needs_full_scan = true;
             if !self.has_full_scan {
                 self.force_emit_next_scan = true;
@@ -1427,10 +1435,10 @@ impl TrackerController {
         }
 
         let want_full_scan =
-            console_open || self.current_workspace.is_none() || self.needs_full_scan;
-        let interval = if live_activity || console_open {
+            active_console || self.current_workspace.is_none() || self.needs_full_scan;
+        let interval = if live_activity && !on_audit_tab {
             POLL_INTERVAL_ACTIVE
-        } else if self.current_workspace.is_none() {
+        } else if on_audit_tab || self.current_workspace.is_none() {
             POLL_INTERVAL_LIBRARY_IDLE
         } else {
             POLL_INTERVAL_IDLE
@@ -1448,7 +1456,7 @@ impl TrackerController {
         let pricing_due = self
             .last_pricing_attempt
             .is_none_or(|t| t.elapsed() >= pricing_backoff);
-        if (console_open || self.catalog.models.is_empty())
+        if (active_console || self.catalog.models.is_empty())
             && self.catalog.is_stale()
             && pricing_due
             && !self.pricing_in_flight
@@ -1461,7 +1469,7 @@ impl TrackerController {
             .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
         let quota_needs_initial =
             !self.quota_attempted_once && !self.plan_store.has_any_for_provider("openrouter");
-        if (console_open
+        if (active_console
             || quota_needs_initial
             || self.workspace_summary.active_quota_alert.is_some())
             && quota_due
@@ -1476,20 +1484,29 @@ impl TrackerController {
             .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
         let codex_needs_initial =
             !self.codex_attempted_once && !self.plan_store.has_any_for_provider("chatgpt_oauth");
-        if (console_open || codex_needs_initial) && codex_due && !self.codex_account_in_flight {
+        if (active_console || codex_needs_initial)
+            && codex_due
+            && !self.codex_account_in_flight
+        {
             self.codex_attempted_once = true;
             self.trigger_codex_account_fetch();
         }
 
         // Probe Google Colab CLI auth & Compute Units on launch and on a 90s TTL
-        // whenever any scanned workspace uses Colab CLI — zero subprocess spawn
-        // if the user has no Colab workspaces!
+        // while the tracker console or workspace activity is active — zero subprocess
+        // spawn if the user has no Colab workspaces or is idle on Receipt Audit!
         if self.has_colab_workspace() {
             let colab_due = self
                 .last_colab_fetch
                 .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
             let colab_needs_initial = !self.colab_attempted_once;
-            if (colab_needs_initial || colab_due) && !self.colab_account_in_flight {
+            if (active_console
+                || (live_activity && !on_audit_tab)
+                || colab_needs_initial
+                || self.workspace_summary.active_quota_alert.is_some())
+                && colab_due
+                && !self.colab_account_in_flight
+            {
                 self.colab_attempted_once = true;
                 self.trigger_colab_account_fetch();
             }
@@ -1519,8 +1536,10 @@ impl TrackerController {
             }
         }
 
-        if self.dirty_rollup || (console_open && self.rollup.is_none() && !self.rollup_in_flight) {
-            self.dispatch_rollup(console_open);
+        if self.dirty_rollup
+            || (active_console && self.rollup.is_none() && !self.rollup_in_flight)
+        {
+            self.dispatch_rollup(active_console);
         }
         changed
     }
@@ -1543,7 +1562,7 @@ impl TrackerController {
             filter_account: self.filter_account.clone(),
             filter_day_utc: self.filter_day_utc,
             workspaces: self.workspaces.clone(),
-            catalog: self.catalog.clone(),
+            catalog: Arc::clone(&self.catalog),
             config: self.config.clone(),
             plan_store: self.plan_store.clone(),
             openrouter_quotas: self.openrouter_quotas.clone(),

@@ -3,9 +3,10 @@ use super::*;
 use ai_personas::neural::briefs::{Hit, Page, Query};
 use regex::{Regex, RegexBuilder};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::{collections::VecDeque, path::Path};
 
 const PER_PAGE: usize = 3;
+const MAX_CACHED_BRIEFS: usize = 16;
 const BRIEF_SCOPE: &str = "Editions supplied as the governing brief in your accepted decisions with an active character, newest edition first. First match in the original request or amendments; byte offsets are within that field. No complete records or attachments. Receipt is not agreement or a new instruction.";
 
 #[derive(Clone)]
@@ -391,7 +392,7 @@ pub(in super::super) struct ReceivedBriefs {
     pending_offset: usize,
     pending: Option<mpsc::Receiver<BriefLoadResult>>,
     result: Option<Result<Page, String>>,
-    cache: BTreeMap<(PathBuf, String), Vec<BriefEdition>>,
+    cache: VecDeque<((PathBuf, String), Vec<BriefEdition>)>,
 }
 
 impl ReceivedBriefs {
@@ -401,16 +402,23 @@ impl ReceivedBriefs {
         self.pending_offset = offset;
         let cache_key = (self.root.clone(), self.owner.clone());
         if !force_reload {
-            if let Some(editions) = self.cache.get(&cache_key) {
-                let query = Query {
-                    query: self.applied_term.clone(),
-                    regex: self.applied_regex,
-                    offset,
-                    page_size: PER_PAGE,
-                };
-                self.result = Some(search_cached_editions(editions, &self.owner, &query));
-                self.pending = None;
-                return;
+            if let Some(pos) = self.cache.iter().position(|(key, _)| *key == cache_key) {
+                if pos + 1 != self.cache.len() {
+                    if let Some(entry) = self.cache.remove(pos) {
+                        self.cache.push_back(entry);
+                    }
+                }
+                if let Some((_, editions)) = self.cache.back() {
+                    let query = Query {
+                        query: self.applied_term.clone(),
+                        regex: self.applied_regex,
+                        offset,
+                        page_size: PER_PAGE,
+                    };
+                    self.result = Some(search_cached_editions(editions, &self.owner, &query));
+                    self.pending = None;
+                    return;
+                }
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -430,10 +438,13 @@ impl ReceivedBriefs {
         ui: &mut Ui,
         root: &Path,
         owner: &str,
-        name: &str,
+        _name: &str,
     ) -> Option<String> {
         if self.owner != owner || self.root != root {
-            let cache = std::mem::take(&mut self.cache);
+            let mut cache = std::mem::take(&mut self.cache);
+            if self.root != root {
+                cache.retain(|((cached_root, _), _)| cached_root.as_path() == root);
+            }
             *self = Self {
                 owner: owner.into(),
                 root: root.into(),
@@ -457,19 +468,26 @@ impl ReceivedBriefs {
                 match outcome {
                     Ok(editions) => {
                         let same_scope = loaded_root == self.root && loaded_owner == self.owner;
-                        self.cache.insert((loaded_root, loaded_owner), editions);
-                        if same_scope {
-                            let query = Query {
-                                query: self.applied_term.clone(),
-                                regex: self.applied_regex,
-                                offset: self.pending_offset,
-                                page_size: PER_PAGE,
-                            };
-                            if let Some(cached) =
-                                self.cache.get(&(self.root.clone(), self.owner.clone()))
-                            {
-                                self.result =
-                                    Some(search_cached_editions(cached, &self.owner, &query));
+                        if loaded_root == self.root {
+                            let key = (loaded_root, loaded_owner);
+                            if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key) {
+                                self.cache.remove(pos);
+                            }
+                            while self.cache.len() >= MAX_CACHED_BRIEFS {
+                                self.cache.pop_front();
+                            }
+                            self.cache.push_back((key, editions));
+                            if same_scope {
+                                let query = Query {
+                                    query: self.applied_term.clone(),
+                                    regex: self.applied_regex,
+                                    offset: self.pending_offset,
+                                    page_size: PER_PAGE,
+                                };
+                                if let Some((_, cached)) = self.cache.back() {
+                                    self.result =
+                                        Some(search_cached_editions(cached, &self.owner, &query));
+                                }
                             }
                         }
                     }
@@ -483,7 +501,6 @@ impl ReceivedBriefs {
         }
 
         let p = theme::palette(ui);
-        design::section_header(ui, "Received briefs", Some(name));
         ui.label(
             RichText::new(
                 "Search the requests and amendments that reached this person’s decisions. Receiving a brief doesn’t mean agreeing to do the work.",
@@ -653,12 +670,10 @@ impl ReceivedBriefs {
                                             if !original_need.is_empty() {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(widgets::short_text(
-                                                            original_need,
-                                                            116,
-                                                        ))
-                                                        .size(14.5_f32)
-                                                        .strong()
+                                                        design::semibold(
+                                                            widgets::short_text(original_need, 116),
+                                                            14.5_f32,
+                                                        )
                                                         .color(p.text),
                                                     )
                                                     .wrap(),
@@ -901,19 +916,15 @@ fn full_brief(ui: &mut Ui, hit: &Hit) {
             ui.spacing_mut().item_spacing.y = 5.0_f32;
             ui.label(design::caption("Original request", p.muted));
             let need = s(&hit.record, "original_need");
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if need.is_empty() {
-                        "No opening topic."
-                    } else {
-                        need
-                    })
-                    .size(13.5_f32)
-                    .color(if need.is_empty() { p.muted } else { p.text }),
-                )
-                .wrap()
-                .selectable(true),
-            );
+            if need.trim().is_empty() {
+                ui.label(
+                    RichText::new("No opening topic.")
+                        .size(13.5_f32)
+                        .color(p.muted),
+                );
+            } else {
+                document::markdown(ui, need);
+            }
             for (index, item) in hit.record["amendments"]
                 .as_array()
                 .into_iter()
@@ -927,15 +938,10 @@ fn full_brief(ui: &mut Ui, hit: &Hit) {
                     &format!("Amendment {} · {}", index + 1, s(item, "author")),
                     accent_ink,
                 ));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(s(item, "text"))
-                            .size(13.5_f32)
-                            .color(p.text),
-                    )
-                    .wrap()
-                    .selectable(true),
-                );
+                let amend_text = s(item, "text");
+                if !amend_text.trim().is_empty() {
+                    document::message_markdown(ui, amend_text);
+                }
             }
             ui.add_space(4.0_f32);
             design::divider_h(ui);

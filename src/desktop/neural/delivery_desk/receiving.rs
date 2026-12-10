@@ -2,12 +2,40 @@
 //! result and the issuer's supported-use judgment are independently inspectable.
 use super::*;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+pub(super) use super::super::widgets::classify_receiving_check;
 
 type Linked = Arc<OnceLock<Result<Value, String>>>;
 const CHECKS_PER_PAGE: usize = 4;
 const RECEIPT_CACHE_MAX: usize = 256;
 const LINKED_CACHE_MAX: usize = 128;
+const MAX_IN_FLIGHT_RECEIVING: usize = 4;
+
+static IN_FLIGHT_RECEIVING: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard {
+    ctx: egui::Context,
+}
+
+impl InFlightGuard {
+    fn try_acquire(ctx: egui::Context) -> Option<Self> {
+        IN_FLIGHT_RECEIVING
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_IN_FLIGHT_RECEIVING).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self { ctx })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_RECEIVING.fetch_sub(1, Ordering::AcqRel);
+        self.ctx.request_repaint();
+    }
+}
 
 #[derive(Clone)]
 struct ReceiptMeta {
@@ -37,20 +65,24 @@ impl<K, V> Default for BoundedWorkspaceCache<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedWorkspaceCache<K, V> {
-    fn get_or_insert(
-        &mut self,
-        root: &std::path::Path,
-        key: K,
-        cap: usize,
-        init: impl FnOnce() -> V,
-    ) -> V {
+    fn get(&mut self, root: &std::path::Path, key: &K) -> Option<V> {
+        if self.root.as_path() != root {
+            self.entries.clear();
+            self.order.clear();
+            self.root = root.to_path_buf();
+            return None;
+        }
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, root: &std::path::Path, key: K, cap: usize, val: V) {
         if self.root.as_path() != root {
             self.entries.clear();
             self.order.clear();
             self.root = root.to_path_buf();
         }
-        if let Some(hit) = self.entries.get(&key) {
-            return hit.clone();
+        if self.entries.contains_key(&key) {
+            return;
         }
         while self.entries.len() >= cap.max(1) {
             if let Some(oldest) = self.order.pop_front() {
@@ -60,10 +92,8 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedWorkspaceCache<K, V> {
                 break;
             }
         }
-        let val = init();
         self.order.push_back(key.clone());
-        self.entries.insert(key, val.clone());
-        val
+        self.entries.insert(key, val);
     }
 
     fn remove(&mut self, root: &std::path::Path, key: &K) {
@@ -109,17 +139,31 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
         })
         .clone()
     });
-    let slot = {
+    let receipt_key = receipt.to_owned();
+    let (slot, spawn_job): (
+        Option<CachedReceiptMeta>,
+        Option<(CachedReceiptMeta, InFlightGuard)>,
+    ) = {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get_or_insert(root, receipt.to_owned(), RECEIPT_CACHE_MAX, || {
-            let cell = Arc::new(OnceLock::new());
-            let writer = Arc::clone(&cell);
-            let root = root.to_path_buf();
-            let receipt = receipt.to_owned();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
+        if let Some(existing) = guard.get(root, &receipt_key) {
+            (Some(existing), None)
+        } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx().clone()) {
+            let cell: CachedReceiptMeta = Arc::new(OnceLock::new());
+            guard.insert(root, receipt_key, RECEIPT_CACHE_MAX, Arc::clone(&cell));
+            (Some(Arc::clone(&cell)), Some((cell, in_flight)))
+        } else {
+            (None, None)
+        }
+    };
+    if let Some((writer, in_flight)) = spawn_job {
+        let root = root.to_path_buf();
+        let receipt = receipt.to_owned();
+        let fallback_writer = Arc::clone(&writer);
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _in_flight = in_flight;
                 let meta = data::open(&root)
                     .and_then(|db| ai_personas::neural::store::exact(&db, &receipt))
                     .ok()
@@ -163,18 +207,19 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
                         }
                     });
                 let _ = writer.set(meta);
-                ctx.request_repaint();
-            });
-            cell
-        })
-    };
-    slot.get().and_then(Clone::clone)
+            })
+            .is_err()
+        {
+            let _ = fallback_writer.set(None);
+        }
+    }
+    slot.and_then(|cell| cell.get().and_then(Clone::clone))
 }
 
 fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let (raw_status, passed) = classify_receiving_check(check);
+    let (raw_status, passed) = super::super::widgets::classify_receiving_check(check);
     let accent = if passed {
         theme::GREEN
     } else {
@@ -207,7 +252,7 @@ fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
         .and_then(|m| m.elapsed_secs)
         .map(format_elapsed_secs);
 
-    let resp = egui::Frame::new()
+    egui::Frame::new()
         .fill(widgets::dual_wash(p, dark, accent))
         .stroke(Stroke::new(0.85_f32, widgets::dual_border(p, dark, accent)))
         .corner_radius(5)
@@ -241,13 +286,7 @@ fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        ui.label(
-                            RichText::new(&verdict_label)
-                                .monospace()
-                                .size(10.5_f32)
-                                .strong()
-                                .color(ink),
-                        );
+                        ui.label(design::mono_bold(&verdict_label, 10.5_f32).color(ink));
                         if !cmd_text.is_empty() {
                             ui.label(RichText::new("·").small().color(p.muted));
                             ui.add(
@@ -264,9 +303,7 @@ fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
                     });
                 });
             });
-        })
-        .response;
-    paint_left_stripe(ui, resp.rect, 2.5_f32, 3.0_f32, 3.0_f32, ink);
+        });
 }
 
 /// The two ends can belong to the same decision, different people, or even
@@ -284,27 +321,39 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                 })
                 .clone()
             });
-            let result: Linked = {
+            let (slot, spawn_job): (Option<Linked>, Option<(Linked, InFlightGuard)>) = {
                 let mut guard = cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.get_or_insert(&app.root, seq, LINKED_CACHE_MAX, || {
-                    let slot = Arc::new(OnceLock::new());
-                    let reader = Arc::clone(&slot);
-                    let root = app.root.clone();
-                    let reference = reference.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
+                if let Some(existing) = guard.get(&app.root, &seq) {
+                    (Some(existing), None)
+                } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx().clone()) {
+                    let cell: Linked = Arc::new(OnceLock::new());
+                    guard.insert(&app.root, seq, LINKED_CACHE_MAX, Arc::clone(&cell));
+                    (Some(Arc::clone(&cell)), Some((cell, in_flight)))
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some((reader, in_flight)) = spawn_job {
+                let root = app.root.clone();
+                let reference = reference.clone();
+                let fallback_reader = Arc::clone(&reader);
+                if std::thread::Builder::new()
+                    .spawn(move || {
+                        let _in_flight = in_flight;
                         let read = data::open(&root).and_then(|db| {
                             ai_personas::neural::context::read(&db, &reference, None, None)
                         });
                         let _ = reader.set(read.map_err(|e| e.to_string()));
-                        ctx.request_repaint();
-                    });
-                    slot
-                })
-            };
-            match result.get() {
+                    })
+                    .is_err()
+                {
+                    let _ = fallback_reader
+                        .set(Err("Unable to start receiving check reader.".into()));
+                }
+            }
+            match slot.as_ref().and_then(|cell| cell.get()) {
                 None => {
                     let p = theme::palette(ui);
                     design::inline_calm_spinner(ui, 14.0, p.accent);
@@ -332,7 +381,8 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                                     (!work_id.is_empty()).then_some(work_id),
                                 );
                             }
-                            ui.strong(app.label(person));
+                            let p = theme::palette(ui);
+                            ui.label(design::semibold(app.label(person), theme::BODY_TEXT).color(p.text));
                             ui.weak(role);
                             if ui.link("Open choice ↗").on_hover_text(&address).clicked() {
                                 open = Some(address);
@@ -349,41 +399,22 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
     open
 }
 
-pub(super) fn classify_receiving_check(check: &Value) -> (String, bool) {
-    if check["timed_out"] == true {
-        return ("Timed out".to_owned(), false);
-    }
-    if check["cancelled"] == true {
-        return ("Cancelled".to_owned(), false);
-    }
-    if check["process_started"] != true {
-        return ("Did not start".to_owned(), false);
-    }
-    if let Some(code) = check["exit_code"].as_i64() {
-        let missing = check["missing_outputs"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty());
-        let error = check["error"].as_str().unwrap_or("").trim();
-        let passed = !missing
-            && code == 0
-            && error.is_empty()
-            && check["success"].as_bool() != Some(false);
-        let status = if missing {
-            format!("Exit {code} · missing output")
-        } else if !error.is_empty() && code == 0 {
-            format!("Exit {code} · error")
-        } else if !passed && code == 0 {
-            format!("Exit {code} · failed")
-        } else {
-            format!("Exit {code}")
-        };
-        return (status, passed);
-    }
-    ("Interrupted".to_owned(), false)
+fn scoped_purpose_markdown(ui: &mut Ui, text: &str) {
+    ui.scope(|ui| {
+        ui.style_mut().text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(13.0_f32),
+        );
+        ui.style_mut().text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace(12.0_f32),
+        );
+        document::message_markdown(ui, text);
+    });
 }
 
 fn observed(check: &Value) -> (String, Color32) {
-    let (status, passed) = classify_receiving_check(check);
+    let (status, passed) = super::super::widgets::classify_receiving_check(check);
     (
         status,
         if passed {
@@ -428,30 +459,47 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                 .clone()
             });
             let cache_key = (package.reference.clone(), file.clone(), page);
-            let result: Linked = {
+            let (slot, spawn_job): (Option<Linked>, Option<(Linked, InFlightGuard)>) = {
                 let mut guard = cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.get_or_insert(&app.root, cache_key.clone(), LINKED_CACHE_MAX, || {
-                    let slot = Arc::new(OnceLock::new());
-                    let reader = Arc::clone(&slot);
-                    let root = app.root.clone();
-                    let query = PriorChecks {
-                        delivery: package.reference.clone(),
-                        file: (!file.is_empty()).then(|| file.clone()),
-                        offset: page * CHECKS_PER_PAGE,
-                        page_size: CHECKS_PER_PAGE,
-                    };
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
+                if let Some(existing) = guard.get(&app.root, &cache_key) {
+                    (Some(existing), None)
+                } else if let Some(in_flight) = InFlightGuard::try_acquire(ui.ctx().clone()) {
+                    let cell: Linked = Arc::new(OnceLock::new());
+                    guard.insert(
+                        &app.root,
+                        cache_key.clone(),
+                        LINKED_CACHE_MAX,
+                        Arc::clone(&cell),
+                    );
+                    (Some(Arc::clone(&cell)), Some((cell, in_flight)))
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some((reader, in_flight)) = spawn_job {
+                let root = app.root.clone();
+                let query = PriorChecks {
+                    delivery: package.reference.clone(),
+                    file: (!file.is_empty()).then(|| file.clone()),
+                    offset: page * CHECKS_PER_PAGE,
+                    page_size: CHECKS_PER_PAGE,
+                };
+                let fallback_reader = Arc::clone(&reader);
+                if std::thread::Builder::new()
+                    .spawn(move || {
+                        let _in_flight = in_flight;
                         let r = data::open(&root).and_then(|db| prior_checks(&db, None, &query));
                         let _ = reader.set(r.map_err(|e| e.to_string()));
-                        ctx.request_repaint();
-                    });
-                    slot
-                })
-            };
-            let Some(result) = result.get() else {
+                    })
+                    .is_err()
+                {
+                    let _ = fallback_reader
+                        .set(Err("Unable to start earlier runs reader.".into()));
+                }
+            }
+            let Some(result) = slot.as_ref().and_then(|cell| cell.get()) else {
                 let p = theme::palette(ui);
                 design::inline_calm_spinner(ui, 14.0, p.accent);
                 return;
@@ -536,7 +584,9 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                                         (!work_id.is_empty()).then_some(work_id),
                                     );
                                 }
-                                ui.strong(app.label(who));
+                                ui.label(
+                                    design::semibold(app.label(who), theme::BODY_TEXT).color(p.text),
+                                );
                                 status_pill(ui, &label, tint, "Observed status of this earlier run");
                                 if ui.link("Checking choice ↗").clicked() {
                                     open = Some(s(row, "checking_choice").to_owned());
@@ -545,7 +595,10 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                                     open = Some(s(row, "observation").to_owned());
                                 }
                             });
-                            ui.add(egui::Label::new(s(row, "purpose")).wrap());
+                            let purpose = s(row, "purpose");
+                            if !purpose.is_empty() {
+                                scoped_purpose_markdown(ui, purpose);
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 ui.weak(format!("Original issue · {}", app.label(s(row, "issuer"))));
                                 if ui
@@ -618,7 +671,8 @@ impl App {
                             .and_then(|n| n.checked_sub(1))
                             .and_then(|i| package.body["dispatches"].get(i as usize));
                         let receipt_meta = cached_receipt_meta(ui, &self.root, s(check, "receipt"));
-                        let (_, passed) = classify_receiving_check(check);
+                        let (_, passed) =
+                            super::super::widgets::classify_receiving_check(check);
                         let stripe_col = p.ink(if passed {
                             theme::GREEN
                         } else {
@@ -657,7 +711,9 @@ impl App {
                                             (!work_id.is_empty()).then_some(work_id),
                                         );
                                     }
-                                    ui.strong(name);
+                                    ui.label(
+                                        design::semibold(name, theme::BODY_TEXT).color(p.text),
+                                    );
                                     let scope = slip.map_or("Full delivery", |s| {
                                         s["recipient"].as_str().unwrap_or("Dispatch")
                                     });
@@ -668,7 +724,10 @@ impl App {
                                 ui.add_space(3.0_f32);
                                 receipt_status_bar(ui, check, receipt_meta.as_ref());
                                 ui.add_space(2.0_f32);
-                                ui.add(egui::Label::new(s(check, "purpose")).wrap());
+                                let purpose = s(check, "purpose");
+                                if !purpose.is_empty() {
+                                    scoped_purpose_markdown(ui, purpose);
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     let count = check["files_staged"].as_u64().unwrap_or(0);
                                     ui.small(format!(

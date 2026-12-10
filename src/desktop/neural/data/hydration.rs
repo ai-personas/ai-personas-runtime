@@ -1,0 +1,1011 @@
+use super::{
+    assets::{
+        load_active_calls, load_active_effects, load_assets_delivery_only, load_assets_full,
+        load_candidates_and_assessments, load_characters_and_recovery, load_decisions_all_unknown,
+        load_decisions_chunk, load_decisions_live, load_evaluations, load_event_seeds,
+        load_events_after, load_events_before, load_events_newest,
+    },
+    status::{enrich_status, fast_status, load_status_cached},
+    BackfillPhase, BackfillPriority, HydrationState, Monitor, ReadTxGuard, Refresh, Snapshot,
+    SnapshotCache,
+};
+use ai_personas::neural::{self, store};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+const INITIAL_EVENT_WINDOW: i64 = 300;
+const BACKFILL_EVENT_CHUNK: i64 = 2500;
+const BACKFILL_DECISION_CHUNK: i64 = 1200;
+
+struct ToolchainInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for ToolchainInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Monitor {
+    fn reset_workspace_state(&mut self, root: &Path) {
+        self.root = root.to_path_buf();
+        self.connection = None;
+        self.version = None;
+        self.appraisal_deadline = None;
+        self.cache = SnapshotCache::default();
+        self.phase = BackfillPhase::InitialFast;
+        self.priority = None;
+        self.hydration = HydrationState::default();
+        self.total_events = 0;
+        self.loaded_events = 0;
+        self.backfill_before_seq = 0;
+        self.decisions_before_rowid = None;
+        self.decision_live_after_updated = 0;
+        self.decision_live_after_rowid = 0;
+        self.live_preemptions = 0;
+        self.last_cursor = 0;
+        self.last_active.clear();
+        self.last_active_effects.clear();
+        self.working_directory.clear();
+        self.last_toolchain_scan = None;
+        self.last_toolchain = None;
+        self.toolchain_dirty = false;
+    }
+
+    pub fn refresh(&mut self, root: &Path, after: i64, known: &BTreeSet<String>, active: &[Value]) -> neural::Result<Refresh> {
+        if self.root.as_os_str().is_empty() {
+            self.root = root.to_path_buf();
+        } else if self.root != root {
+            self.reset_workspace_state(root);
+        }
+        if self.connection.is_none() {
+            let db = Connection::open_with_flags(root.join("neural.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
+            let _ = db.execute_batch(
+                "PRAGMA trusted_schema = OFF;
+                 PRAGMA query_only = ON;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536;
+                 PRAGMA mmap_size = 2147418112;",
+            );
+            let format: String = db.query_row(
+                "SELECT value FROM metadata WHERE key='format'",
+                [],
+                |row| row.get(0),
+            )?;
+            if format != "neural-runtime-v2" {
+                return Err(neural::failure("Unsupported workspace format"));
+            }
+            self.connection = Some(db);
+        }
+        let version = match self
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.connection = None;
+                return Err(err.into());
+            }
+        };
+        let version_changed = self.version != Some(version);
+        let deadline_reached = self.appraisal_deadline.is_some_and(|time| neural::now() >= time);
+        let mut dir_changed = false;
+        let snapshot = match self.phase {
+            BackfillPhase::InitialFast if after == 0 => {
+                let db = self.connection.as_ref().unwrap();
+                let outcome = match phase0_initial_fast(db, &mut self.cache) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.connection = None;
+                        return Err(err);
+                    }
+                };
+                self.total_events = outcome.total_events;
+                self.loaded_events = outcome.loaded_events;
+                self.backfill_before_seq = outcome.backfill_before_seq;
+                self.decisions_before_rowid = None;
+                self.decision_live_after_updated = outcome.decision_live_after_updated;
+                self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                self.hydration = outcome.snapshot.hydration.clone();
+                self.phase = BackfillPhase::HeavyMetadata;
+                self.live_preemptions = 0;
+                self.appraisal_deadline =
+                    next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                self.version = Some(version);
+                self.last_cursor = outcome.snapshot.cursor;
+                self.last_active = outcome.snapshot.active.clone();
+                self.last_active_effects = outcome.snapshot.active_effects.clone();
+                if self.working_directory != outcome.snapshot.directory {
+                    self.working_directory = outcome.snapshot.directory.clone();
+                    dir_changed = true;
+                }
+                Some(outcome.snapshot)
+            }
+            BackfillPhase::InitialFast => {
+                let db = self.connection.as_ref().unwrap();
+                let outcome = match steady_state_snapshot(
+                    db,
+                    after,
+                    known,
+                    &mut self.cache,
+                    DecisionScanMode::AllUnknown,
+                    &HydrationState::complete(),
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    false,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.connection = None;
+                        return Err(err);
+                    }
+                };
+                self.decision_live_after_updated = outcome.decision_live_after_updated;
+                self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                self.total_events = outcome.total_events;
+                self.loaded_events = outcome.loaded_events;
+                self.backfill_before_seq = outcome.backfill_before_seq;
+                self.hydration = outcome.snapshot.hydration.clone();
+                self.phase = BackfillPhase::Complete;
+                self.priority = None;
+                self.live_preemptions = 0;
+                self.appraisal_deadline =
+                    next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                self.version = Some(version);
+                self.last_cursor = outcome.snapshot.cursor;
+                self.last_active = outcome.snapshot.active.clone();
+                self.last_active_effects = outcome.snapshot.active_effects.clone();
+                if self.working_directory != outcome.snapshot.directory {
+                    self.working_directory = outcome.snapshot.directory.clone();
+                    dir_changed = true;
+                }
+                Some(outcome.snapshot)
+            }
+            BackfillPhase::HeavyMetadata => {
+                let db = self.connection.as_ref().unwrap();
+                let outcome = match phase1_heavy_metadata(
+                    db,
+                    after,
+                    known,
+                    version_changed,
+                    self.decision_live_after_updated,
+                    self.decision_live_after_rowid,
+                    &self.hydration,
+                    self.loaded_events,
+                    self.total_events,
+                    self.backfill_before_seq,
+                    &mut self.cache,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.connection = None;
+                        return Err(err);
+                    }
+                };
+                self.decision_live_after_updated = outcome.decision_live_after_updated;
+                self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                self.loaded_events = outcome.loaded_events;
+                self.total_events = outcome.total_events;
+                self.backfill_before_seq = outcome.backfill_before_seq;
+                self.hydration = outcome.snapshot.hydration.clone();
+                if matches!(
+                    self.priority,
+                    Some(BackfillPriority::Assets | BackfillPriority::FullStatus)
+                ) {
+                    self.priority = None;
+                }
+                self.phase = if self.hydration.is_complete() {
+                    self.priority = None;
+                    BackfillPhase::Complete
+                } else {
+                    BackfillPhase::EventsAndDecisions
+                };
+                self.live_preemptions = 0;
+                self.appraisal_deadline =
+                    next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                self.version = Some(version);
+                self.last_cursor = outcome.snapshot.cursor;
+                self.last_active = outcome.snapshot.active.clone();
+                self.last_active_effects = outcome.snapshot.active_effects.clone();
+                if self.working_directory != outcome.snapshot.directory {
+                    self.working_directory = outcome.snapshot.directory.clone();
+                    dir_changed = true;
+                }
+                Some(outcome.snapshot)
+            }
+            BackfillPhase::EventsAndDecisions => {
+                if self.hydration.is_complete() {
+                    self.phase = BackfillPhase::Complete;
+                    self.priority = None;
+                    if !version_changed && !deadline_reached {
+                        None
+                    } else {
+                        let db = self.connection.as_ref().unwrap();
+                        let outcome = match steady_state_snapshot(
+                            db,
+                            after,
+                            known,
+                            &mut self.cache,
+                            DecisionScanMode::Incremental {
+                                after_updated: self.decision_live_after_updated,
+                                after_rowid: self.decision_live_after_rowid,
+                            },
+                            &self.hydration,
+                            self.loaded_events,
+                            self.total_events,
+                            self.backfill_before_seq,
+                            self.decisions_before_rowid,
+                            self.priority,
+                            false,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(err) => {
+                                self.connection = None;
+                                return Err(err);
+                            }
+                        };
+                        self.decision_live_after_updated = outcome.decision_live_after_updated;
+                        self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                        self.loaded_events = outcome.loaded_events;
+                        self.total_events = outcome.total_events;
+                        self.backfill_before_seq = outcome.backfill_before_seq;
+                        self.hydration = outcome.snapshot.hydration.clone();
+                        self.appraisal_deadline =
+                            next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                        self.version = Some(version);
+                        self.last_cursor = outcome.snapshot.cursor;
+                        self.last_active = outcome.snapshot.active.clone();
+                        self.last_active_effects = outcome.snapshot.active_effects.clone();
+                        if self.working_directory != outcome.snapshot.directory {
+                            self.working_directory = outcome.snapshot.directory.clone();
+                            dir_changed = true;
+                        }
+                        Some(outcome.snapshot)
+                    }
+                } else if version_changed || deadline_reached {
+                    let also_backfill = self.live_preemptions >= 4;
+                    let db = self.connection.as_ref().unwrap();
+                    let outcome = match steady_state_snapshot(
+                        db,
+                        after,
+                        known,
+                        &mut self.cache,
+                        DecisionScanMode::Incremental {
+                            after_updated: self.decision_live_after_updated,
+                            after_rowid: self.decision_live_after_rowid,
+                        },
+                        &self.hydration,
+                        self.loaded_events,
+                        self.total_events,
+                        self.backfill_before_seq,
+                        self.decisions_before_rowid,
+                        self.priority,
+                        also_backfill,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.connection = None;
+                            return Err(err);
+                        }
+                    };
+                    self.decision_live_after_updated = outcome.decision_live_after_updated;
+                    self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                    self.loaded_events = outcome.loaded_events;
+                    self.total_events = outcome.total_events;
+                    self.backfill_before_seq = outcome.backfill_before_seq;
+                    self.decisions_before_rowid = outcome.decisions_before_rowid;
+                    self.hydration = outcome.snapshot.hydration.clone();
+                    if outcome.clear_priority {
+                        self.priority = None;
+                    }
+                    if also_backfill {
+                        self.live_preemptions = 0;
+                    } else {
+                        self.live_preemptions = self.live_preemptions.saturating_add(1);
+                    }
+                    if self.hydration.is_complete() {
+                        self.phase = BackfillPhase::Complete;
+                        self.priority = None;
+                    }
+                    self.appraisal_deadline =
+                        next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                    self.version = Some(version);
+                    self.last_cursor = outcome.snapshot.cursor;
+                    self.last_active = outcome.snapshot.active.clone();
+                    self.last_active_effects = outcome.snapshot.active_effects.clone();
+                    if self.working_directory != outcome.snapshot.directory {
+                        self.working_directory = outcome.snapshot.directory.clone();
+                        dir_changed = true;
+                    }
+                    Some(outcome.snapshot)
+                } else {
+                    self.live_preemptions = 0;
+                    let db = self.connection.as_ref().unwrap();
+                    let outcome = match phase2_backfill_chunk(
+                        db,
+                        known,
+                        &self.hydration,
+                        self.loaded_events,
+                        self.total_events,
+                        self.backfill_before_seq,
+                        self.decisions_before_rowid,
+                        self.priority,
+                        self.last_cursor,
+                        &self.cache,
+                        &self.last_active,
+                        &self.last_active_effects,
+                        &self.working_directory,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.connection = None;
+                            return Err(err);
+                        }
+                    };
+                    self.loaded_events = outcome.loaded_events;
+                    self.total_events = outcome.total_events;
+                    self.backfill_before_seq = outcome.backfill_before_seq;
+                    self.decisions_before_rowid = outcome.decisions_before_rowid;
+                    self.hydration = outcome.snapshot.hydration.clone();
+                    if outcome.clear_priority {
+                        self.priority = None;
+                    }
+                    if self.hydration.is_complete() {
+                        self.phase = BackfillPhase::Complete;
+                        self.priority = None;
+                    }
+                    Some(outcome.snapshot)
+                }
+            }
+            BackfillPhase::Complete => {
+                if !version_changed && !deadline_reached {
+                    None
+                } else {
+                    let db = self.connection.as_ref().unwrap();
+                    let outcome = match steady_state_snapshot(
+                        db,
+                        after,
+                        known,
+                        &mut self.cache,
+                        DecisionScanMode::Incremental {
+                            after_updated: self.decision_live_after_updated,
+                            after_rowid: self.decision_live_after_rowid,
+                        },
+                        &self.hydration,
+                        self.loaded_events,
+                        self.total_events,
+                        self.backfill_before_seq,
+                        self.decisions_before_rowid,
+                        None,
+                        false,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.connection = None;
+                            return Err(err);
+                        }
+                    };
+                    self.decision_live_after_updated = outcome.decision_live_after_updated;
+                    self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                    self.loaded_events = outcome.loaded_events;
+                    self.total_events = outcome.total_events;
+                    self.backfill_before_seq = outcome.backfill_before_seq;
+                    self.hydration = outcome.snapshot.hydration.clone();
+                    self.appraisal_deadline =
+                        next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                    self.version = Some(version);
+                    self.last_cursor = outcome.snapshot.cursor;
+                    self.last_active = outcome.snapshot.active.clone();
+                    self.last_active_effects = outcome.snapshot.active_effects.clone();
+                    if self.working_directory != outcome.snapshot.directory {
+                        self.working_directory = outcome.snapshot.directory.clone();
+                        dir_changed = true;
+                    }
+                    Some(outcome.snapshot)
+                }
+            }
+        };
+        if version_changed || dir_changed {
+            self.toolchain_dirty = true;
+        }
+        if dir_changed {
+            self.last_toolchain_scan = None;
+        }
+        let mut toolchain = None;
+        if self.working_directory.as_os_str().is_empty() {
+            let empty = ai_personas::neural::context::WorkspaceToolchain::default();
+            if dir_changed || self.last_toolchain.as_ref() != Some(&empty) {
+                self.last_toolchain = Some(empty.clone());
+                toolchain = Some(empty);
+            }
+            self.toolchain_dirty = false;
+        } else {
+            if let Ok(mut guard) = self.toolchain_result.try_lock() {
+                if let Some((scanned_dir, scanned)) = guard.take() {
+                    if scanned_dir == self.working_directory
+                        && self.last_toolchain.as_ref() != Some(&scanned)
+                    {
+                        self.last_toolchain = Some(scanned.clone());
+                        toolchain = Some(scanned);
+                    }
+                }
+            }
+            let should_spawn = match self.last_toolchain_scan {
+                None => true,
+                Some(last) => {
+                    let elapsed = last.elapsed();
+                    (self.toolchain_dirty && elapsed >= std::time::Duration::from_secs(5))
+                        || elapsed >= std::time::Duration::from_secs(30)
+                }
+            };
+            if should_spawn
+                && self
+                    .toolchain_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.last_toolchain_scan = Some(std::time::Instant::now());
+                self.toolchain_dirty = false;
+                let dir = self.working_directory.clone();
+                let slot = Arc::clone(&self.toolchain_result);
+                let in_flight = Arc::clone(&self.toolchain_in_flight);
+                let spawned = std::thread::Builder::new()
+                    .name("toolchain-scan".into())
+                    .spawn(move || {
+                        let _guard = ToolchainInFlightGuard(in_flight);
+                        let scanned =
+                            ai_personas::neural::context::scan_workspace_toolchain(&dir)
+                                .unwrap_or_default();
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some((dir, scanned));
+                        }
+                    });
+                if spawned.is_err() {
+                    self.toolchain_in_flight.store(false, Ordering::Release);
+                }
+            }
+        }
+        let calls = snapshot.as_ref().map_or(active, |s| &s.active);
+        let db = self.connection.as_ref().unwrap();
+        let runner = neural::live::observe_runner(root, db);
+        let streams = calls.iter()
+            .filter(|c| matches!(c["state"].as_str(), Some("dispatched" | "probe_dispatched")))
+            .filter_map(|c| {
+                let id = c["id"].as_str()?;
+                let mut progress = neural::live::read(root, id)?;
+                if progress.reply_draft.is_some() {
+                    let (work, actor) = (c["work"].as_str()?, c["actor"].as_str()?);
+                    if c["state"] != "dispatched" || c["stage"] != "ordinary"
+                        || !runner.has_worker(work, actor)
+                        || !matches!(store::stopped(db, work, actor), Ok(None)) {
+                        progress.reply_draft = None;
+                    }
+                }
+                Some((id.to_owned(), progress))
+            }).collect();
+        Ok(Refresh { snapshot, streams, runner, toolchain, stage: None, home_index: None })
+    }
+}
+
+fn next_appraisal_deadline(provenance: &BTreeMap<(String, String), Value>) -> Option<i64> {
+    provenance
+        .values()
+        .map(|p| &p["reconsideration"])
+        .filter(|review| review["time_reached"] == false)
+        .filter_map(|review| review["at_unix"].as_i64())
+        .min()
+}
+
+struct Phase0Outcome {
+    snapshot: Snapshot,
+    total_events: usize,
+    loaded_events: usize,
+    backfill_before_seq: i64,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+}
+
+fn phase0_initial_fast(
+    db: &Connection,
+    cache: &mut SnapshotCache,
+) -> neural::Result<Phase0Outcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let (status, directory) = fast_status(db)?;
+    let (active, uncertain_calls) = load_active_calls(db, cache)?;
+    let active_effects = load_active_effects(db, &status)?;
+    let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    let total_events: usize = db
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?
+        .max(0) as usize;
+    let events = load_events_newest(db, INITIAL_EVENT_WINDOW)?;
+    let loaded_events = events.len();
+    let oldest_loaded_seq = events
+        .first()
+        .and_then(|e| e["event"].as_i64())
+        .unwrap_or(0);
+    let events_complete = loaded_events >= total_events || oldest_loaded_seq <= 1;
+    let seeds = load_event_seeds(db)?;
+    let (assets, assets_version, assets_complete, assets_replaced) =
+        load_assets_delivery_only(db, &status, cache)?;
+    let (characters, inference_recovery, characters_complete) =
+        load_characters_and_recovery(db, &status, cache, true)?;
+    let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, true)?;
+    let has_any_accepted: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocations WHERE state='accepted')",
+        [],
+        |r| r.get(0),
+    )?;
+    let decision_live_after_updated: i64 = db.query_row(
+        "SELECT COALESCE(MAX(updated),0) FROM invocations WHERE state='accepted'",
+        [],
+        |r| r.get(0),
+    )?;
+    let decision_live_after_rowid: i64 = db.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM invocations",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
+
+    let hydration = HydrationState {
+        status_complete: false,
+        assets_complete,
+        characters_complete,
+        decisions_complete: !has_any_accepted,
+        events_complete,
+        loaded_events,
+        total_events,
+        oldest_loaded_seq,
+    };
+    Ok(Phase0Outcome {
+        snapshot: Snapshot {
+            status,
+            events,
+            older_events: Vec::new(),
+            event_seeds: Some(seeds),
+            hydration,
+            is_backfill_only: false,
+            assets_replaced,
+            cursor,
+            assets,
+            assets_version,
+            characters,
+            evaluations,
+            appraisal_provenance,
+            candidates: Vec::new(),
+            assessments: Vec::new(),
+            character_decisions: Vec::new(),
+            active,
+            uncertain_calls,
+            inference_recovery,
+            active_effects,
+            directory,
+        },
+        total_events,
+        loaded_events,
+        backfill_before_seq: oldest_loaded_seq,
+        decision_live_after_updated,
+        decision_live_after_rowid,
+    })
+}
+
+struct Phase1Outcome {
+    snapshot: Snapshot,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    loaded_events: usize,
+    total_events: usize,
+    backfill_before_seq: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase1_heavy_metadata(
+    db: &Connection,
+    after: i64,
+    known_decisions: &BTreeSet<String>,
+    version_changed: bool,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    prior_hydration: &HydrationState,
+    prior_loaded_events: usize,
+    prior_total_events: usize,
+    prior_before_seq: i64,
+    cache: &mut SnapshotCache,
+) -> neural::Result<Phase1Outcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let (mut status, directory) = load_status_cached(db, cache)?;
+    enrich_status(db, &mut status)?;
+    let events = load_events_after(db, after)?;
+    let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
+    let (characters, inference_recovery, _) =
+        load_characters_and_recovery(db, &status, cache, false)?;
+    let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, false)?;
+    let (candidates, assessments) = load_candidates_and_assessments(db, cache)?;
+    let (character_decisions, next_updated, next_rowid) = if version_changed {
+        load_decisions_live(
+            db,
+            decision_live_after_updated,
+            decision_live_after_rowid,
+            known_decisions,
+        )?
+    } else {
+        (
+            Vec::new(),
+            decision_live_after_updated,
+            decision_live_after_rowid,
+        )
+    };
+    let (active, uncertain_calls) = load_active_calls(db, cache)?;
+    let active_effects = load_active_effects(db, &status)?;
+    tx.commit()?;
+
+    let loaded_events = prior_loaded_events + events.len();
+    let total_events = (prior_total_events + events.len()).max(loaded_events);
+    let backfill_before_seq = if prior_before_seq == 0 {
+        events
+            .first()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0)
+    } else {
+        prior_before_seq
+    };
+    let hydration = HydrationState {
+        status_complete: true,
+        assets_complete: true,
+        characters_complete: true,
+        decisions_complete: prior_hydration.decisions_complete,
+        events_complete: prior_hydration.events_complete,
+        loaded_events,
+        total_events,
+        oldest_loaded_seq: backfill_before_seq,
+    };
+
+    Ok(Phase1Outcome {
+        snapshot: Snapshot {
+            status,
+            events,
+            older_events: Vec::new(),
+            event_seeds: None,
+            hydration,
+            is_backfill_only: false,
+            assets_replaced,
+            cursor,
+            assets,
+            assets_version,
+            characters,
+            evaluations,
+            appraisal_provenance,
+            candidates,
+            assessments,
+            character_decisions,
+            active,
+            uncertain_calls,
+            inference_recovery,
+            active_effects,
+            directory,
+        },
+        decision_live_after_updated: next_updated,
+        decision_live_after_rowid: next_rowid,
+        loaded_events,
+        total_events,
+        backfill_before_seq,
+    })
+}
+
+struct BackfillChunkOutcome {
+    snapshot: Snapshot,
+    loaded_events: usize,
+    total_events: usize,
+    backfill_before_seq: i64,
+    decisions_before_rowid: Option<i64>,
+    clear_priority: bool,
+}
+
+fn choose_backfill_decisions(
+    hydration: &HydrationState,
+    priority: Option<BackfillPriority>,
+) -> bool {
+    match priority {
+        Some(BackfillPriority::Decisions) if !hydration.decisions_complete => true,
+        Some(BackfillPriority::Events) if !hydration.events_complete => false,
+        _ => hydration.events_complete && !hydration.decisions_complete,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase2_backfill_chunk(
+    db: &Connection,
+    known_decisions: &BTreeSet<String>,
+    prior_hydration: &HydrationState,
+    prior_loaded_events: usize,
+    prior_total_events: usize,
+    prior_before_seq: i64,
+    prior_decisions_before_rowid: Option<i64>,
+    priority: Option<BackfillPriority>,
+    last_cursor: i64,
+    cache: &SnapshotCache,
+    last_active: &[Value],
+    last_active_effects: &[Value],
+    working_directory: &Path,
+) -> neural::Result<BackfillChunkOutcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let mut hydration = prior_hydration.clone();
+    let mut loaded_events = prior_loaded_events;
+    let mut total_events = prior_total_events;
+    let mut backfill_before_seq = prior_before_seq;
+    let mut decisions_before_rowid = prior_decisions_before_rowid;
+    let mut older_events = Vec::new();
+    let mut character_decisions = Vec::new();
+    let mut clear_priority = false;
+
+    if choose_backfill_decisions(&hydration, priority) {
+        let (chunk, min_rowid, has_more) = load_decisions_chunk(
+            db,
+            decisions_before_rowid,
+            BACKFILL_DECISION_CHUNK,
+            known_decisions,
+            None,
+        )?;
+        character_decisions = chunk;
+        if let Some(min_id) = min_rowid {
+            decisions_before_rowid = Some(min_id);
+        }
+        if !has_more || min_rowid.is_none_or(|id| id <= 1) {
+            hydration.decisions_complete = true;
+            if priority == Some(BackfillPriority::Decisions) {
+                clear_priority = true;
+            }
+        }
+    } else if !hydration.events_complete {
+        let (chunk, has_more) =
+            load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK, cache)?;
+        let oldest = chunk
+            .first()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0);
+        loaded_events += chunk.len();
+        total_events = total_events.max(loaded_events);
+        if oldest > 0 {
+            backfill_before_seq = oldest;
+        }
+        if !has_more || oldest <= 1 || chunk.is_empty() {
+            hydration.events_complete = true;
+            if priority == Some(BackfillPriority::Events) {
+                clear_priority = true;
+            }
+        }
+        older_events = chunk;
+    }
+    tx.commit()?;
+
+    hydration.loaded_events = loaded_events;
+    hydration.total_events = total_events;
+    hydration.oldest_loaded_seq = backfill_before_seq;
+
+    Ok(BackfillChunkOutcome {
+        snapshot: Snapshot {
+            status: Value::Null,
+            events: Vec::new(),
+            older_events,
+            event_seeds: None,
+            hydration,
+            is_backfill_only: true,
+            assets_replaced: false,
+            cursor: last_cursor,
+            assets: cache.cached_assets.clone(),
+            assets_version: cache.assets_version,
+            characters: BTreeMap::new(),
+            evaluations: BTreeMap::new(),
+            appraisal_provenance: BTreeMap::new(),
+            candidates: Vec::new(),
+            assessments: Vec::new(),
+            character_decisions,
+            active: last_active.to_vec(),
+            uncertain_calls: Vec::new(),
+            inference_recovery: BTreeMap::new(),
+            active_effects: last_active_effects.to_vec(),
+            directory: working_directory.to_path_buf(),
+        },
+        loaded_events,
+        total_events,
+        backfill_before_seq,
+        decisions_before_rowid,
+        clear_priority,
+    })
+}
+
+enum DecisionScanMode {
+    AllUnknown,
+    Incremental { after_updated: i64, after_rowid: i64 },
+}
+
+struct SteadyOutcome {
+    snapshot: Snapshot,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    loaded_events: usize,
+    total_events: usize,
+    backfill_before_seq: i64,
+    decisions_before_rowid: Option<i64>,
+    clear_priority: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steady_state_snapshot(
+    db: &Connection,
+    after: i64,
+    known_decisions: &BTreeSet<String>,
+    cache: &mut SnapshotCache,
+    decision_mode: DecisionScanMode,
+    prior_hydration: &HydrationState,
+    prior_loaded_events: usize,
+    prior_total_events: usize,
+    prior_before_seq: i64,
+    prior_decisions_before_rowid: Option<i64>,
+    priority: Option<BackfillPriority>,
+    also_backfill: bool,
+) -> neural::Result<SteadyOutcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let (mut status, directory) = load_status_cached(db, cache)?;
+    enrich_status(db, &mut status)?;
+    // Each new tool result is verified once, then reduced to outcome metadata.
+    // Keep commands, log bodies and provider payloads out of the activity feed.
+    let events = load_events_after(db, after)?;
+    if !events.is_empty() && !cache.dissolved_provenance.is_empty() {
+        let touched: HashSet<&str> = events
+            .iter()
+            .filter_map(|e| e["work"].as_str())
+            .collect();
+        if !touched.is_empty() {
+            cache
+                .dissolved_provenance
+                .retain(|(work, _), _| !touched.contains(work.as_str()));
+        }
+    }
+    let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
+    let (characters, inference_recovery, _) =
+        load_characters_and_recovery(db, &status, cache, false)?;
+    let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, false)?;
+    let (candidates, assessments) = load_candidates_and_assessments(db, cache)?;
+
+    let (mut character_decisions, next_updated, next_rowid) = match decision_mode {
+        DecisionScanMode::AllUnknown => load_decisions_all_unknown(db, known_decisions)?,
+        DecisionScanMode::Incremental {
+            after_updated,
+            after_rowid,
+        } => load_decisions_live(db, after_updated, after_rowid, known_decisions)?,
+    };
+
+    let mut hydration = prior_hydration.clone();
+    hydration.status_complete = true;
+    hydration.assets_complete = true;
+    hydration.characters_complete = true;
+
+    let (mut loaded_events, mut total_events, mut backfill_before_seq) =
+        if matches!(decision_mode, DecisionScanMode::AllUnknown) {
+            let total: usize = db
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?
+                .max(0) as usize;
+            let oldest: i64 =
+                db.query_row("SELECT COALESCE(MIN(seq),0) FROM events", [], |r| r.get(0))?;
+            hydration.decisions_complete = true;
+            hydration.events_complete = true;
+            (total, total, oldest)
+        } else {
+            let loaded = prior_loaded_events + events.len();
+            let total = (prior_total_events + events.len()).max(loaded);
+            let before = if prior_before_seq == 0 {
+                events
+                    .first()
+                    .and_then(|e| e["event"].as_i64())
+                    .unwrap_or(0)
+            } else {
+                prior_before_seq
+            };
+            (loaded, total, before)
+        };
+
+    let mut decisions_before_rowid = prior_decisions_before_rowid;
+    let mut older_events = Vec::new();
+    let mut clear_priority = false;
+    if also_backfill && !hydration.is_complete() {
+        if choose_backfill_decisions(&hydration, priority) {
+            let live_seen: HashSet<String> = character_decisions
+                .iter()
+                .filter_map(|d| d["invocation"].as_str().map(str::to_owned))
+                .collect();
+            let (mut chunk, min_rowid, has_more) = load_decisions_chunk(
+                db,
+                decisions_before_rowid,
+                BACKFILL_DECISION_CHUNK,
+                known_decisions,
+                Some(&live_seen),
+            )?;
+            character_decisions.append(&mut chunk);
+            if let Some(min_id) = min_rowid {
+                decisions_before_rowid = Some(min_id);
+            }
+            if !has_more || min_rowid.is_none_or(|id| id <= 1) {
+                hydration.decisions_complete = true;
+                if priority == Some(BackfillPriority::Decisions) {
+                    clear_priority = true;
+                }
+            }
+        } else if !hydration.events_complete {
+            let (chunk, has_more) =
+                load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK, cache)?;
+            let oldest = chunk
+                .first()
+                .and_then(|e| e["event"].as_i64())
+                .unwrap_or(0);
+            loaded_events += chunk.len();
+            total_events = total_events.max(loaded_events);
+            if oldest > 0 {
+                backfill_before_seq = oldest;
+            }
+            if !has_more || oldest <= 1 || chunk.is_empty() {
+                hydration.events_complete = true;
+                if priority == Some(BackfillPriority::Events) {
+                    clear_priority = true;
+                }
+            }
+            older_events = chunk;
+        }
+    }
+
+    let (active, uncertain_calls) = load_active_calls(db, cache)?;
+    let active_effects = load_active_effects(db, &status)?;
+    tx.commit()?;
+
+    hydration.loaded_events = loaded_events;
+    hydration.total_events = total_events;
+    hydration.oldest_loaded_seq = backfill_before_seq;
+
+    Ok(SteadyOutcome {
+        snapshot: Snapshot {
+            status,
+            events,
+            older_events,
+            event_seeds: None,
+            hydration,
+            is_backfill_only: false,
+            assets_replaced,
+            cursor,
+            assets,
+            assets_version,
+            characters,
+            evaluations,
+            appraisal_provenance,
+            candidates,
+            assessments,
+            character_decisions,
+            active,
+            uncertain_calls,
+            inference_recovery,
+            active_effects,
+            directory,
+        },
+        decision_live_after_updated: next_updated,
+        decision_live_after_rowid: next_rowid,
+        loaded_events,
+        total_events,
+        backfill_before_seq,
+        decisions_before_rowid,
+        clear_priority,
+    })
+}

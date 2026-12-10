@@ -32,7 +32,7 @@ enum SelectedCache {
 #[derive(Default)]
 struct AssetPathsCache {
     stamp: Option<(u64, usize)>,
-    paths: HashMap<String, String>,
+    meta: HashMap<String, (String, Option<u64>)>,
 }
 
 #[derive(Default)]
@@ -54,6 +54,8 @@ struct CachedDeliveryCheck {
     issued_resolved: bool,
     summary_all_passed: bool,
     summary_has_issues: bool,
+    summary_passed: usize,
+    summary_issues: usize,
     summary_hover: String,
     badge: Option<(String, Color32, String)>,
     issued_time: Option<(String, String)>,
@@ -92,6 +94,8 @@ pub(super) struct Inbox {
     tab: InboxTab,
     request_filter: RequestFilter,
     show_all_paused: bool,
+    show_scroll_cue: bool,
+    pending_scroll_y: Option<f32>,
     selected: String,
     selected_cache: Option<SelectedCache>,
     messages_page: usize,
@@ -199,6 +203,25 @@ enum RequestCardAction {
     OpenPerson(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestCardContext {
+    Inbox,
+    Profile,
+}
+
+fn request_card_badge(
+    ui: &mut Ui,
+    context: RequestCardContext,
+    text: &str,
+    color: Color32,
+    hover: &str,
+) {
+    match context {
+        RequestCardContext::Inbox => pill_badge(ui, text, color, hover),
+        RequestCardContext::Profile => widgets::micro_badge(ui, text, color, hover),
+    }
+}
+
 fn delivery_is_unreviewed(status: &Value, href: &str) -> bool {
     let review = &status["delivery_reviews"][href];
     review["decision_count"].as_u64().unwrap_or(0) == 0 && review["accepted"].as_bool().is_none()
@@ -215,6 +238,42 @@ fn short_utc(utc: &str) -> String {
         }
     }
     utc.to_owned()
+}
+
+fn format_unix_date_time_utc(ts: i64) -> String {
+    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+fn event_date_time_label(event: &Value) -> String {
+    if let Some(utc) = event["created_utc"].as_str().filter(|u| !u.trim().is_empty()) {
+        short_utc(utc)
+    } else if let Some(ts) = event["created"].as_i64().filter(|&ts| ts > 0) {
+        format_unix_date_time_utc(ts)
+    } else {
+        String::new()
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(path)
 }
 
 /// Atomic self-measured pill badge so `horizontal_wrapped` wraps cleanly with zero overflow.
@@ -260,12 +319,7 @@ fn triage_section(ui: &mut Ui, title_txt: &str, detail: &str, tint: Color32) {
     let p = theme::palette(ui);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
-        ui.label(
-            RichText::new(title_txt)
-                .size(15.5_f32)
-                .strong()
-                .color(p.text),
-        );
+        ui.label(design::semibold(title_txt, 15.5_f32).color(p.text));
         if !detail.is_empty() {
             pill_badge(ui, detail, tint, "");
         }
@@ -306,113 +360,255 @@ fn triage_card(ui: &mut Ui, accent: Color32, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn context_strip(ui: &mut Ui, rail_color: Color32, add: impl FnOnce(&mut Ui)) {
+fn context_strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
-    let rail = p.ink(rail_color);
-    let resp = egui::Frame::new()
+    egui::Frame::new()
         .fill(p.field)
         .stroke(Stroke::new(0.75_f32, p.border))
         .corner_radius(6)
-        .inner_margin(egui::Margin {
-            left: 10,
-            right: 9,
-            top: 5,
-            bottom: 5,
-        })
+        .inner_margin(egui::Margin::symmetric(9, 5))
         .show(ui, |ui| {
             let inner_w = ui.available_width().max(80.0_f32);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             add(ui);
-        })
-        .response;
-    let r = resp.rect;
-    if r.height() > 10.0_f32 {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(r.left() + 1.0_f32, r.top() + 4.0_f32),
-                egui::pos2(r.left() + 3.0_f32, r.bottom() - 4.0_f32),
-            ),
-            1.0_f32,
-            rail.gamma_multiply(0.85_f32),
-        );
-    }
+        });
 }
 
-fn paint_format_spectrum_bar(
+fn artifact_chip(
     ui: &mut Ui,
-    format_counts: &BTreeMap<&'static str, (usize, Color32)>,
-    total_files: usize,
+    path: &str,
+    bytes: Option<u64>,
+    reference: &str,
+    clickable: bool,
+) -> egui::Response {
+    let p = theme::palette(ui);
+    let (tag, col) = widgets::format_pill(path);
+    let base_name = path_basename(path);
+    let size_txt = bytes.map(crate::desktop::fmt::format_bytes);
+    let tag_fill = p.wash(col);
+    let tag_ink = p.ink_on(col, tag_fill);
+    let id = ui.make_persistent_id(("inbox-artifact-chip", reference, path));
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
+    let max_name_w = (ui.available_width() - 120.0_f32).clamp(90.0_f32, 340.0_f32);
+    let frame = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let tag_galley = ui.painter().layout_no_wrap(
+                    tag.to_owned(),
+                    FontId::monospace(10.0_f32),
+                    tag_ink,
+                );
+                let tsz = tag_galley.size();
+                let (tag_rect, _) = ui.allocate_exact_size(
+                    egui::vec2((tsz.x + 8.0_f32).ceil(), (tsz.y + 3.0_f32).ceil()),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect(
+                    tag_rect,
+                    4.0_f32,
+                    tag_fill,
+                    Stroke::new(0.75_f32, p.border_for(col)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().galley(
+                    egui::pos2(
+                        tag_rect.center().x - tsz.x * 0.5_f32,
+                        tag_rect.center().y - tsz.y * 0.5_f32,
+                    ),
+                    tag_galley,
+                    tag_ink,
+                );
+                let name_galley = egui::WidgetText::from(
+                    design::medium(base_name, theme::SMALL_TEXT).color(p.text),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    max_name_w,
+                    egui::FontSelection::Default,
+                );
+                let nsz = name_galley.size();
+                let (name_rect, _) = ui.allocate_exact_size(nsz, egui::Sense::hover());
+                ui.painter().galley(name_rect.min, name_galley, p.text);
+                if let Some(ref sz_str) = size_txt {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("· {sz_str}"))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .selectable(false),
+                    );
+                }
+            });
+        });
+    let rect = frame.response.rect;
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let mut resp = ui.interact(rect, id, sense);
+    if clickable {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let hovered = clickable && (resp.hovered() || resp.has_focus());
+    let fill = if hovered { p.hover } else { p.field };
+    let border = if hovered {
+        Stroke::new(1.0_f32, p.ink(col).gamma_multiply(0.75_f32))
+    } else {
+        Stroke::new(0.8_f32, p.border)
+    };
+    let corner = egui::CornerRadius::same(6);
+    ui.painter().set(
+        bg_slot,
+        egui::Shape::Vec(vec![
+            egui::epaint::RectShape::filled(rect, corner, fill).into(),
+            egui::epaint::RectShape::stroke(rect, corner, border, egui::StrokeKind::Inside).into(),
+        ]),
+    );
+    resp.on_hover_ui(|ui| {
+        ui.label(path);
+        if let Some(sz) = bytes {
+            ui.weak(format!(
+                "{} ({})",
+                crate::desktop::fmt::format_bytes(sz),
+                counted(sz, "byte", "bytes")
+            ));
+        }
+        if !reference.is_empty() && reference != path {
+            ui.weak(reference);
+        }
+        if clickable {
+            ui.weak("Click to open file");
+        }
+    })
+}
+
+fn paint_format_pill_with_files(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    compact: bool,
+    on_hover: impl FnOnce(&mut Ui),
 ) {
-    if total_files == 0 || format_counts.is_empty() {
+    let p = theme::palette(ui);
+    let base_ink = p.ink(color);
+    let font_size = if compact { 10.5_f32 } else { 11.0_f32 };
+    let galley = egui::WidgetText::from(design::mono_bold(label, font_size)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let pad = if compact {
+        egui::vec2(5.5_f32, 2.0_f32)
+    } else {
+        egui::vec2(6.5_f32, 2.5_f32)
+    };
+    let size = galley.size() + pad * 2.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let fill = base_ink.gamma_multiply(0.11_f32);
+    let text_ink = p.ink_on(color, fill);
+    ui.painter().rect(
+        rect,
+        5,
+        fill,
+        Stroke::new(0.8_f32, base_ink.gamma_multiply(0.38_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        text_ink,
+    );
+    resp.on_hover_ui(on_hover);
+}
+
+fn paint_multi_file_format_pills(
+    ui: &mut Ui,
+    file_items: &[(String, String)],
+    compact: bool,
+) {
+    if file_items.is_empty() {
         return;
     }
     let p = theme::palette(ui);
-    let mut entries: Vec<(&'static str, usize, Color32)> = format_counts
-        .iter()
-        .map(|(&tag, &(count, col))| (tag, count, col))
+    let mut grouped: BTreeMap<&'static str, (Color32, Vec<&str>)> = BTreeMap::new();
+    for (_, path) in file_items {
+        let (tag, col) = widgets::format_pill(path);
+        grouped
+            .entry(tag)
+            .or_insert_with(|| (col, Vec::new()))
+            .1
+            .push(path.as_str());
+    }
+    let mut groups: Vec<(&'static str, Color32, Vec<&str>)> = grouped
+        .into_iter()
+        .map(|(tag, (col, paths))| (tag, col, paths))
         .collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    groups.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(b.0)));
 
-    let (bar, resp) =
-        ui.allocate_exact_size(egui::vec2(76.0_f32, 6.5_f32), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        bar,
-        3,
-        p.plinth,
-        Stroke::new(0.75_f32, p.border),
-        egui::StrokeKind::Inside,
+    ui.label(
+        RichText::new(format!("{}:", counted(file_items.len() as u64, "file", "files")))
+            .size(theme::SMALL_TEXT)
+            .color(p.muted),
     );
-    let inner = bar.shrink(1.0_f32);
-    if inner.width() > 2.0_f32 && inner.height() > 1.0_f32 {
-        let gap = if entries.len() > 1 && inner.width() > 20.0_f32 {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
-        let usable = (inner.width() - gap * (entries.len().saturating_sub(1) as f32)).max(0.0_f32);
-        let mut x = inner.left();
-        for (idx, &(_, count, col)) in entries.iter().enumerate() {
-            let last = idx + 1 == entries.len();
-            let seg_w = if last {
-                (inner.right() - x).max(0.0_f32)
-            } else {
-                (usable * (count as f32 / total_files as f32)).max(2.0_f32)
-            };
-            if seg_w > 0.0_f32 {
-                let x_end = (x + seg_w).min(inner.right());
-                let seg = egui::Rect::from_min_max(
-                    egui::pos2(x, inner.top()),
-                    egui::pos2(x_end, inner.bottom()),
+    for (tag, col, paths) in groups.iter().take(4) {
+        let label = format!("{} {tag}", paths.len());
+        paint_format_pill_with_files(ui, &label, *col, compact, |ui| {
+            ui.label(
+                design::semibold(
+                    format!(
+                        "{tag} · {}",
+                        counted(paths.len() as u64, "file", "files")
+                    ),
+                    theme::SMALL_TEXT,
+                )
+                .color(p.text),
+            );
+            for path in paths.iter().take(12) {
+                ui.label(RichText::new(format!("• {path}")).size(11.5_f32).color(p.muted));
+            }
+            if paths.len() > 12 {
+                ui.weak(format!("+{} more", paths.len() - 12));
+            }
+        });
+    }
+    if groups.len() > 4 {
+        let extra = &groups[4..];
+        let extra_label = format!("+{}", extra.len());
+        paint_format_pill_with_files(ui, &extra_label, p.muted, compact, |ui| {
+            for (tag, _, paths) in extra {
+                ui.label(
+                    design::semibold(
+                        format!(
+                            "{tag} ({})",
+                            counted(paths.len() as u64, "file", "files")
+                        ),
+                        theme::SMALL_TEXT,
+                    )
+                    .color(p.text),
                 );
-                let corners = egui::CornerRadius {
-                    nw: if idx == 0 { 2 } else { 1 },
-                    sw: if idx == 0 { 2 } else { 1 },
-                    ne: if last { 2 } else { 1 },
-                    se: if last { 2 } else { 1 },
-                };
-                painter.rect_filled(seg, corners, p.ink(col));
-                if seg.width() > 4.0_f32 {
-                    painter.hline(
-                        (seg.left() + 1.0_f32)..=(seg.right() - 1.0_f32),
-                        seg.top() + 0.5_f32,
-                        Stroke::new(0.6_f32, p.specular),
-                    );
+                for path in paths.iter().take(6) {
+                    ui.label(RichText::new(format!("• {path}")).size(11.5_f32).color(p.muted));
+                }
+                if paths.len() > 6 {
+                    ui.weak(format!("+{} more", paths.len() - 6));
                 }
             }
-            x += seg_w + gap;
-        }
+        });
     }
-    let breakdown = entries
-        .iter()
-        .map(|(tag, n, _)| format!("{n} {tag}"))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    resp.on_hover_text(format!(
-        "Recorded file composition ({}): {breakdown}",
-        counted(total_files as u64, "file", "files"),
-    ));
 }
 
 fn truncated_link(
@@ -423,10 +619,11 @@ fn truncated_link(
     strong: bool,
     hover: &str,
 ) -> egui::Response {
-    let mut rt = RichText::new(text).size(size).color(color);
-    if strong {
-        rt = rt.strong();
-    }
+    let rt = if strong {
+        design::semibold(text, size).color(color)
+    } else {
+        RichText::new(text).size(size).color(color)
+    };
     let mut resp = ui
         .add(egui::Label::new(rt).truncate().sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -449,7 +646,7 @@ fn truncated_link(
 fn wrapped_title_link(ui: &mut Ui, text: &str, size: f32, hover: &str) -> egui::Response {
     let p = theme::palette(ui);
     let max_w = ui.available_width().max(60.0_f32);
-    let galley = egui::WidgetText::from(RichText::new(text).size(size).strong()).into_galley(
+    let galley = egui::WidgetText::from(design::semibold(text, size)).into_galley(
         ui,
         Some(egui::TextWrapMode::Wrap),
         max_w,
@@ -752,19 +949,19 @@ impl App {
         if self.inbox.asset_paths.stamp == Some(stamp) {
             return;
         }
-        self.inbox.asset_paths.paths.clear();
+        self.inbox.asset_paths.meta.clear();
         self.inbox
             .asset_paths
-            .paths
+            .meta
             .reserve(self.snapshot.assets.len());
         for a in self.snapshot.assets.iter() {
             let rf = s(a, "reference");
             if !rf.is_empty() {
                 self.inbox
                     .asset_paths
-                    .paths
+                    .meta
                     .entry(rf.to_owned())
-                    .or_insert_with(|| s(&a["body"], "path").to_owned());
+                    .or_insert_with(|| (s(&a["body"], "path").to_owned(), a["size"].as_u64()));
             }
         }
         self.inbox.asset_paths.stamp = Some(stamp);
@@ -773,11 +970,19 @@ impl App {
     fn inbox_asset_path<'a>(&'a self, reference: &'a str) -> &'a str {
         self.inbox
             .asset_paths
-            .paths
+            .meta
             .get(reference)
-            .map(String::as_str)
+            .map(|(p, _)| p.as_str())
             .filter(|p| !p.is_empty())
             .unwrap_or(reference)
+    }
+
+    fn inbox_asset_size(&self, reference: &str) -> Option<u64> {
+        self.inbox
+            .asset_paths
+            .meta
+            .get(reference)
+            .and_then(|(_, sz)| *sz)
     }
 
     fn ensure_user_messages(&mut self) {
@@ -1131,21 +1336,29 @@ impl App {
             }
         }
         let summary = self.delivery_check_summary(href);
-        let (summary_all_passed, summary_has_issues, summary_hover, checks_resolved) =
-            if let Some(ref s) = summary {
-                (
-                    s.all_passed(),
-                    s.has_issues(),
-                    if s.all_passed() || s.has_issues() {
-                        s.hover_text()
-                    } else {
-                        String::new()
-                    },
-                    s.passed + s.issues == s.total,
-                )
-            } else {
-                (false, false, String::new(), checks_len == 0)
-            };
+        let (
+            summary_all_passed,
+            summary_has_issues,
+            summary_passed,
+            summary_issues,
+            summary_hover,
+            checks_resolved,
+        ) = if let Some(ref s) = summary {
+            (
+                s.all_passed(),
+                s.has_issues(),
+                s.passed,
+                s.issues,
+                if s.all_passed() || s.has_issues() {
+                    s.hover_text()
+                } else {
+                    String::new()
+                },
+                s.passed + s.issues == s.total,
+            )
+        } else {
+            (false, false, 0, 0, String::new(), checks_len == 0)
+        };
         let badge = self.inbox_delivery_check_badge(href);
         let mut issued_resolved = issued_seq.is_none();
         let issued_time = issued_seq.and_then(|seq| {
@@ -1182,6 +1395,8 @@ impl App {
                 issued_resolved,
                 summary_all_passed,
                 summary_has_issues,
+                summary_passed,
+                summary_issues,
                 summary_hover,
                 badge,
                 issued_time,
@@ -1203,39 +1418,98 @@ impl App {
 
     pub(super) fn attachment_links(&mut self, ui: &mut Ui, references: &Value, edition: Option<&str>) {
         self.ensure_inbox_asset_paths();
-        let palette = theme::palette(ui);
-        let items: Vec<(String, String)> = references
+        let items: Vec<(String, String, Option<u64>)> = references
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(|reference| {
                 let name = self.inbox_asset_path(reference).to_owned();
-                (reference.to_owned(), name)
+                let bytes = self.inbox_asset_size(reference);
+                (reference.to_owned(), name, bytes)
             })
             .collect();
+        if items.is_empty() {
+            return;
+        }
         let mut open = None;
-        for (reference, name) in items {
-            ui.horizontal(|ui| {
-                theme::glyph(ui, Icon::Files, palette.muted);
-                let hover = if name == reference {
-                    reference.clone()
-                } else {
-                    format!("{name}\n{reference}")
-                };
-                if truncated_link(ui, &name, palette.accent, theme::BODY_TEXT, false, &hover)
-                    .clicked()
-                {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+            for (reference, name, bytes) in items {
+                if artifact_chip(ui, &name, bytes, &reference, true).clicked() {
                     open = Some(reference);
                 }
-            });
-        }
+            }
+        });
         if let Some(reference) = open {
             if let Some(edition) = edition {
                 self.open_package_file(ui.ctx(), edition, &reference);
             } else {
                 self.open_resource(ui.ctx(), reference);
             }
+        }
+    }
+
+    fn inbox_message_heading(&mut self, ui: &mut Ui, event: &Value) {
+        let palette = theme::palette(ui);
+        let actor = s(event, "actor");
+        let work_id = s(event, "work");
+        let work_filter = (!work_id.is_empty()).then_some(work_id);
+        let from_label = self.label(actor).to_owned();
+        let actor_hue = self.color(actor);
+        let actor_ink = palette.ink(actor_hue);
+        let actor_is_persona = self.inbox.triage_cache.persona_epochs.contains_key(actor);
+        let timestamp = event_date_time_label(event);
+        let raw_utc = s(event, "created_utc");
+        let mut open_actor = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+            if actor_is_persona {
+                let (av_rect, av_resp) =
+                    ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::click());
+                self.paint_persona_sigil(ui, av_rect, actor, work_filter);
+                if av_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("{from_label} ({actor})"));
+                        ui.weak("Open persona profile");
+                    })
+                    .clicked()
+                {
+                    open_actor = true;
+                }
+                if truncated_link(ui, &from_label, actor_ink, theme::BODY_TEXT, true, "")
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("Open {from_label} profile ({actor})"));
+                    })
+                    .clicked()
+                {
+                    open_actor = true;
+                }
+            } else {
+                ui.label(design::semibold(&from_label, theme::BODY_TEXT).color(actor_ink));
+            }
+            ui.label(RichText::new("→").color(palette.muted_subtle()));
+            ui.label(
+                design::semibold("Workspace inbox", theme::SMALL_TEXT)
+                    .color(palette.ink(theme::ACCENT)),
+            );
+            if !timestamp.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = ui.label(
+                        RichText::new(&timestamp)
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(palette.muted),
+                    );
+                    if !raw_utc.is_empty() {
+                        resp.on_hover_text(raw_utc);
+                    }
+                });
+            }
+        });
+        if open_actor {
+            self.show_person(actor);
         }
     }
 
@@ -1344,7 +1618,11 @@ impl App {
             .flatten();
         let req_filter = (self.inbox.tab == InboxTab::Requests).then_some(self.inbox.request_filter);
         let messages_page = (self.inbox.tab == InboxTab::Messages).then_some(self.inbox.messages_page);
-        egui::ScrollArea::vertical()
+        let reserve_cue = self.inbox.selected.is_empty()
+            && self.inbox.show_scroll_cue
+            && ui.available_height() > 140.0_f32;
+        let pending_scroll_y = self.inbox.pending_scroll_y.take();
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt((
                 "human-inbox",
                 &self.inbox.selected,
@@ -1353,8 +1631,14 @@ impl App {
                 tab,
                 messages_page,
             ))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        if reserve_cue {
+            scroll = scroll.max_height((ui.available_height() - 28.0_f32).max(80.0_f32));
+        }
+        if let Some(target_y) = pending_scroll_y {
+            scroll = scroll.vertical_scroll_offset(target_y);
+        }
+        let scroll_out = scroll.show(ui, |ui| -> usize {
                 let content_w = (ui.available_width() - 6.0_f32).max(240.0_f32);
                 ui.set_width(content_w);
                 ui.set_max_width(content_w);
@@ -1396,7 +1680,7 @@ impl App {
                             );
                         }
                     }
-                    return;
+                    return 0;
                 }
 
                 let palette = theme::palette(ui);
@@ -1416,136 +1700,33 @@ impl App {
                 let urgent_count = active_count + paused_count;
                 let action_required_count = urgent_count + unreviewed_count;
                 let mut resume_all_clicked = false;
-                let command_accent = if runtime_error_count > 0 {
-                    palette.coral
-                } else if urgent_count > 0 {
-                    theme::ACCENT
-                } else if unreviewed_count > 0 {
-                    PURPLE
+                let mut open_editions = false;
+                let mut tab = self.inbox.tab;
+                let mut tab_changed = false;
+                let busy = self.busy;
+                let resume_all_lbl = (paused_count > 1)
+                    .then(|| format!("Resume all paused ({paused_count})"));
+                let show_top_deliveries_btn =
+                    total_deliveries > 0 && self.inbox.tab != InboxTab::Deliveries;
+                let status_breakdown = if action_required_count > 0 {
+                    let mut parts = Vec::new();
+                    if paused_count > 0 {
+                        parts.push(counted(paused_count as u64, "paused", "paused"));
+                    }
+                    if active_count > 0 {
+                        parts.push(counted(active_count as u64, "request", "requests"));
+                    }
+                    if unreviewed_count > 0 {
+                        parts.push(counted(
+                            unreviewed_count as u64,
+                            "delivery to review",
+                            "deliveries to review",
+                        ));
+                    }
+                    parts.join(" · ")
                 } else {
-                    theme::GREEN
+                    String::new()
                 };
-
-                let bar_resp = egui::Frame::new()
-                    .fill(palette.header)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 12,
-                        top: 9,
-                        bottom: 9,
-                    })
-                    .show(ui, |ui| {
-                        let inner_w = ui.available_width().max(120.0_f32);
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 5.0_f32);
-                            ui.label(design::safe_display("Needs you", 24.0_f32, palette.text));
-                            design::divider_v(ui, 18.0_f32);
-                            if action_required_count == 0 {
-                                pill_badge(
-                                    ui,
-                                    "✓ All clear",
-                                    theme::GREEN,
-                                    "No paused personas, open operator requests, or unreviewed deliveries",
-                                );
-                            } else {
-                                let mut parts = Vec::new();
-                                if paused_count > 0 {
-                                    parts.push(counted(
-                                        paused_count as u64,
-                                        "paused",
-                                        "paused",
-                                    ));
-                                }
-                                if active_count > 0 {
-                                    parts.push(counted(
-                                        active_count as u64,
-                                        "request",
-                                        "requests",
-                                    ));
-                                }
-                                if unreviewed_count > 0 {
-                                    parts.push(counted(
-                                        unreviewed_count as u64,
-                                        "delivery to review",
-                                        "deliveries to review",
-                                    ));
-                                }
-                                ui.label(
-                                    RichText::new(counted(
-                                        action_required_count as u64,
-                                        "item awaiting action",
-                                        "items awaiting action",
-                                    ))
-                                    .size(13.5_f32)
-                                    .strong()
-                                    .color(palette.text),
-                                );
-                                if parts.len() > 1 {
-                                    ui.label(
-                                        RichText::new(parts.join(" · "))
-                                            .size(theme::SMALL_TEXT)
-                                            .color(palette.muted),
-                                    );
-                                }
-                            }
-                            if paused_count > 0 {
-                                let resume_all_lbl = if paused_count == 1 {
-                                    let first_scope = self
-                                        .records("controls")
-                                        .get(self.inbox.triage_cache.paused_controls[0])
-                                        .map_or("", |c| s(c, "scope"));
-                                    if let Some(pid) = first_scope.strip_prefix("persona:") {
-                                        format!("Resume {}", self.label(pid))
-                                    } else {
-                                        "Resume paused".to_owned()
-                                    }
-                                } else {
-                                    format!("Resume all paused ({paused_count})")
-                                };
-                                if ui
-                                    .add_enabled_ui(!self.busy, |ui| {
-                                        theme::primary_btn(ui, &resume_all_lbl)
-                                    })
-                                    .inner
-                                    .on_hover_text(
-                                        "Set all paused personas and scheduling holds back to running",
-                                    )
-                                    .on_disabled_hover_text("Waiting for the current action to finish.")
-                                    .clicked()
-                                {
-                                    resume_all_clicked = true;
-                                }
-                            }
-                            if total_deliveries > 0
-                                && theme::ghost_btn(ui, "Deliveries →")
-                                    .on_hover_text("Browse issued editions")
-                                    .clicked()
-                            {
-                                self.tool = Some(Tool::Artifacts);
-                                self.artifact_mode = ArtifactView::Editions;
-                            }
-                        });
-                    });
-                let bar_rect = bar_resp.response.rect.shrink(1.0_f32);
-                if bar_rect.height() > 14.0_f32 {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(bar_rect.left() + 1.5_f32, bar_rect.top() + 6.0_f32),
-                            egui::pos2(bar_rect.left() + 4.0_f32, bar_rect.bottom() - 6.0_f32),
-                        ),
-                        1.5_f32,
-                        palette.ink(command_accent),
-                    );
-                }
-                if resume_all_clicked {
-                    self.resume_all_paused_controls(ui.ctx());
-                }
-                ui.add_space(7.0_f32);
-
                 let total_requests = open + in_progress + closed;
                 let tabs = [
                     (InboxTab::Active, "Action required", Some(action_required_count)),
@@ -1553,11 +1734,131 @@ impl App {
                     (InboxTab::Deliveries, "Deliveries", Some(unreviewed_count)),
                     (InboxTab::Messages, "Messages", Some(messages_count)),
                 ];
-                if design::segmented_tabs(ui, "inbox-triage-tabs", &mut self.inbox.tab, &tabs, None)
-                {
+                let status_row_threshold = if resume_all_lbl.is_some() {
+                    700.0_f32
+                } else {
+                    560.0_f32
+                };
+                let paint_status = |ui: &mut Ui| {
+                    pill_badge(
+                        ui,
+                        "Needs you · Workspace",
+                        theme::BLUE,
+                        "Shows paused holds, requests, deliveries, and messages across the entire workspace",
+                    );
+                    if action_required_count == 0 {
+                        pill_badge(
+                            ui,
+                            "✓ All clear",
+                            theme::GREEN,
+                            "No paused personas, open operator requests, or unreviewed deliveries",
+                        );
+                    } else {
+                        ui.label(
+                            design::semibold(
+                                counted(
+                                    action_required_count as u64,
+                                    "item awaiting action",
+                                    "items awaiting action",
+                                ),
+                                13.5_f32,
+                            )
+                            .color(palette.text),
+                        );
+                        if !status_breakdown.is_empty() {
+                            ui.label(
+                                RichText::new("·")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(palette.muted),
+                            );
+                            ui.label(
+                                RichText::new(&status_breakdown)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(palette.muted),
+                            );
+                        }
+                    }
+                };
+                if ui.available_width() >= status_row_threshold {
+                    egui::Sides::new()
+                        .shrink_left()
+                        .height(28.0_f32)
+                        .spacing(8.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                paint_status(ui);
+                            },
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                // Right side is RTL: rightmost button first.
+                                if show_top_deliveries_btn
+                                    && theme::ghost_btn(ui, "Deliveries →")
+                                        .on_hover_text("Browse issued editions")
+                                        .clicked()
+                                {
+                                    open_editions = true;
+                                }
+                                if let Some(ref lbl) = resume_all_lbl {
+                                    if ui
+                                        .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, lbl))
+                                        .inner
+                                        .on_hover_text(
+                                            "Set all paused personas and scheduling holds back to running",
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Waiting for the current action to finish.",
+                                        )
+                                        .clicked()
+                                    {
+                                        resume_all_clicked = true;
+                                    }
+                                }
+                            },
+                        );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        paint_status(ui);
+                        if let Some(ref lbl) = resume_all_lbl {
+                            if ui
+                                .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, lbl))
+                                .inner
+                                .on_hover_text(
+                                    "Set all paused personas and scheduling holds back to running",
+                                )
+                                .on_disabled_hover_text("Waiting for the current action to finish.")
+                                .clicked()
+                            {
+                                resume_all_clicked = true;
+                            }
+                        }
+                        if show_top_deliveries_btn
+                            && theme::ghost_btn(ui, "Deliveries →")
+                                .on_hover_text("Browse issued editions")
+                                .clicked()
+                        {
+                            open_editions = true;
+                        }
+                    });
+                }
+                ui.add_space(5.0_f32);
+                if design::segmented_tabs(ui, "inbox-triage-tabs", &mut tab, &tabs, None) {
+                    tab_changed = true;
+                }
+                if tab_changed {
+                    self.inbox.tab = tab;
                     self.inbox.messages_page = 0;
                 }
-                ui.add_space(9.0_f32);
+                if resume_all_clicked {
+                    self.resume_all_paused_controls(ui.ctx());
+                }
+                if open_editions {
+                    self.tool = Some(Tool::Artifacts);
+                    self.artifact_mode = ArtifactView::Editions;
+                }
+                ui.add_space(8.0_f32);
 
                 if self.inbox.tab == InboxTab::Deliveries {
                     ui.horizontal_wrapped(|ui| {
@@ -1584,7 +1885,13 @@ impl App {
                         };
                         triage_card(ui, empty_accent, |ui| {
                             if total_deliveries == 0 {
-                                ui.strong("No deliveries have been issued yet.");
+                                ui.label(
+                                    design::semibold(
+                                        "No deliveries have been issued yet.",
+                                        15.0_f32,
+                                    )
+                                    .color(palette.text),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
@@ -1595,7 +1902,13 @@ impl App {
                                     .wrap(),
                                 );
                             } else {
-                                ui.strong("All issued deliveries have been reviewed");
+                                ui.label(
+                                    design::semibold(
+                                        "All issued deliveries have been reviewed",
+                                        15.0_f32,
+                                    )
+                                    .color(palette.text),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
@@ -1605,11 +1918,6 @@ impl App {
                                     )
                                     .wrap(),
                                 );
-                                ui.add_space(4.0_f32);
-                                if theme::ghost_btn(ui, "Open issued editions →").clicked() {
-                                    self.tool = Some(Tool::Artifacts);
-                                    self.artifact_mode = ArtifactView::Editions;
-                                }
                             }
                         });
                     } else {
@@ -1622,7 +1930,7 @@ impl App {
                             }
                         }
                     }
-                    return;
+                    return unreviewed_count;
                 }
 
                 if self.inbox.tab == InboxTab::Messages {
@@ -1638,7 +1946,10 @@ impl App {
                     ui.add_space(8.0_f32);
                     if messages_count == 0 {
                         triage_card(ui, palette.muted, |ui| {
-                            ui.strong("No messages recorded here yet");
+                            ui.label(
+                                design::semibold("No messages recorded here yet", 15.0_f32)
+                                    .color(palette.text),
+                            );
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -1649,7 +1960,7 @@ impl App {
                                 .wrap(),
                             );
                         });
-                        return;
+                        return 0;
                     }
                     const MESSAGES_PAGE: usize = 12;
                     let total_messages = messages_count;
@@ -1683,7 +1994,7 @@ impl App {
                         .take(MESSAGES_PAGE)
                         .copied()
                         .collect();
-                    for ev_idx in page_indices {
+                    for &ev_idx in &page_indices {
                         let Some(e) = self.events.get(ev_idx).cloned() else {
                             continue;
                         };
@@ -1694,7 +2005,7 @@ impl App {
                         let mut open_activity = false;
                         ui.push_id(("inbox-message", event_id), |ui| {
                             triage_card(ui, TEAL, |ui| {
-                                self.message_heading(ui, &e);
+                                self.inbox_message_heading(ui, &e);
                                 if let Some(ref title_str) = work_title {
                                     if truncated_link(
                                         ui,
@@ -1757,7 +2068,7 @@ impl App {
                             self.inbox.messages_page = (self.inbox.messages_page + 1).min(max_page);
                         }
                     }
-                    return;
+                    return page_indices.len();
                 }
 
                 let unknown_empty = {
@@ -1786,6 +2097,13 @@ impl App {
 
                 if self.inbox.tab == InboxTab::Active {
                     let visible_count = self.inbox.triage_cache.active_requests.len();
+                    let shown_paused = if paused_count == 0 {
+                        0
+                    } else if self.inbox.show_all_paused {
+                        paused_count
+                    } else {
+                        paused_count.min(4)
+                    };
                     if paused_count > 0 {
                         let heading = if paused_persona_count == paused_count {
                             "Paused personas"
@@ -1807,11 +2125,6 @@ impl App {
                                 theme::ACCENT
                             },
                         );
-                        let shown_paused = if self.inbox.show_all_paused {
-                            paused_count
-                        } else {
-                            paused_count.min(4)
-                        };
                         for pos in 0..shown_paused {
                             if let Some(&idx) = self.inbox.triage_cache.paused_controls.get(pos) {
                                 self.paused_control_card_at(ui, idx);
@@ -1895,11 +2208,17 @@ impl App {
 
                     if paused_count == 0 && visible_count == 0 && unreviewed_count == 0 {
                         triage_card(ui, theme::GREEN, |ui| {
-                            ui.strong(if unknown_empty {
-                                "All caught up"
-                            } else {
-                                "No verified items waiting on you"
-                            });
+                            ui.label(
+                                design::semibold(
+                                    if unknown_empty {
+                                        "All caught up"
+                                    } else {
+                                        "No verified items waiting on you"
+                                    },
+                                    15.0_f32,
+                                )
+                                .color(palette.text),
+                            );
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -1931,23 +2250,22 @@ impl App {
                             });
                         });
                     }
-                    return;
+                    return shown_paused + visible_count + unreviewed_count.min(4);
                 }
 
-                // Requests view with inline Open · In progress · Closed sub-filter
-                let req_sub_tabs = [
-                    (RequestFilter::Open, "Open", Some(open)),
-                    (RequestFilter::InProgress, "In progress", Some(in_progress)),
-                    (RequestFilter::Closed, "Closed", Some(closed)),
-                ];
+                // Requests sub-filter unified on canonical Studio segmented tabs.
                 design::segmented_tabs(
                     ui,
-                    "inbox-request-filter",
+                    "inbox-request-filter-tabs",
                     &mut self.inbox.request_filter,
-                    &req_sub_tabs,
+                    &[
+                        (RequestFilter::Open, "Open", Some(open)),
+                        (RequestFilter::InProgress, "In progress", Some(in_progress)),
+                        (RequestFilter::Closed, "Closed", Some(closed)),
+                    ],
                     None,
                 );
-                ui.add_space(8.0_f32);
+                ui.add_space(6.0_f32);
 
                 let req_filter = self.inbox.request_filter;
                 let visible_count = match req_filter {
@@ -1974,11 +2292,17 @@ impl App {
                         ),
                     };
                     triage_card(ui, palette.muted, |ui| {
-                        ui.strong(if unknown_empty {
-                            label
-                        } else {
-                            "No verified requests in this view"
-                        });
+                        ui.label(
+                            design::semibold(
+                                if unknown_empty {
+                                    label
+                                } else {
+                                    "No verified requests in this view"
+                                },
+                                15.0_f32,
+                            )
+                            .color(palette.text),
+                        );
                         ui.add(
                             egui::Label::new(RichText::new(detail).color(palette.muted)).wrap(),
                         );
@@ -2002,7 +2326,71 @@ impl App {
                     }
                 }
                 ui.add_space(14.0_f32);
+                visible_count
             });
+        let remaining_scroll = scroll_out.content_size.y
+            - (scroll_out.state.offset.y + scroll_out.inner_rect.height());
+        let has_more = self.inbox.selected.is_empty()
+            && scroll_out.inner > 1
+            && remaining_scroll > 14.0_f32
+            && scroll_out.inner_rect.height() > 80.0_f32;
+        if self.inbox.show_scroll_cue != has_more {
+            self.inbox.show_scroll_cue = has_more;
+            ui.ctx().request_repaint();
+        }
+        if has_more {
+            let p = theme::palette(ui);
+            ui.add_space(2.0_f32);
+            design::divider_h(ui);
+            ui.add_space(2.0_f32);
+            ui.horizontal(|ui| {
+                let hint = "Scroll for more ↓";
+                let galley = egui::WidgetText::from(design::medium(hint, 11.5_f32)).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Small,
+                );
+                let pad = egui::vec2(10.0_f32, 3.0_f32);
+                let pill_sz = galley.size() + pad * 2.0_f32;
+                let left_pad = ((ui.available_width() - pill_sz.x) * 0.5_f32).max(0.0_f32);
+                if left_pad > 0.0_f32 {
+                    ui.add_space(left_pad);
+                }
+                let (pill_rect, pill_resp) =
+                    ui.allocate_exact_size(pill_sz, egui::Sense::click());
+                let pill_resp = pill_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Scroll down to see more items");
+                let hovered = pill_resp.hovered() || pill_resp.has_focus();
+                let fill = if hovered { p.hover } else { p.panel };
+                let border = if hovered { p.accent } else { p.border };
+                let ink = if hovered { p.text } else { p.muted };
+                ui.painter().rect(
+                    pill_rect,
+                    pill_sz.y * 0.5_f32,
+                    fill,
+                    Stroke::new(0.85_f32, border),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().galley(
+                    egui::pos2(
+                        pill_rect.left() + pad.x,
+                        pill_rect.center().y - galley.size().y * 0.5_f32,
+                    ),
+                    galley,
+                    ink,
+                );
+                if pill_resp.clicked() {
+                    let max_off = (scroll_out.content_size.y - scroll_out.inner_rect.height())
+                        .max(0.0_f32);
+                    let step = (scroll_out.inner_rect.height() * 0.72_f32).max(160.0_f32);
+                    self.inbox.pending_scroll_y =
+                        Some((scroll_out.state.offset.y + step).min(max_off));
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
     }
 
     fn paused_control_card_at(&mut self, ui: &mut Ui, idx: usize) {
@@ -2073,16 +2461,6 @@ impl App {
                 .copied()
                 .unwrap_or(0)
         });
-        let top_drives_text = persona_id.and_then(|pid| {
-            let (live_eval, _, _, _) =
-                widgets::persona_live_eval(self, pid, associated_work.as_deref());
-            let drives = widgets::top_drives(live_eval?, 2)
-                .into_iter()
-                .map(|(k, v)| format!("{} {:+.2}", title(&k), v))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            (!drives.is_empty()).then_some(drives)
-        });
         let recovery_note = persona_id
             .and_then(|id| self.snapshot.inference_recovery.get(id))
             .map(|rec| {
@@ -2143,13 +2521,24 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     if let (Some(pid), Some(ref pname)) = (persona_id, &persona_name) {
                         let hue = persona_color(pid);
-                        let mut person_tip = format!("Open {pname} profile ({pid})");
-                        if let Some(ep) = persona_epoch {
-                            person_tip.push_str(&format!("\nEpoch {ep}"));
-                        }
-                        if let Some(ref drives) = top_drives_text {
-                            person_tip.push_str(&format!("\nDrives: {drives}"));
-                        }
+                        let paint_person_tip = |ui: &mut Ui| {
+                            ui.label(format!("Open {pname} profile ({pid})"));
+                            if let Some(ep) = persona_epoch {
+                                ui.weak(format!("Epoch {ep}"));
+                            }
+                            let (live_eval, _, _, _) =
+                                widgets::persona_live_eval(self, pid, associated_work.as_deref());
+                            if let Some(eval) = live_eval {
+                                let drives = widgets::top_drives(eval, 2)
+                                    .into_iter()
+                                    .map(|(k, v)| format!("{} {:+.2}", title(&k), v))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                if !drives.is_empty() {
+                                    ui.weak(format!("Drives: {drives}"));
+                                }
+                            }
+                        };
                         let (mark, mark_resp) = ui.allocate_exact_size(
                             egui::Vec2::splat(28.0_f32),
                             egui::Sense::click(),
@@ -2157,28 +2546,21 @@ impl App {
                         self.paint_persona_sigil(ui, mark, pid, associated_work.as_deref());
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(&person_tip)
+                            .on_hover_ui(|ui| paint_person_tip(ui))
                             .clicked()
                         {
                             action = Some(PausedAction::OpenPerson(pid.to_owned()));
                         }
-                        if truncated_link(
-                            ui,
-                            pname,
-                            palette.ink(hue),
-                            theme::BODY_TEXT,
-                            true,
-                            &person_tip,
-                        )
-                        .clicked()
+                        if truncated_link(ui, pname, palette.ink(hue), theme::BODY_TEXT, true, "")
+                            .on_hover_ui(|ui| paint_person_tip(ui))
+                            .clicked()
                         {
                             action = Some(PausedAction::OpenPerson(pid.to_owned()));
                         }
                     } else if let Some(ref wtitle) = associated_work_title {
                         theme::glyph(ui, Icon::Task, palette.ink(accent));
                         ui.label(
-                            RichText::new(excerpt(wtitle, 64))
-                                .strong()
+                            design::semibold(excerpt(wtitle, 64), theme::BODY_TEXT)
                                 .color(palette.text),
                         )
                         .on_hover_text(wtitle);
@@ -2189,42 +2571,46 @@ impl App {
                             "admission" => "New model calls",
                             other => other,
                         };
-                        ui.strong(heading);
+                        ui.label(design::semibold(heading, theme::BODY_TEXT).color(palette.text));
                     }
 
-                    pill_badge(
-                        ui,
-                        &state_label,
-                        accent,
-                        &format!("Scheduling state: {state}\nScope: {scope_tag}\n{scope_hover}"),
-                    );
-                    if is_quota {
-                        pill_badge(
-                            ui,
-                            "Quota limit",
+                    // Single unified status pill (never duplicate [Paused][Paused after error]).
+                    let (combined_label, combined_color, combined_detail) = if is_quota {
+                        (
+                            format!("{state_label} · quota limit"),
                             palette.coral,
                             "Model provider reported insufficient quota on the failed call",
-                        );
+                        )
                     } else if is_runtime_error {
-                        pill_badge(
-                            ui,
-                            "Paused after error",
+                        (
+                            if state == "paused" {
+                                "Paused after error".to_owned()
+                            } else {
+                                format!("{state_label} after error")
+                            },
                             palette.coral,
                             "Automatically paused by runtime after a failed or interrupted call",
-                        );
+                        )
                     } else if origin_kind == "operator" && !origin_actor.is_empty() {
-                        pill_badge(
-                            ui,
-                            &format!("Operator · {origin_actor}"),
-                            palette.muted,
+                        (
+                            format!("{state_label} by {origin_actor}"),
+                            accent,
                             "Paused by workspace operator",
-                        );
+                        )
                     } else if origin_kind == "persona" {
-                        pill_badge(ui, "Persona hold", PURPLE, "Paused by persona");
-                    }
+                        ("Persona hold".to_owned(), PURPLE, "Paused by persona")
+                    } else {
+                        (state_label.clone(), accent, "Scheduling hold active")
+                    };
+                    pill_badge(
+                        ui,
+                        &combined_label,
+                        combined_color,
+                        &format!("{combined_detail}\nScope: {scope_tag}\n{scope_hover}"),
+                    );
                     if let Some(ts) = updated {
                         ui.label(
-                            RichText::new(time_label(ts))
+                            RichText::new(format_unix_date_time_utc(ts))
                                 .size(11.5_f32)
                                 .color(palette.muted),
                         );
@@ -2254,27 +2640,31 @@ impl App {
                     || !meta_parts.is_empty();
                 if has_diagnosis {
                     ui.add_space(4.0_f32);
-                    context_strip(ui, accent, |ui| {
+                    context_strip(ui, |ui| {
                         if let Some(ref summary) = last_summary {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("Last failed call · {summary}"))
-                                        .size(12.5_f32)
-                                        .strong()
-                                        .color(palette.ink(palette.coral)),
+                                    design::semibold(
+                                        format!("Last failed call · {summary}"),
+                                        12.5_f32,
+                                    )
+                                    .color(palette.ink(palette.coral)),
                                 )
                                 .wrap(),
                             );
                         }
                         if !reason.is_empty() && last_summary.as_deref() != Some(reason) {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(reason)
-                                        .size(12.5_f32)
-                                        .color(palette.text),
-                                )
-                                .wrap(),
-                            );
+                            ui.scope(|ui| {
+                                ui.style_mut().text_styles.insert(
+                                    egui::TextStyle::Body,
+                                    egui::FontId::proportional(13.5_f32),
+                                );
+                                ui.style_mut().text_styles.insert(
+                                    egui::TextStyle::Monospace,
+                                    egui::FontId::monospace(12.5_f32),
+                                );
+                                document::message_markdown(ui, reason);
+                            });
                         }
                         if !meta_parts.is_empty() {
                             if last_summary.is_some()
@@ -2447,22 +2837,15 @@ impl App {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let mut format_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
         let file_items: Vec<(String, String)> = b["artifacts"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|f| {
-                let path = self.inbox_asset_path(f);
-                let (tag, col) = widgets::format_pill(path);
-                format_counts.entry(tag).or_insert((0, col)).0 += 1;
-                (f.to_owned(), path.to_owned())
-            })
+            .map(|f| (f.to_owned(), self.inbox_asset_path(f).to_owned()))
             .collect();
         let file_count = file_items.len();
         let cached_check = self.inbox.delivery_checks.get(href);
-        let dark = ui.visuals().dark_mode;
         let brief_rev = self.snapshot.status["delivery_mandates"][href]["delivered_under"]
             .as_str()
             .map(|r| brief_terms::revision(r).to_owned());
@@ -2524,7 +2907,9 @@ impl App {
                             action = Some(DeliveryAction::OpenPerson(owner.to_owned()));
                         }
                     } else {
-                        ui.strong(&owner_label);
+                        ui.label(
+                            design::semibold(&owner_label, theme::BODY_TEXT).color(palette.text),
+                        );
                     }
 
                     // Max 3 high-signal header pills: Status, Scope, Key Warning/Check.
@@ -2540,46 +2925,46 @@ impl App {
                         scope_color,
                         "Issuer's declared scope for this delivery edition",
                     );
-                    let check_has_issue = cached_check.is_some_and(|c| c.summary_has_issues);
-                    if let Some(c) = cached_check {
-                        if c.summary_all_passed || c.summary_has_issues {
-                            let is_issue = c.summary_has_issues;
-                            let seal_col = if is_issue { palette.coral } else { theme::GREEN };
-                            let (seal_r, seal_resp) = ui.allocate_exact_size(
-                                egui::Vec2::splat(18.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            widgets::paint_seal_medallion(
-                                ui.painter(),
-                                seal_r.center(),
-                                17.0_f32,
-                                seal_col,
-                                palette,
-                                dark,
-                                is_issue,
-                            );
-                            seal_resp.on_hover_text(&c.summary_hover);
-                        }
-                    }
+                    // Explicit compact check status pill (matching Profile) instead of ambiguous medallion.
                     let check_badge = cached_check.and_then(|c| c.badge.as_ref());
-                    let mut warning_used = false;
+                    let mut check_or_warning_used = false;
                     let mut showed_ended_pill = false;
-                    if check_has_issue {
-                        if let Some((ref label, color, ref hover)) = check_badge {
-                            pill_badge(ui, label, *color, hover);
-                            warning_used = true;
+                    if let Some(c) = cached_check {
+                        if c.summary_has_issues {
+                            if let Some((ref label, color, ref hover)) = check_badge {
+                                pill_badge(ui, label, *color, hover);
+                            } else {
+                                let label = format!(
+                                    "⚠ {}",
+                                    counted(
+                                        c.summary_issues.max(1) as u64,
+                                        "check issue",
+                                        "check issues",
+                                    )
+                                );
+                                pill_badge(ui, &label, palette.coral, &c.summary_hover);
+                            }
+                            check_or_warning_used = true;
+                        } else if c.summary_all_passed {
+                            let passed_n = c.summary_passed.max(1) as u64;
+                            let label = format!(
+                                "✓ {} passed",
+                                counted(passed_n, "check", "checks")
+                            );
+                            pill_badge(ui, &label, theme::GREEN, &c.summary_hover);
+                            check_or_warning_used = true;
                         }
                     }
-                    if !warning_used && !gaps.is_empty() {
+                    if !gaps.is_empty() {
                         pill_badge(
                             ui,
                             &format!("{} open at issue", gaps.len()),
                             theme::ACCENT,
                             gaps.first().copied().unwrap_or(""),
                         );
-                        warning_used = true;
+                        check_or_warning_used = true;
                     }
-                    if !warning_used {
+                    if !check_or_warning_used {
                         if let Some((ref label, color, ref hover)) = check_badge {
                             pill_badge(ui, label, *color, hover);
                         } else if work_ended {
@@ -2648,15 +3033,12 @@ impl App {
 
                 if !supported_use.is_empty() || !gaps.is_empty() {
                     ui.add_space(4.0_f32);
-                    context_strip(ui, scope_color, |ui| {
+                    context_strip(ui, |ui| {
                         if !supported_use.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 ui.label(
-                                    RichText::new("SUPPORTED USE")
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .strong()
+                                    design::mono_bold("SUPPORTED USE", 11.0_f32)
                                         .color(palette.ink(scope_color)),
                                 );
                                 ui.add(
@@ -2678,10 +3060,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 ui.label(
-                                    RichText::new("OPEN AT ISSUE")
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .strong()
+                                    design::mono_bold("OPEN AT ISSUE", 11.0_f32)
                                         .color(palette.ink(theme::ACCENT)),
                                 );
                                 ui.add(
@@ -2698,42 +3077,21 @@ impl App {
                     });
                 }
 
-                if file_count > 0 || !format_counts.is_empty() {
+                if file_count == 1 {
+                    ui.add_space(4.0_f32);
+                    let (file_ref, path) = &file_items[0];
+                    let bytes = self.inbox_asset_size(file_ref);
+                    if artifact_chip(ui, path, bytes, file_ref, true).clicked() {
+                        action = Some(DeliveryAction::OpenFile(
+                            href.to_owned(),
+                            file_ref.clone(),
+                        ));
+                    }
+                } else if file_count > 1 {
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                        theme::glyph(ui, Icon::Files, palette.muted);
-                        ui.label(
-                            RichText::new(counted(file_count as u64, "file", "files"))
-                                .size(theme::SMALL_TEXT)
-                                .color(palette.muted),
-                        );
-                        paint_format_spectrum_bar(ui, &format_counts, file_count);
-                        if !format_counts.is_empty() {
-                            let summary = format_counts
-                                .iter()
-                                .take(3)
-                                .map(|(tag, (count, _))| {
-                                    if *count > 1 {
-                                        format!("{count} {tag}")
-                                    } else {
-                                        (*tag).to_owned()
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            let suffix = if format_counts.len() > 3 {
-                                format!("{summary} +{}", format_counts.len() - 3)
-                            } else {
-                                summary
-                            };
-                            ui.label(
-                                RichText::new(suffix)
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(palette.muted),
-                            );
-                        }
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        paint_multi_file_format_pills(ui, &file_items, false);
                     });
                 }
 
@@ -2823,20 +3181,20 @@ impl App {
         action
     }
 
+    pub(super) fn render_request_card_for_profile(&mut self, ui: &mut Ui, record: &Value) {
+        self.ensure_triage_cache();
+        self.ensure_inbox_asset_paths();
+        let action = self.draw_request_card(ui, record, RequestCardContext::Profile);
+        self.apply_request_card_action(ui, action);
+    }
+
     fn request_card_at(&mut self, ui: &mut Ui, idx: usize) {
         let action = {
             let Some(record) = self.records("human_requests").get(idx) else {
                 return;
             };
-            self.draw_request_card(ui, record)
+            self.draw_request_card(ui, record, RequestCardContext::Inbox)
         };
-        self.apply_request_card_action(ui, action);
-    }
-
-    pub(super) fn request_card(&mut self, ui: &mut Ui, record: &Value) {
-        self.ensure_triage_cache();
-        self.ensure_inbox_asset_paths();
-        let action = self.draw_request_card(ui, record);
         self.apply_request_card_action(ui, action);
     }
 
@@ -2852,7 +3210,12 @@ impl App {
         }
     }
 
-    fn draw_request_card(&self, ui: &mut Ui, record: &Value) -> Option<RequestCardAction> {
+    fn draw_request_card(
+        &self,
+        ui: &mut Ui,
+        record: &Value,
+        context: RequestCardContext,
+    ) -> Option<RequestCardAction> {
         let palette = theme::palette(ui);
         let body = &record["body"];
         let req_handle = handle(record);
@@ -2892,7 +3255,8 @@ impl App {
             (false, 0)
         };
         let work_title = (!work_id.is_empty()).then(|| self.work_name(work_id));
-        let from_people = self.tool == Some(Tool::Profile);
+        let from_people =
+            context == RequestCardContext::Profile || self.tool == Some(Tool::Profile);
         let linked_delivery = body["field_packet"]["delivery"]
             .as_str()
             .or_else(|| {
@@ -2906,19 +3270,14 @@ impl App {
             .as_i64()
             .filter(|&ts| ts > 0)
             .map(time_label);
-        let mut req_format_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
-        let mut files_count = 0usize;
-        for f in body["artifacts"]
+        let req_files: Vec<(String, String)> = body["artifacts"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-        {
-            files_count += 1;
-            let path = self.inbox_asset_path(f);
-            let (tag, col) = widgets::format_pill(path);
-            req_format_counts.entry(tag).or_insert((0, col)).0 += 1;
-        }
+            .map(|f| (f.to_owned(), self.inbox_asset_path(f).to_owned()))
+            .collect();
+        let files_count = req_files.len();
         let claimed_by = body["claimed_by"].as_str().map(str::to_owned);
         let has_field_packet = body["field_packet"].is_object();
         let observation_by = (body["last_report"]["action"] == "contribute")
@@ -2937,8 +3296,12 @@ impl App {
             .unwrap_or("");
 
         let mut action: Option<RequestCardAction> = None;
+        let id_scope = match context {
+            RequestCardContext::Inbox => "inbox-request",
+            RequestCardContext::Profile => "profile-request",
+        };
 
-        ui.push_id(("inbox-request", &req_handle), |ui| {
+        ui.push_id((id_scope, &req_handle), |ui| {
             triage_card(ui, color, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
@@ -2997,26 +3360,37 @@ impl App {
                             Some(ep) => format!("{requester}\nEpoch {ep}"),
                             None => requester.to_owned(),
                         };
-                        ui.strong(&requester_name).on_hover_text(static_tip);
+                        ui.label(
+                            design::semibold(&requester_name, theme::BODY_TEXT).color(palette.text),
+                        )
+                        .on_hover_text(static_tip);
                     }
 
                     // Max 3 high-signal header pills: Status, Owner/Claim, Key Warning.
-                    pill_badge(ui, status, color, &format!("Request state: {status}\n{req_handle}"));
+                    request_card_badge(
+                        ui,
+                        context,
+                        status,
+                        color,
+                        &format!("Request state: {status}\n{req_handle}"),
+                    );
                     if let Some(ref who) = claimed_by {
                         let verb = if state == "in_progress" {
                             "Taken by"
                         } else {
                             "Reported by"
                         };
-                        pill_badge(
+                        request_card_badge(
                             ui,
+                            context,
                             &format!("{verb} {who}"),
                             TEAL,
                             "Current holder or submitting operator",
                         );
                     } else if state == "open" {
-                        pill_badge(
+                        request_card_badge(
                             ui,
+                            context,
                             "Unclaimed",
                             theme::ACCENT,
                             "No operator has taken responsibility for this step yet",
@@ -3024,32 +3398,36 @@ impl App {
                     }
                     let mut third_pill_kind = "";
                     if requester_paused {
-                        pill_badge(
+                        request_card_badge(
                             ui,
+                            context,
                             "Requester paused",
                             palette.coral,
                             "Scheduling is currently paused for the requesting persona",
                         );
                         third_pill_kind = "paused";
                     } else if has_field_packet {
-                        pill_badge(
+                        request_card_badge(
                             ui,
+                            context,
                             "Field packet",
                             PURPLE,
                             "Includes a printable field packet and fillable return form",
                         );
                         third_pill_kind = "packet";
                     } else if requester_waiting {
-                        pill_badge(
+                        request_card_badge(
                             ui,
+                            context,
                             "Requester waiting",
                             TEAL,
                             "Requesting persona is currently parked waiting for your return on this edition",
                         );
                         third_pill_kind = "waiting";
                     } else if work_ended {
-                        pill_badge(
+                        request_card_badge(
                             ui,
+                            context,
                             "Activity ended",
                             palette.muted,
                             "The originating activity has ended",
@@ -3114,7 +3492,7 @@ impl App {
                 let show_action = !action_txt.is_empty() && action_txt != title_txt;
                 if show_action || !return_requested.is_empty() {
                     ui.add_space(4.0_f32);
-                    context_strip(ui, color, |ui| {
+                    context_strip(ui, |ui| {
                         if show_action {
                             ui.add(
                                 egui::Label::new(
@@ -3133,10 +3511,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 ui.label(
-                                    RichText::new("RETURN NEEDED")
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .strong()
+                                    design::mono_bold("RETURN NEEDED", 11.0_f32)
                                         .color(palette.ink(TEAL)),
                                 );
                                 ui.add(
@@ -3172,18 +3547,18 @@ impl App {
                             action = Some(RequestCardAction::InspectDelivery(deliv.clone()));
                         }
                     }
-                    if files_count > 0 {
-                        theme::glyph(ui, Icon::Files, palette.muted);
-                        ui.label(
-                            RichText::new(counted(
-                                files_count as u64,
-                                "attached file",
-                                "attached files",
-                            ))
-                            .size(theme::SMALL_TEXT)
-                            .color(palette.muted),
+                    if files_count == 1 {
+                        let (file_ref, path) = &req_files[0];
+                        let bytes = self.inbox_asset_size(file_ref);
+                        if artifact_chip(ui, path, bytes, file_ref, true).clicked() {
+                            action = Some(RequestCardAction::OpenRequest(req_id.clone()));
+                        }
+                    } else if files_count > 1 {
+                        paint_multi_file_format_pills(
+                            ui,
+                            &req_files,
+                            context == RequestCardContext::Profile,
                         );
-                        paint_format_spectrum_bar(ui, &req_format_counts, files_count);
                     }
                 });
             });
@@ -3381,23 +3756,24 @@ impl App {
 
     fn request_instructions(&mut self, ui: &mut Ui, body: &Value) {
         card(ui).show(ui, |ui| {
+            let p = theme::palette(ui);
             let inner_w = ui.available_width().max(120.0_f32);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.label(RichText::new("Requested action").size(18.0_f32).strong());
-            ui.add(egui::Label::new(s(body, "action")).wrap());
+            ui.label(design::semibold("Requested action", 18.0_f32).color(p.text));
+            document::message_markdown(ui, s(body, "action"));
             if let Some(text) = body["return_requested"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
             {
                 ui.add_space(6.0_f32);
-                ui.strong("What to send back");
-                ui.add(egui::Label::new(text).wrap());
+                ui.label(design::semibold("What to send back", 14.5_f32).color(p.text));
+                document::message_markdown(ui, text);
             }
             if let Some(reason) = body["withdrawal"]["reason"].as_str() {
                 ui.add_space(6.0_f32);
-                ui.strong("Reason for withdrawal");
-                ui.add(egui::Label::new(reason).wrap());
+                ui.label(design::semibold("Reason for withdrawal", 14.5_f32).color(p.text));
+                document::message_markdown(ui, reason);
             }
             if let Some(decision) = body["decision"].as_str() {
                 if ui
@@ -3443,7 +3819,11 @@ impl App {
             let (portrait, _) =
                 ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::hover());
             self.paint_persona_sigil(ui, portrait, actor, Some(work));
-            ui.strong(format!("Requested by {name}")).on_hover_text(actor);
+            ui.label(
+                design::semibold(format!("Requested by {name}"), 15.0_f32)
+                    .color(theme::palette(ui).text),
+            )
+            .on_hover_text(actor);
             if tracks_request {
                 ui.small("Following updates on this request");
             } else if next.is_some() {
@@ -3463,7 +3843,7 @@ impl App {
             egui::CollapsingHeader::new(format!("{name}’s continuation"))
                 .id_salt(("requester-continuation", reference))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(reason).wrap());
+                    document::message_markdown(ui, reason);
                 });
         }
         let Some((key, revision)) = reference.rsplit_once('@') else {
@@ -3508,7 +3888,10 @@ impl App {
                     );
                     for (person, seen, reason) in followers {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(self.label(person));
+                            ui.label(
+                                design::semibold(self.label(person), 14.5_f32)
+                                    .color(theme::palette(ui).text),
+                            );
                             ui.label(format!("Watching for changes since edition {seen}"));
                             if revision.parse::<i64>().is_ok_and(|n| n > seen) {
                                 pill_badge(
@@ -3519,7 +3902,9 @@ impl App {
                                 );
                             }
                         });
-                        ui.add(egui::Label::new(reason).wrap());
+                        if !reason.trim().is_empty() {
+                            document::message_markdown(ui, reason);
+                        }
                     }
                 });
         }
@@ -3541,9 +3926,8 @@ impl App {
                     ui.separator();
                 }
                 ui.label(
-                    RichText::new(format!("Attached files · {files}"))
-                        .size(16.0_f32)
-                        .strong(),
+                    design::semibold(format!("Attached files · {files}"), 16.0_f32)
+                        .color(theme::palette(ui).text),
                 );
                 self.attachment_links(ui, &body["artifacts"], Some(reference));
             }
@@ -3559,7 +3943,10 @@ impl App {
             if active {
                 self.human_response_form(ui, reference, body);
             } else {
-                ui.strong("Your unsent response");
+                ui.label(
+                    design::semibold("Your unsent response", 15.5_f32)
+                        .color(theme::palette(ui).text),
+                );
                 if let Some(draft) = reference
                     .rsplit_once('@')
                     .and_then(|(key, _)| self.inbox.drafts.get_mut(key))
@@ -3576,7 +3963,7 @@ impl App {
                         retry = retry_return(ui, draft, self.operator.trim());
                     });
                     if !draft.note.is_empty() {
-                        ui.add(egui::Label::new(&draft.note).wrap().selectable(true));
+                        document::message_markdown(ui, &draft.note);
                     }
                     for file in &draft.attachments {
                         ui.small(format!("{} · {}", file.name(), size(file.len() as u64)));
@@ -3608,9 +3995,11 @@ impl App {
             .filter_map(|package| Some((package["reference"].as_str()?, package)))
             .collect();
         ui.label(
-            RichText::new(format!("Included packages · {}", references.len()))
-                .size(16.0_f32)
-                .strong(),
+            design::semibold(
+                format!("Included packages · {}", references.len()),
+                16.0_f32,
+            )
+            .color(palette.text),
         );
         for reference in references {
             let mut open_pkg = false;
@@ -3666,14 +4055,24 @@ impl App {
                     }
                 });
                 ui.small("Supported use");
-                ui.add(egui::Label::new(s(package, "supported_use")).wrap());
+                let supported = s(package, "supported_use");
+                if !supported.trim().is_empty() {
+                    document::message_markdown(ui, supported);
+                }
                 if let Some(items) = package["remaining"]
                     .as_array()
                     .filter(|items| !items.is_empty())
                 {
                     ui.small("Open at issue");
                     for item in items.iter().filter_map(Value::as_str) {
-                        ui.add(egui::Label::new(format!("• {item}")).wrap());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            ui.label(RichText::new("•").color(palette.muted));
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width().max(1.0_f32));
+                                document::message_markdown(ui, item);
+                            });
+                        });
                     }
                 } else {
                     ui.small("Open at issue · None listed");
@@ -3717,9 +4116,8 @@ impl App {
         let may_manage = holder.is_none() || holder == Some(operator.as_str());
         eyebrow(ui, "Field desk  /  Human return");
         ui.label(
-            RichText::new(format!("Response from {operator}"))
-                .size(18.0_f32)
-                .strong(),
+            design::semibold(format!("Response from {operator}"), 18.0_f32)
+                .color(theme::palette(ui).text),
         );
         if let Some(name) = holder.filter(|_| !may_manage) {
             ui.label(format!("{name} holds this step. You can send evidence without changing who is responsible."));

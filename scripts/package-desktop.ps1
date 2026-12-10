@@ -42,9 +42,8 @@ New-Item -ItemType Directory -Path $OutputDir | Out-Null
 $OutputDir = (Resolve-Path $OutputDir).Path
 
 $binDir = Join-Path $OutputDir "bin"
-$scriptsOut = Join-Path $binDir "scripts"
 $fontLicensesOut = Join-Path $OutputDir "licenses\fonts"
-New-Item -ItemType Directory -Path $binDir, $scriptsOut, $fontLicensesOut -Force | Out-Null
+New-Item -ItemType Directory -Path $binDir, $fontLicensesOut -Force | Out-Null
 
 foreach ($name in $binaries) {
     Copy-Item -LiteralPath (Join-Path $BuildDir $name) -Destination (Join-Path $binDir $name)
@@ -55,10 +54,11 @@ if (Test-Path -LiteralPath $printerSrc -PathType Container) {
     Copy-Item -LiteralPath $printerSrc -Destination (Join-Path $binDir "document-printer") -Recurse
 }
 
-Copy-Item -LiteralPath (Join-Path $checkout "scripts\personas_studio.py") -Destination $scriptsOut
+# Omit scripts/personas_studio.py on Windows: it invokes the POSIX `personas` shell wrapper.
+# Native Windows CLI usage is provided directly by bin\ai-personas.exe.
 Copy-Item -LiteralPath (Join-Path $checkout "LICENSE") -Destination (Join-Path $OutputDir "LICENSE")
 
-foreach ($licenseFile in @("InstrumentSerif-OFL.txt", "Inter-OFL.txt", "DejaVu-LICENSE.txt", "README.txt")) {
+foreach ($licenseFile in @("InstrumentSerif-OFL.txt", "Inter-OFL.txt", "JetBrainsMono-OFL.txt", "DejaVu-LICENSE.txt", "README.txt")) {
     Copy-Item -LiteralPath (Join-Path $checkout "src\desktop\fonts\$licenseFile") -Destination $fontLicensesOut
 }
 

@@ -369,15 +369,16 @@ fn stat_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
         .corner_radius(5)
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
+            let ink = p.ink_on(color, p.plinth);
+            let rt = if color != p.muted {
+                design::mono_bold(text, 11.5_f32).color(ink)
+            } else {
+                RichText::new(text).monospace().size(11.5_f32).color(ink)
+            };
             ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(color),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false),
+                egui::Label::new(rt)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             );
         });
 }
@@ -405,7 +406,11 @@ fn paint_hud_pill(
             Color32::from_rgba_unmultiplied(156, 152, 142, 185),
         )
     };
-    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(11.0_f32), fg);
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0_f32, theme::font_mono_bold()),
+        fg,
+    );
     let size = galley.size() + egui::vec2(12.0_f32, 6.0_f32);
     let min = Pos2::new(
         match align.x() {
@@ -437,9 +442,11 @@ fn paint_hud_pill(
     );
 }
 
+const STITCH_ACTIVE_STATE_ID: &str = "personas-stitch-view-active-state";
+
 #[derive(Clone)]
 struct StitchUiState {
-    digest: String,
+    plan_digest: u64,
     dark_mat: Option<bool>,
     zoom: f32,
     pan: Vec2,
@@ -458,9 +465,9 @@ struct StitchUiState {
 }
 
 impl StitchUiState {
-    fn new(digest: &str, total_stitches: usize) -> Self {
+    fn new(plan_digest: u64, total_stitches: usize) -> Self {
         Self {
-            digest: digest.to_owned(),
+            plan_digest,
             dark_mat: None,
             zoom: 1.0_f32,
             pan: Vec2::ZERO,
@@ -479,7 +486,7 @@ impl StitchUiState {
 }
 
 pub(super) struct Plan {
-    digest: String,
+    plan_digest: u64,
     moves: Vec<Record>,
     blocks: Vec<BlockInfo>,
     total_stitches: usize,
@@ -497,7 +504,11 @@ pub(super) struct Plan {
 impl Plan {
     pub fn read(bytes: &[u8], name: &str, cancel: &Cancellation) -> Result<Self, String> {
         let p = decode(bytes, cancel)?;
-        let digest = format!("{:x}", Sha256::digest(bytes));
+        let hash = Sha256::digest(bytes);
+        let plan_digest = u64::from_le_bytes([
+            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+        ]);
+        let digest = format!("{hash:x}");
         let size = p.needle.map_or_else(
             || "No needle penetrations".into(),
             |n| format!("{:.1} × {:.1} mm sewn", mm(n.span(0)), mm(n.span(1))),
@@ -560,7 +571,7 @@ impl Plan {
             Some(cancel),
         )?;
         Ok(Self {
-            digest,
+            plan_digest,
             moves: p.moves,
             blocks: p.blocks,
             total_stitches: p.stitches,
@@ -577,19 +588,37 @@ impl Plan {
     }
 
     pub fn ui(&self, ui: &mut Ui, travel: &mut bool, texture: &mut Option<egui::TextureHandle>) {
+        // Store active DST state under a single constant Id keyed by `plan_digest`
+        // so opening a different DST file drops all 5 previous GPU TextureHandles
+        // instead of leaking unbounded per-state_id entries in egui temp data.
+        let state_id = egui::Id::new(STITCH_ACTIVE_STATE_ID);
+        let mut state = ui.data(|d| match d.get_temp::<StitchUiState>(state_id) {
+            Some(s) if s.plan_digest == self.plan_digest => s,
+            _ => {
+                *texture = None;
+                StitchUiState::new(self.plan_digest, self.total_stitches)
+            }
+        });
+        self.ui_with_state(ui, travel, texture, &mut state);
+        ui.data_mut(|d| d.insert_temp(state_id, state));
+    }
+
+    fn ui_with_state(
+        &self,
+        ui: &mut Ui,
+        travel: &mut bool,
+        texture: &mut Option<egui::TextureHandle>,
+        state: &mut StitchUiState,
+    ) {
         let app_dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
 
-        let state_id = ui.id().with("stitch-plan-state");
-        let mut state = ui
-            .data(|d| d.get_temp::<StitchUiState>(state_id))
-            .filter(|s| s.digest == self.digest)
-            .unwrap_or_else(|| StitchUiState::new(&self.digest, self.total_stitches));
         if state.scrub > self.total_stitches {
             state.scrub = self.total_stitches;
         }
         let dark_mat = state.dark_mat.unwrap_or(app_dark);
         let is_fit = (state.zoom - 1.0_f32).abs() < 0.02_f32 && state.pan.length_sq() < 4.0_f32;
+        let sel_ink = p.ink_on(p.accent, p.selection);
 
         // Top studio toolbar
         let bar = egui::Frame::new()
@@ -600,16 +629,13 @@ impl Plan {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
                 ui.horizontal_wrapped(|ui| {
+                    let fit_rt = if is_fit {
+                        design::semibold("Fit", theme::SMALL_TEXT).color(sel_ink)
+                    } else {
+                        design::medium("Fit", theme::SMALL_TEXT).color(p.text)
+                    };
                     if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Fit")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if is_fit { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(is_fit),
-                        )
+                        .add(egui::Button::new(fit_rt).small().selected(is_fit))
                         .on_hover_text("Fit entire stitch design to viewport")
                         .clicked()
                     {
@@ -629,31 +655,25 @@ impl Plan {
                         p,
                     );
                     ui.separator();
+                    let grid_rt = if state.show_grid {
+                        design::semibold("Grid", theme::SMALL_TEXT).color(sel_ink)
+                    } else {
+                        design::medium("Grid", theme::SMALL_TEXT).color(p.text)
+                    };
                     if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Grid")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if state.show_grid { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(state.show_grid),
-                        )
+                        .add(egui::Button::new(grid_rt).small().selected(state.show_grid))
                         .on_hover_text("Toggle metric millimetre grid and origin crosshair")
                         .clicked()
                     {
                         state.show_grid = !state.show_grid;
                     }
+                    let travel_rt = if *travel {
+                        design::semibold("Travel", theme::SMALL_TEXT).color(sel_ink)
+                    } else {
+                        design::medium("Travel", theme::SMALL_TEXT).color(p.text)
+                    };
                     if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Travel")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if *travel { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(*travel),
-                        )
+                        .add(egui::Button::new(travel_rt).small().selected(*travel))
                         .on_hover_text("Show dashed jump and trim travel connectors")
                         .clicked()
                     {
@@ -662,9 +682,11 @@ impl Plan {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(if dark_mat { "Dark mat" } else { "Linen mat" })
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.text),
+                                design::medium(
+                                    if dark_mat { "Dark mat" } else { "Linen mat" },
+                                    theme::SMALL_TEXT,
+                                )
+                                .color(p.text),
                             )
                             .small(),
                         )
@@ -698,7 +720,7 @@ impl Plan {
                 }
                 for block in self.blocks.iter().take(24) {
                     let hidden = state.hidden_blocks.contains(&block.id);
-                    let (r, g, b) = thread_rgb(block.id, dark_mat);
+                    let (r, g, b) = thread_rgb(block.id, app_dark);
                     let swatch = Color32::from_rgb(r, g, b);
                     let fill = if hidden {
                         p.field
@@ -710,17 +732,21 @@ impl Plan {
                     } else {
                         Stroke::new(1.0_f32, swatch.gamma_multiply(0.7_f32))
                     };
-                    let btn = egui::Button::new(
-                        RichText::new(format!(
-                            "{} T{} · {}",
-                            if hidden { "○" } else { "●" },
-                            block.id + 1,
-                            block.stitches
-                        ))
-                        .monospace()
-                        .size(11.0_f32)
-                        .color(if hidden { p.muted } else { p.ink_on(swatch, fill) }),
-                    )
+                    let block_lbl = format!(
+                        "{} T{} · {}",
+                        if hidden { "○" } else { "●" },
+                        block.id + 1,
+                        block.stitches
+                    );
+                    let block_rt = if hidden {
+                        RichText::new(block_lbl)
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.muted)
+                    } else {
+                        design::mono_bold(block_lbl, 11.0_f32).color(p.ink_on(swatch, fill))
+                    };
+                    let btn = egui::Button::new(block_rt)
                     .fill(fill)
                     .stroke(stroke)
                     .small();
@@ -802,6 +828,9 @@ impl Plan {
             state.hidden_blocks.is_empty() && state.scrub == self.total_stitches;
         let mut needle_marker: Option<Point> = None;
         let active_tex: egui::TextureHandle = if is_full_default {
+            state.custom_tex = None;
+            state.custom_key = None;
+            state.custom_needle = None;
             match (dark_mat, *travel) {
                 (true, false) => state
                     .sewn_dark
@@ -914,7 +943,9 @@ impl Plan {
         *texture = Some(active_tex.clone());
 
         // Interactive stitch viewport canvas
-        let avail_h = (ui.available_height() - 24.0_f32).clamp(160.0_f32, 680.0_f32);
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let bottom_reserve = safe.bottom_right_height.max(0.0_f32);
+        let avail_h = (ui.available_height() - 24.0_f32 - bottom_reserve).clamp(160.0_f32, 680.0_f32);
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(80.0_f32), avail_h),
             egui::Sense::click_and_drag(),
@@ -1050,7 +1081,7 @@ impl Plan {
         if let Some(pitch) = grid_pitch {
             paint_hud_pill(
                 &painter,
-                rect.right_top() + egui::vec2(-8.0_f32, 8.0_f32),
+                rect.right_top() + egui::vec2(-8.0_f32, 8.0_f32 + safe.top_right_inset),
                 egui::Align2::RIGHT_TOP,
                 &pitch,
                 dark_mat,
@@ -1072,13 +1103,158 @@ impl Plan {
             dark_mat,
         );
 
-        ui.data_mut(|d| d.insert_temp(state_id, state));
-
         ui.small(
             RichText::new(
                 "Front · +X right, +Y up · Colors identify thread blocks, not physical spool colors.",
             )
             .color(p.muted),
         );
+        if bottom_reserve > 0.0_f32 {
+            ui.add_space(bottom_reserve);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// First-class `RendererRegistry` wrapper for Tajima DST (`builtin.embroidery`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn embroidery_renderer() -> std::sync::Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::embroidery_renderer()
+}
+
+mod renderer_adapter {
+    use super::{Cancellation, Plan, StitchUiState, MAX_BYTES};
+    use crate::desktop::{
+        renderers::{
+            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+        },
+        theme,
+    };
+    use eframe::egui::{self, Ui, Vec2};
+    use std::sync::Arc;
+
+    const MAX_EMBROIDERY_BYTES: u64 = 16 * 1024 * 1024;
+
+    pub(super) fn embroidery_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(EmbroideryRenderer::new())
+    }
+
+    struct EmbroideryRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl EmbroideryRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.embroidery",
+                    "Embroidery",
+                    RendererGroup::Visual,
+                    92,
+                    Some(MAX_EMBROIDERY_BYTES),
+                    true,
+                    "Tajima DST embroidery stitch plan inspector with metric mm grid, thread filters, travel connectors, and stitch scrubber",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for EmbroideryRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            let matched = probe.format_id.eq_ignore_ascii_case("dst")
+                || probe.ext.eq_ignore_ascii_case("dst");
+            matched.then_some(92)
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let cancel = Cancellation::default();
+            let plan = if let Some(buf) = &input.bytes {
+                Plan::read(buf, &input.display_name, &cancel)?
+            } else {
+                let cap = (MAX_BYTES as u64).min(MAX_EMBROIDERY_BYTES);
+                let (bytes, truncated) = input.read_bytes_capped(cap)?;
+                if truncated {
+                    return Err("This design exceeds the stitch preview limit.".into());
+                }
+                Plan::read(&bytes, &input.display_name, &cancel)?
+            };
+            let state = StitchUiState::new(plan.plan_digest, plan.total_stitches);
+            Ok(Box::new(EmbroideryRenderedView {
+                plan,
+                travel: false,
+                texture: None,
+                state,
+            }))
+        }
+    }
+
+    struct EmbroideryRenderedView {
+        plan: Plan,
+        travel: bool,
+        texture: Option<egui::TextureHandle>,
+        state: StitchUiState,
+    }
+
+    impl RenderedView for EmbroideryRenderedView {
+        fn renderer_id(&self) -> &str {
+            "builtin.embroidery"
+        }
+
+        fn label(&self) -> &str {
+            "Embroidery"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: false,
+                copyable: true,
+                zoomable: true,
+                wrappable: false,
+            }
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::Copy => {
+                    ctx.copy_text(self.plan.report.clone());
+                }
+                ViewCommand::ResetZoom => {
+                    self.state.zoom = 1.0_f32;
+                    self.state.pan = Vec2::ZERO;
+                }
+                ViewCommand::Find(_) | ViewCommand::ToggleWrap => {}
+            }
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let mut chips = vec![
+                MetadataChip::tinted("DST", theme::ACCENT),
+                MetadataChip::plain(self.plan.size.clone()),
+                MetadataChip::plain(self.plan.counts.clone()),
+            ];
+            if !self.plan.blocks.is_empty() {
+                chips.push(MetadataChip::plain(format!(
+                    "{} {}",
+                    self.plan.blocks.len(),
+                    if self.plan.blocks.len() == 1 {
+                        "thread block"
+                    } else {
+                        "thread blocks"
+                    }
+                )));
+            }
+            chips
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            self.plan
+                .ui_with_state(ui, &mut self.travel, &mut self.texture, &mut self.state);
+        }
     }
 }

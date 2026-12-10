@@ -1,6 +1,9 @@
 //! Orbital Inter-Persona Flow & Bond Observatory.
 //! Each connection represents recorded contact & real `FlowLedger` traffic from the selected persona's perspective.
 use super::*;
+use super::super::geom::{
+    cubic_bezier_point, cubic_bezier_tangent, paint_bezier_curve, point_to_bezier_dist_sq,
+};
 use crate::desktop::flow::{FlowLedger, PairFlowEdge};
 
 const PAGE_SIZE: usize = 8;
@@ -33,7 +36,7 @@ impl AccountStatus {
         match self {
             Self::Current => "Current",
             Self::Retired => "Retired",
-            Self::None => "Unnoted",
+            Self::None => "No account",
         }
     }
 }
@@ -56,82 +59,15 @@ pub(super) struct Map {
     filter: String,
     page: usize,
     source: Option<Arc<Vec<Value>>>,
+    names_gen: u64,
     matches: Vec<MapContact>,
     pub detail: bool,
 }
 
-/// Strip inline markdown syntax (`**bold**`, `__bold__`, `` `code` ``, `[text](url)`,
-/// heading prefixes) so correspondence previews never leak raw `**` markers.
+/// Strip inline markdown syntax cleanly via `document::excerpt` so correspondence
+/// previews never leak raw `**`, `#`, backtick, or link markers.
 pub(super) fn strip_inline_markdown(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut line_start = true;
-    while i < len {
-        let ch = raw[i..].chars().next().unwrap_or(' ');
-        if line_start {
-            if ch == '#' || ch == '>' {
-                i += ch.len_utf8();
-                continue;
-            }
-            if (ch == '-' || ch == '*') && i + 1 < len && bytes[i + 1] == b' ' {
-                i += 2;
-                line_start = false;
-                continue;
-            }
-            if !ch.is_whitespace() {
-                line_start = false;
-            }
-        }
-        if ch == '\n' || ch == '\r' {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-            line_start = true;
-            i += ch.len_utf8();
-            continue;
-        }
-        if raw[i..].starts_with("**") || raw[i..].starts_with("__") || raw[i..].starts_with("~~") {
-            i += 2;
-            continue;
-        }
-        if ch == '`' {
-            i += 1;
-            continue;
-        }
-        if ch == '[' {
-            if let Some(close_bracket) = raw[i + 1..].find(']') {
-                let after = i + 1 + close_bracket + 1;
-                if after < len && bytes[after] == b'(' {
-                    if let Some(close_paren) = raw[after + 1..].find(')') {
-                        let link_text = &raw[i + 1..i + 1 + close_bracket];
-                        out.push_str(link_text);
-                        i = after + 1 + close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if ch == '*' {
-            // Drop emphasis markers while preserving standalone math/multiplication spaces
-            let prev_space = i == 0 || raw[..i].chars().next_back().is_some_and(char::is_whitespace);
-            let next_space = i + 1 >= len || raw[i + 1..].chars().next().is_some_and(char::is_whitespace);
-            if !(prev_space && next_space) {
-                i += 1;
-                continue;
-            }
-        }
-        if ch.is_whitespace() {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-        } else {
-            out.push(ch);
-        }
-        i += ch.len_utf8();
-    }
-    out.trim().to_owned()
+    document::excerpt(raw, raw.len().max(1))
 }
 
 fn paint_operator_crest(ui: &Ui, rect: egui::Rect, p: theme::Palette) {
@@ -150,11 +86,13 @@ impl Map {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        status: &Value,
+        names: &NameCache,
         owner: &str,
         contacts: &Arc<Vec<Value>>,
         events: &[Value],
         flow: &FlowLedger,
+        active_selected: Option<&Contact>,
+        docked: bool,
         page_scrolls: bool,
         paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
     ) -> Option<Action> {
@@ -162,11 +100,13 @@ impl Map {
         people::scroll_section(ui, ("correspondence-map", owner), page_scrolls, |ui| {
             self.contacts(
                 ui,
-                status,
+                names,
                 owner,
                 contacts,
                 events,
                 flow,
+                active_selected,
+                docked,
                 viewport_h,
                 paint_sigil,
             )
@@ -177,11 +117,13 @@ impl Map {
     fn contacts(
         &mut self,
         ui: &mut Ui,
-        status: &Value,
+        names: &NameCache,
         owner: &str,
         contacts: &Arc<Vec<Value>>,
         events: &[Value],
         flow: &FlowLedger,
+        active_selected: Option<&Contact>,
+        docked: bool,
         viewport_h: Option<f32>,
         paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
     ) -> Option<Action> {
@@ -190,9 +132,10 @@ impl Map {
             return None;
         }
         let content_top_y = ui.cursor().top();
-        let search_w = ui.available_width().min(340.0_f32);
-        let changed = ui
-            .scope(|ui| {
+        let show_search = contacts.len() > 6 || !self.filter.is_empty();
+        let changed = if show_search {
+            let search_w = ui.available_width().min(340.0_f32);
+            ui.scope(|ui| {
                 ui.set_max_width(search_w);
                 design::search_field(
                     ui,
@@ -201,8 +144,12 @@ impl Map {
                     ("correspondence-map-search", owner),
                 )
             })
-            .inner;
+            .inner
+        } else {
+            false
+        };
         if changed
+            || self.names_gen != names.generation
             || !self
                 .source
                 .as_ref()
@@ -212,13 +159,14 @@ impl Map {
                 self.page = 0;
             }
             self.source = Some(Arc::clone(contacts));
+            self.names_gen = names.generation;
             let query = self.filter.trim().to_lowercase();
             self.matches = contacts
                 .iter()
                 .filter_map(|row| {
                     let person: Contact =
                         serde_json::from_value(row["counterpart"].clone()).ok()?;
-                    let label = contact_label(status, &person);
+                    let label = names.contact_label(&person);
                     if !query.is_empty()
                         && !label.to_lowercase().contains(&query)
                         && !person.id.to_lowercase().contains(&query)
@@ -226,7 +174,7 @@ impl Map {
                         return None;
                     }
                     let (display, role_name) = match person.kind {
-                        Kind::Persona => (name(status, &person.id).to_owned(), "Persona"),
+                        Kind::Persona => (names.persona(&person.id).to_owned(), "Persona"),
                         Kind::Operator => (person.id.clone(), "Operator"),
                     };
                     Some(MapContact {
@@ -253,16 +201,20 @@ impl Map {
         let start = self.page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(total);
         let visible = &self.matches[start..end];
-        ui.add_space(8.0_f32);
+        if show_search {
+            ui.add_space(6.0_f32);
+        }
         let used_above_graph = (ui.cursor().top() - content_top_y).max(0.0_f32);
         let fold_room = viewport_h.map(|vh| vh - used_above_graph - 6.0_f32);
-        let selected = if ui.available_width() >= 640.0_f32 {
+        let selected = if ui.available_width() >= 340.0_f32 {
             graph(
                 ui,
                 visible,
                 owner,
-                name(status, owner),
+                names.persona(owner),
                 flow,
+                active_selected,
+                docked,
                 fold_room,
                 paint_sigil,
             )
@@ -276,14 +228,16 @@ impl Map {
                 paint_contact_card(ui, rect, contact, resp.hovered(), paint_sigil);
                 if resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!(
-                        "Read exchanges with {} · {}",
-                        contact.label,
-                        contact.note_status.label()
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Read exchanges with {} · {}",
+                            contact.label,
+                            contact.note_status.label()
+                        ));
+                    })
                     .clicked()
                 {
-                    selected = Some(contact.person.clone());
+                    selected = Some(Action::Select(contact.person.clone()));
                 }
                 ui.add_space(5.0_f32);
             }
@@ -299,9 +253,23 @@ impl Map {
                 self.page += 1;
             }
         }
-        ui.weak("Sent and received count addressed exchanges. Shared counts contributions visible in a common activity.");
-        let encounter = latest_encounters(ui, visible, events, status, paint_sigil);
-        selected.map(Action::Select).or(encounter)
+        let p = theme::palette(ui);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Sent and received count addressed exchanges. Shared counts contributions visible in a common activity.",
+                )
+                .size(11.5_f32)
+                .color(p.muted_subtle()),
+            )
+            .wrap(),
+        );
+        let encounter = if docked {
+            None
+        } else {
+            latest_encounters(ui, visible, events, names, paint_sigil)
+        };
+        selected.or(encounter)
     }
 }
 
@@ -386,7 +354,7 @@ fn latest_encounters(
     ui: &mut Ui,
     contacts: &[MapContact],
     events: &[Value],
-    status: &Value,
+    names: &NameCache,
     paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
 ) -> Option<Action> {
     let mut entries: Vec<_> = contacts
@@ -408,16 +376,9 @@ fn latest_encounters(
     for (contact, reference, event) in entries {
         ui.push_id(("latest-encounter", reference), |ui| {
             let card_id = ui.id().with("card-hover");
-            let was_hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
             let accent = match contact.person.kind {
                 Kind::Persona => p.ink(persona_color(&contact.person.id)),
                 Kind::Operator => p.ink(theme::BLUE),
-            };
-            let fill = if was_hovered { p.hover } else { p.panel };
-            let border = if was_hovered {
-                accent.gamma_multiply(0.70_f32)
-            } else {
-                p.border
             };
             let extract_clean = event.and_then(|ev| {
                 let body = &ev["body"];
@@ -433,12 +394,12 @@ fn latest_encounters(
                 .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))
                 .map(strip_inline_markdown)
             });
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
             let frame_resp = egui::Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(if was_hovered { 1.2_f32 } else { 1.0_f32 }, border))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
                 .corner_radius(7)
                 .inner_margin(egui::Margin::symmetric(11, 8))
-                .shadow(p.shadow())
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -452,7 +413,7 @@ fn latest_encounters(
                         }
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&contact.label).strong().color(p.text),
+                                design::semibold(contact.label.as_str(), 15.0_f32).color(p.text),
                             )
                             .selectable(false),
                         );
@@ -461,7 +422,7 @@ fn latest_encounters(
                                 format!(
                                     "{} from {}",
                                     title(s(e, "kind")),
-                                    reader::sender(status, e)
+                                    reader::sender(names, e)
                                 )
                             })
                             .unwrap_or_else(|| "Open exchange".to_owned());
@@ -487,31 +448,53 @@ fn latest_encounters(
                     });
                     if let Some(clean) = &extract_clean {
                         ui.add_space(3.0_f32);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(widgets::short_text(clean, 160))
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.muted),
-                            )
-                            .truncate()
-                            .selectable(false),
+                        let mut job = egui::WidgetText::from(
+                            RichText::new(widgets::short_text(clean, 240))
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
+                        )
+                        .into_layout_job(
+                            ui.style(),
+                            egui::FontSelection::Default,
+                            egui::Align::Min,
                         );
+                        Arc::make_mut(&mut job).wrap.max_rows = 2;
+                        ui.add(egui::Label::new(job).wrap().selectable(false));
                     }
                 })
                 .response;
-            let hover_tip = match &extract_clean {
-                Some(clean) => format!("{}\n\n{reference}", widgets::short_text(clean, 480)),
-                None => reference.to_owned(),
-            };
             let click_resp = ui
                 .interact(frame_resp.rect, card_id, egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(hover_tip);
+                .on_hover_ui(|ui| {
+                    if let Some(clean) = &extract_clean {
+                        ui.label(widgets::short_text(clean, 480));
+                        ui.add_space(4.0_f32);
+                    }
+                    ui.label(RichText::new(reference).monospace().size(11.0_f32).color(p.muted));
+                });
             let is_hovered = click_resp.hovered() || click_resp.has_focus();
-            if is_hovered != was_hovered {
-                ui.data_mut(|d| d.insert_temp(card_id, is_hovered));
-                ui.ctx().request_repaint();
-            }
+            let fill = if is_hovered { p.hover } else { p.panel };
+            let border = if is_hovered {
+                accent.gamma_multiply(0.70_f32)
+            } else {
+                p.border
+            };
+            let stroke = Stroke::new(if is_hovered { 1.2_f32 } else { 1.0_f32 }, border);
+            let corner = egui::CornerRadius::same(7);
+            ui.painter().set(
+                bg_slot,
+                egui::Shape::Vec(vec![
+                    egui::epaint::RectShape::filled(frame_resp.rect, corner, fill).into(),
+                    egui::epaint::RectShape::stroke(
+                        frame_resp.rect,
+                        corner,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    )
+                    .into(),
+                ]),
+            );
             if click_resp.clicked() {
                 action = Some(Action::Inspect(reference.to_owned()));
             }
@@ -519,64 +502,6 @@ fn latest_encounters(
         ui.add_space(6.0_f32);
     }
     action
-}
-
-fn chord_point(ctrl: [egui::Pos2; 4], t: f32) -> egui::Pos2 {
-    let u = 1.0_f32 - t;
-    let tt = t * t;
-    let uu = u * u;
-    let uuu = uu * u;
-    let ttt = tt * t;
-    egui::pos2(
-        uuu * ctrl[0].x
-            + 3.0_f32 * uu * t * ctrl[1].x
-            + 3.0_f32 * u * tt * ctrl[2].x
-            + ttt * ctrl[3].x,
-        uuu * ctrl[0].y
-            + 3.0_f32 * uu * t * ctrl[1].y
-            + 3.0_f32 * u * tt * ctrl[2].y
-            + ttt * ctrl[3].y,
-    )
-}
-
-fn chord_tangent(ctrl: [egui::Pos2; 4], t: f32) -> egui::Vec2 {
-    let u = 1.0_f32 - t;
-    let d0 = ctrl[1] - ctrl[0];
-    let d1 = ctrl[2] - ctrl[1];
-    let d2 = ctrl[3] - ctrl[2];
-    d0 * (3.0_f32 * u * u) + d1 * (6.0_f32 * u * t) + d2 * (3.0_f32 * t * t)
-}
-
-fn point_to_chord_dist_sq(pos: egui::Pos2, ctrl: [egui::Pos2; 4]) -> f32 {
-    let mut best = f32::INFINITY;
-    const SAMPLES: usize = 12;
-    let mut prev = ctrl[0];
-    for i in 1..=SAMPLES {
-        let cur = chord_point(ctrl, i as f32 / SAMPLES as f32);
-        let seg = cur - prev;
-        let len_sq = seg.length_sq();
-        let proj = if len_sq > 1e-6_f32 {
-            ((pos - prev).dot(seg) / len_sq).clamp(0.0_f32, 1.0_f32)
-        } else {
-            0.0_f32
-        };
-        best = best.min(pos.distance_sq(prev + seg * proj));
-        prev = cur;
-    }
-    best
-}
-
-fn paint_chord_curve(painter: &egui::Painter, ctrl: [egui::Pos2; 4], stroke: Stroke, dashed: bool) {
-    const STEPS: usize = 18;
-    let mut pts = Vec::with_capacity(STEPS + 1);
-    for i in 0..=STEPS {
-        pts.push(chord_point(ctrl, i as f32 / STEPS as f32));
-    }
-    if dashed {
-        painter.extend(egui::Shape::dashed_line(&pts, stroke, 4.0_f32, 3.5_f32));
-    } else {
-        painter.add(egui::Shape::line(pts, stroke));
-    }
 }
 
 fn paint_micro_chevron(
@@ -587,8 +512,8 @@ fn paint_micro_chevron(
     size: f32,
     color: Color32,
 ) {
-    let pos = chord_point(ctrl, t);
-    let raw_tang = chord_tangent(ctrl, t);
+    let pos = cubic_bezier_point(ctrl, t);
+    let raw_tang = cubic_bezier_tangent(ctrl, t);
     let len = raw_tang.length();
     if len <= 1e-4_f32 {
         return;
@@ -629,13 +554,7 @@ fn paint_account_ring(
                 painter.line_segment([p0, p1], stroke);
             }
         }
-        AccountStatus::None => {
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0_f32, p.hairline.lerp_to_gamma(p.border, 0.5_f32)),
-            );
-        }
+        AccountStatus::None => {}
     }
 }
 
@@ -695,31 +614,127 @@ fn make_dual_lane_ctrl(
     [p0, c1, c2, p3]
 }
 
-fn paint_channel_ticks(
+fn paint_observatory_legend(
     painter: &egui::Painter,
-    ctrl: [egui::Pos2; 4],
-    count: u32,
-    color: Color32,
+    min_x: f32,
+    right_x: f32,
+    cy: f32,
+    owner_name: &str,
+    owner_ink: Color32,
+    peer_ink: Color32,
+    teal_ink: Color32,
+    palette: theme::Palette,
 ) {
-    let ticks = count.clamp(1, 3) as usize;
-    let params: &[f32] = match ticks {
-        1 => &[0.50_f32],
-        2 => &[0.44_f32, 0.56_f32],
-        _ => &[0.40_f32, 0.50_f32, 0.60_f32],
-    };
-    for &t in params {
-        let pos = chord_point(ctrl, t);
-        let tang = chord_tangent(ctrl, t);
-        let len = tang.length();
-        if len <= 1e-4_f32 {
-            continue;
+    let owner_short = owner_name
+        .split_whitespace()
+        .next()
+        .unwrap_or(owner_name);
+    let owner_label = format!("From {}", excerpt(owner_short, 12));
+    let font = FontId::proportional(10.0_f32);
+
+    enum Swatch {
+        Line(Color32),
+        Ring(Color32),
+    }
+    struct Entry {
+        swatch: Swatch,
+        galley: Arc<egui::Galley>,
+    }
+
+    let build_entries = |items: &[(Swatch, String)]| -> (Vec<Entry>, f32) {
+        let mut out = Vec::with_capacity(items.len());
+        let mut total_w = 0.0_f32;
+        for (i, (swatch, text)) in items.iter().enumerate() {
+            if i > 0 {
+                total_w += 10.0_f32;
+            }
+            let galley = painter.layout_no_wrap(text.clone(), font.clone(), palette.muted);
+            let sw = match swatch {
+                Swatch::Line(_) => 11.0_f32,
+                Swatch::Ring(_) => 9.0_f32,
+            };
+            total_w += sw + 4.0_f32 + galley.size().x;
+            let sw_copy = match swatch {
+                Swatch::Line(c) => Swatch::Line(*c),
+                Swatch::Ring(c) => Swatch::Ring(*c),
+            };
+            out.push(Entry {
+                swatch: sw_copy,
+                galley,
+            });
         }
-        let dir = tang / len;
-        let perp = egui::vec2(-dir.y, dir.x);
-        painter.line_segment(
-            [pos - perp * 3.8_f32, pos + perp * 3.8_f32],
-            Stroke::new(1.3_f32, color),
-        );
+        (out, total_w)
+    };
+
+    let avail = right_x - min_x;
+    if avail < 80.0_f32 {
+        return;
+    }
+    let full_spec = [
+        (Swatch::Line(owner_ink), owner_label.clone()),
+        (Swatch::Line(peer_ink), "From counterpart".to_owned()),
+        (Swatch::Ring(teal_ink), "Saved account".to_owned()),
+    ];
+    let compact_spec = [
+        (Swatch::Line(owner_ink), owner_label.clone()),
+        (Swatch::Line(peer_ink), "Counterpart".to_owned()),
+        (Swatch::Ring(teal_ink), "Account".to_owned()),
+    ];
+    let minimal_spec = [
+        (Swatch::Line(owner_ink), owner_label),
+        (Swatch::Line(peer_ink), "Counterpart".to_owned()),
+    ];
+
+    let (entries, total_w) = {
+        let full = build_entries(&full_spec);
+        if full.1 <= avail {
+            full
+        } else {
+            let compact = build_entries(&compact_spec);
+            if compact.1 <= avail {
+                compact
+            } else {
+                let minimal = build_entries(&minimal_spec);
+                if minimal.1 <= avail {
+                    minimal
+                } else {
+                    return;
+                }
+            }
+        }
+    };
+
+    let mut x = right_x - total_w;
+    for (i, entry) in entries.into_iter().enumerate() {
+        if i > 0 {
+            painter.circle_filled(
+                egui::pos2(x + 5.0_f32, cy),
+                1.1_f32,
+                palette.muted.gamma_multiply(0.6_f32),
+            );
+            x += 10.0_f32;
+        }
+        match entry.swatch {
+            Swatch::Line(col) => {
+                painter.line_segment(
+                    [egui::pos2(x, cy), egui::pos2(x + 9.0_f32, cy)],
+                    Stroke::new(2.0_f32, col),
+                );
+                painter.circle_filled(egui::pos2(x + 9.0_f32, cy), 1.9_f32, col);
+                x += 11.0_f32 + 4.0_f32;
+            }
+            Swatch::Ring(col) => {
+                painter.circle_stroke(
+                    egui::pos2(x + 4.5_f32, cy),
+                    3.6_f32,
+                    Stroke::new(1.6_f32, col),
+                );
+                x += 9.0_f32 + 4.0_f32;
+            }
+        }
+        let sz = entry.galley.size();
+        painter.galley(egui::pos2(x, cy - sz.y * 0.5_f32), entry.galley, palette.muted);
+        x += sz.x;
     }
 }
 
@@ -768,7 +783,7 @@ fn paint_signal_beads(
         let raw_t = (base_phase + (k as f32) / (bead_count as f32)).rem_euclid(1.0_f32);
         let t = if forward { raw_t } else { 1.0_f32 - raw_t };
         let fade = (t * (1.0_f32 - t) * 4.0_f32).clamp(0.25_f32, 1.0_f32);
-        let pos = chord_point(ctrl, t);
+        let pos = cubic_bezier_point(ctrl, t);
         painter.circle_filled(
             pos,
             4.8_f32,
@@ -785,11 +800,17 @@ fn graph(
     owner: &str,
     owner_name: &str,
     flow: &FlowLedger,
+    active_selected: Option<&Contact>,
+    docked: bool,
     fold_room: Option<f32>,
     paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
-) -> Option<Contact> {
+) -> Option<Action> {
     let width = ui.available_width();
-    let base_height = if contacts.len() > 4 {
+    let two_row_readout = (docked || width < 640.0_f32)
+        && contacts.iter().any(|c| c.latest.is_some());
+    let base_height = if docked {
+        if contacts.len() > 4 { 380.0_f32 } else { 348.0_f32 }
+    } else if contacts.len() > 4 {
         324.0_f32
     } else {
         280.0_f32
@@ -812,18 +833,21 @@ fn graph(
     let amber_ink = palette.ink(palette.amber);
     let teal_ink = palette.ink(TEAL);
 
-    let readout_h = 30.0_f32;
+    let readout_h = if two_row_readout { 46.0_f32 } else { 30.0_f32 };
     let header_h = 22.0_f32;
+    let side_margin = if docked { 24.0_f32 } else { 14.0_f32 };
     let stage = egui::Rect::from_min_max(
-        egui::pos2(bounds.left() + 14.0_f32, bounds.top() + header_h + 2.0_f32),
-        egui::pos2(bounds.right() - 14.0_f32, bounds.bottom() - readout_h - 4.0_f32),
+        egui::pos2(bounds.left() + side_margin, bounds.top() + header_h + 2.0_f32),
+        egui::pos2(bounds.right() - side_margin, bounds.bottom() - readout_h - 4.0_f32),
     );
     let readout_rect = egui::Rect::from_min_max(
         egui::pos2(bounds.left() + 1.0_f32, bounds.bottom() - readout_h),
         egui::pos2(bounds.right() - 1.0_f32, bounds.bottom() - 1.0_f32),
     );
     let center = stage.center();
-    let rx = (stage.width() * 0.40_f32).clamp(140.0_f32, 310.0_f32);
+    let rx = (stage.width() * 0.37_f32)
+        .clamp(96.0_f32, 310.0_f32)
+        .min((stage.width() * 0.5_f32 - 26.0_f32).max(88.0_f32));
     let max_ry = if contacts.len() >= 7 {
         ((stage.height() * 0.5_f32 - 39.0_f32) / 0.883_f32).max(64.0_f32)
     } else {
@@ -874,8 +898,9 @@ fn graph(
                 Kind::Persona => flow.pair_summary(owner, &contact.person.id),
                 Kind::Operator => (None, None),
             };
-            let out_count = out_edge.map_or(0, |e| u64::from(e.total)).max(contact.sent);
-            let in_count = in_edge.map_or(0, |e| u64::from(e.total)).max(contact.received);
+            // Single source of truth: match the Dossier's recorded sent/received counts.
+            let out_count = contact.sent;
+            let in_count = contact.received;
             let problem_count = out_edge.map_or(0, |e| e.problem_count)
                 + in_edge.map_or(0, |e| e.problem_count);
             let has_recent = out_edge.is_some_and(|e| is_recent_timestamp(e.latest_created, 15))
@@ -911,27 +936,9 @@ fn graph(
         .collect();
 
     // Hit-test orbital nodes first, then dual-lane ribbons so hover/click highlights on the same frame.
-    let mut selected = None;
+    let mut selected: Option<Action> = None;
     let mut node_hovered: Option<usize> = None;
     for (n, (contact, slot)) in contacts.iter().zip(&slots).enumerate() {
-        let mut tip = format!(
-            "{} ({}) · {}\n→ {} outbound · ← {} inbound · {} shared · {} {}",
-            contact.name,
-            contact.role,
-            contact.note_status.label(),
-            slot.out_count,
-            slot.in_count,
-            contact.shared,
-            contact.activity_count,
-            if contact.activity_count == 1 {
-                "activity"
-            } else {
-                "activities"
-            }
-        );
-        if slot.problem_count > 0 {
-            tip.push_str(&format!("\n⚠ {} flow problem(s) recorded", slot.problem_count));
-        }
         let resp = ui
             .interact(
                 slot.hit_rect,
@@ -939,12 +946,37 @@ fn graph(
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip);
+            .on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{} ({}) · {}",
+                    contact.name,
+                    contact.role,
+                    contact.note_status.label()
+                ));
+                ui.label(format!(
+                    "{} sent · {} received · {} shared · {}",
+                    slot.out_count,
+                    slot.in_count,
+                    contact.shared,
+                    counted(contact.activity_count, "activity", "activities")
+                ));
+                if slot.problem_count > 0 {
+                    ui.label(format!(
+                        "⚠ {} flow {} recorded",
+                        slot.problem_count,
+                        if slot.problem_count == 1 {
+                            "problem"
+                        } else {
+                            "problems"
+                        }
+                    ));
+                }
+            });
         if resp.hovered() || resp.has_focus() {
             node_hovered = Some(n);
         }
         if resp.clicked() {
-            selected = Some(contact.person.clone());
+            selected = Some(Action::Select(contact.person.clone()));
         }
     }
 
@@ -953,8 +985,8 @@ fn graph(
         if let Some(ptr) = ui.input(|i| i.pointer.hover_pos()) {
             let mut best_d2 = 121.0_f32; // within 11px of either lane
             for (n, slot) in slots.iter().enumerate() {
-                let d2 = point_to_chord_dist_sq(ptr, slot.out_ctrl)
-                    .min(point_to_chord_dist_sq(ptr, slot.in_ctrl));
+                let d2 = point_to_bezier_dist_sq(ptr, slot.out_ctrl)
+                    .min(point_to_bezier_dist_sq(ptr, slot.in_ctrl));
                 if d2 < best_d2 {
                     best_d2 = d2;
                     ribbon_hovered = Some(n);
@@ -965,24 +997,30 @@ fn graph(
     if let Some(ri) = ribbon_hovered {
         let c = &contacts[ri];
         let s = &slots[ri];
-        let tip = format!(
-            "{owner_name} ↔ {}\n→ {} outbound · ← {} inbound · {} shared\nClick to inspect exchanges",
-            c.name, s.out_count, s.in_count, c.shared
-        );
         if bg_resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip)
+            .on_hover_ui(|ui| {
+                ui.label(format!("{owner_name} ↔ {}", c.name));
+                ui.label(format!(
+                    "{} sent · {} received · {} shared",
+                    s.out_count, s.in_count, c.shared
+                ));
+                ui.weak("Click to inspect exchanges");
+            })
             .clicked()
         {
-            selected = Some(c.person.clone());
+            selected = Some(Action::Select(c.person.clone()));
         }
     }
 
-    let focused_idx = node_hovered.or(ribbon_hovered);
+    let selected_idx = active_selected
+        .and_then(|sel| contacts.iter().position(|c| c.person == *sel));
+    let hover_idx = node_hovered.or(ribbon_hovered);
+    let focused_idx = hover_idx.or(if docked { selected_idx } else { None });
 
-    // Strict 0.0 Hz idle CPU: ONLY schedule calm animation repaint when a pair is hovered/focused
+    // Strict 0.0 Hz idle CPU: ONLY schedule calm animation repaint when actively hovered
     // OR has a live/recent (<15s) relay.
-    let any_animated = focused_idx.is_some() || slots.iter().any(|s| s.has_recent);
+    let any_animated = hover_idx.is_some() || slots.iter().any(|s| s.has_recent);
     let anim_time = if any_animated {
         ui.ctx()
             .request_repaint_after(design::calm_animation_interval(45));
@@ -1023,21 +1061,34 @@ fn graph(
         ));
     }
 
-    // Minimal observatory header caption inside top margin (zero extra toolbar!)
+    // Minimal observatory header caption + color-keyed legend inside top margin
     let hdr_y = bounds.top() + 13.0_f32;
-    painter.text(
-        egui::pos2(bounds.left() + 14.0_f32, hdr_y),
-        egui::Align2::LEFT_CENTER,
-        "ORBITAL FLOW OBSERVATORY",
+    let title_galley = painter.layout_no_wrap(
+        "ORBITAL FLOW OBSERVATORY".to_owned(),
         FontId::monospace(10.0_f32),
         palette.muted,
     );
-    painter.text(
-        egui::pos2(bounds.right() - 14.0_f32, hdr_y),
-        egui::Align2::RIGHT_CENTER,
-        "→ outbound   ← inbound   ○ account ring",
-        FontId::monospace(10.0_f32),
+    let title_sz = title_galley.size();
+    let title_x = bounds.left() + 14.0_f32;
+    painter.galley(
+        egui::pos2(title_x, hdr_y - title_sz.y * 0.5_f32),
+        title_galley,
         palette.muted,
+    );
+    let legend_peer_ink = focused_idx
+        .and_then(|i| slots.get(i))
+        .map(|s| s.peer_ink)
+        .unwrap_or_else(|| palette.ink(PURPLE));
+    paint_observatory_legend(
+        &painter,
+        title_x + title_sz.x + 12.0_f32,
+        bounds.right() - 14.0_f32,
+        hdr_y,
+        owner_name,
+        owner_ink,
+        legend_peer_ink,
+        teal_ink,
+        palette,
     );
 
     // Paint luminous dual-lane directional Bezier ribbons (unfocused first, focused on top)
@@ -1045,13 +1096,13 @@ fn graph(
         let is_focused = focused_idx == Some(n);
         let dimmed = focused_idx.is_some() && !is_focused;
         let alpha_scale = if dimmed {
-            0.22_f32
+            0.48_f32
         } else if is_focused {
             1.0_f32
         } else {
             0.86_f32
         };
-        let animate_this = is_focused || slot.has_recent;
+        let animate_this = (hover_idx == Some(n)) || slot.has_recent;
 
         if slot.out_count == 0 && slot.in_count == 0 {
             if contact.shared > 0 {
@@ -1060,11 +1111,12 @@ fn graph(
                     .gamma_multiply(if is_focused { 0.92_f32 } else { 0.58_f32 * alpha_scale });
                 let neutral_ctrl =
                     make_dual_lane_ctrl(center, slot.pos, 32.0_f32, 23.0_f32, 1.0_f32, 4.0_f32);
-                paint_chord_curve(
+                paint_bezier_curve(
                     &painter,
                     neutral_ctrl,
                     Stroke::new(if is_focused { 1.5_f32 } else { 1.0_f32 }, col),
-                    true,
+                    18,
+                    Some((4.0_f32, 3.5_f32)),
                 );
             }
             return;
@@ -1093,11 +1145,12 @@ fn graph(
                 } else {
                     (if dark { 0.16_f32 } else { 0.09_f32 }) * alpha_scale
                 };
-                paint_chord_curve(
+                paint_bezier_curve(
                     &painter,
                     ctrl,
                     Stroke::new(stroke_w + 4.4_f32, hue.gamma_multiply(bloom_alpha)),
-                    false,
+                    18,
+                    None,
                 );
             }
 
@@ -1109,27 +1162,17 @@ fn graph(
                     .lerp_to_gamma(hue, if dark { 0.68_f32 } else { 0.62_f32 })
                     .gamma_multiply(alpha_scale)
             };
-            paint_chord_curve(&painter, ctrl, Stroke::new(stroke_w, core_col), false);
+            paint_bezier_curve(&painter, ctrl, Stroke::new(stroke_w, core_col), 18, None);
 
             // Tension core overlay when this lane recorded problems
             let lane_problems = edge.map_or(0, |e| e.problem_count);
             if lane_problems > 0 {
-                paint_chord_curve(
+                paint_bezier_curve(
                     &painter,
                     ctrl,
                     Stroke::new(1.25_f32, amber_ink.gamma_multiply(alpha_scale)),
-                    false,
-                );
-            }
-
-            // Channel calibration ticks for files / deliveries on this lane
-            let channel_items = edge.map_or(0, |e| e.file_count.saturating_add(e.deliveries));
-            if channel_items > 0 {
-                paint_channel_ticks(
-                    &painter,
-                    ctrl,
-                    channel_items,
-                    hue.gamma_multiply(alpha_scale),
+                    18,
+                    None,
                 );
             }
 
@@ -1209,7 +1252,7 @@ fn graph(
     {
         let owner_max_w = 136.0_f32;
         let owner_galley = egui::WidgetText::from(
-            RichText::new(owner_name).size(12.0_f32).strong().color(owner_ink),
+            design::semibold(owner_name, 12.0_f32).color(owner_ink),
         )
         .into_galley(
             ui,
@@ -1262,20 +1305,20 @@ fn graph(
             Kind::Operator => paint_operator_crest(ui, slot.sigil_rect, palette),
         }
 
-        // 2px Relationship Account Ring (Current = solid TEAL, Retired = dashed muted, None = hairline)
+        // 2px Relationship Account Ring (Current = solid TEAL, Retired = dashed muted, None = omitted)
         paint_account_ring(&painter, slot.pos, 20.5_f32, contact.note_status, palette);
 
-        // Subtle activity indicator badge at top-right of the orbital ring
-        if contact.activity_count > 0 {
-            let act_center = slot.pos + egui::vec2(15.5_f32, -15.5_f32);
+        // Labeled shared-activity count badge only when multiple activities exist (avoid mystery "1" badge)
+        if contact.activity_count > 1 {
+            let act_center = slot.pos + egui::vec2(17.0_f32, -16.0_f32);
             let act_txt = if contact.activity_count > 99 {
-                "99+".to_owned()
+                "99+ acts".to_owned()
             } else {
-                contact.activity_count.to_string()
+                format!("{} acts", contact.activity_count)
             };
             let act_galley =
-                painter.layout_no_wrap(act_txt, FontId::monospace(9.0_f32), palette.muted);
-            let act_w = (act_galley.size().x + 7.0_f32).max(14.0_f32);
+                painter.layout_no_wrap(act_txt, FontId::monospace(8.5_f32), palette.muted);
+            let act_w = (act_galley.size().x + 7.0_f32).max(24.0_f32);
             let act_rect = egui::Rect::from_center_size(act_center, egui::vec2(act_w, 13.0_f32));
             painter.rect(
                 act_rect,
@@ -1295,23 +1338,29 @@ fn graph(
             );
         }
 
-        // Crisp name pill cleanly below the sigil
-        let pill_fill = if is_focused {
-            palette.panel.lerp_to_gamma(slot.peer_ink, if dark { 0.16_f32 } else { 0.09_f32 })
+        // Subtle hairlined name pill when unfocused; crisp accented pill on hover/selection
+        let is_active_label = is_focused || selected_idx == Some(n);
+        let pill_fill = if is_active_label {
+            palette
+                .panel
+                .lerp_to_gamma(slot.peer_ink, if dark { 0.16_f32 } else { 0.09_f32 })
         } else {
-            palette.panel
+            Color32::from_rgba_unmultiplied(
+                palette.field.r(),
+                palette.field.g(),
+                palette.field.b(),
+                if dark { 215 } else { 232 },
+            )
         };
-        let pill_border = if is_focused {
-            slot.peer_ink.gamma_multiply(0.80_f32)
-        } else if dimmed {
-            palette.hairline
+        let pill_stroke = if is_active_label {
+            Stroke::new(1.2_f32, slot.peer_ink.gamma_multiply(0.82_f32))
         } else {
-            palette.border
+            Stroke::new(0.7_f32, palette.hairline)
         };
-        let pill_text_col = if is_focused {
+        let pill_text_col = if is_active_label {
             palette.ink_on(slot.peer_ink, pill_fill)
         } else if dimmed {
-            palette.muted
+            palette.ink_on(palette.muted, pill_fill)
         } else {
             palette.text
         };
@@ -1336,7 +1385,7 @@ fn graph(
             tight_pill,
             5.0_f32,
             pill_fill,
-            Stroke::new(if is_focused { 1.2_f32 } else { 0.9_f32 }, pill_border),
+            pill_stroke,
             egui::StrokeKind::Inside,
         );
         painter.galley(
@@ -1396,20 +1445,23 @@ fn graph(
         };
 
         let mut x = readout_rect.left() + 12.0_f32;
-        let cy = readout_rect.center().y;
+        let cy = if two_row_readout {
+            readout_rect.top() + 14.0_f32
+        } else {
+            readout_rect.center().y
+        };
         let max_x = readout_rect.right() - 12.0_f32;
 
         let mut paint_seg = |text: &str, color: Color32, mono: bool, bold: bool| {
             if x >= max_x - 24.0_f32 {
                 return;
             }
-            let mut rt = RichText::new(text).size(11.0_f32).color(color);
-            if mono {
-                rt = rt.monospace();
-            }
-            if bold {
-                rt = rt.strong();
-            }
+            let rt = match (mono, bold) {
+                (true, true) => design::mono_bold(text, 11.0_f32).color(color),
+                (true, false) => RichText::new(text).monospace().size(11.0_f32).color(color),
+                (false, true) => design::semibold(text, 11.0_f32).color(color),
+                (false, false) => RichText::new(text).size(11.0_f32).color(color),
+            };
             let avail = (max_x - x).max(20.0_f32);
             let galley = egui::WidgetText::from(rt).into_galley(
                 ui,
@@ -1442,13 +1494,28 @@ fn graph(
         };
         paint_seg(c.note_status.short_label(), status_col, true, false);
         if files > 0 {
-            paint_seg(&format!("{files} files"), palette.muted, true, false);
+            paint_seg(
+                &counted(u64::from(files), "file", "files"),
+                palette.muted,
+                true,
+                false,
+            );
         }
         if reviews > 0 {
-            paint_seg(&format!("{reviews} rev"), palette.muted, true, false);
+            paint_seg(
+                &counted(u64::from(reviews), "review", "reviews"),
+                palette.muted,
+                true,
+                false,
+            );
         }
         if agreements > 0 {
-            paint_seg(&format!("{agreements} agr"), palette.muted, true, false);
+            paint_seg(
+                &counted(u64::from(agreements), "agreement", "agreements"),
+                palette.muted,
+                true,
+                false,
+            );
         }
         if s.problem_count > 0 {
             paint_seg(
@@ -1458,8 +1525,102 @@ fn graph(
                 true,
             );
         }
-        if let Some(hl) = latest_headline {
-            paint_seg(&format!("· {hl}"), palette.muted, false, false);
+        let headline_display = latest_headline
+            .map(strip_inline_markdown)
+            .filter(|t| !t.is_empty())
+            .or_else(|| c.latest.as_ref().map(|_| "Open latest exchange".to_owned()));
+        if let Some(hl) = headline_display {
+            let clean_hl = hl.trim_end_matches('↗').trim_end();
+            let (hl_x, hl_cy, hl_top, hl_bottom, prefix_str, underline_offset) = if two_row_readout {
+                (
+                    readout_rect.left() + 12.0_f32,
+                    readout_rect.top() + 33.0_f32,
+                    readout_rect.top() + 23.0_f32,
+                    readout_rect.bottom() - 2.0_f32,
+                    "",
+                    0.0_f32,
+                )
+            } else {
+                (
+                    x,
+                    cy,
+                    readout_rect.top() + 3.0_f32,
+                    readout_rect.bottom() - 3.0_f32,
+                    "· ",
+                    8.0_f32,
+                )
+            };
+            let hl_avail = max_x - hl_x;
+            let min_hl_w = if two_row_readout { 60.0_f32 } else { 120.0_f32 };
+            if hl_avail >= min_hl_w {
+                let hl_rect = egui::Rect::from_min_max(
+                    egui::pos2(hl_x, hl_top),
+                    egui::pos2(max_x, hl_bottom),
+                );
+                let hl_resp = ui
+                    .interact(
+                        hl_rect,
+                        ui.id().with(("orbital-readout-headline", idx, &c.person.id)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("Click to open latest exchange with {}", c.name));
+                        ui.label(clean_hl);
+                    });
+                let hl_hov = hl_resp.hovered() || hl_resp.has_focus();
+                let hl_col = if hl_hov {
+                    palette.ink_on(owner_ink, palette.header)
+                } else {
+                    palette.muted
+                };
+                // Lay out `↗` separately so it stays pinned outside truncated text.
+                let arrow_galley = painter.layout_no_wrap(
+                    "↗".to_owned(),
+                    FontId::proportional(11.0_f32),
+                    hl_col,
+                );
+                let arrow_w = arrow_galley.size().x;
+                let arrow_h = arrow_galley.size().y;
+                let arrow_gap = 3.0_f32;
+                let text_avail = (hl_avail - arrow_w - arrow_gap).max(18.0_f32);
+                let body_text = if prefix_str.is_empty() {
+                    clean_hl.to_owned()
+                } else {
+                    format!("{prefix_str}{clean_hl}")
+                };
+                let hl_galley = egui::WidgetText::from(
+                    RichText::new(body_text).size(11.0_f32).color(hl_col),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    text_avail,
+                    egui::FontSelection::Default,
+                );
+                let sz = hl_galley.size();
+                let text_pos = egui::pos2(hl_x, hl_cy - sz.y * 0.5_f32);
+                painter.galley(text_pos, hl_galley, hl_col);
+                let arrow_x = (text_pos.x + sz.x + arrow_gap).min(max_x - arrow_w);
+                let arrow_pos = egui::pos2(arrow_x, hl_cy - arrow_h * 0.5_f32);
+                painter.galley(arrow_pos, arrow_galley, hl_col);
+                if hl_hov {
+                    painter.line_segment(
+                        [
+                            egui::pos2(text_pos.x + underline_offset, text_pos.y + sz.y + 0.5_f32),
+                            egui::pos2(arrow_x + arrow_w, text_pos.y + sz.y + 0.5_f32),
+                        ],
+                        Stroke::new(1.0_f32, hl_col),
+                    );
+                }
+                if hl_resp.clicked() {
+                    if let Some(ref reference) = c.latest {
+                        selected = Some(Action::Inspect(reference.clone()));
+                    } else {
+                        selected = Some(Action::Select(c.person.clone()));
+                    }
+                }
+            }
         }
     }
 

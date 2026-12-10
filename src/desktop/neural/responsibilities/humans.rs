@@ -79,7 +79,7 @@ pub(super) fn show(
                             egui::Sense::hover(),
                         );
                         paint_human_crest(ui, crest_rect, card_accent, !active_list.is_empty());
-                        eyebrow(ui, "HUMAN DESK");
+                        design::quiet_section_label(ui, "Human desk");
                         if let Some(r) = active_list.first() {
                             let (role_label, role_color) = if r["role"] == "owner" {
                                 ("Owner", TEAL)
@@ -87,11 +87,13 @@ pub(super) fn show(
                                 ("Contributor", theme::BLUE)
                             };
                             design::pill_tag(ui, role_label, role_color, false, true);
-                            ui.strong(s(r, "operator"));
+                            ui.label(
+                                design::semibold(s(r, "operator"), 13.5_f32).color(palette.text),
+                            );
                             let note = s(r, "note").trim();
                             if !note.is_empty() {
                                 ui.label(
-                                    RichText::new(format!("· {}", excerpt(note, 72)))
+                                    RichText::new(format!("· {}", document::excerpt(note, 72)))
                                         .size(12.0_f32)
                                         .color(palette.muted),
                                 )
@@ -137,7 +139,7 @@ pub(super) fn show(
                             ui.label(
                                 RichText::new("No active human roles")
                                     .size(12.0_f32)
-                                    .color(palette.muted),
+                                    .color(palette.muted_subtle()),
                             );
                         }
                     });
@@ -187,13 +189,24 @@ pub(super) fn show(
                                         egui::Sense::hover(),
                                     );
                                     paint_human_crest(ui, crest, palette.muted, false);
-                                    ui.label(s(r, "operator"));
-                                    ui.small(if r["state"] == "left" {
-                                        "Left this task"
-                                    } else {
-                                        "Activity ended"
-                                    });
-                                    if ui.link("Record ↗").clicked() {
+                                    ui.label(
+                                        design::medium(s(r, "operator"), 13.0_f32)
+                                            .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(if r["state"] == "left" {
+                                            "Left this task"
+                                        } else {
+                                            "Activity ended"
+                                        })
+                                        .size(11.5_f32)
+                                        .color(palette.muted_subtle()),
+                                    );
+                                    if ui
+                                        .link("Record ↗")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
                                         action = Some(Action::Inspect(s(r, "reference").into()));
                                     }
                                 });
@@ -213,15 +226,10 @@ pub(super) fn show(
                     paint_human_crest(ui, crest_rect, card_accent, !active_list.is_empty());
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0_f32;
-                        eyebrow(ui, "HUMAN ROLES  /  OPERATOR DESK");
+                        design::quiet_section_label(ui, "Human roles  /  Operator desk");
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                            ui.label(
-                                RichText::new("Human desk")
-                                    .size(15.5_f32)
-                                    .strong()
-                                    .color(palette.text),
-                            );
+                            ui.label(design::semibold("Human desk", 15.5_f32).color(palette.text));
                             if owner.is_some() {
                                 meta_chip(
                                     ui,
@@ -279,12 +287,8 @@ pub(super) fn show(
             }
             for (index, r) in active_list.iter().enumerate() {
                 if index > 0 {
-                    ui.add_space(4.0_f32);
-                    ui.painter().hline(
-                        ui.available_rect_before_wrap().x_range(),
-                        ui.cursor().min.y,
-                        Stroke::new(0.75_f32, palette.hairline),
-                    );
+                    ui.add_space(5.0_f32);
+                    design::divider_h(ui);
                     ui.add_space(5.0_f32);
                 } else {
                     ui.add_space(6.0_f32);
@@ -299,16 +303,21 @@ pub(super) fn show(
                     let (crest, _) =
                         ui.allocate_exact_size(egui::Vec2::splat(22.0_f32), egui::Sense::hover());
                     paint_human_crest(ui, crest, role_color, true);
-                    theme::badge(ui, role_label, role_color);
-                    ui.strong(s(r, "operator"));
+                    design::pill_tag(ui, role_label, role_color, false, true);
+                    ui.label(design::semibold(s(r, "operator"), 14.0_f32).color(palette.text));
                     if ui
                         .small_button("Role record ↗")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(s(r, "reference"))
                         .clicked()
                     {
                         action = Some(Action::Inspect(s(r, "reference").into()));
                     }
-                    if ui.small_button("Who received this?").clicked() {
+                    if ui
+                        .small_button("Who received this?")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         action = Some(Action::RoleReceipts(s(r, "reference").into()));
                     }
                 });
@@ -317,12 +326,12 @@ pub(super) fn show(
                     ui.add_space(3.0_f32);
                     egui::Frame::new()
                         .fill(palette.field)
-                        .stroke(Stroke::new(0.75_f32, palette.hairline))
+                        .stroke(Stroke::NONE)
                         .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(9, 5))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(note).wrap());
+                            scoped_markdown(ui, note, 13.5_f32);
                         });
                 }
                 if let Some(filed) = r["brief"].as_str().filter(|filed| *filed != brief) {
@@ -352,13 +361,23 @@ pub(super) fn show(
                                     egui::Sense::hover(),
                                 );
                                 paint_human_crest(ui, crest, palette.muted, false);
-                                ui.label(s(r, "operator"));
-                                ui.small(if r["state"] == "left" {
-                                    "Left this task"
-                                } else {
-                                    "Activity ended"
-                                });
-                                if ui.link("Record ↗").clicked() {
+                                ui.label(
+                                    design::medium(s(r, "operator"), 13.0_f32).color(palette.text),
+                                );
+                                ui.label(
+                                    RichText::new(if r["state"] == "left" {
+                                        "Left this task"
+                                    } else {
+                                        "Activity ended"
+                                    })
+                                    .size(11.5_f32)
+                                    .color(palette.muted_subtle()),
+                                );
+                                if ui
+                                    .link("Record ↗")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     action = Some(Action::Inspect(s(r, "reference").into()));
                                 }
                             });
@@ -378,14 +397,16 @@ pub(super) fn show(
                 }
             }
         });
+    // Omit competing top accent hairline when idle (no active human role & not editing).
+    let top_accent = (!active_list.is_empty() || editing).then_some(card_accent);
     design::specimen_card_chrome(
         ui.painter(),
         rendered.response.rect,
         8.0_f32,
-        Some(card_accent),
+        top_accent,
         palette,
         dark,
     );
-    ui.add_space(6.0_f32);
+    ui.add_space(5.0_f32);
     action
 }

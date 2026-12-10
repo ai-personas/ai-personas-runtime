@@ -1791,6 +1791,28 @@ pub(super) fn prepare_when(
     store: &mut Store, work_id: &str, actor: &str,
     admit: impl FnOnce(&rusqlite::Connection) -> Result<bool>,
 ) -> Result<Option<Snapshot>> {
+    // Run the host filesystem toolchain scan BEFORE entering `BEGIN IMMEDIATE`
+    // so directory walks never hold SQLite's exclusive write lock.
+    let pre_scanned_tools: Option<(String, Option<Value>)> = {
+        let stopped = store::stopped(&store.db, work_id, actor)
+            .ok()
+            .flatten()
+            .is_some();
+        let is_bootstrap = store::required(&store.db, "persona", actor)
+            .ok()
+            .is_some_and(|p| p.body["model"].is_null());
+        if stopped || is_bootstrap {
+            None
+        } else {
+            store::required(&store.db, "config", "runtime")
+                .ok()
+                .and_then(|cfg| cfg.body["working_directory"].as_str().map(str::to_owned))
+                .map(|dir| {
+                    let installed = workspace_installed_tools(std::path::Path::new(&dir));
+                    (dir, installed)
+                })
+        }
+    };
     store.transaction(|db|{
         if !admit(db)? { return Ok(None); }
         if store::stopped(db,work_id,actor)?.is_some(){return Err(failure("stopped before preparation"));}
@@ -2786,7 +2808,11 @@ pub(super) fn prepare_when(
             "selected_resources":selected,"previously_selected_tools_unavailable":unavailable_tools,"available_tool_names":&tool_names,"available_tools":extra_tool_schemas,"host_working_directory":if bootstrap{Value::Null}else{config.body["working_directory"].clone()}});
         if !bootstrap {
             if let Some(dir) = config.body["working_directory"].as_str() {
-                if let Some(installed) = workspace_installed_tools(std::path::Path::new(dir)) {
+                let installed = match &pre_scanned_tools {
+                    Some((scanned_dir, cached)) if scanned_dir == dir => cached.clone(),
+                    _ => workspace_installed_tools(std::path::Path::new(dir)),
+                };
+                if let Some(installed) = installed {
                     data["workspace_installed_tools"] = installed;
                 }
             }
@@ -3124,113 +3150,9 @@ fn character_stance_constraints(
     snapshot: &Snapshot,
     contract: &FeatureContract,
 ) -> (Vec<String>, Vec<String>) {
-    const MAX_LEADING_DRIVES: usize = 4;
-    const MEANINGFUL_SHIFT: f64 = 0.03;
-    let Some(state) = snapshot
-        .data
-        .get("character_state")
-        .filter(|v| v.is_object())
-    else {
-        return (Vec::new(), Vec::new());
-    };
-    let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
-        return (Vec::new(), Vec::new());
-    };
-    let values: BTreeMap<&str, f64> = inclinations
-        .iter()
-        .filter_map(|(k, v)| v.as_f64().map(|n| (k.as_str(), n)))
-        .collect();
-    if values.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let mut sorted_desc: Vec<f64> = values.values().copied().collect();
-    sorted_desc.sort_by(|a, b| b.total_cmp(a));
-    let highest = sorted_desc[0];
-    let lowest = sorted_desc[sorted_desc.len() - 1];
-    let mean = sorted_desc.iter().sum::<f64>() / sorted_desc.len() as f64;
-    let nth_high = sorted_desc
-        .get(MAX_LEADING_DRIVES - 1)
-        .copied()
-        .unwrap_or(lowest);
-    let third_low = sorted_desc
-        .len()
-        .checked_sub(3)
-        .and_then(|idx| sorted_desc.get(idx).copied())
-        .unwrap_or(highest);
-    let pole_axes = |key: &str| -> BTreeSet<&str> {
-        state
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("axis").and_then(Value::as_str))
-            .collect()
-    };
-    let dominant_poles = pole_axes("dominant_poles");
-    let restrained_poles = pole_axes("restrained_poles");
-    let shift_deltas = |key: &str| -> BTreeMap<&str, f64> {
-        state
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| {
-                let axis = item.get("axis").and_then(Value::as_str)?;
-                let delta = item.get("delta").and_then(Value::as_f64)?;
-                Some((axis, delta))
-            })
-            .collect()
-    };
-    let situational = shift_deltas("situational_shifts");
-    let recent = shift_deltas("recent_shifts");
-    let shifted_up = |axis: &str| {
-        situational.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
-            || recent.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
-    };
-    let shifted_down = |axis: &str| {
-        situational
-            .get(axis)
-            .is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
-            || recent.get(axis).is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
-    };
-
-    let mut leading_scored: Vec<(&str, f64)> = Vec::new();
-    let mut restrained_scored: Vec<(&str, f64)> = Vec::new();
-    for axis_def in &contract.outputs {
-        let axis = axis_def.id.as_str();
-        let Some(&val) = values.get(axis) else {
-            continue;
-        };
-        let excused_by_shift = shifted_up(axis) && !(val <= -0.50 && highest >= 0.20);
-        let is_relative_high = val >= nth_high - 1e-9;
-        let illegal_leading = (val < 0.0 && restrained_poles.contains(axis) && !excused_by_shift)
-            || (val <= -0.20 && !is_relative_high && !excused_by_shift);
-        if !illegal_leading {
-            leading_scored.push((axis, val));
-        }
-        let down = shifted_down(axis);
-        let is_relative_low = restrained_poles.contains(axis)
-            || (val <= third_low + 1e-9 && highest - val >= 0.15)
-            || (val <= mean - 0.15
-                && highest - val >= 0.30
-                && !dominant_poles.contains(axis));
-        let illegal_restrained =
-            (dominant_poles.contains(axis) && !down) || (val >= 0.45 && !is_relative_low && !down);
-        if !illegal_restrained {
-            restrained_scored.push((axis, val));
-        }
-    }
-    leading_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    restrained_scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-    let legal_leading_axes = leading_scored
-        .into_iter()
-        .map(|(axis, _)| axis.to_owned())
-        .collect();
-    let legal_restrained_axes = restrained_scored
-        .into_iter()
-        .map(|(axis, _)| axis.to_owned())
-        .collect();
-    (legal_leading_axes, legal_restrained_axes)
+    super::operations::CharacterStancePolicy::from_snapshot(snapshot)
+        .map(|policy| policy.legal_axes(contract))
+        .unwrap_or_default()
 }
 
 fn eligible_peer_waits(snapshot: &Snapshot) -> (Vec<String>, Vec<String>) {
@@ -3807,9 +3729,7 @@ pub fn request_for_mode(
 
 pub fn request(db: &rusqlite::Connection, snapshot: &Snapshot) -> Result<provider::ProviderRequest> {
     let persona_ref = format!("persona:{}@{}", snapshot.actor, snapshot.persona_revision);
-    let mode = store::exact(db, &persona_ref)
-        .ok()
-        .and_then(|rec| serde_json::from_value::<Persona>(rec.body).ok())
-        .map(|persona| persona.provider.mode);
-    request_for_mode(db, snapshot, mode)
+    let rec = store::exact(db, &persona_ref)?;
+    let persona: Persona = serde_json::from_value(rec.body)?;
+    request_for_mode(db, snapshot, Some(persona.provider.mode))
 }

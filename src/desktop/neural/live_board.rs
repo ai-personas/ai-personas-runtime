@@ -8,6 +8,7 @@ mod work_status;
 pub(super) use work_status::{peer_wakes, wake_event_name, wake_labels};
 
 use super::*;
+use crate::desktop::fmt as desktop_fmt;
 use ai_personas::neural::live::RunnerObservation;
 use std::collections::VecDeque;
 
@@ -555,7 +556,15 @@ fn event_matches_search(
     needle: &str,
     labels: &BTreeMap<String, String>,
 ) -> bool {
-    let contains = |hay: &str| !hay.is_empty() && hay.to_lowercase().contains(needle);
+    let ascii_needle = needle.is_ascii();
+    let contains = |hay: &str| {
+        !hay.is_empty()
+            && if ascii_needle {
+                desktop_fmt::contains_ascii_ci(hay, needle)
+            } else {
+                hay.to_lowercase().contains(needle)
+            }
+    };
     let actor = s(event, "actor");
     let target = recipient(event);
     if is_broadcast_message(event)
@@ -591,7 +600,7 @@ fn event_matches_search(
         }
     }
     if let Some(outputs) = outcome["outputs"].as_object() {
-        if outputs.keys().any(|name| name.to_lowercase().contains(needle)) {
+        if outputs.keys().any(|name| contains(name)) {
             return true;
         }
     }
@@ -599,7 +608,7 @@ fn event_matches_search(
         if attachments
             .iter()
             .filter_map(|f| f["name"].as_str())
-            .any(|name| name.to_lowercase().contains(needle))
+            .any(contains)
         {
             return true;
         }
@@ -656,7 +665,7 @@ fn command_card_summary(event: &Value, p: theme::Palette) -> Option<CommandCardS
     }
     let result = &event["tool_outcome"];
     let full_program = tool_result::command_program(result).unwrap_or("");
-    let program_base = full_program.rsplit('/').next().unwrap_or(full_program);
+    let program_base = desktop_fmt::short_path_leaf(full_program);
     let program = if program_base.is_empty() {
         String::new()
     } else {
@@ -701,7 +710,7 @@ fn command_card_summary(event: &Value, p: theme::Palette) -> Option<CommandCardS
     let lead_output = outputs.and_then(|m| {
         m.iter().find_map(|(path, meta)| {
             let obj = meta["object"].as_str()?;
-            let base = path.rsplit('/').next().unwrap_or(path);
+            let base = desktop_fmt::short_path_leaf(path);
             Some((excerpt(base, 28), path.clone(), obj.to_owned()))
         })
     });
@@ -900,14 +909,8 @@ fn epoch_badge(ui: &mut Ui, epoch: u64, color: Color32) {
         .show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.add(
-                egui::Label::new(
-                    RichText::new(format!("E{epoch}"))
-                        .monospace()
-                        .size(11.0_f32)
-                        .strong()
-                        .color(ink),
-                )
-                .selectable(false),
+                egui::Label::new(design::mono_bold(format!("E{epoch}"), 11.0_f32).color(ink))
+                    .selectable(false),
             );
         })
         .response
@@ -926,13 +929,8 @@ fn broadcast_chip(ui: &mut Ui) {
         .show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.add(
-                egui::Label::new(
-                    RichText::new("Broadcast → all peers")
-                        .size(11.5_f32)
-                        .strong()
-                        .color(ink),
-                )
-                .selectable(false),
+                egui::Label::new(design::semibold("Broadcast → all peers", 11.5_f32).color(ink))
+                    .selectable(false),
             );
         })
         .response
@@ -943,10 +941,7 @@ fn mono_stamp(ui: &mut Ui, text: &str, color: Color32) {
     let p = theme::palette(ui);
     let fill = p.wash(color);
     let ink = p.ink_on(color, fill);
-    let rich = RichText::new(text)
-        .monospace()
-        .strong()
-        .size(10.0_f32)
+    let rich = design::mono_bold(text, 10.0_f32)
         .extra_letter_spacing(1.0_f32)
         .color(ink);
     let frame = egui::Frame::new()
@@ -1027,11 +1022,11 @@ fn timeline_timestamp(
     p: theme::Palette,
     action: &mut Option<EventAction>,
 ) {
-    let stamp = time_label(event["created"].as_i64().unwrap_or(0));
+    let stamp = desktop_fmt::clock_hms(event["created"].as_i64().unwrap_or(0));
     let timestamp = ui
         .add(
             egui::Button::new(
-                RichText::new(stamp.trim_end_matches(" UTC"))
+                RichText::new(stamp)
                     .monospace()
                     .size(11.0_f32)
                     .color(p.muted),
@@ -1075,12 +1070,7 @@ fn stance_whisper_drives(decisions: &[Value], invocation: &str) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|raw| {
-            raw.trim()
-                .trim_start_matches(['↑', '↓'])
-                .trim()
-                .replace('_', " ")
-        })
+        .map(journal::clean_axis_label)
         .filter(|s| !s.is_empty())
         .take(3)
         .collect()
@@ -1524,7 +1514,8 @@ impl App {
         let now = ai_personas::neural::now();
         self.live_board.observe(&self.snapshot.active, &self.runner_observation);
         let people = self.live_people();
-        self.live_heading(ui, &people, now);
+        let wide_heading = ui.available_width() >= WIDE && ui.available_height() >= 300.0_f32;
+        self.live_heading(ui, &people, now, wide_heading);
 
         // A pinned, wrapping composer can consume the entire timeline on a
         // short desk. Give the same addressed drafts their own pane there.
@@ -1589,7 +1580,7 @@ impl App {
         }
     }
 
-    fn live_heading(&mut self, ui: &mut Ui, people: &[String], now: i64) {
+    fn live_heading(&mut self, ui: &mut Ui, people: &[String], now: i64, wide: bool) {
         self.live_board
             .swimlane
             .sync(&self.work, self.cursor, &self.events);
@@ -1660,7 +1651,7 @@ impl App {
                 format!(
                     "Streaming · {} · {}",
                     self.label(s(call, "actor")),
-                    size(call["stream_bytes"].as_u64().unwrap_or(0))
+                    desktop_fmt::format_bytes(call["stream_bytes"].as_u64().unwrap_or(0))
                 ),
                 TEAL,
             )
@@ -1720,7 +1711,7 @@ impl App {
             )
         } else if queued > 0 {
             (
-                format!("{queued} {} queued", if queued == 1 { "tool" } else { "tools" }),
+                format!("{} queued", desktop_fmt::counted(queued as u64, "tool", "tools")),
                 p.muted,
             )
         } else if ended {
@@ -1756,32 +1747,11 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     live_dot(ui, state_ink, has_live_stream);
                     let status_resp = ui.label(
-                        RichText::new(&state)
-                            .size(12.5_f32)
-                            .strong()
-                            .color(state_ink),
+                        design::semibold(&state, 12.5_f32).color(state_ink),
                     );
                     if let Some((_, _, reason)) = &blocked {
                         status_resp.on_hover_text(reason);
                     }
-                    ui.separator();
-                    let title_max_w = (ui.available_width() * 0.44_f32).clamp(120.0_f32, 460.0_f32);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(title_max_w, 20.0_f32),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(self.task_title())
-                                        .size(14.5_f32)
-                                        .strong()
-                                        .color(p.text),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(self.task_title());
-                        },
-                    );
                     ui.separator();
                     self.live_shortcuts(ui);
                     if let Some((scope, _, _)) = &blocked {
@@ -1857,9 +1827,17 @@ impl App {
                             self.follow_activity(ui.ctx());
                         }
                     }
+                    if wide && ui.available_width() >= 180.0_f32 {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                swimlane_action = self.causal_swimlane(ui, has_live_stream);
+                            },
+                        );
+                    }
                 });
 
-                if !people.is_empty() {
+                if !wide && !people.is_empty() {
                     ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
@@ -1942,10 +1920,9 @@ impl App {
                                         let name_resp = ui
                                             .add(
                                                 egui::Label::new(
-                                                    RichText::new(&name)
-                                                        .size(12.5_f32)
-                                                        .strong()
-                                                        .color(if filtered { chip_ink } else { p.text }),
+                                                    design::semibold(&name, 12.5_f32).color(
+                                                        if filtered { chip_ink } else { p.text },
+                                                    ),
                                                 )
                                                 .selectable(false)
                                                 .sense(egui::Sense::click()),
@@ -1966,9 +1943,7 @@ impl App {
                                         }
                                         if let Some(ep) = epoch {
                                             ui.label(
-                                                RichText::new(format!("E{ep}"))
-                                                    .monospace()
-                                                    .size(10.5_f32)
+                                                design::mono_bold(format!("E{ep}"), 10.5_f32)
                                                     .color(chip_ink),
                                             );
                                         }
@@ -1991,15 +1966,17 @@ impl App {
                                                     call["stream_bytes"].as_u64().unwrap_or(0);
                                                 if bytes > 0 {
                                                     ui.label(
-                                                        RichText::new(size(bytes))
-                                                            .monospace()
-                                                            .size(10.0_f32)
-                                                            .color(p.ink(TEAL)),
+                                                        RichText::new(desktop_fmt::format_bytes(
+                                                            bytes,
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.0_f32)
+                                                        .color(p.ink(TEAL)),
                                                     )
                                                     .on_hover_text(format!(
                                                         "{} · {} B streamed",
                                                         call_stage(call, now, true),
-                                                        number(bytes),
+                                                        desktop_fmt::format_count(bytes),
                                                     ));
                                                 }
                                             } else if let Some(eff) = active_effect {
@@ -2268,7 +2245,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     theme::glyph(ui, Icon::People, p.muted);
                     ui.add(
-                        egui::Label::new(RichText::new("Ensemble & tools").size(15.5_f32).strong())
+                        egui::Label::new(design::semibold("Ensemble & tools", 15.5_f32).color(p.text))
                             .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     let count_text = if self.toolchain.total_tools > 0 {
@@ -2385,7 +2362,9 @@ impl App {
                     ui.set_min_width(width);
                     if ui
                         .add(
-                            egui::Label::new(RichText::new(&name).strong().color(p.text))
+                            egui::Label::new(
+                                design::semibold(&name, theme::BODY_TEXT).color(p.text),
+                            )
                                 .truncate()
                                 .sense(egui::Sense::click()),
                         )
@@ -2579,10 +2558,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 live_dot(ui, color, worker);
                 ui.label(
-                    RichText::new(call_stage(call, now, worker))
-                        .size(13.0_f32)
-                        .strong()
-                        .color(color),
+                    design::semibold(call_stage(call, now, worker), 13.0_f32).color(color),
                 );
                 if let Some(at) = call["created"].as_i64() {
                     ui.label(
@@ -2603,7 +2579,13 @@ impl App {
                 } else {
                     format!("{} ago", age(elapsed))
                 };
-                small_text(ui, format!("{} B received · last observed {when}", number(bytes)));
+                small_text(
+                    ui,
+                    format!(
+                        "{} B received · last observed {when}",
+                        desktop_fmt::format_count(bytes)
+                    ),
+                );
                 if worker {
                     if let Some(samples) = self.live_board.traces.get(s(call, "id")) {
                         draw_trace(ui, samples, p.ink(TEAL));
@@ -2630,7 +2612,7 @@ impl App {
             };
             ui.horizontal_wrapped(|ui| {
                 live_dot(ui, color, live_effect);
-                ui.label(RichText::new(state).size(13.0_f32).strong().color(color));
+                ui.label(design::semibold(state, 13.0_f32).color(color));
             });
             let eff_tool = s(effect, "tool");
             let eff_label = tool_result::operation_name(eff_tool);
@@ -2676,7 +2658,7 @@ impl App {
                 .find(|b| b["work"] == self.work && b["persona"] == person)
                 .unwrap_or(&Value::Null);
             let state = self.persona_state(person);
-            ui.label(RichText::new(state).size(13.0_f32).strong().color(p.muted));
+            ui.label(design::semibold(state, 13.0_f32).color(p.muted));
             let continuation = &part["continuation"];
             let reason = continuation["reason"]
                 .as_str()
@@ -2690,10 +2672,13 @@ impl App {
                     .records("work")
                     .iter()
                     .any(|r| r["body"]["id"] == self.work && r["body"]["phase"] == "dissolved");
-            if open && !reason.is_empty() {
-                let preview = preview_text(reason, 100);
+            if open && !reason.trim().is_empty() {
+                let preview = excerpt(reason, 100);
                 ui.add(egui::Label::new(RichText::new(preview).size(12.0_f32).color(p.muted)).wrap())
-                    .on_hover_text(reason);
+                    .on_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        document::message_markdown(ui, reason);
+                    });
             }
             if open && matches!(s(continuation, "kind"), "wait" | "waiting") {
                 let mut steps = Vec::new();
@@ -2738,7 +2723,7 @@ impl App {
                 }
                 small_text(ui, format!("Wake conditions · {triggers}"));
                 for (id, title, detail) in steps {
-                    let label = format!("{} ↗", preview_text(&title, 54));
+                    let label = format!("{} ↗", excerpt(&title, 54));
                     if text_action(ui, &label).on_hover_text(format!("{detail}\nOpen the current request in Needs you.")).clicked() {
                         self.show_human_request(&id);
                     }
@@ -2807,34 +2792,10 @@ fn draw_trace(ui: &mut Ui, samples: &VecDeque<(i64, u64)>, color: Color32) {
     painter.circle_filled(area.right_top(), 2.0_f32, color);
     response.on_hover_text(format!(
         "Observed response-stream bytes · {} to {} B in {}",
-        number(first_bytes),
-        number(last_bytes),
+        desktop_fmt::format_count(first_bytes),
+        desktop_fmt::format_count(last_bytes),
         age(last_time - first_time)
     ));
-}
-
-fn preview_text(source: &str, limit: usize) -> String {
-    let mut text = String::new();
-    let mut chars = 0;
-    for word in source.split_whitespace() {
-        if !text.is_empty() {
-            if chars == limit {
-                text.push('…');
-                break;
-            }
-            text.push(' ');
-            chars += 1;
-        }
-        for c in word.chars() {
-            if chars == limit {
-                text.push('…');
-                return text;
-            }
-            text.push(c);
-            chars += 1;
-        }
-    }
-    text
 }
 
 enum EventAction {
@@ -2882,7 +2843,7 @@ impl App {
         }
     }
 
-    fn live_timeline(&mut self, ui: &mut Ui, wide: bool) {
+    fn live_timeline(&mut self, ui: &mut Ui, _wide: bool) {
         let p = theme::palette(ui);
         let avail_h = ui.available_height().max(80.0_f32);
         self.sync_search_labels();
@@ -2899,53 +2860,6 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
-                let show_header_row = wide
-                    || !self.live_board.matches.is_empty()
-                    || self.live_board.hold.is_some()
-                    || !self.live_board.person.is_empty();
-                if show_header_row {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                        if wide {
-                            theme::glyph(ui, Icon::Activity, p.ink(theme::ACCENT));
-                            ui.label(RichText::new("Live stream").size(15.5_f32).strong());
-                        }
-                        small_text(
-                            ui,
-                            counted(self.live_board.matches.len() as u64, "event", "events"),
-                        );
-                        if let Some(hold) = self.live_board.hold {
-                            compact_pill(
-                                ui,
-                                &format!("Pinned #{}", hold.at),
-                                theme::ACCENT,
-                                true,
-                                "Timeline held at this event from scrub-bar or scroll",
-                            );
-                        }
-                        if !self.live_board.person.is_empty() {
-                            let focus_name = self.label(&self.live_board.person).to_owned();
-                            let focus_col = self.color(&self.live_board.person);
-                            compact_pill(
-                                ui,
-                                &format!("Focus · {focus_name}"),
-                                focus_col,
-                                false,
-                                "Filtered to one persona",
-                            );
-                            if ui
-                                .small_button("× Clear")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Show all personas in live stream")
-                                .clicked()
-                            {
-                                self.live_board.person.clear();
-                                self.live_board.reset_filter();
-                            }
-                        }
-                    });
-                    ui.add_space(4.0_f32);
-                }
                 let before = (self.live_board.filter, self.live_board.search.clone());
                 let option_label = |filter: Filter| -> String {
                     match filter {
@@ -2981,14 +2895,12 @@ impl App {
                                     ui.selectable_value(&mut self.live_board.filter, filter, rich);
                                 }
                             });
-                        let reserve = if self.live_board.hold.is_some() {
-                            210.0_f32
-                        } else {
-                            126.0_f32
-                        };
+                        let has_focus = !self.live_board.person.is_empty();
+                        let reserve = (if self.live_board.hold.is_some() { 260.0_f32 } else { 180.0_f32 })
+                            + if has_focus { 140.0_f32 } else { 0.0_f32 };
                         let max_search = ui.available_width().max(110.0_f32);
                         let search_w = (ui.available_width() - reserve)
-                            .clamp(120.0_f32, 240.0_f32)
+                            .clamp(115.0_f32, 220.0_f32)
                             .min(max_search);
                         ui.allocate_ui_with_layout(
                             egui::vec2(search_w, ui.spacing().interact_size.y),
@@ -3008,6 +2920,39 @@ impl App {
                             self.sync_search_labels();
                             self.live_board.reset_filter();
                         }
+                        small_text(
+                            ui,
+                            counted(self.live_board.matches.len() as u64, "event", "events"),
+                        );
+                        if let Some(hold) = self.live_board.hold {
+                            compact_pill(
+                                ui,
+                                &format!("Pinned #{}", hold.at),
+                                theme::ACCENT,
+                                true,
+                                "Timeline held at this event from scrub-bar or scroll",
+                            );
+                        }
+                        if has_focus {
+                            let focus_name = self.label(&self.live_board.person).to_owned();
+                            let focus_col = self.color(&self.live_board.person);
+                            compact_pill(
+                                ui,
+                                &format!("Focus · {focus_name}"),
+                                focus_col,
+                                false,
+                                "Filtered to one persona",
+                            );
+                            if ui
+                                .small_button("× Clear")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Show all personas in live stream")
+                                .clicked()
+                            {
+                                self.live_board.person.clear();
+                                self.live_board.reset_filter();
+                            }
+                        }
                         self.live_board.follow_control(ui, &self.events, self.cursor)
                     })
                     .inner;
@@ -3024,13 +2969,23 @@ impl App {
                 let mut action = None;
                 let result = scroll.show(ui, |ui| {
                     if end == 0 {
+                        let pal = theme::palette(ui);
                         ui.add_space(14.0_f32);
                         if let Some(hold) = self.live_board.hold.filter(|_| !self.live_board.matches.is_empty()) {
-                            ui.strong(format!("No matching events through #{}", hold.at));
+                            ui.label(
+                                design::semibold(
+                                    format!("No matching events through #{}", hold.at),
+                                    theme::BODY_TEXT,
+                                )
+                                .color(pal.text),
+                            );
                             ui.weak("Use Next event to read the first later match, or Return to latest to follow the feed.");
                             return;
                         }
-                        ui.strong("No events in this view");
+                        ui.label(
+                            design::semibold("No events in this view", theme::BODY_TEXT)
+                                .color(pal.text),
+                        );
                         if self.live_board.filter == Filter::All
                             && self.live_board.person.is_empty()
                             && self.live_board.search.trim().is_empty()
@@ -3332,10 +3287,7 @@ impl App {
                                     if !tool_name.is_empty() {
                                         let op_name = tool_result::operation_name(tool_name);
                                         let lbl = ui.label(
-                                            RichText::new(op_name)
-                                                .strong()
-                                                .size(12.5_f32)
-                                                .color(p.text),
+                                            design::semibold(op_name, 12.5_f32).color(p.text),
                                         );
                                         if op_name != tool_name {
                                             lbl.on_hover_text(tool_name);
@@ -3429,7 +3381,7 @@ impl App {
                                             .as_str()
                                             .filter(|v| !v.is_empty())
                                         {
-                                            let filename = path.rsplit('/').next().unwrap_or(path);
+                                            let filename = desktop_fmt::short_path_leaf(path);
                                             let (tag, tag_color) = widgets::format_pill(path);
                                             compact_pill(
                                                 ui,
@@ -3472,13 +3424,10 @@ impl App {
                                     }
                                     if let Some(ms) = result["elapsed_milliseconds"].as_u64() {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{:.1}s",
-                                                ms as f64 / 1000.0_f64
-                                            ))
-                                            .monospace()
-                                            .size(11.0_f32)
-                                            .color(p.muted),
+                                            RichText::new(desktop_fmt::format_elapsed_ms(ms))
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(p.muted),
                                         );
                                     }
                                     if persona {
@@ -3598,7 +3547,7 @@ impl App {
                                         if self.live_board.hold.is_some_and(|h| h.at == seq) {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
-                                        ui.label(design::safe_display(&who, 17.5_f32, tint))
+                                        ui.label(design::safe_display(&who, 20.0_f32, tint))
                                             .on_hover_text(actor);
                                         let to = recipient(event);
                                         if broadcast {
@@ -3692,10 +3641,7 @@ impl App {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
                                         ui.label(
-                                            RichText::new(eyebrow_text)
-                                                .monospace()
-                                                .strong()
-                                                .size(10.5_f32)
+                                            design::mono_bold(eyebrow_text, 10.5_f32)
                                                 .extra_letter_spacing(1.1_f32)
                                                 .color(challenge_ink),
                                         );
@@ -3714,10 +3660,8 @@ impl App {
                                 timeline_timestamp(ui, event, seq, p, &mut action);
                             });
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&who).size(14.0_f32).strong().color(tint),
-                                )
-                                .on_hover_text(actor);
+                                ui.label(design::semibold(&who, 14.0_f32).color(tint))
+                                    .on_hover_text(actor);
                                 if !heading.is_empty() {
                                     ui.label(
                                         RichText::new(&heading).size(13.0_f32).color(p.muted),
@@ -3757,10 +3701,8 @@ impl App {
                                 timeline_timestamp(ui, event, seq, p, &mut action);
                             });
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&who).size(14.0_f32).strong().color(tint),
-                                )
-                                .on_hover_text(actor);
+                                ui.label(design::semibold(&who, 14.0_f32).color(tint))
+                                    .on_hover_text(actor);
                                 if !heading.is_empty() {
                                     ui.label(
                                         RichText::new(&heading).size(13.0_f32).color(p.muted),
@@ -3783,13 +3725,8 @@ impl App {
                                         if self.live_board.hold.is_some_and(|h| h.at == seq) {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
-                                        ui.label(
-                                            RichText::new(&who)
-                                                .size(14.0_f32)
-                                                .strong()
-                                                .color(tint),
-                                        )
-                                        .on_hover_text(actor);
+                                        ui.label(design::semibold(&who, 14.0_f32).color(tint))
+                                            .on_hover_text(actor);
                                         if kind == "room_quiescent_wake" {
                                             theme::badge(
                                                 ui,
@@ -4009,7 +3946,9 @@ impl App {
                 theme::badge(ui, tag, tag_color);
                 if ui
                     .add(
-                        egui::Label::new(RichText::new(path).color(p.accent).size(13.0_f32))
+                        egui::Label::new(
+                            design::mono_bold(path, 13.0_f32).color(p.ink(p.accent)),
+                        )
                             .truncate()
                             .sense(egui::Sense::click()),
                     )
@@ -4051,7 +3990,7 @@ impl App {
                                 });
                             }
                             if let Some(bytes) = file["bytes"].as_u64() {
-                                ui.weak(RichText::new(size(bytes)).small());
+                                ui.weak(RichText::new(desktop_fmt::format_bytes(bytes)).small());
                             }
                         });
                     }
@@ -4093,7 +4032,7 @@ impl App {
                     }
                 }
                 if let Some(n) = result["received_bytes"].as_u64() {
-                    ui.small(size(n));
+                    ui.small(desktop_fmt::format_bytes(n));
                 }
                 if let Some(t) = result["content_type"].as_str() {
                     ui.small(format!("Server type: {t}"));
@@ -4141,10 +4080,7 @@ impl App {
                 let mut wrote_section = false;
                 if let Some(path) = launcher_path {
                     ui.label(
-                        RichText::new("Configured program launcher")
-                            .size(12.0_f32)
-                            .strong()
-                            .color(p.text),
+                        design::semibold("Configured program launcher", 12.0_f32).color(p.text),
                     );
                     ui.monospace(path);
                     if let Some(hash) = result["local_launcher"]["sha256_before_launch"].as_str() {
@@ -4160,9 +4096,7 @@ impl App {
                         ui.add_space(4.0_f32);
                     }
                     ui.label(
-                        RichText::new(format!("Project inputs · {}", inputs.len()))
-                            .size(12.0_f32)
-                            .strong()
+                        design::semibold(format!("Project inputs · {}", inputs.len()), 12.0_f32)
                             .color(p.text),
                     );
                     ui.weak("Observed before launch. Later edits in the shared directory do not change these input bytes.");
@@ -4196,9 +4130,7 @@ impl App {
                         ui.add_space(4.0_f32);
                     }
                     ui.label(
-                        RichText::new(format!("Working sources · {}", files.len()))
-                            .size(12.0_f32)
-                            .strong()
+                        design::semibold(format!("Working sources · {}", files.len()), 12.0_f32)
                             .color(p.text),
                     );
                     ui.weak("Frozen for this persona’s later decisions. Open a name to inspect the complete captured file.");
@@ -4341,7 +4273,7 @@ impl App {
                     has_primary = true;
                     let full_prog = tool_result::command_program(result);
                     let prog = full_prog
-                        .map(|v| v.rsplit('/').next().unwrap_or(v))
+                        .map(desktop_fmt::short_path_leaf)
                         .filter(|v| !v.is_empty());
                     let out_n = result["outputs"].as_object().map_or(0, |m| m.len());
                     let link_label = match (prog, out_n) {
@@ -4587,7 +4519,7 @@ impl App {
                     ("asset.organize", true, _) => "updated a file record".into(),
                     ("command.local" | "command.run", _, label) => {
                         let prog = tool_result::command_program(result)
-                            .map(|v| v.rsplit('/').next().unwrap_or(v))
+                            .map(desktop_fmt::short_path_leaf)
                             .filter(|v| !v.is_empty());
                         let out_summary = result["outputs"].as_object().and_then(|m| {
                             let n = m.len();
@@ -4596,7 +4528,7 @@ impl App {
                             } else if n == 1 {
                                 m.keys()
                                     .next()
-                                    .map(|k| k.rsplit('/').next().unwrap_or(k).to_owned())
+                                    .map(|k| desktop_fmt::short_path_leaf(k).to_owned())
                             } else {
                                 Some(counted(n as u64, "file", "files"))
                             }

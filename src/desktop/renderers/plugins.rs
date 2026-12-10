@@ -1,5 +1,4 @@
-//! Declarative sandboxed external renderer plugins, built-in host tool adapters,
-//! and the universal paged `HexFallbackRenderer`.
+//! Declarative sandboxed external renderer plugins and built-in host tool adapters.
 //!
 //! User plugin manifests are discovered from `$PERSONAS_RENDERERS_DIR`,
 //! `$XDG_CONFIG_HOME/personas-studio/renderers`, and
@@ -15,8 +14,8 @@ use super::{
     decode_text_bytes,
     visual::{self, ImageBackdrop, ImageCanvasState},
     FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-    RendererDescriptor, RendererGroup, RendererRegistry, ShellAction, ViewCapabilities,
-    ViewCommand,
+    RendererDescriptor, RendererGroup, RendererRegistry, SectionMarkerTone, ShellAction,
+    ViewCapabilities, ViewCommand,
 };
 use crate::desktop::{data_view, design, document, html_view, page_view, theme};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
@@ -27,8 +26,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -49,11 +46,11 @@ const MAX_VIDEO_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PLUGIN_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PLUGIN_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const MAX_RASTER_PIXELS: u64 = 64 * 1024 * 1024;
-const HEX_PAGE_BYTES: u64 = 1024;
 const FFMPEG_SHEET_CACHE_CAP: usize = 6;
 const FFMPEG_MEM_HASH_CAP: usize = 16 * 1024 * 1024;
+const MEDIA_PROBE_CACHE_CAP: usize = 128;
 const PATH_CACHE_MAX_ENTRIES: usize = 128;
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+pub(crate) const MAX_DECODED_PCM_FRAMES: u64 = 64 * 1024 * 1024;
 
 static NEXT_VIDEO_TEX_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PLUGIN_TEX_ID: AtomicU64 = AtomicU64::new(1);
@@ -129,12 +126,355 @@ pub(crate) fn with_active_cancel<T>(cancel: Arc<AtomicBool>, f: impl FnOnce() ->
     f()
 }
 
-fn is_active_plugin_cancelled() -> bool {
+pub(crate) fn is_active_plugin_cancelled() -> bool {
     ACTIVE_PLUGIN_CANCEL.with(|slot| {
         slot.borrow()
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     })
+}
+
+fn active_plugin_cancel_flag() -> Option<Arc<AtomicBool>> {
+    ACTIVE_PLUGIN_CANCEL.with(|slot| slot.borrow().clone())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaStreamKind {
+    VideoAndAudio,
+    VideoOnly,
+    AudioOnly,
+    Neither,
+}
+
+/// Real audio metadata extracted via `ffprobe` for compressed audio formats and
+/// audio-only video containers (`.mp4`, `.mov`, `.webm`, `.mkv`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AudioSourceMeta {
+    pub format_tag: String,
+    pub codec_label: String,
+    pub bitrate_bps: Option<u64>,
+    pub source_sample_rate: Option<u32>,
+    pub source_channels: Option<u16>,
+    pub is_audio_only_video_container: bool,
+}
+
+/// Unified stream + container probe result from `ffprobe -of json`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MediaProbeInfo {
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub duration_secs: Option<f64>,
+    pub video_dimensions: Option<(u32, u32)>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u16>,
+    pub audio_bitrate_bps: Option<u64>,
+    pub format_bitrate_bps: Option<u64>,
+}
+
+impl MediaProbeInfo {
+    pub(crate) fn stream_kind(&self) -> MediaStreamKind {
+        match (self.has_video, self.has_audio) {
+            (true, true) => MediaStreamKind::VideoAndAudio,
+            (true, false) => MediaStreamKind::VideoOnly,
+            (false, true) => MediaStreamKind::AudioOnly,
+            (false, false) => MediaStreamKind::Neither,
+        }
+    }
+
+    pub(crate) fn effective_audio_bitrate(&self) -> Option<u64> {
+        self.audio_bitrate_bps
+            .or_else(|| (!self.has_video).then_some(self.format_bitrate_bps).flatten())
+    }
+
+    pub(crate) fn audio_source_meta(
+        &self,
+        format_tag: &str,
+        is_video_container: bool,
+    ) -> AudioSourceMeta {
+        let tag = format_tag.trim().to_ascii_uppercase();
+        let codec_label = self
+            .audio_codec
+            .as_deref()
+            .map(format_audio_codec_label)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tag.clone());
+        AudioSourceMeta {
+            format_tag: if tag.is_empty() {
+                "AUDIO".to_owned()
+            } else {
+                tag
+            },
+            codec_label,
+            bitrate_bps: self.effective_audio_bitrate(),
+            source_sample_rate: self.audio_sample_rate,
+            source_channels: self.audio_channels,
+            is_audio_only_video_container: is_video_container && !self.has_video && self.has_audio,
+        }
+    }
+
+    fn video_meta(&self) -> VideoProbeMeta {
+        VideoProbeMeta {
+            duration_secs: self.duration_secs,
+            dimensions: self.video_dimensions,
+            codec: self.video_codec.clone(),
+        }
+    }
+}
+
+pub(crate) fn format_audio_codec_label(codec_name: &str) -> String {
+    let lower = codec_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" => String::new(),
+        "mp3" => "MP3".to_owned(),
+        "aac" => "AAC".to_owned(),
+        "opus" => "Opus".to_owned(),
+        "vorbis" => "Vorbis".to_owned(),
+        "flac" => "FLAC".to_owned(),
+        "alac" => "ALAC".to_owned(),
+        "ac3" => "AC-3".to_owned(),
+        "eac3" => "E-AC-3".to_owned(),
+        "wmav1" | "wmav2" | "wmapro" | "wmalossless" => "WMA".to_owned(),
+        "pcm_s16le" | "pcm_s16be" => "16-bit PCM".to_owned(),
+        "pcm_s24le" | "pcm_s24be" => "24-bit PCM".to_owned(),
+        "pcm_s32le" | "pcm_s32be" => "32-bit PCM".to_owned(),
+        "pcm_f32le" | "pcm_f32be" => "32-bit Float".to_owned(),
+        "pcm_f64le" | "pcm_f64be" => "64-bit Float".to_owned(),
+        "pcm_u8" | "pcm_s8" => "8-bit PCM".to_owned(),
+        "mp2" => "MP2".to_owned(),
+        "amr_nb" | "amr_wb" => "AMR".to_owned(),
+        "dts" => "DTS".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn json_parse_u64(val: &serde_json::Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn json_parse_f64(val: &serde_json::Value) -> Option<f64> {
+    val.as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// Parse `ffprobe -v error -show_entries stream=...:stream_disposition=attached_pic:format=... -of json`.
+pub(crate) fn parse_ffprobe_json(json_bytes: &[u8]) -> Option<MediaProbeInfo> {
+    let root: serde_json::Value = serde_json::from_slice(json_bytes).ok()?;
+    let mut info = MediaProbeInfo::default();
+
+    if let Some(format) = root.get("format") {
+        info.duration_secs = format.get("duration").and_then(json_parse_f64);
+        info.format_bitrate_bps = format
+            .get("bit_rate")
+            .and_then(json_parse_u64)
+            .filter(|&b| b > 0);
+    }
+
+    let mut fallback_video_dur: Option<f64> = None;
+    let mut fallback_audio_dur: Option<f64> = None;
+
+    if let Some(streams) = root.get("streams").and_then(serde_json::Value::as_array) {
+        for stream in streams {
+            let codec_type = stream
+                .get("codec_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let attached_pic = stream
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(json_parse_u64)
+                .is_some_and(|v| v != 0);
+            match codec_type {
+                "video" if !attached_pic => {
+                    if !info.has_video {
+                        info.has_video = true;
+                        info.video_codec = stream
+                            .get("codec_name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let w = stream
+                            .get("width")
+                            .and_then(json_parse_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&n| n > 0);
+                        let h = stream
+                            .get("height")
+                            .and_then(json_parse_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&n| n > 0);
+                        if let (Some(w), Some(h)) = (w, h) {
+                            info.video_dimensions = Some((w, h));
+                        }
+                        fallback_video_dur = stream.get("duration").and_then(json_parse_f64);
+                    }
+                }
+                "audio" => {
+                    if !info.has_audio {
+                        info.has_audio = true;
+                        info.audio_codec = stream
+                            .get("codec_name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        info.audio_sample_rate = stream
+                            .get("sample_rate")
+                            .and_then(json_parse_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&sr| sr > 0);
+                        info.audio_channels = stream
+                            .get("channels")
+                            .and_then(json_parse_u64)
+                            .and_then(|v| u16::try_from(v).ok())
+                            .filter(|&ch| ch > 0);
+                        info.audio_bitrate_bps = stream
+                            .get("bit_rate")
+                            .and_then(json_parse_u64)
+                            .filter(|&b| b > 0);
+                        fallback_audio_dur = stream.get("duration").and_then(json_parse_f64);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if info.duration_secs.is_none() {
+        info.duration_secs = fallback_video_dur.or(fallback_audio_dur);
+    }
+
+    Some(info)
+}
+
+/// Choose bounded PCM decode parameters `(sample_rate, channels, estimated_frames)`
+/// preserving full native bandwidth (up to 48 kHz) for tracks up to ~20 minutes and
+/// gracefully stepping down sample rate for multi-hour recordings so decoding stays fast
+/// with O(1) memory.
+pub(crate) fn choose_audio_decode_params(info: &MediaProbeInfo) -> (u32, u16, u64) {
+    let decode_channels = info.audio_channels.unwrap_or(2).clamp(1, 4);
+    let base_rate = info.audio_sample_rate.unwrap_or(44_100).clamp(8_000, 48_000);
+    let Some(dur) = info.duration_secs.filter(|d| d.is_finite() && *d > 0.0) else {
+        return (base_rate, decode_channels, 0);
+    };
+    const TARGET_MAX_FRAMES: f64 = 58_000_000.0;
+    let decode_rate = if dur * f64::from(base_rate) <= TARGET_MAX_FRAMES {
+        base_rate
+    } else {
+        let needed = (TARGET_MAX_FRAMES / dur).floor() as u32;
+        if needed >= 24_000 {
+            24_000.min(base_rate)
+        } else if needed >= 22_050 {
+            22_050.min(base_rate)
+        } else if needed >= 16_000 {
+            16_000.min(base_rate)
+        } else if needed >= 11_025 {
+            11_025.min(base_rate)
+        } else {
+            8_000.min(base_rate)
+        }
+    };
+    let estimated_frames = (dur * f64::from(decode_rate))
+        .round()
+        .clamp(0.0, MAX_DECODED_PCM_FRAMES as f64) as u64;
+    (decode_rate, decode_channels, estimated_frames)
+}
+
+pub(crate) struct CappedPcmReader<R> {
+    inner: R,
+    remaining: u64,
+    capped: bool,
+}
+
+impl<R> CappedPcmReader<R> {
+    pub(crate) fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+            capped: false,
+        }
+    }
+
+    pub(crate) fn was_capped(&self) -> bool {
+        self.capped
+    }
+}
+
+impl<R: Read> Read for CappedPcmReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            self.capped = true;
+            return Ok(0);
+        }
+        let max_take = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_take])?;
+        self.remaining = self.remaining.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
+fn media_probe_cache_key(filename: &str, size: u64) -> Option<(String, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(filename);
+    if base.is_empty() {
+        return None;
+    }
+    Some((base.to_ascii_lowercase(), size))
+}
+
+fn media_probe_cache() -> &'static Mutex<VecDeque<((String, u64), MediaProbeInfo)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<((String, u64), MediaProbeInfo)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MEDIA_PROBE_CACHE_CAP)))
+}
+
+pub(crate) fn record_media_probe_info(filename: &str, size: u64, info: MediaProbeInfo) {
+    let Some(key) = media_probe_cache_key(filename, size) else {
+        return;
+    };
+    let mut guard = media_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = guard.iter().position(|(k, _)| k == &key) {
+        guard.remove(idx);
+    } else if guard.len() >= MEDIA_PROBE_CACHE_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((key, info));
+}
+
+pub(crate) fn cached_media_probe_info(filename: &str, size: u64) -> Option<MediaProbeInfo> {
+    let key = media_probe_cache_key(filename, size)?;
+    let guard = media_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|(k, _)| k == &key)
+        .map(|(_, info)| info.clone())
+}
+
+pub(crate) type WaveFromPcmReaderFn = fn(
+    reader: &mut dyn Read,
+    decode_rate: u32,
+    decode_channels: u16,
+    estimated_frames: u64,
+    meta: AudioSourceMeta,
+    renderer_id: &'static str,
+    renderer_label: &'static str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Box<dyn RenderedView>, String>;
+
+static PCM_WAVE_VIEW_BUILDER: OnceLock<WaveFromPcmReaderFn> = OnceLock::new();
+
+pub(crate) fn register_pcm_wave_view_builder(builder: WaveFromPcmReaderFn) {
+    let _ = PCM_WAVE_VIEW_BUILDER.set(builder);
 }
 
 fn plugin_image_limits() -> image::Limits {
@@ -307,17 +647,6 @@ impl ExternalPluginManifest {
     }
 }
 
-/// Workspace plugin manifest discovered on disk with its canonical path,
-/// SHA-256 content digest, and explicit user trust status. Untrusted workspace
-/// plugins are surfaced as disabled and never auto-executed.
-#[derive(Clone, Debug)]
-pub struct DiscoveredWorkspacePlugin {
-    pub manifest: ExternalPluginManifest,
-    pub canonical_path: PathBuf,
-    pub sha256: String,
-    pub trusted: bool,
-}
-
 fn trust_allowlist_file_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(
@@ -358,28 +687,6 @@ fn workspace_plugin_trust_store() -> &'static RwLock<BTreeMap<PathBuf, String>> 
     TRUSTED.get_or_init(|| RwLock::new(load_trust_allowlist_from_disk()))
 }
 
-fn persist_trust_allowlist(map: &BTreeMap<PathBuf, String>) -> Result<(), String> {
-    let Some(path) = trust_allowlist_file_path() else {
-        return Err("Could not determine user config directory for plugin trust allowlist.".into());
-    };
-    if let Some(parent) = path.parent() {
-        ai_personas::platform::create_private_dir_all(parent)
-            .map_err(|e| format!("Could not create plugin config directory: {e}"))?;
-    }
-    let serializable: BTreeMap<String, &str> = map
-        .iter()
-        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.as_str()))
-        .collect();
-    let payload = serde_json::to_vec_pretty(&serializable)
-        .map_err(|e| format!("Could not encode plugin trust allowlist: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, payload)
-        .map_err(|e| format!("Could not write plugin trust allowlist: {e}"))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("Could not persist plugin trust allowlist: {e}"))?;
-    Ok(())
-}
-
 /// Returns `true` iff `(canonical_path, sha256)` is explicitly present in the
 /// user's trusted workspace renderer allowlist.
 pub fn is_workspace_plugin_trusted(canonical_path: &Path, sha256: &str) -> bool {
@@ -393,59 +700,19 @@ pub fn is_workspace_plugin_trusted(canonical_path: &Path, sha256: &str) -> bool 
         .is_some_and(|expected| expected.eq_ignore_ascii_case(sha256))
 }
 
-/// Explicitly trust a workspace plugin manifest keyed by its canonical path and
-/// SHA-256 digest, persisting the decision in the user config allowlist.
-pub fn trust_workspace_plugin(canonical_path: &Path, sha256: &str) -> Result<(), String> {
-    let digest = sha256.trim().to_ascii_lowercase();
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Workspace plugin trust requires a 64-character SHA-256 hex digest.".into());
-    }
-    let key = ai_personas::platform::canonicalize(canonical_path)
-        .map_err(|e| format!("Could not canonicalize plugin manifest path: {e}"))?;
-    let mut guard = workspace_plugin_trust_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.insert(key, digest);
-    persist_trust_allowlist(&guard)
-}
-
-/// Revoke explicit trust for a previously trusted workspace plugin manifest.
-pub fn revoke_workspace_plugin_trust(canonical_path: &Path) -> Result<(), String> {
-    let key = ai_personas::platform::canonicalize(canonical_path)
-        .unwrap_or_else(|_| canonical_path.to_path_buf());
-    let mut guard = workspace_plugin_trust_store()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.remove(&key);
-    persist_trust_allowlist(&guard)
-}
-
-/// Register the universal `HexFallbackRenderer`, optional host-tool adapters
-/// (such as `ffmpeg` video contact sheets, resolved lazily on first video probe),
+/// Register optional host-tool adapters (`ffmpeg` interactive audio waveform/FFT
+/// analyzer and `ffmpeg` video contact sheets, resolved lazily on first media probe)
 /// and all trusted discovered external plugins (whose `requires_tool` probes are
 /// deferred until a matching file is scored so startup never blocks on `PATH` scans).
+///
+/// The universal `"builtin.hex"` renderer is registered by
+/// `RendererRegistry::standard()` via `artifacts::register_native_viewers()`.
 pub fn register_discovered(reg: &mut RendererRegistry) {
-    reg.register(Arc::new(HexFallbackRenderer::new()));
+    reg.register(Arc::new(FfmpegAudioWaveRenderer::lazy()));
     reg.register(Arc::new(FfmpegVideoContactSheetRenderer::lazy()));
     for manifest in discover_manifests() {
         reg.register(Arc::new(ExternalPluginRenderer::new(manifest)));
     }
-}
-
-/// Collect plugin manifest directories in precedence order:
-/// 1. `$PERSONAS_WORKSPACE_RENDERERS_DIR` (workspace — trust-gated)
-/// 2. `<workspace_root>/.personas/renderers` (if explicit `workspace_root` is provided — trust-gated)
-/// 3. `$PERSONAS_RENDERERS_DIR` (user config)
-/// 4. `$XDG_CONFIG_HOME/personas-studio/renderers` (user config)
-/// 5. `<home>/.config/personas-studio/renderers` (user config)
-///
-/// Implicit `./.personas/renderers` relative to the process CWD is intentionally
-/// never auto-discovered.
-pub fn discover_plugin_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
-    discover_plugin_dirs_tagged(workspace_root, false)
-        .into_iter()
-        .map(|(dir, _)| dir)
-        .collect()
 }
 
 fn discover_plugin_dirs_tagged(
@@ -533,41 +800,6 @@ pub fn discover_manifests_for_workspace(
         }
     }
     manifests
-}
-
-/// Surface workspace plugin manifests (both trusted and untrusted/disabled)
-/// for user inspection and explicit trust opt-in without ever auto-executing them.
-pub fn discover_workspace_plugins(workspace_root: Option<&Path>) -> Vec<DiscoveredWorkspacePlugin> {
-    let dirs = discover_plugin_dirs_tagged(workspace_root, true);
-    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut out = Vec::new();
-    for (dir, is_workspace) in dirs {
-        if !is_workspace {
-            continue;
-        }
-        for (manifest, canonical_path, sha256) in discover_manifests_with_digests_in(&dir) {
-            if !seen_paths.insert(canonical_path.clone()) {
-                continue;
-            }
-            let trusted = is_workspace_plugin_trusted(&canonical_path, &sha256);
-            out.push(DiscoveredWorkspacePlugin {
-                manifest,
-                canonical_path,
-                sha256,
-                trusted,
-            });
-        }
-    }
-    out
-}
-
-/// Discover valid `*.json` renderer plugin manifests inside a single directory.
-/// Missing directories are silently skipped; malformed files are logged cleanly.
-pub fn discover_manifests_in(dir: &Path) -> Vec<ExternalPluginManifest> {
-    discover_manifests_with_digests_in(dir)
-        .into_iter()
-        .map(|(manifest, _, _)| manifest)
-        .collect()
 }
 
 fn discover_manifests_with_digests_in(dir: &Path) -> Vec<(ExternalPluginManifest, PathBuf, String)> {
@@ -665,16 +897,10 @@ impl ExternalPluginRenderer {
         {
             let _ = tool_available.set(true);
         }
-        let effective_priority = if user_promoted {
-            manifest.priority.clamp(1, 100)
-        } else {
-            manifest.priority.clamp(1, MAX_DEFAULT_PLUGIN_PRIORITY)
-        };
         let descriptor = RendererDescriptor {
             id: manifest.id.clone(),
             label: manifest.label.clone(),
             group: manifest.output_kind.renderer_group(),
-            base_priority: effective_priority,
             max_bytes: manifest.max_bytes.or(Some(DEFAULT_PLUGIN_MAX_INPUT_BYTES)),
             supports_inline: manifest.supports_inline,
             description,
@@ -685,10 +911,6 @@ impl ExternalPluginRenderer {
             tool_available,
             user_promoted,
         }
-    }
-
-    pub fn manifest(&self) -> &ExternalPluginManifest {
-        &self.manifest
     }
 
     fn effective_priority(&self) -> i16 {
@@ -879,7 +1101,10 @@ impl FileRenderer for ExternalPluginRenderer {
             let reg = RendererRegistry::standard();
             let offers = reg.match_all(&derived.probe, RenderProfile::FullDesk);
             for offer in offers {
-                if offer.id == "builtin.hex" || offer.id == self.descriptor.id {
+                if offer.id == "builtin.hex"
+                    || offer.id == self.descriptor.id
+                    || reg.is_external_renderer(&offer.id)
+                {
                     continue;
                 }
                 if let Ok(inner) = reg.render_by_id(&offer.id, &derived) {
@@ -1186,7 +1411,8 @@ fn deny_network(command: &mut Command) {
     let ret = (libc::BPF_RET | libc::BPF_K) as u16;
     let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     // Verify seccomp_data.arch to block foreign-ABI syscall number confusion,
-    // deny SYS_socketpair and SYS_sendto outright, and allow SYS_socket only
+    // deny SYS_setsid (preventing escape from the killable process group),
+    // SYS_socketpair, and SYS_sendto outright, and allow SYS_socket only
     // for local AF_UNIX IPC while blocking AF_INET, AF_INET6, and all other
     // network socket domains with EPERM.
     let filter = [
@@ -1198,19 +1424,21 @@ fn deny_network(command: &mut Command) {
         ins(ret, 0, 0, eperm),
         // [3] Load syscall number from seccomp_data.nr
         ins(ld, 0, 0, SECCOMP_DATA_NR_OFFSET),
-        // [4] If SYS_socketpair -> [9] (EPERM), else -> [5]
+        // [4] If SYS_setsid -> [10] (EPERM), else -> [5]
+        ins(eq, 5, 0, libc::SYS_setsid as u32),
+        // [5] If SYS_socketpair -> [10] (EPERM), else -> [6]
         ins(eq, 4, 0, libc::SYS_socketpair as u32),
-        // [5] If SYS_sendto -> [9] (EPERM), else -> [6]
+        // [6] If SYS_sendto -> [10] (EPERM), else -> [7]
         ins(eq, 3, 0, libc::SYS_sendto as u32),
-        // [6] If SYS_socket -> [7], else -> [10] (ALLOW)
+        // [7] If SYS_socket -> [8], else -> [11] (ALLOW)
         ins(eq, 0, 3, libc::SYS_socket as u32),
-        // [7] Load args[0] (socket domain)
+        // [8] Load args[0] (socket domain)
         ins(ld, 0, 0, SECCOMP_DATA_ARG0_LO_OFFSET),
-        // [8] If AF_UNIX -> [10] (ALLOW), else -> [9] (EPERM)
+        // [9] If AF_UNIX -> [11] (ALLOW), else -> [10] (EPERM)
         ins(eq, 1, 0, libc::AF_UNIX as u32),
-        // [9] Reject non-AF_UNIX sockets, socketpair, and sendto with EPERM
+        // [10] Reject setsid, non-AF_UNIX sockets, socketpair, and sendto with EPERM
         ins(ret, 0, 0, eperm),
-        // [10] Allow syscall
+        // [11] Allow syscall
         ins(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     // SAFETY: Only prctl and errno inspection run inside the forked child prior
@@ -1502,7 +1730,7 @@ impl PluginDelegatingView {
         let mut prefix_chips = Vec::with_capacity(if output_bytes_len > 0 { 2 } else { 1 });
         prefix_chips.push(MetadataChip::tinted(
             format!("Plugin · {}", output_kind.label()),
-            Color32::from_rgb(126, 178, 224),
+            theme::BLUE,
         ));
         if output_bytes_len > 0 {
             prefix_chips.push(MetadataChip::plain(format!(
@@ -1532,6 +1760,10 @@ impl RenderedView for PluginDelegatingView {
         self.inner.capabilities()
     }
 
+    fn has_own_hud(&self) -> bool {
+        self.inner.has_own_hud()
+    }
+
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         self.inner.on_command(cmd, ctx);
     }
@@ -1552,6 +1784,14 @@ impl RenderedView for PluginDelegatingView {
         self.inner.set_hosted_chrome(hosted);
     }
 
+    fn set_section_markers(&mut self, markers: &[(usize, SectionMarkerTone)]) {
+        self.inner.set_section_markers(markers);
+    }
+
+    fn scroll_to_section(&mut self, ordinal: usize) {
+        self.inner.scroll_to_section(ordinal);
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let inner_chips = self.inner.metadata_chips();
         let mut chips = Vec::with_capacity(self.prefix_chips.len() + inner_chips.len());
@@ -1561,6 +1801,9 @@ impl RenderedView for PluginDelegatingView {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<ShellAction>) {
+        if let Some(first) = self.prefix_chips.first_mut() {
+            first.tone = Some(theme::palette(ui).blue);
+        }
         self.inner.ui(ui, actions);
     }
 }
@@ -1597,6 +1840,67 @@ fn recompute_text_matches(
     }
 }
 
+fn rebuild_wrapped_find_rows(
+    text: &str,
+    line_ranges: &[(usize, usize)],
+    matched_lines: &[bool],
+    wrap_cols: usize,
+    out: &mut Vec<(usize, usize, bool)>,
+) {
+    let cols = wrap_cols.max(8);
+    out.clear();
+    out.reserve(line_ranges.len());
+    for (row, &(start, end)) in line_ranges.iter().enumerate() {
+        let matched = matched_lines.get(row).copied().unwrap_or(false);
+        let line = &text[start..end];
+        if line.is_empty() {
+            out.push((start, end, matched));
+            continue;
+        }
+        if line.is_ascii() {
+            let mut offset = 0_usize;
+            let bytes = line.as_bytes();
+            while offset < bytes.len() {
+                let remain = bytes.len() - offset;
+                let step = if remain <= cols {
+                    remain
+                } else {
+                    let min_break = (cols * 3) / 4;
+                    bytes[offset + min_break..offset + cols]
+                        .iter()
+                        .rposition(|&b| b == b' ' || b == b'\t')
+                        .map(|rel| min_break + rel + 1)
+                        .unwrap_or(cols)
+                };
+                out.push((start + offset, start + offset + step, matched));
+                offset += step;
+            }
+        } else {
+            let mut chunk_start = 0_usize;
+            let mut count = 0_usize;
+            let mut last_ws_end: Option<usize> = None;
+            let min_break = (cols * 3) / 4;
+            for (idx, ch) in line.char_indices() {
+                if count >= cols {
+                    let split = last_ws_end.unwrap_or(idx);
+                    let actual_split = if split > chunk_start { split } else { idx };
+                    out.push((start + chunk_start, start + actual_split, matched));
+                    chunk_start = actual_split;
+                    count = line[chunk_start..idx].chars().count();
+                    last_ws_end = None;
+                }
+                count += 1;
+                if count >= min_break && ch.is_whitespace() {
+                    last_ws_end = Some(idx + ch.len_utf8());
+                }
+            }
+            if chunk_start < line.len() {
+                out.push((start + chunk_start, start + line.len(), matched));
+            }
+        }
+    }
+}
+
 enum FallbackPayload {
     Text {
         text: String,
@@ -1604,6 +1908,8 @@ enum FallbackPayload {
         find: String,
         matched_lines: Vec<bool>,
         wrap: bool,
+        wrapped_cols: usize,
+        wrapped_rows: Vec<(usize, usize, bool)>,
     },
     Markdown {
         text: String,
@@ -1627,6 +1933,7 @@ struct PluginFallbackView {
     label: String,
     chips: Vec<MetadataChip>,
     payload: FallbackPayload,
+    hosted_chrome: bool,
 }
 
 impl PluginFallbackView {
@@ -1639,7 +1946,7 @@ impl PluginFallbackView {
         let mut chips = Vec::with_capacity(2);
         chips.push(MetadataChip::tinted(
             format!("Plugin · {}", output_kind.label()),
-            Color32::from_rgb(126, 178, 224),
+            theme::BLUE,
         ));
         let payload = match output_kind {
             PluginOutputKind::Text | PluginOutputKind::Html => {
@@ -1653,6 +1960,8 @@ impl PluginFallbackView {
                     find: String::new(),
                     matched_lines: Vec::new(),
                     wrap: false,
+                    wrapped_cols: 0,
+                    wrapped_rows: Vec::new(),
                 }
             }
             PluginOutputKind::Markdown => {
@@ -1733,6 +2042,7 @@ impl PluginFallbackView {
             label,
             chips,
             payload,
+            hosted_chrome: false,
         })
     }
 }
@@ -1763,7 +2073,7 @@ impl RenderedView for PluginFallbackView {
             FallbackPayload::Image { .. } => ViewCapabilities {
                 searchable: false,
                 copyable: false,
-                zoomable: true,
+                zoomable: !self.hosted_chrome,
                 wrappable: false,
             },
         }
@@ -1777,6 +2087,7 @@ impl RenderedView for PluginFallbackView {
                     line_ranges,
                     find,
                     matched_lines,
+                    wrapped_cols,
                     ..
                 },
                 ViewCommand::Find(q),
@@ -1784,6 +2095,7 @@ impl RenderedView for PluginFallbackView {
                 if *find != q {
                     *find = q;
                     recompute_text_matches(text, line_ranges, find, matched_lines);
+                    *wrapped_cols = 0;
                 }
             }
             (FallbackPayload::Text { wrap, .. }, ViewCommand::ToggleWrap) => *wrap = !*wrap,
@@ -1802,12 +2114,19 @@ impl RenderedView for PluginFallbackView {
         }
     }
 
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.hosted_chrome = hosted;
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         self.chips.clone()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _actions: &mut Vec<ShellAction>) {
         let p = theme::palette(ui);
+        if let Some(first) = self.chips.first_mut() {
+            first.tone = Some(p.blue);
+        }
         match &mut self.payload {
             FallbackPayload::Text {
                 text,
@@ -1815,6 +2134,8 @@ impl RenderedView for PluginFallbackView {
                 find,
                 matched_lines,
                 wrap,
+                wrapped_cols,
+                wrapped_rows,
             } => {
                 let has_find = !find.trim().is_empty();
                 if !has_find && !*wrap {
@@ -1858,22 +2179,45 @@ impl RenderedView for PluginFallbackView {
                             );
                         });
                 } else {
+                    let mono_font = ui
+                        .style()
+                        .text_styles
+                        .get(&egui::TextStyle::Monospace)
+                        .cloned()
+                        .unwrap_or_else(|| egui::FontId::monospace(theme::MONO_TEXT));
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    let char_w = ui.fonts_mut(|f| f.glyph_width(&mono_font, '0')).max(6.0_f32);
+                    let avail_w = (ui.available_width() - 16.0_f32).max(64.0_f32);
+                    let target_cols = (avail_w / char_w).floor().max(16.0_f32) as usize;
+                    if *wrapped_cols != target_cols {
+                        rebuild_wrapped_find_rows(
+                            text,
+                            line_ranges,
+                            matched_lines,
+                            target_cols,
+                            wrapped_rows,
+                        );
+                        *wrapped_cols = target_cols;
+                    }
                     let hl_ink = p.ink_on(p.accent, p.selection);
                     egui::ScrollArea::vertical()
-                        .id_salt(("plugin-text", &self.renderer_id))
-                        .show(ui, |ui| {
-                            for (row, &(start, end)) in line_ranges.iter().enumerate() {
-                                let line = &text[start..end];
-                                let matched = matched_lines.get(row).copied().unwrap_or(false);
+                        .id_salt(("plugin-text-wrap-find", &self.renderer_id))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_height, wrapped_rows.len(), |ui, row_range| {
+                            for row in row_range {
+                                let (start, end, matched) = wrapped_rows[row];
+                                let slice = &text[start..end];
                                 let rich = if matched {
-                                    RichText::new(line)
+                                    RichText::new(slice)
                                         .monospace()
                                         .background_color(p.selection)
                                         .color(hl_ink)
                                 } else {
-                                    RichText::new(line).monospace().color(p.text)
+                                    RichText::new(slice).monospace().color(p.text)
                                 };
-                                ui.add(egui::Label::new(rich).wrap());
+                                ui.add(
+                                    egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend),
+                                );
                             }
                         });
                 }
@@ -1912,25 +2256,28 @@ impl RenderedView for PluginFallbackView {
                 let Some(tex) = texture.as_ref() else {
                     return;
                 };
-                ui.horizontal(|ui| {
-                    if ui.small_button("Fit").clicked() {
-                        *fit = true;
-                    }
-                    if ui.small_button("100%").clicked() {
-                        *fit = false;
-                        *zoom = 1.0;
-                    }
-                    if ui.small_button("−").clicked() {
-                        *fit = false;
-                        *zoom = (*zoom / 1.25).clamp(0.1, 8.0);
-                    }
-                    if ui.small_button("+").clicked() {
-                        *fit = false;
-                        *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
-                    }
-                    ui.weak(dims_label.as_str());
-                });
-                ui.add_space(4.0);
+                if !self.hosted_chrome {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Fit").clicked() {
+                            *fit = true;
+                        }
+                        if ui.small_button("100%").clicked() {
+                            *fit = false;
+                            *zoom = 1.0;
+                        }
+                        if ui.small_button("−").clicked() {
+                            *fit = false;
+                            *zoom = (*zoom / 1.25).clamp(0.1, 8.0);
+                        }
+                        if ui.small_button("+").clicked() {
+                            *fit = false;
+                            *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
+                        }
+                        ui.weak(dims_label.as_str());
+                    });
+                    ui.add_space(4.0);
+                }
+                let viewport = ui.available_rect_before_wrap();
                 egui::ScrollArea::both()
                     .id_salt(("plugin-img-scroll", &self.renderer_id))
                     .show(ui, |ui| {
@@ -1950,9 +2297,550 @@ impl RenderedView for PluginFallbackView {
                             Color32::WHITE,
                         );
                     });
+                if self.hosted_chrome && viewport.width() >= 160.0_f32 && viewport.height() >= 64.0_f32 {
+                    let safe = super::shell::hud_safe_zones(ui.ctx());
+                    let inset = 10.0_f32;
+                    let hud_h = 26.0_f32;
+                    let br_reserve = if safe.bottom_right_width > 0.0_f32 {
+                        safe.bottom_right_width + 8.0_f32
+                    } else {
+                        0.0_f32
+                    };
+                    let right_limit = (viewport.right() - inset - br_reserve)
+                        .max(viewport.left() + inset + 120.0_f32);
+                    let est_w = 172.0_f32.min((viewport.width() - inset * 2.0_f32).max(120.0_f32));
+                    let fits_same_row = viewport.left() + inset + est_w <= right_limit + 1.0_f32;
+                    let (hud_left, hud_bottom, hud_right) = if fits_same_row {
+                        let ideal = viewport.center().x - est_w * 0.5_f32;
+                        let left = if ideal + est_w <= right_limit {
+                            ideal.max(viewport.left() + inset)
+                        } else {
+                            (right_limit - est_w).max(viewport.left() + inset)
+                        };
+                        (left, viewport.bottom() - inset, right_limit.max(left + 120.0_f32))
+                    } else {
+                        let lifted_bottom = if safe.bottom_right_height > 0.0_f32 {
+                            viewport.bottom() - inset - safe.bottom_right_height - 6.0_f32
+                        } else {
+                            viewport.bottom() - inset
+                        };
+                        let left = (viewport.center().x - est_w * 0.5_f32)
+                            .max(viewport.left() + inset);
+                        (
+                            left,
+                            lifted_bottom.max(viewport.top() + inset + hud_h),
+                            (viewport.right() - inset).max(left + 120.0_f32),
+                        )
+                    };
+                    let hud_max = Rect::from_min_max(
+                        Pos2::new(hud_left, hud_bottom - hud_h),
+                        Pos2::new(hud_right, hud_bottom),
+                    );
+                    let hud_bg = Color32::from_rgba_unmultiplied(
+                        p.header.r(),
+                        p.header.g(),
+                        p.header.b(),
+                        if p.dark { 228 } else { 238 },
+                    );
+                    let active_ink = p.ink_on(p.accent, hud_bg);
+                    let _ = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("plugin-img-hud", &self.renderer_id))
+                            .max_rect(hud_max)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
+                            egui::Frame::new()
+                                .fill(hud_bg)
+                                .stroke(Stroke::new(0.95_f32, p.border))
+                                .corner_radius(egui::CornerRadius::same(13))
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.set_height(22.0_f32);
+                                    ui.spacing_mut().item_spacing.x = 3.0_f32;
+                                    ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+                                    ui.spacing_mut().interact_size.y = 20.0_f32;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                design::medium("−", 11.5_f32).color(p.text),
+                                            )
+                                            .small()
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        *fit = false;
+                                        *zoom = (*zoom / 1.25).clamp(0.1, 8.0);
+                                    }
+                                    let pct_lbl = if *fit {
+                                        "100%".to_owned()
+                                    } else {
+                                        format!("{}%", (*zoom * 100.0_f32).round() as i32)
+                                    };
+                                    let is_100 = !*fit && (*zoom - 1.0).abs() < 0.01;
+                                    let pct_rt = if is_100 {
+                                        design::mono_bold(pct_lbl, 10.5_f32).color(active_ink)
+                                    } else {
+                                        RichText::new(pct_lbl)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.text)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(pct_rt)
+                                                .small()
+                                                .frame(false),
+                                        )
+                                        .on_hover_text("Reset to 100%")
+                                        .clicked()
+                                    {
+                                        *fit = false;
+                                        *zoom = 1.0;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                design::medium("+", 11.5_f32).color(p.text),
+                                            )
+                                            .small()
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        *fit = false;
+                                        *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
+                                    }
+                                    ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                                    if ui
+                                        .add(
+                                            egui::Button::new(if *fit {
+                                                design::semibold("Fit", 11.0_f32).color(active_ink)
+                                            } else {
+                                                design::medium("Fit", 11.0_f32).color(p.text)
+                                            })
+                                            .small()
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        *fit = true;
+                                    }
+                                });
+                        },
+                    );
+                }
             }
         }
     }
+}
+
+fn is_compressed_audio_probe(probe: &FileProbe) -> bool {
+    let mime = probe
+        .declared_mime
+        .split(';')
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    let fmt = probe.format_id.as_str();
+    let ext = probe.ext.as_str();
+    // PCM WAV and Standard MIDI have dedicated zero-subprocess Rust renderers.
+    if fmt.eq_ignore_ascii_case("wav")
+        || fmt.eq_ignore_ascii_case("mid")
+        || fmt.eq_ignore_ascii_case("midi")
+    {
+        return false;
+    }
+    matches!(
+        fmt.to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "ac3"
+    ) || matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "ac3"
+    ) || (starts_with_ascii_ignore_case(mime, "audio/")
+        && !mime.eq_ignore_ascii_case("audio/wav")
+        && !mime.eq_ignore_ascii_case("audio/x-wav")
+        && !mime.eq_ignore_ascii_case("audio/wave")
+        && !mime.eq_ignore_ascii_case("audio/vnd.wave")
+        && !mime.eq_ignore_ascii_case("audio/midi")
+        && !mime.eq_ignore_ascii_case("audio/x-midi")
+        && !mime.eq_ignore_ascii_case("audio/mid"))
+}
+
+fn is_video_container_probe(probe: &FileProbe) -> bool {
+    if is_compressed_audio_probe(probe)
+        || probe.format_id.eq_ignore_ascii_case("wav")
+        || probe.format_id.eq_ignore_ascii_case("mid")
+        || probe.format_id.eq_ignore_ascii_case("midi")
+    {
+        return false;
+    }
+    matches!(
+        probe.format_id.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "mpeg" | "mpg" | "ogv" | "vob" | "wmv" | "flv"
+    ) || matches!(
+        probe.ext.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "mpeg" | "mpg" | "ogv" | "vob" | "wmv" | "flv"
+    )
+}
+
+/// Built-in host adapter that decodes compressed audio (`.mp3`, `.m4a`, `.aac`,
+/// `.ogg`, `.flac`, `.opus`, etc.) and audio-only or audio-bearing media containers
+/// (`.mp4`, `.mov`, `.webm`, `.mkv`) via `ffmpeg` into the native interactive
+/// `sound_view::Wave` waveform + RMS + 64-bin FFT spectrum analyzer.
+pub struct FfmpegAudioWaveRenderer {
+    ffmpeg_path: OnceLock<Option<PathBuf>>,
+    descriptor: RendererDescriptor,
+}
+
+impl FfmpegAudioWaveRenderer {
+    fn make_descriptor() -> RendererDescriptor {
+        RendererDescriptor::builtin(
+            "builtin.ffmpeg_audio_wave",
+            "Waveform",
+            RendererGroup::Visual,
+            90,
+            Some(MAX_VIDEO_INPUT_BYTES),
+            true,
+            "Interactive waveform, RMS envelope, and 64-bin FFT spectrum decoded via ffmpeg",
+        )
+    }
+
+    pub fn lazy() -> Self {
+        Self {
+            ffmpeg_path: OnceLock::new(),
+            descriptor: Self::make_descriptor(),
+        }
+    }
+
+    fn resolved_ffmpeg(&self) -> Option<&Path> {
+        self.ffmpeg_path
+            .get_or_init(|| resolve_executable("ffmpeg").ok())
+            .as_deref()
+    }
+}
+
+impl FileRenderer for FfmpegAudioWaveRenderer {
+    fn descriptor(&self) -> &RendererDescriptor {
+        &self.descriptor
+    }
+
+    fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16> {
+        if self.ffmpeg_path.get().is_some_and(Option::is_none) {
+            return None;
+        }
+        if probe.size > MAX_VIDEO_INPUT_BYTES {
+            return None;
+        }
+        if is_compressed_audio_probe(probe) {
+            return self.resolved_ffmpeg().is_some().then_some(90);
+        }
+        if is_video_container_probe(probe) {
+            let cached = cached_media_probe_info(&probe.filename, probe.size)
+                .map(|info| info.stream_kind());
+            match cached {
+                Some(MediaStreamKind::VideoOnly | MediaStreamKind::Neither) => return None,
+                Some(MediaStreamKind::AudioOnly) => {
+                    return self.resolved_ffmpeg().is_some().then_some(88);
+                }
+                Some(MediaStreamKind::VideoAndAudio) | None => {
+                    if matches!(profile, RenderProfile::InlineBounded { .. }) {
+                        return None;
+                    }
+                    return self.resolved_ffmpeg().is_some().then_some(82);
+                }
+            }
+        }
+        None
+    }
+
+    fn runs_external_process(&self) -> bool {
+        true
+    }
+
+    fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+        let Some(ffmpeg_path) = self.resolved_ffmpeg() else {
+            return Err("ffmpeg was not found on PATH.".into());
+        };
+        let builder = match PCM_WAVE_VIEW_BUILDER.get().copied() {
+            Some(b) => b,
+            None => {
+                let _ = RendererRegistry::standard();
+                PCM_WAVE_VIEW_BUILDER
+                    .get()
+                    .copied()
+                    .ok_or_else(|| "Native audio waveform viewer is unavailable.".to_owned())?
+            }
+        };
+
+        let stage = tempfile::Builder::new()
+            .prefix("personas-audio-")
+            .tempdir()
+            .map_err(|e| format!("Could not create ffmpeg audio staging directory: {e}"))?;
+
+        let source_path = if let Some(path) = &input.path {
+            ai_personas::platform::canonicalize(path).unwrap_or_else(|_| path.clone())
+        } else if let Some(buf) = &input.bytes {
+            if (buf.len() as u64) > MAX_VIDEO_STAGED_BYTES {
+                return Err(format!(
+                    "In-memory media exceeds ffmpeg staging limit ({} bytes).",
+                    MAX_VIDEO_STAGED_BYTES
+                ));
+            }
+            let staged = stage.path().join(sanitized_input_filename(&input.probe.ext));
+            std::fs::write(&staged, &**buf)
+                .map_err(|e| format!("Could not stage audio input for ffmpeg: {e}"))?;
+            staged
+        } else {
+            return Err("No file path or byte buffer available.".into());
+        };
+
+        let is_video_container = is_video_container_probe(&input.probe);
+        let probed = probe_media_info(&source_path, stage.path());
+        let info = if let Some(fresh) = probed {
+            record_media_probe_info(&input.probe.filename, input.probe.size, fresh.clone());
+            if is_video_container && !fresh.has_audio {
+                return Err("This media container has no audio stream.".into());
+            }
+            fresh
+        } else {
+            cached_media_probe_info(&input.probe.filename, input.probe.size).unwrap_or_default()
+        };
+
+        let (decode_rate, decode_channels, estimated_frames) = choose_audio_decode_params(&info);
+        let format_tag = audio_format_tag_from_probe(&input.probe, &info);
+        let audio_meta = info.audio_source_meta(&format_tag, is_video_container);
+
+        stream_ffmpeg_audio_wave(
+            ffmpeg_path,
+            &source_path,
+            stage.path(),
+            decode_rate,
+            decode_channels,
+            estimated_frames,
+            audio_meta,
+            builder,
+            Duration::from_secs(30),
+        )
+    }
+}
+
+fn audio_format_tag_from_probe(probe: &FileProbe, info: &MediaProbeInfo) -> String {
+    if probe.ext.eq_ignore_ascii_case("opus")
+        || info
+            .audio_codec
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("opus"))
+            && probe.format_id.eq_ignore_ascii_case("ogg")
+    {
+        return "OPUS".to_owned();
+    }
+    if probe.ext.eq_ignore_ascii_case("webm") && probe.format_id.eq_ignore_ascii_case("mkv") {
+        return "WEBM".to_owned();
+    }
+    let tag = probe.presentation.tag.trim();
+    if !tag.is_empty() && !matches!(tag, "FILE" | "BIN") {
+        return tag.to_owned();
+    }
+    if !probe.format_id.is_empty() {
+        return probe.format_id.to_ascii_uppercase();
+    }
+    if !probe.ext.is_empty() {
+        return probe.ext.to_ascii_uppercase();
+    }
+    "AUDIO".to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_ffmpeg_audio_wave(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    sandbox_dir: &Path,
+    decode_rate: u32,
+    decode_channels: u16,
+    estimated_frames: u64,
+    audio_meta: AudioSourceMeta,
+    builder: WaveFromPcmReaderFn,
+    timeout: Duration,
+) -> Result<Box<dyn RenderedView>, String> {
+    let cancel_flag = active_plugin_cancel_flag();
+    let check_cancelled = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    };
+    if check_cancelled() {
+        return Err("Audio waveform decoding cancelled.".into());
+    }
+
+    let rate_str = decode_rate.to_string();
+    let ch_str = decode_channels.to_string();
+    let mut command = Command::new(ffmpeg_path);
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(source_path)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            &rate_str,
+            "-ac",
+            &ch_str,
+            "pipe:1",
+        ])
+        .current_dir(sandbox_dir);
+    ai_personas::platform::apply_clean_env(&mut command, sandbox_dir, false);
+    command
+        .env("PATH", minimal_safe_path())
+        .env("XDG_CACHE_HOME", sandbox_dir)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    ai_personas::platform::configure_no_window(&mut command);
+    ai_personas::platform::configure_process_group(&mut command);
+
+    #[cfg(target_os = "linux")]
+    deny_network(&mut command);
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Could not start ffmpeg audio decoder: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg audio stdout pipe unavailable.".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ffmpeg audio stderr pipe unavailable.".to_owned())?;
+
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let cancelled_hit = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + timeout;
+
+    let frame_bytes = u64::from(decode_channels).saturating_mul(2);
+    let max_pcm_bytes = MAX_DECODED_PCM_FRAMES.saturating_mul(frame_bytes);
+    let mut capped_stdout = CappedPcmReader::new(stdout, max_pcm_bytes);
+
+    let (wave_res, err_bytes) = std::thread::scope(|threads| {
+        let err_handle = threads.spawn(move || drain_tail(stderr, MAX_PLUGIN_DIAGNOSTIC_BYTES));
+
+        let wd_child = Arc::clone(&child_slot);
+        let wd_done = Arc::clone(&done);
+        let wd_timed_out = Arc::clone(&timed_out);
+        let wd_cancelled = Arc::clone(&cancelled_hit);
+        let wd_cancel_flag = cancel_flag.clone();
+        let watchdog = threads.spawn(move || {
+            let mut poll_ms = 5u64;
+            while !wd_done.load(Ordering::Acquire) {
+                let is_canc = wd_cancel_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                let now = Instant::now();
+                if is_canc || now >= deadline {
+                    if is_canc {
+                        wd_cancelled.store(true, Ordering::Release);
+                    } else {
+                        wd_timed_out.store(true, Ordering::Release);
+                    }
+                    if let Some(mut c) = wd_child
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        kill_child_group(&mut c);
+                    }
+                    break;
+                }
+                let wait = Duration::from_millis(poll_ms)
+                    .min(deadline.saturating_duration_since(now));
+                std::thread::sleep(wait);
+                poll_ms = (poll_ms * 2).min(40);
+            }
+        });
+
+        let res = builder(
+            &mut capped_stdout,
+            decode_rate,
+            decode_channels,
+            estimated_frames,
+            audio_meta,
+            "builtin.ffmpeg_audio_wave",
+            "Waveform",
+            &check_cancelled,
+        );
+        let hit_cap = capped_stdout.was_capped();
+        drop(capped_stdout);
+        done.store(true, Ordering::Release);
+
+        if hit_cap || res.is_err() {
+            if let Some(mut c) = child_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                kill_child_group(&mut c);
+            }
+        }
+
+        let _ = watchdog.join();
+        let err_bytes = err_handle
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        (res, err_bytes)
+    });
+
+    let remaining_child = child_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let exit_status = remaining_child.and_then(|mut c| c.wait().ok());
+
+    if cancelled_hit.load(Ordering::Acquire) || check_cancelled() {
+        return Err("Audio waveform decoding cancelled.".into());
+    }
+    if timed_out.load(Ordering::Acquire) {
+        return Err(format!(
+            "ffmpeg audio decoding timed out after {}s.",
+            timeout.as_secs()
+        ));
+    }
+
+    let view = wave_res?;
+    if let Some(status) = exit_status {
+        if !status.success() {
+            let diag = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+            return Err(if diag.is_empty() {
+                format!("ffmpeg audio decoding exited with {status}.")
+            } else {
+                format!("ffmpeg audio decoding failed: {diag}")
+            });
+        }
+    }
+    Ok(view)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1994,16 +2882,6 @@ impl FfmpegVideoContactSheetRenderer {
             false,
             "2×2 video contact-sheet preview generated locally via ffmpeg",
         )
-    }
-
-    pub fn new(ffmpeg_path: PathBuf) -> Self {
-        let resolved = OnceLock::new();
-        let _ = resolved.set(Some(ffmpeg_path));
-        Self {
-            ffmpeg_path: resolved,
-            descriptor: Self::make_descriptor(),
-            cache: Mutex::new(VecDeque::with_capacity(FFMPEG_SHEET_CACHE_CAP)),
-        }
     }
 
     pub fn lazy() -> Self {
@@ -2053,6 +2931,19 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
             return None;
         }
         if probe.size > MAX_VIDEO_INPUT_BYTES {
+            return None;
+        }
+        if is_compressed_audio_probe(probe)
+            || probe.format_id.eq_ignore_ascii_case("wav")
+            || probe.format_id.eq_ignore_ascii_case("mid")
+            || probe.format_id.eq_ignore_ascii_case("midi")
+        {
+            return None;
+        }
+        if matches!(
+            cached_media_probe_info(&probe.filename, probe.size).map(|info| info.stream_kind()),
+            Some(MediaStreamKind::AudioOnly | MediaStreamKind::Neither)
+        ) {
             return None;
         }
         if matches!(
@@ -2131,7 +3022,20 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
             return Err("No file path or byte buffer available.".into());
         };
 
-        let meta = probe_video_metadata(&source_path, stage.path());
+        let probed = probe_media_info(&source_path, stage.path());
+        let meta = if let Some(info) = probed {
+            record_media_probe_info(&input.probe.filename, input.probe.size, info.clone());
+            if !info.has_video {
+                return Err(if info.has_audio {
+                    "Audio-only media container (no video stream).".into()
+                } else {
+                    "No video stream found in this media container.".into()
+                });
+            }
+            info.video_meta()
+        } else {
+            VideoProbeMeta::default()
+        };
         let output_path = stage.path().join("contact_sheet.png");
         let input_str = source_path.to_string_lossy().into_owned();
         let output_str = output_path.to_string_lossy().into_owned();
@@ -2340,23 +3244,22 @@ struct VideoProbeMeta {
     codec: Option<String>,
 }
 
-fn probe_video_metadata(source: &Path, sandbox_dir: &Path) -> VideoProbeMeta {
-    let Ok(ffprobe) = resolve_executable("ffprobe") else {
-        return VideoProbeMeta::default();
-    };
+fn probe_media_info(source: &Path, sandbox_dir: &Path) -> Option<MediaProbeInfo> {
+    let ffprobe = resolve_executable("ffprobe").ok()?;
     let args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
-        "-select_streams".into(),
-        "v:0".into(),
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-show_entries".into(),
-        "stream=codec_name,width,height:format=duration".into(),
+        "stream=codec_type,codec_name,sample_rate,channels,bit_rate,width,height,duration:stream_disposition=attached_pic:format=duration,bit_rate".into(),
         "-of".into(),
-        "default=noprint_wrappers=1".into(),
+        "json".into(),
+        "-i".into(),
         source.to_string_lossy().into_owned(),
     ];
     let empty_env: [String; 0] = [];
-    let Ok(stdout) = run_sandboxed_plugin(
+    let stdout = run_sandboxed_plugin(
         &ffprobe,
         &args,
         sandbox_dir,
@@ -2364,42 +3267,9 @@ fn probe_video_metadata(source: &Path, sandbox_dir: &Path) -> VideoProbeMeta {
         "ffprobe",
         true,
         &empty_env,
-    ) else {
-        return VideoProbeMeta::default();
-    };
-    let text = String::from_utf8_lossy(&stdout);
-    let mut meta = VideoProbeMeta::default();
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let val = v.trim();
-        match k.trim() {
-            "duration" => {
-                if let Ok(d) = val.parse::<f64>() {
-                    if d.is_finite() && d > 0.0 {
-                        meta.duration_secs = Some(d);
-                    }
-                }
-            }
-            "width" => {
-                width = val.parse::<u32>().ok().filter(|&n| n > 0);
-            }
-            "height" => {
-                height = val.parse::<u32>().ok().filter(|&n| n > 0);
-            }
-            "codec_name" if !val.is_empty() => {
-                meta.codec = Some(val.to_owned());
-            }
-            _ => {}
-        }
-    }
-    if let (Some(w), Some(h)) = (width, height) {
-        meta.dimensions = Some((w, h));
-    }
-    meta
+    )
+    .ok()?;
+    parse_ffprobe_json(&stdout)
 }
 
 fn format_video_duration(secs: f64) -> String {
@@ -2442,6 +3312,10 @@ impl RenderedView for FfmpegContactSheetView {
         }
     }
 
+    fn has_own_hud(&self) -> bool {
+        true
+    }
+
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match cmd {
             ViewCommand::ResetZoom => {
@@ -2475,750 +3349,6 @@ impl RenderedView for FfmpegContactSheetView {
             ui.weak("No contact-sheet image available.");
         }
     }
-}
-
-/// Universal paged hexadecimal & ASCII/UTF-8 byte inspector.
-///
-/// Always scores `Some(10)` for EVERY file regardless of size or profile,
-/// guaranteeing every file in `RendererRegistry::standard()` has a working fallback view.
-pub struct HexFallbackRenderer {
-    descriptor: RendererDescriptor,
-}
-
-impl HexFallbackRenderer {
-    pub fn new() -> Self {
-        Self {
-            descriptor: RendererDescriptor::builtin(
-                "builtin.hex",
-                "Hex",
-                RendererGroup::Binary,
-                10,
-                None,
-                true,
-                "Paged hexadecimal, ASCII, and decoded byte inspector",
-            ),
-        }
-    }
-}
-
-impl Default for HexFallbackRenderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FileRenderer for HexFallbackRenderer {
-    fn descriptor(&self) -> &RendererDescriptor {
-        &self.descriptor
-    }
-
-    fn score(&self, _probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
-        Some(10)
-    }
-
-    fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
-        let source = if let Some(buf) = &input.bytes {
-            HexSource::Memory(Arc::clone(buf))
-        } else if let Some(path) = &input.path {
-            let file = File::open(path).map_err(|e| format!("Could not open file for hex view: {e}"))?;
-            let len = file
-                .metadata()
-                .map_err(|e| format!("Could not read file metadata: {e}"))?
-                .len();
-            HexSource::File {
-                file: Arc::new(file),
-                len,
-            }
-        } else {
-            return Err("No file path or byte buffer available for Hex view.".into());
-        };
-        let view = HexFallbackView::new(source)?;
-        Ok(Box::new(view))
-    }
-}
-
-enum HexSource {
-    Memory(Arc<[u8]>),
-    File { file: Arc<File>, len: u64 },
-}
-
-impl HexSource {
-    fn len(&self) -> u64 {
-        match self {
-            Self::Memory(buf) => buf.len() as u64,
-            Self::File { len, .. } => *len,
-        }
-    }
-
-    fn read_at(&self, offset: u64, length: usize) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Memory(buf) => {
-                let start = (offset as usize).min(buf.len());
-                let end = start.saturating_add(length).min(buf.len());
-                Ok(buf[start..end].to_vec())
-            }
-            Self::File { file, .. } => read_file_range(file, offset, length),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn read_file_range(file: &File, offset: u64, length: usize) -> Result<Vec<u8>, String> {
-    let mut bytes = vec![0u8; length];
-    let mut read = 0usize;
-    while read < length {
-        match file.read_at(&mut bytes[read..], offset + read as u64) {
-            Ok(0) => break,
-            Ok(n) => read += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    bytes.truncate(read);
-    Ok(bytes)
-}
-
-#[cfg(not(unix))]
-fn read_file_range(file: &File, offset: u64, length: usize) -> Result<Vec<u8>, String> {
-    use std::io::{Seek, SeekFrom};
-    let mut cloned = file.try_clone().map_err(|e| e.to_string())?;
-    cloned
-        .seek(SeekFrom::Start(offset))
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::with_capacity(length.min(4096));
-    cloned
-        .take(length as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes)
-}
-
-struct HexRowFormatted {
-    addr: String,
-    hex: String,
-    ascii: String,
-}
-
-struct HexFallbackView {
-    source: HexSource,
-    total_pages: u64,
-    page_of_label: String,
-    page_index: u64,
-    bom: Vec<u8>,
-    page_bytes: Vec<u8>,
-    page_text: String,
-    cached_offsets: String,
-    cached_hex_col: String,
-    cached_ascii_col: String,
-    cached_range_label: String,
-    cached_rows: Vec<HexRowFormatted>,
-    cached_row_hits: Vec<bool>,
-    cached_match_count: usize,
-    cached_chips: Vec<MetadataChip>,
-    show_text: bool,
-    wrap_text: bool,
-    find_query: String,
-    last_error: Option<String>,
-    prev_hud_rect: Option<Rect>,
-}
-
-impl HexFallbackView {
-    fn new(source: HexSource) -> Result<Self, String> {
-        let total_len = source.len();
-        let total_pages = total_len.div_ceil(HEX_PAGE_BYTES).max(1);
-        let bom = source.read_at(0, 3)?;
-        let mut view = Self {
-            source,
-            total_pages,
-            page_of_label: format!("of {total_pages}"),
-            page_index: 0,
-            bom,
-            page_bytes: Vec::new(),
-            page_text: String::new(),
-            cached_offsets: String::new(),
-            cached_hex_col: String::new(),
-            cached_ascii_col: String::new(),
-            cached_range_label: String::new(),
-            cached_rows: Vec::new(),
-            cached_row_hits: Vec::new(),
-            cached_match_count: 0,
-            cached_chips: Vec::with_capacity(3),
-            show_text: false,
-            wrap_text: false,
-            find_query: String::new(),
-            last_error: None,
-            prev_hud_rect: None,
-        };
-        view.load_page(0)?;
-        Ok(view)
-    }
-
-    fn load_page(&mut self, index: u64) -> Result<(), String> {
-        let clamped = index.min(self.total_pages.saturating_sub(1));
-        let offset = clamped * HEX_PAGE_BYTES;
-        let mut raw = self.source.read_at(offset, HEX_PAGE_BYTES as usize + 3)?;
-        let end = raw.len().min(HEX_PAGE_BYTES as usize);
-        let text = decode_hex_page_text(&raw, end, clamped, &self.bom);
-        raw.truncate(end);
-        self.page_index = clamped;
-        self.page_bytes = raw;
-        self.page_text = text;
-        self.last_error = None;
-        self.rebuild_page_cache();
-        self.recompute_search_and_chips();
-        Ok(())
-    }
-
-    fn rebuild_page_cache(&mut self) {
-        self.cached_offsets.clear();
-        self.cached_hex_col.clear();
-        self.cached_ascii_col.clear();
-        self.cached_range_label.clear();
-        self.cached_rows.clear();
-
-        if self.page_bytes.is_empty() {
-            return;
-        }
-
-        let rows = self.page_bytes.chunks(16).len();
-        self.cached_offsets.reserve(rows * 9);
-        self.cached_hex_col.reserve(rows * 50);
-        self.cached_ascii_col.reserve(rows * 33);
-
-        let base_addr = self.page_index * HEX_PAGE_BYTES;
-        let end_addr = base_addr + self.page_bytes.len() as u64 - 1;
-        let _ = write!(self.cached_range_label, "0x{base_addr:08X} – 0x{end_addr:08X}");
-
-        for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-            if row > 0 {
-                self.cached_offsets.push('\n');
-                self.cached_hex_col.push('\n');
-                self.cached_ascii_col.push('\n');
-            }
-            let _ = write!(self.cached_offsets, "{:08X}", base_addr + (row * 16) as u64);
-            for (i, &byte) in chunk.iter().enumerate() {
-                if i == 8 {
-                    self.cached_hex_col.push(' ');
-                }
-                self.cached_hex_col.push(HEX_UPPER[(byte >> 4) as usize] as char);
-                self.cached_hex_col.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
-                self.cached_hex_col.push(' ');
-                self.cached_ascii_col.push(
-                    if byte == b' ' || byte.is_ascii_graphic() {
-                        byte as char
-                    } else {
-                        '·'
-                    },
-                );
-            }
-        }
-    }
-
-    fn ensure_cached_rows(&mut self) {
-        if !self.cached_rows.is_empty() || self.page_bytes.is_empty() {
-            return;
-        }
-        let rows = self.page_bytes.chunks(16).len();
-        self.cached_rows.reserve(rows);
-        let base_addr = self.page_index * HEX_PAGE_BYTES;
-        for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-            let addr = format!("{:08X}", base_addr + (row * 16) as u64);
-            let mut hex = String::with_capacity(49);
-            let mut ascii = String::with_capacity(chunk.len() * 2);
-            for i in 0..16 {
-                if i == 8 {
-                    hex.push(' ');
-                }
-                if let Some(&byte) = chunk.get(i) {
-                    hex.push(HEX_UPPER[(byte >> 4) as usize] as char);
-                    hex.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
-                    hex.push(' ');
-                    ascii.push(if byte == b' ' || byte.is_ascii_graphic() {
-                        byte as char
-                    } else {
-                        '·'
-                    });
-                } else {
-                    hex.push_str("   ");
-                }
-            }
-            self.cached_rows.push(HexRowFormatted { addr, hex, ascii });
-        }
-    }
-
-    fn format_page_hex(&self) -> String {
-        let rows = self.page_bytes.chunks(16).len();
-        let mut out = String::with_capacity(rows * 94);
-        let base_addr = self.page_index * HEX_PAGE_BYTES;
-        for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-            let addr = base_addr + (row * 16) as u64;
-            let _ = write!(out, "{addr:08X}  ");
-            for i in 0..16 {
-                if i == 8 {
-                    out.push(' ');
-                }
-                if let Some(&byte) = chunk.get(i) {
-                    out.push(HEX_UPPER[(byte >> 4) as usize] as char);
-                    out.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
-                    out.push(' ');
-                } else {
-                    out.push_str("   ");
-                }
-            }
-            out.push(' ');
-            for &byte in chunk {
-                out.push(if byte == b' ' || byte.is_ascii_graphic() {
-                    byte as char
-                } else {
-                    '·'
-                });
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    fn recompute_search_and_chips(&mut self) {
-        let query = self.find_query.trim();
-        let rows = self.page_bytes.chunks(16).len();
-        self.cached_row_hits.clear();
-        self.cached_row_hits.resize(rows, false);
-        self.cached_match_count = 0;
-
-        if !query.is_empty() && rows > 0 {
-            // 1. Hex byte-sequence search across the entire current page (crosses 16-byte row boundaries).
-            if let Some(needle) = parse_hex_needle(query) {
-                if !needle.is_empty() && self.page_bytes.len() >= needle.len() {
-                    for pos in 0..=(self.page_bytes.len() - needle.len()) {
-                        if self.page_bytes[pos..pos + needle.len()] == needle[..] {
-                            let start_row = pos / 16;
-                            let end_row = (pos + needle.len() - 1) / 16;
-                            for hit in self
-                                .cached_row_hits
-                                .iter_mut()
-                                .take(end_row + 1)
-                                .skip(start_row)
-                            {
-                                *hit = true;
-                            }
-                        }
-                    }
-                }
-            }
-            // 2. Case-insensitive ASCII search across the entire current page,
-            // including matches that straddle 16-byte row boundaries.
-            let ascii_needle = query.to_ascii_lowercase();
-            let needle_bytes = ascii_needle.as_bytes();
-            if !needle_bytes.is_empty() && self.page_bytes.len() >= needle_bytes.len() {
-                let mapped: Vec<u8> = self
-                    .page_bytes
-                    .iter()
-                    .map(|&b| {
-                        if b == b' ' || b.is_ascii_graphic() {
-                            b.to_ascii_lowercase()
-                        } else {
-                            0
-                        }
-                    })
-                    .collect();
-                for pos in 0..=(mapped.len() - needle_bytes.len()) {
-                    if mapped[pos..pos + needle_bytes.len()] == *needle_bytes {
-                        let start_row = pos / 16;
-                        let end_row = (pos + needle_bytes.len() - 1) / 16;
-                        for hit in self
-                            .cached_row_hits
-                            .iter_mut()
-                            .take(end_row + 1)
-                            .skip(start_row)
-                        {
-                            *hit = true;
-                        }
-                    }
-                }
-            }
-            self.cached_match_count = self.cached_row_hits.iter().filter(|&&m| m).count();
-        }
-
-        self.cached_chips.clear();
-        self.cached_chips.push(MetadataChip::plain(format!(
-            "Page {} / {}",
-            self.page_index + 1,
-            self.total_pages
-        )));
-        self.cached_chips.push(MetadataChip::plain("16 B/row"));
-        if !query.is_empty() {
-            let count = self.cached_match_count;
-            self.cached_chips.push(MetadataChip::tinted(
-                format!(
-                    "{count} matching row{} (this page)",
-                    if count == 1 { "" } else { "s" }
-                ),
-                if count > 0 {
-                    theme::GREEN
-                } else {
-                    theme::ACCENT
-                },
-            ));
-        }
-    }
-}
-
-impl RenderedView for HexFallbackView {
-    fn renderer_id(&self) -> &str {
-        "builtin.hex"
-    }
-
-    fn label(&self) -> &str {
-        "Hex"
-    }
-
-    fn capabilities(&self) -> ViewCapabilities {
-        ViewCapabilities {
-            searchable: true,
-            copyable: true,
-            zoomable: false,
-            wrappable: true,
-        }
-    }
-
-    fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
-        match cmd {
-            ViewCommand::Find(q) => {
-                if self.find_query != q {
-                    self.find_query = q;
-                    self.recompute_search_and_chips();
-                }
-            }
-            ViewCommand::Copy => {
-                let text = if self.show_text {
-                    self.page_text.clone()
-                } else {
-                    self.format_page_hex()
-                };
-                ctx.copy_text(text);
-            }
-            ViewCommand::ToggleWrap => self.wrap_text = !self.wrap_text,
-            ViewCommand::ResetZoom => {}
-        }
-    }
-
-    fn find_status(&self) -> Option<(usize, usize)> {
-        if self.find_query.trim().is_empty() {
-            return None;
-        }
-        Some((
-            usize::from(self.cached_match_count > 0),
-            self.cached_match_count,
-        ))
-    }
-
-    fn metadata_chips(&self) -> Vec<MetadataChip> {
-        self.cached_chips.clone()
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _actions: &mut Vec<ShellAction>) {
-        let total = self.total_pages;
-        let mut target = self.page_index + 1;
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
-
-        let panel_resp = egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                if let Some(err) = &self.last_error {
-                    ui.label(RichText::new(err).color(p.ink(theme::ACCENT)));
-                    ui.add_space(4.0);
-                }
-                if !self.find_query.trim().is_empty() && total > 1 {
-                    ui.label(
-                        RichText::new(format!(
-                            "Page-local search · {} matching row{} on page {} of {total}",
-                            self.cached_match_count,
-                            if self.cached_match_count == 1 { "" } else { "s" },
-                            self.page_index + 1
-                        ))
-                        .size(11.0_f32)
-                        .color(p.muted),
-                    );
-                    ui.add_space(4.0);
-                }
-                egui::ScrollArea::both()
-                    .id_salt(("builtin-hex", self.page_index, self.show_text))
-                    .show(ui, |ui| {
-                        if self.page_bytes.is_empty() {
-                            ui.label(RichText::new("Empty file (0 bytes)").color(p.muted));
-                            return;
-                        }
-                        if self.show_text {
-                            let rich = RichText::new(&self.page_text).monospace().color(p.text);
-                            let label = if self.wrap_text {
-                                egui::Label::new(rich).wrap()
-                            } else {
-                                egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend)
-                            };
-                            ui.add(label);
-                            ui.add_space(38.0_f32);
-                            return;
-                        }
-
-                        if self.cached_match_count == 0 {
-                            // Fast 3-column bulk layout using page-cached strings
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 18.0;
-                                for (header, body, color) in [
-                                    ("Offset", self.cached_offsets.as_str(), p.accent),
-                                    ("Bytes", self.cached_hex_col.as_str(), p.text),
-                                    ("ASCII", self.cached_ascii_col.as_str(), p.muted),
-                                ] {
-                                    ui.vertical(|ui| {
-                                        ui.label(design::caption(header, p.muted));
-                                        ui.label(RichText::new(body).monospace().color(color));
-                                    });
-                                }
-                            });
-                        } else {
-                            // Row-by-row highlighted layout using lazily cached row strings
-                            self.ensure_cached_rows();
-                            let hl_ink = p.ink_on(p.accent, p.selection);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 18.0;
-                                ui.label(design::caption("Offset  ", p.muted));
-                                ui.label(design::caption(
-                                    "Bytes                                            ",
-                                    p.muted,
-                                ));
-                                ui.label(design::caption("ASCII", p.muted));
-                            });
-                            for (row, formatted) in self.cached_rows.iter().enumerate() {
-                                let hit = self.cached_row_hits.get(row).copied().unwrap_or(false);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 18.0;
-                                    let mut off_rt = RichText::new(formatted.addr.as_str())
-                                        .monospace()
-                                        .color(if hit { hl_ink } else { p.accent });
-                                    let mut hex_rt = RichText::new(formatted.hex.as_str())
-                                        .monospace()
-                                        .color(if hit { hl_ink } else { p.text });
-                                    let mut asc_rt = RichText::new(formatted.ascii.as_str())
-                                        .monospace()
-                                        .color(if hit { hl_ink } else { p.muted });
-                                    if hit {
-                                        off_rt = off_rt.background_color(p.selection);
-                                        hex_rt = hex_rt.background_color(p.selection);
-                                        asc_rt = asc_rt.background_color(p.selection);
-                                    }
-                                    ui.label(off_rt);
-                                    ui.label(hex_rt);
-                                    ui.label(asc_rt);
-                                });
-                            }
-                        }
-                        ui.add_space(38.0_f32);
-                    });
-            });
-
-        // Sleek compact floating bottom-center glass strip (replaces legacy inline top bar).
-        let rect = panel_resp.response.rect;
-        if rect.width() >= 180.0_f32 && rect.height() >= 64.0_f32 {
-            let safe = super::shell::hud_safe_zones(ui.ctx());
-            let inset = 10.0_f32;
-            let hud_h = 26.0_f32;
-            let br_reserve = if safe.bottom_right_width > 0.0_f32 {
-                safe.bottom_right_width + 8.0_f32
-            } else {
-                0.0_f32
-            };
-            let right_limit =
-                (rect.right() - inset - br_reserve).max(rect.left() + inset + 120.0_f32);
-            let max_avail_w = (right_limit - (rect.left() + inset)).max(120.0_f32);
-            let prev_w = self.prev_hud_rect.map(|r| r.width());
-            let desired_w = prev_w.unwrap_or(320.0_f32).min(max_avail_w);
-            let ideal_left = rect.center().x - desired_w * 0.5_f32;
-            let left = if ideal_left + desired_w <= right_limit {
-                ideal_left.max(rect.left() + inset)
-            } else {
-                (right_limit - desired_w).max(rect.left() + inset)
-            };
-            let hud_max = Rect::from_min_max(
-                Pos2::new(left, rect.bottom() - inset - hud_h),
-                Pos2::new(right_limit.max(left + 120.0_f32), rect.bottom() - inset),
-            );
-            let hud_bg = Color32::from_rgba_unmultiplied(
-                p.header.r(),
-                p.header.g(),
-                p.header.b(),
-                if dark { 228 } else { 238 },
-            );
-            let show_range = rect.width() >= 480.0_f32 && !self.cached_range_label.is_empty();
-            let hud_resp = ui.scope_builder(
-                egui::UiBuilder::new()
-                    .id_salt("builtin-hex-floating-hud")
-                    .max_rect(hud_max)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    egui::Frame::new()
-                        .fill(hud_bg)
-                        .stroke(Stroke::new(0.95_f32, p.border))
-                        .corner_radius(egui::CornerRadius::same(13))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.set_height(22.0_f32);
-                            ui.spacing_mut().item_spacing.x = 4.0_f32;
-                            ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
-                            ui.spacing_mut().interact_size.y = 20.0_f32;
-
-                            if ui
-                                .selectable_label(
-                                    !self.show_text,
-                                    RichText::new("Hex").size(11.0_f32),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.show_text = false;
-                            }
-                            if ui
-                                .selectable_label(
-                                    self.show_text,
-                                    RichText::new("Text").size(11.0_f32),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.show_text = true;
-                            }
-                            ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
-                            if ui
-                                .add_enabled(
-                                    target > 1,
-                                    egui::Button::new(RichText::new("‹").size(12.0_f32))
-                                        .small()
-                                        .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Previous page")
-                                .clicked()
-                            {
-                                target -= 1;
-                            }
-                            ui.add(egui::DragValue::new(&mut target).range(1..=total));
-                            ui.label(
-                                RichText::new(self.page_of_label.as_str())
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(p.muted),
-                            );
-                            if ui
-                                .add_enabled(
-                                    target < total,
-                                    egui::Button::new(RichText::new("›").size(12.0_f32))
-                                        .small()
-                                        .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Next page")
-                                .clicked()
-                            {
-                                target += 1;
-                            }
-                            if show_range {
-                                ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
-                                ui.label(
-                                    RichText::new(self.cached_range_label.as_str())
-                                        .monospace()
-                                        .size(10.5_f32)
-                                        .color(p.muted),
-                                );
-                            }
-                        })
-                        .response
-                        .rect
-                },
-            );
-            let actual = hud_resp.inner;
-            let shifted = prev_w.is_none_or(|w| (w - actual.width()).abs() > 0.5_f32);
-            self.prev_hud_rect = Some(actual);
-            if shifted {
-                ui.ctx().request_repaint();
-            }
-        } else {
-            self.prev_hud_rect = None;
-        }
-
-        if target - 1 != self.page_index {
-            if let Err(err) = self.load_page(target - 1) {
-                self.last_error = Some(err);
-            }
-        }
-    }
-}
-
-fn parse_hex_needle(query: &str) -> Option<Vec<u8>> {
-    let compact: String = query
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != ':' && *c != '-')
-        .collect();
-    let stripped = compact
-        .strip_prefix("0x")
-        .or_else(|| compact.strip_prefix("0X"))
-        .unwrap_or(&compact);
-    if stripped.len() < 2 || stripped.len() % 2 != 0 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(stripped.len() / 2);
-    for pair in stripped.as_bytes().chunks_exact(2) {
-        let s = std::str::from_utf8(pair).ok()?;
-        out.push(u8::from_str_radix(s, 16).ok()?);
-    }
-    Some(out)
-}
-
-fn decode_hex_page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
-    let little = bom.starts_with(&[0xff, 0xfe]);
-    if little || bom.starts_with(&[0xfe, 0xff]) {
-        let unit = |b: &[u8]| {
-            if little {
-                u16::from_le_bytes([b[0], b[1]])
-            } else {
-                u16::from_be_bytes([b[0], b[1]])
-            }
-        };
-        let mut words: Vec<u16> = bytes[..end].chunks_exact(2).map(unit).collect();
-        if matches!(words.last(), Some(0xd800..=0xdbff)) {
-            if let Some(next) = bytes
-                .get(end..end + 2)
-                .map(unit)
-                .filter(|v| (0xdc00..=0xdfff).contains(v))
-            {
-                words.push(next);
-            }
-        }
-        let skip = usize::from(words.first().is_some_and(|n| {
-            (page == 0 && *n == 0xfeff) || (page > 0 && (0xdc00..=0xdfff).contains(n))
-        }));
-        return String::from_utf16_lossy(&words[skip..]);
-    }
-    let start = if page == 0 && bom.starts_with(&[0xef, 0xbb, 0xbf]) {
-        3
-    } else if page > 0 {
-        bytes[..end]
-            .iter()
-            .take(3)
-            .take_while(|b| **b & 0xc0 == 0x80)
-            .count()
-    } else {
-        0
-    };
-    let continuation = bytes[end..]
-        .iter()
-        .take_while(|b| **b & 0xc0 == 0x80)
-        .count();
-    String::from_utf8_lossy(&bytes[start.min(end)..end + continuation]).into_owned()
 }
 
 fn format_compact_bytes(bytes: u64) -> String {

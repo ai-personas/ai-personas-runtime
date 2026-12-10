@@ -40,7 +40,11 @@ impl Discipline {
     ];
 
     fn from_probe(probed: &FormatPresentation, ext: &str) -> Self {
-        match probed.discipline {
+        Self::from_discipline(probed.discipline, ext)
+    }
+
+    fn from_discipline(discipline: &str, ext: &str) -> Self {
+        match discipline {
             "CAD/3D" | "CAM/Gerber" => Self::CadPcb,
             "EDA/PCB" => {
                 if is_schematic_ext(ext) {
@@ -248,6 +252,132 @@ fn compose_filter(disc: Option<Discipline>, tag: Option<&str>, text: &str) -> St
     }
 }
 
+pub(super) struct FilterDisplay {
+    pub disc_label: Option<&'static str>,
+    pub disc_color: Option<Color32>,
+    pub tag_label: Option<String>,
+    pub tag_color: Option<Color32>,
+    pub text: String,
+}
+
+pub(super) fn describe_filter(raw: &str) -> FilterDisplay {
+    let parsed = parse_filter(raw.trim());
+    let text_trimmed = parsed.text.trim();
+    let disc = parsed
+        .disc
+        .or_else(|| parse_discipline_filter(text_trimmed));
+    let tag_raw = parsed
+        .tag
+        .as_deref()
+        .or_else(|| parse_format_tag(text_trimmed));
+    let (tag_label, tag_color) = match tag_raw {
+        Some(t) => {
+            let (canonical, col) = format_tag_pill(t);
+            (Some(canonical.to_owned()), Some(col))
+        }
+        None => (None, None),
+    };
+    let text = if parse_discipline_filter(text_trimmed).is_some()
+        || parse_format_tag(text_trimmed).is_some()
+    {
+        String::new()
+    } else {
+        text_trimmed.to_owned()
+    };
+    FilterDisplay {
+        disc_label: disc.map(|d| d.label(true, true)),
+        disc_color: disc.map(Discipline::color),
+        tag_label,
+        tag_color,
+        text,
+    }
+}
+
+pub(super) struct BreakdownFilter {
+    disc: Option<Discipline>,
+    tag: Option<String>,
+    free_lower: String,
+}
+
+impl BreakdownFilter {
+    pub(super) fn parse(raw: &str) -> Self {
+        let parsed = parse_filter(raw.trim());
+        let text_trimmed = parsed.text.trim();
+        let disc = parsed
+            .disc
+            .or_else(|| parse_discipline_filter(text_trimmed));
+        let tag = parsed
+            .tag
+            .or_else(|| parse_format_tag(text_trimmed).map(str::to_owned));
+        let free_lower = if parse_discipline_filter(text_trimmed).is_some()
+            || parse_format_tag(text_trimmed).is_some()
+        {
+            String::new()
+        } else {
+            text_trimmed.to_ascii_lowercase()
+        };
+        Self {
+            disc,
+            tag,
+            free_lower,
+        }
+    }
+
+    pub(super) fn matches(
+        &self,
+        path: &str,
+        media: &str,
+        ext_tag: &str,
+        ext_discipline: &str,
+        ext_display_name: &str,
+        cues: Option<&[Value]>,
+    ) -> bool {
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Some(d) = self.disc {
+            if Discipline::from_discipline(ext_discipline, &ext) != d {
+                return false;
+            }
+        }
+        if let Some(wanted) = self.tag.as_deref() {
+            let tag_ok = if wanted.eq_ignore_ascii_case("gerber")
+                || wanted.eq_ignore_ascii_case("gbr")
+            {
+                is_gerber_ext(&ext) || ext_tag.eq_ignore_ascii_case(wanted)
+            } else {
+                ext_tag.eq_ignore_ascii_case(wanted)
+                    || ext_discipline.eq_ignore_ascii_case(wanted)
+            };
+            if !tag_ok {
+                return false;
+            }
+        }
+        if !self.free_lower.is_empty() {
+            let needle = self.free_lower.as_str();
+            let path_hit = path.to_ascii_lowercase().contains(needle);
+            let cue_hit = !path_hit
+                && cues.is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|c| c.to_ascii_lowercase().contains(needle))
+                });
+            let media_hit = !path_hit && !cue_hit && media.to_ascii_lowercase().contains(needle);
+            let tag_hit = !path_hit
+                && !cue_hit
+                && !media_hit
+                && (ext_tag.eq_ignore_ascii_case(needle)
+                    || ext_display_name.to_ascii_lowercase().contains(needle));
+            if !path_hit && !cue_hit && !media_hit && !tag_hit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 enum RowAction {
     Open(String),
     History(String),
@@ -355,7 +485,6 @@ struct CachedLibraryView {
     total: usize,
     rows: Vec<Entry>,
     folder_discs: BTreeMap<String, Vec<Discipline>>,
-    ext_summary: Vec<(String, usize, Color32)>,
     ext_hover: String,
     browse_count_text: String,
 }
@@ -765,7 +894,6 @@ fn build_library_view(
         total,
         rows,
         folder_discs,
-        ext_summary,
         ext_hover,
         browse_count_text,
     }
@@ -871,12 +999,29 @@ impl App {
                 job.append(
                     label,
                     0.0_f32,
-                    egui::TextFormat::simple(FontId::proportional(11.5_f32), label_col),
+                    egui::TextFormat::simple(
+                        FontId::new(
+                            11.5_f32,
+                            if active {
+                                theme::font_semibold()
+                            } else {
+                                theme::font_medium()
+                            },
+                        ),
+                        label_col,
+                    ),
                 );
                 job.append(
                     &format!(" {count}"),
                     0.0_f32,
-                    egui::TextFormat::simple(FontId::monospace(10.0_f32), count_col),
+                    egui::TextFormat::simple(
+                        if active {
+                            FontId::new(10.0_f32, theme::font_mono_bold())
+                        } else {
+                            FontId::monospace(10.0_f32)
+                        },
+                        count_col,
+                    ),
                 );
                 let stroke = Stroke::new(
                     if active { 1.1_f32 } else { 0.75_f32 },
@@ -960,110 +1105,6 @@ impl App {
             });
     }
 
-    fn spectrum_bar(
-        &mut self,
-        ui: &mut Ui,
-        summary: &ScopeSummary,
-        active_disc: Option<Discipline>,
-    ) -> Option<Discipline> {
-        if summary.total_in_scope == 0 || summary.disciplines.is_empty() {
-            return None;
-        }
-        let palette = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
-        let width = ui.available_width().max(24.0_f32);
-        let height = 5.0_f32;
-        let (bar_rect, bar_resp) =
-            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-        let painter = ui.painter();
-
-        painter.rect_filled(bar_rect, 3, palette.plinth);
-        painter.rect_stroke(
-            bar_rect,
-            3,
-            Stroke::new(0.75_f32, palette.hairline),
-            egui::StrokeKind::Inside,
-        );
-
-        let nonzero: Vec<(Discipline, usize, &'static str, Color32)> = summary
-            .disciplines
-            .iter()
-            .copied()
-            .filter(|(_, count, _, _)| *count > 0)
-            .collect();
-        if nonzero.is_empty() {
-            return None;
-        }
-
-        let inner = bar_rect.shrink2(egui::vec2(1.0_f32, 0.5_f32));
-        let gap = if nonzero.len() > 1 { 1.5_f32 } else { 0.0_f32 };
-        let usable_w =
-            (inner.width() - gap * (nonzero.len().saturating_sub(1) as f32)).max(4.0_f32);
-        let total_f = summary.total_in_scope.max(1) as f32;
-        let pointer = ui.input(|i| i.pointer.hover_pos());
-        let mut hovered_seg: Option<(Discipline, usize, &'static str)> = None;
-        let mut x = inner.left();
-
-        for (idx, &(disc, count, label, color)) in nonzero.iter().enumerate() {
-            let remaining = (inner.right() - x).max(0.0_f32);
-            let raw_w = usable_w * ((count as f32) / total_f);
-            let seg_w = if idx + 1 == nonzero.len() {
-                remaining
-            } else {
-                raw_w.max(4.0_f32).min(remaining)
-            };
-            if seg_w <= 0.5_f32 {
-                continue;
-            }
-            let seg_rect = egui::Rect::from_min_size(
-                egui::pos2(x, inner.top()),
-                egui::vec2(seg_w, inner.height()),
-            );
-            let is_active = active_disc.is_none_or(|d| d == disc);
-            let ink = palette.ink(color);
-            let fill = if is_active {
-                if dark {
-                    color.gamma_multiply(0.92_f32)
-                } else {
-                    ink.gamma_multiply(0.84_f32)
-                }
-            } else {
-                ink.gamma_multiply(0.24_f32)
-            };
-            let corner = egui::CornerRadius {
-                nw: if idx == 0 { 2 } else { 1 },
-                sw: if idx == 0 { 2 } else { 1 },
-                ne: if idx + 1 == nonzero.len() { 2 } else { 1 },
-                se: if idx + 1 == nonzero.len() { 2 } else { 1 },
-            };
-            painter.rect_filled(seg_rect, corner, fill);
-            if pointer
-                .is_some_and(|pt| seg_rect.expand2(egui::vec2(0.0_f32, 3.0_f32)).contains(pt))
-            {
-                hovered_seg = Some((disc, count, label));
-            }
-            x += seg_w + gap;
-        }
-
-        let resp = bar_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if let Some((disc, count, label)) = hovered_seg {
-            let pct = ((count as f32) * 100.0_f32 / total_f).round() as u64;
-            let verb = if active_disc == Some(disc) {
-                "Click to show all"
-            } else {
-                "Click to filter"
-            };
-            let tip = format!(
-                "{label} · {} ({pct}%) · {verb}",
-                counted(count as u64, "file", "files")
-            );
-            if resp.on_hover_text(tip).clicked() {
-                return Some(disc);
-            }
-        }
-        None
-    }
-
     fn format_sub_tags(
         &self,
         ui: &mut Ui,
@@ -1096,12 +1137,22 @@ impl App {
                     job.append(
                         tag,
                         0.0_f32,
-                        egui::TextFormat::simple(FontId::monospace(9.5_f32), tag_ink),
+                        egui::TextFormat::simple(
+                            FontId::new(9.5_f32, theme::font_mono_bold()),
+                            tag_ink,
+                        ),
                     );
                     job.append(
                         &format!(" {count}"),
                         0.0_f32,
-                        egui::TextFormat::simple(FontId::monospace(9.5_f32), count_col),
+                        egui::TextFormat::simple(
+                            if active {
+                                FontId::new(9.5_f32, theme::font_mono_bold())
+                            } else {
+                                FontId::monospace(9.5_f32)
+                            },
+                            count_col,
+                        ),
                     );
                     let stroke = Stroke::new(
                         if active { 1.1_f32 } else { 0.7_f32 },
@@ -1130,7 +1181,7 @@ impl App {
         toggled_tag
     }
 
-    /// Single-row horizontal discipline strip with WCAG-AA contrast (`palette.ink_on`).
+    /// Wrapped discipline filter strip with WCAG-AA contrast (`palette.ink_on`).
     /// Keeps discipline selection compatible alongside active free-text search without leaking tokens.
     fn discipline_strip(
         &mut self,
@@ -1138,7 +1189,6 @@ impl App {
         summary: &ScopeSummary,
         active_disc: Option<Discipline>,
         active_tag: Option<&str>,
-        wrapped: bool,
     ) -> (bool, Option<Discipline>) {
         if summary.disciplines.is_empty() {
             return (false, None);
@@ -1150,19 +1200,9 @@ impl App {
         let mut clicked_all = false;
         let mut toggled_disc: Option<Discipline> = None;
 
-        if !wrapped {
-            if let Some(d) = self.spectrum_bar(ui, summary, active_disc) {
-                toggled_disc = Some(d);
-            }
-            ui.add_space(3.0_f32);
-        }
-
         let draw_chips = |ui: &mut Ui,
                           clicked_all: &mut bool,
                           toggled_disc: &mut Option<Discipline>| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
-            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
-
             // ALL chip
             let all_active = !has_chip;
             let all_fill = if all_active {
@@ -1187,12 +1227,29 @@ impl App {
             all_job.append(
                 "All",
                 0.0_f32,
-                egui::TextFormat::simple(FontId::proportional(11.0_f32), all_label_col),
+                egui::TextFormat::simple(
+                    FontId::new(
+                        11.0_f32,
+                        if all_active {
+                            theme::font_semibold()
+                        } else {
+                            theme::font_medium()
+                        },
+                    ),
+                    all_label_col,
+                ),
             );
             all_job.append(
                 &format!(" {}", summary.total_in_scope),
                 0.0_f32,
-                egui::TextFormat::simple(FontId::monospace(10.0_f32), all_count_col),
+                egui::TextFormat::simple(
+                    if all_active {
+                        FontId::new(10.0_f32, theme::font_mono_bold())
+                    } else {
+                        FontId::monospace(10.0_f32)
+                    },
+                    all_count_col,
+                ),
             );
             let all_stroke = Stroke::new(
                 if all_active { 1.15_f32 } else { 0.75_f32 },
@@ -1205,18 +1262,22 @@ impl App {
             let all_chip = egui::Button::new(all_job)
                 .fill(all_fill)
                 .stroke(all_stroke)
-                .corner_radius(5)
+                .corner_radius(4)
+                .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .small();
             if ui
                 .add(all_chip)
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if all_active {
-                    format!(
-                        "Showing all {} in scope",
-                        counted(summary.total_in_scope as u64, "file", "files")
-                    )
-                } else {
-                    "Clear discipline and format filters".to_owned()
+                .on_hover_ui(|ui| {
+                    if all_active {
+                        ui.label(format!(
+                            "Showing all {} in scope",
+                            counted(summary.total_in_scope as u64, "file", "files")
+                        ));
+                    } else {
+                        ui.label("Clear discipline and format filters");
+                    }
                 })
                 .clicked()
             {
@@ -1248,12 +1309,29 @@ impl App {
                 job.append(
                     label,
                     0.0_f32,
-                    egui::TextFormat::simple(FontId::proportional(11.0_f32), label_col),
+                    egui::TextFormat::simple(
+                        FontId::new(
+                            11.0_f32,
+                            if active {
+                                theme::font_semibold()
+                            } else {
+                                theme::font_medium()
+                            },
+                        ),
+                        label_col,
+                    ),
                 );
                 job.append(
                     &format!(" {count}"),
                     0.0_f32,
-                    egui::TextFormat::simple(FontId::monospace(10.0_f32), count_col),
+                    egui::TextFormat::simple(
+                        if active {
+                            FontId::new(10.0_f32, theme::font_mono_bold())
+                        } else {
+                            FontId::monospace(10.0_f32)
+                        },
+                        count_col,
+                    ),
                 );
                 let stroke = Stroke::new(
                     if active { 1.15_f32 } else { 0.75_f32 },
@@ -1266,20 +1344,26 @@ impl App {
                 let chip = egui::Button::new(job)
                     .fill(fill)
                     .stroke(stroke)
-                    .corner_radius(5)
+                    .corner_radius(4)
+                    .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                    .wrap_mode(egui::TextWrapMode::Extend)
                     .small();
-                let hint = if active {
-                    format!("Click to clear {label} filter")
-                } else {
-                    format!(
-                        "Filter {} in {label}",
-                        counted(count as u64, "file", "files")
-                    )
-                };
                 if ui
                     .add(chip)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(hint)
+                    .on_hover_ui(|ui| {
+                        if active {
+                            ui.label(format!("Click to clear {label} filter"));
+                        } else {
+                            let pct = ((count as f32) * 100.0_f32
+                                / summary.total_in_scope.max(1) as f32)
+                                .round() as u64;
+                            ui.label(format!(
+                                "Filter {} in {label} ({pct}%)",
+                                counted(count as u64, "file", "files")
+                            ));
+                        }
+                    })
                     .clicked()
                 {
                     *toggled_disc = Some(disc);
@@ -1287,16 +1371,11 @@ impl App {
             }
         };
 
-        if wrapped {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 3.0_f32);
+            ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.5_f32);
             ui.horizontal_wrapped(|ui| draw_chips(ui, &mut clicked_all, &mut toggled_disc));
-        } else {
-            egui::ScrollArea::horizontal()
-                .id_salt("artifact-disc-strip")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| draw_chips(ui, &mut clicked_all, &mut toggled_disc));
-                });
-        }
+        });
 
         (clicked_all, toggled_disc)
     }
@@ -1308,13 +1387,11 @@ impl App {
         files: usize,
         disciplines: &[Discipline],
         card_height: f32,
-        three_lines: bool,
     ) -> Option<String> {
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let path = library_folders::child(&self.artifact_folders.directory, name);
         let file_count = counted(files as u64, "file", "files");
-        let hint = format!("{path}/ · {file_count}");
         let width = ui.available_width().max(40.0_f32);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, card_height), egui::Sense::click());
@@ -1351,115 +1428,68 @@ impl App {
             dark,
         );
 
-        let inner = rect.shrink2(egui::vec2(9.0_f32, f32::from(CARD_PADDING_V)));
+        let inner = rect.shrink2(egui::vec2(9.0_f32, 6.0_f32));
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(inner)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.spacing_mut().interact_size.y = 0.0_f32;
 
-                let title_h = ui
-                    .text_style_height(&egui::TextStyle::Body)
-                    .max(18.0_f32);
-                let small_h = ui
-                    .text_style_height(&egui::TextStyle::Small)
-                    .max(15.0_f32);
-
-                // Top row: recessed folder well + folder name + chevron
-                ui.horizontal(|ui| {
-                    ui.set_height(title_h);
-                    let (well, _) =
-                        ui.allocate_exact_size(egui::vec2(20.0_f32, 18.0_f32), egui::Sense::hover());
-                    ui.painter().rect_filled(well, 4, palette.plinth);
-                    ui.painter().rect_stroke(
-                        well,
-                        4,
-                        Stroke::new(0.75_f32, folder_ink.gamma_multiply(0.35_f32)),
-                        egui::StrokeKind::Inside,
+                let (well, _) =
+                    ui.allocate_exact_size(egui::vec2(20.0_f32, 18.0_f32), egui::Sense::hover());
+                ui.painter().rect_filled(well, 4, palette.plinth);
+                ui.painter().rect_stroke(
+                    well,
+                    4,
+                    Stroke::new(0.75_f32, folder_ink.gamma_multiply(0.35_f32)),
+                    egui::StrokeKind::Inside,
+                );
+                theme::paint_icon(
+                    ui.painter(),
+                    well.shrink2(egui::vec2(3.5_f32, 2.5_f32)),
+                    Icon::Folder,
+                    folder_ink,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            design::semibold("›", 13.5_f32)
+                                .color(if hovered { text_ink } else { muted_ink }),
+                        )
+                        .selectable(false)
+                        .sense(egui::Sense::hover()),
                     );
-                    theme::paint_icon(
-                        ui.painter(),
-                        well.shrink2(egui::vec2(3.5_f32, 2.5_f32)),
-                        Icon::Folder,
-                        folder_ink,
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("›")
-                                    .strong()
-                                    .size(14.0_f32)
-                                    .color(if hovered { text_ink } else { muted_ink }),
-                            )
-                            .selectable(false)
-                            .sense(egui::Sense::hover()),
-                        );
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(name)
-                                        .strong()
-                                        .size(13.0_f32)
-                                        .color(text_ink),
-                                )
-                                .truncate()
-                                .selectable(false)
-                                .sense(egui::Sense::hover()),
-                            );
-                        });
-                    });
-                });
-
-                if three_lines {
-                    ui.horizontal(|ui| {
-                        ui.set_height(small_h);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{path}/"))
-                                    .size(11.0_f32)
-                                    .color(muted_ink),
-                            )
-                            .truncate()
-                            .selectable(false)
-                            .sense(egui::Sense::hover()),
-                        );
-                    });
-                }
-
-                // Footer row: FOLDER badge + real contained discipline dots + file count pill
-                ui.horizontal(|ui| {
-                    ui.set_height(18.0_f32.max(small_h));
-                    paint_micro_pill(
-                        ui,
-                        "FOLDER",
-                        folder_ink,
-                        palette.plinth,
-                        folder_ink.gamma_multiply(0.35_f32),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&file_count)
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(muted_ink),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false)
+                        .sense(egui::Sense::hover()),
                     );
                     if !disciplines.is_empty() {
-                        ui.add_space(1.0_f32);
-                        for &d in disciplines.iter().take(4) {
+                        for &d in disciplines.iter().take(4).rev() {
                             let (dot_r, _) = ui.allocate_exact_size(
-                                egui::vec2(6.0_f32, 14.0_f32),
+                                egui::vec2(5.5_f32, 14.0_f32),
                                 egui::Sense::hover(),
                             );
                             ui.painter().circle_filled(
                                 dot_r.center(),
-                                2.6_f32,
+                                2.3_f32,
                                 palette.ink_on(d.color(), fill),
                             );
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&file_count)
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(muted_ink),
+                                design::semibold(name, 13.0_f32).color(text_ink),
                             )
                             .truncate()
                             .selectable(false)
@@ -1472,7 +1502,18 @@ impl App {
 
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(&hint);
+            .on_hover_ui(|ui| {
+                if disciplines.is_empty() {
+                    ui.label(format!("{path}/ · {file_count}"));
+                } else {
+                    let disc_summary = disciplines
+                        .iter()
+                        .map(|d| d.label(false, false))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    ui.label(format!("{path}/ · {file_count}\n{disc_summary}"));
+                }
+            });
         response.clicked().then_some(path)
     }
 
@@ -1647,17 +1688,10 @@ impl App {
                         pill_bg,
                         badge_fg.gamma_multiply(0.40_f32),
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(filename)
-                                .strong()
-                                .size(13.0_f32)
-                                .color(text_ink),
-                        )
-                        .truncate()
-                        .selectable(false)
-                        .sense(egui::Sense::hover()),
-                    );
+                    let name_cap = ui.available_width();
+                    theme::filename_label(ui, filename, name_cap, |s| {
+                        design::semibold(s, 13.0_f32).color(text_ink)
+                    });
                 });
 
                 // Optional Line 2: Folder path (when searching/filtering) or activity title
@@ -1730,15 +1764,18 @@ impl App {
                                 } else if !author.is_empty() {
                                     paint_human_crest(ui, 18.0_f32, palette);
                                 }
+                                let author_rt = if author_is_persona {
+                                    design::medium(&author_name, 11.5_f32).color(author_name_color)
+                                } else {
+                                    RichText::new(&author_name)
+                                        .size(11.5_f32)
+                                        .color(author_name_color)
+                                };
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&author_name)
-                                            .size(11.5_f32)
-                                            .color(author_name_color),
-                                    )
-                                    .truncate()
-                                    .selectable(false)
-                                    .sense(egui::Sense::hover()),
+                                    egui::Label::new(author_rt)
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::hover()),
                                 );
                             },
                         );
@@ -1765,7 +1802,12 @@ impl App {
         };
         let mut ctx_action: Option<RowAction> = None;
         response.context_menu(|ui| {
-            ui.small(&path_owned);
+            ui.label(
+                RichText::new(&path_owned)
+                    .monospace()
+                    .size(11.0_f32)
+                    .color(palette.muted),
+            );
             ui.separator();
             if ref_owned.starts_with("asset:") && ui.button("File history…").clicked() {
                 ctx_action = Some(RowAction::History(ref_owned.clone()));
@@ -1861,11 +1903,12 @@ impl App {
                     } else {
                         palette.ink_on(palette.muted, scope_fill)
                     };
-                    let scope_btn = egui::Button::new(
-                        RichText::new(scope_label)
-                            .size(11.5_f32)
-                            .color(scope_ink),
-                    )
+                    let scope_text = if scope_active {
+                        design::semibold(scope_label, 11.5_f32).color(scope_ink)
+                    } else {
+                        design::medium(scope_label, 11.5_f32).color(scope_ink)
+                    };
+                    let scope_btn = egui::Button::new(scope_text)
                     .fill(scope_fill)
                     .stroke(Stroke::new(
                         0.85_f32,
@@ -1875,8 +1918,8 @@ impl App {
                             palette.border
                         },
                     ))
-                    .corner_radius(6)
-                    .min_size(egui::vec2(0.0_f32, 26.0_f32))
+                    .corner_radius(5)
+                    .min_size(egui::vec2(0.0_f32, 24.0_f32))
                     .wrap_mode(egui::TextWrapMode::Extend);
 
                     egui::containers::menu::MenuButton::from_button(scope_btn)
@@ -1903,7 +1946,6 @@ impl App {
                                     &menu_cached.summary,
                                     parsed.disc,
                                     parsed.tag.as_deref(),
-                                    true,
                                 );
                                 clicked_all_from_menu |= all_c;
                                 if d_c.is_some() {
@@ -2010,15 +2052,14 @@ impl App {
         };
         let summary = &summary_arc.summary;
 
-        // Row 2 (normal height): thin spectrum bar + single-row horizontal discipline strip
+        // Row 2 (normal height): wrapped discipline filter strip
         if !short_height && !summary.disciplines.is_empty() {
-            ui.add_space(4.0_f32);
+            ui.add_space(3.0_f32);
             let (all_clicked, toggled_disc) = self.discipline_strip(
                 ui,
                 summary,
                 parsed.disc,
                 parsed.tag.as_deref(),
-                false,
             );
             if all_clicked && (parsed.disc.is_some() || parsed.tag.is_some()) {
                 parsed.disc = None;
@@ -2049,9 +2090,10 @@ impl App {
             || !self.asset_work.is_empty()
             || parsed.tag.is_some()
         {
-            ui.add_space(3.0_f32);
+            ui.add_space(2.0_f32);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 2.0_f32);
+                ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
                 if self.retired_assets
                     && dismissible_chip(ui, "Retired", palette.amber, palette, dark)
                 {
@@ -2111,36 +2153,30 @@ impl App {
 
         let search = !self.asset_filter.trim().is_empty();
 
-        ui.add_space(3.0_f32);
+        ui.add_space(2.0_f32);
         design::divider_h(ui);
-        ui.add_space(3.0_f32);
-        self.artifact_folders.location(ui, "Library folders", search);
+        ui.add_space(2.0_f32);
 
         // O(1) cached filtered rows, folder discipline dots & extension tallies
         let view = self.cached_library_view(ui.ctx(), &assets_idx, summary);
 
-        // Compact status & borderless file-kind summary strip
+        // Location breadcrumb + item count row with strict clipping clearance and automatic
+        // stacking when inside a subfolder or narrow sidebar so breadcrumbs never collide with counts.
+        let avail_w = ui.available_width().max(40.0_f32);
         if search {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Clear")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        clear_all_filters = true;
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+            egui::Sides::new()
+                .height(24.0_f32)
+                .shrink_left()
+                .spacing(6.0_f32)
+                .show(
+                    ui,
+                    |ui| {
                         let count_resp = ui.add(
                             egui::Label::new(
-                                RichText::new(counted(
-                                    view.total as u64,
-                                    "matching file",
-                                    "matching files",
-                                ))
-                                .monospace()
-                                .size(10.5_f32)
+                                design::mono_bold(
+                                    counted(view.total as u64, "match", "matches"),
+                                    11.0_f32,
+                                )
                                 .color(palette.muted),
                             )
                             .truncate(),
@@ -2148,45 +2184,139 @@ impl App {
                         if !view.ext_hover.is_empty() {
                             count_resp.on_hover_text(&view.ext_hover);
                         }
-                        if !view.ext_summary.is_empty() && ui.available_width() >= 76.0_f32 {
-                            let shown_n = if ui.available_width() >= 148.0_f32 { 3 } else { 2 };
-                            let ext_job =
-                                build_ext_summary_job(&view.ext_summary, shown_n, palette);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add(egui::Label::new(ext_job).truncate())
-                                        .on_hover_text(&view.ext_hover);
-                                },
-                            );
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Clear")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            clear_all_filters = true;
                         }
-                    });
-                });
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                let left_resp = ui.label(
-                    RichText::new(&view.browse_count_text)
-                        .monospace()
-                        .size(10.5_f32)
-                        .color(palette.muted),
+                    },
                 );
+        } else {
+            let count_galley = egui::WidgetText::from(
+                RichText::new(&view.browse_count_text)
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(palette.muted),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            );
+            let count_w = count_galley.size().x.ceil();
+            let gap = 8.0_f32;
+            let in_subfolder = !self.artifact_folders.directory.is_empty();
+            let min_crumb_w = if in_subfolder {
+                let depth = self
+                    .artifact_folders
+                    .directory
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .count();
+                // Reserve comfortable width for `↑ Up`, `Library ›`, and each subfolder segment.
+                112.0_f32 + (depth as f32) * 76.0_f32
+            } else {
+                76.0_f32
+            };
+            let row_h = 24.0_f32;
+
+            if avail_w >= min_crumb_w + count_w + gap {
+                let (_, row_rect) = ui.allocate_space(egui::vec2(avail_w, row_h));
+                let left_w = (avail_w - count_w - gap).max(24.0_f32);
+                let left_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(left_w, row_h));
+                let right_rect = egui::Rect::from_min_max(
+                    egui::pos2(
+                        (row_rect.right() - count_w).max(left_rect.right() + gap),
+                        row_rect.top(),
+                    ),
+                    row_rect.max,
+                );
+                let mut crumb_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("artifact-library-location")
+                        .max_rect(left_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                crumb_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                crumb_ui.spacing_mut().interact_size.y = row_h;
+                self.artifact_folders
+                    .location(&mut crumb_ui, "Library", false);
+
+                let count_resp = ui.interact(
+                    right_rect,
+                    ui.id().with("artifact-browse-count"),
+                    egui::Sense::hover(),
+                );
+                let count_sz = count_galley.size();
+                ui.painter()
+                    .with_clip_rect(right_rect.intersect(ui.clip_rect()))
+                    .galley(
+                        egui::pos2(
+                            right_rect.right() - count_sz.x,
+                            right_rect.center().y - count_sz.y * 0.5_f32,
+                        ),
+                        count_galley,
+                        palette.muted,
+                    );
                 if !view.ext_hover.is_empty() {
-                    left_resp.on_hover_text(&view.ext_hover);
+                    count_resp.on_hover_text(&view.ext_hover);
                 }
-                if !view.ext_summary.is_empty() && ui.available_width() >= 76.0_f32 {
-                    let shown_n = if ui.available_width() >= 150.0_f32 { 3 } else { 2 };
-                    let ext_job = build_ext_summary_job(&view.ext_summary, shown_n, palette);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(ext_job).truncate())
-                            .on_hover_text(&view.ext_hover);
-                    });
+            } else {
+                let (_, crumb_rect) = ui.allocate_space(egui::vec2(avail_w, row_h));
+                let mut crumb_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("artifact-library-location")
+                        .max_rect(crumb_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                crumb_ui.set_clip_rect(crumb_rect.intersect(ui.clip_rect()));
+                crumb_ui.spacing_mut().interact_size.y = row_h;
+                self.artifact_folders
+                    .location(&mut crumb_ui, "Library", false);
+
+                ui.add_space(1.0_f32);
+                let count_h = count_galley.size().y.ceil().max(14.0_f32);
+                let (count_rect, count_resp) =
+                    ui.allocate_exact_size(egui::vec2(avail_w, count_h), egui::Sense::hover());
+                let trunc_galley = if count_galley.size().x <= avail_w {
+                    count_galley
+                } else {
+                    egui::WidgetText::from(
+                        RichText::new(&view.browse_count_text)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(palette.muted),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        avail_w,
+                        egui::FontSelection::Default,
+                    )
+                };
+                let trunc_sz = trunc_galley.size();
+                ui.painter()
+                    .with_clip_rect(count_rect.intersect(ui.clip_rect()))
+                    .galley(
+                        egui::pos2(
+                            count_rect.left(),
+                            count_rect.center().y - trunc_sz.y * 0.5_f32,
+                        ),
+                        trunc_galley,
+                        palette.muted,
+                    );
+                if !view.ext_hover.is_empty() {
+                    count_resp.on_hover_text(&view.ext_hover);
                 }
-            });
+            }
         }
 
-        ui.add_space(3.0_f32);
+        ui.add_space(2.0_f32);
         let mut open_directory: Option<String> = None;
         let mut row_action: Option<RowAction> = None;
         let mut show_current = false;
@@ -2305,15 +2435,60 @@ impl App {
                 &self.asset_work,
             ));
             let scroll_max_h = (ui.available_height() - 6.0_f32).max(40.0_f32);
+            const FOLDER_CARD_H: f32 = 38.0_f32;
+            let folder_stride = FOLDER_CARD_H + CARD_GAP;
+            let prefix_folders = view
+                .rows
+                .iter()
+                .take_while(|r| matches!(r, Entry::Folder { .. }))
+                .count();
+            let file_count = view.rows.len().saturating_sub(prefix_folders);
+            let folders_total_h = prefix_folders as f32 * folder_stride;
+            let files_total_h = file_count as f32 * row_stride;
+            let total_h = folders_total_h + files_total_h + 10.0_f32;
+
             egui::ScrollArea::vertical()
                 .id_salt(scroll)
                 .max_height(scroll_max_h)
                 .auto_shrink([false, false])
-                .show_rows(ui, row_stride, view.rows.len(), |ui, range| {
+                .show_viewport(ui, |ui, viewport| {
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
-                    for i in range {
-                        match &view.rows[i] {
-                            Entry::Folder { name, files } => {
+                    let content_w = ui.available_width().max(1.0_f32);
+                    let vy0 = viewport.min.y.max(0.0_f32);
+                    let vy1 = viewport.max.y.max(vy0);
+
+                    let f1 = if prefix_folders == 0 || vy1 <= 0.0_f32 {
+                        0
+                    } else {
+                        ((vy1 / folder_stride).ceil() as usize).min(prefix_folders)
+                    };
+                    let f0 = if prefix_folders == 0 || vy0 >= folders_total_h {
+                        f1
+                    } else {
+                        ((vy0 / folder_stride).floor() as usize).min(f1)
+                    };
+
+                    let fy0 = (vy0 - folders_total_h).max(0.0_f32);
+                    let fy1 = (vy1 - folders_total_h).max(0.0_f32);
+                    let m1 = if file_count == 0 || vy1 <= folders_total_h {
+                        0
+                    } else {
+                        ((fy1 / row_stride).ceil() as usize).min(file_count)
+                    };
+                    let m0 = if file_count == 0 || vy0 >= folders_total_h + files_total_h {
+                        m1
+                    } else {
+                        ((fy0 / row_stride).floor() as usize).min(m1)
+                    };
+
+                    let mut cur_y = 0.0_f32;
+                    if f0 < f1 {
+                        let pad = f0 as f32 * folder_stride;
+                        if pad > 0.0_f32 {
+                            ui.allocate_space(egui::vec2(content_w, pad));
+                        }
+                        for i in f0..f1 {
+                            if let Entry::Folder { name, files } = &view.rows[i] {
                                 let discs = view
                                     .folder_discs
                                     .get(name.as_str())
@@ -2324,15 +2499,25 @@ impl App {
                                         name,
                                         *files,
                                         discs,
-                                        card_height,
-                                        three_lines,
+                                        FOLDER_CARD_H,
                                     ) {
                                         open_directory = Some(dir);
                                     }
                                 });
                                 ui.add_space(CARD_GAP);
                             }
-                            Entry::File(index) => {
+                        }
+                        cur_y = f1 as f32 * folder_stride;
+                    }
+
+                    if m0 < m1 {
+                        let target_y = folders_total_h + m0 as f32 * row_stride;
+                        let gap = (target_y - cur_y).max(0.0_f32);
+                        if gap > 0.0_f32 {
+                            ui.allocate_space(egui::vec2(content_w, gap));
+                        }
+                        for rel in m0..m1 {
+                            if let Entry::File(index) = &view.rows[prefix_folders + rel] {
                                 let asset = &self.snapshot.assets[*index];
                                 let indexed = &assets_idx.items[*index];
                                 ui.push_id(s(asset, "reference"), |ui| {
@@ -2350,8 +2535,13 @@ impl App {
                                 ui.add_space(CARD_GAP);
                             }
                         }
+                        cur_y = folders_total_h + m1 as f32 * row_stride;
                     }
-                    ui.add_space(10.0_f32);
+
+                    let trailing = (total_h - cur_y).max(0.0_f32);
+                    if trailing > 0.0_f32 {
+                        ui.allocate_space(egui::vec2(content_w, trailing));
+                    }
                 });
         }
 
@@ -2417,13 +2607,13 @@ fn dismissible_chip(
     job.append(
         label,
         0.0_f32,
-        egui::TextFormat::simple(FontId::proportional(10.5_f32), ink),
+        egui::TextFormat::simple(FontId::new(10.5_f32, theme::font_semibold()), ink),
     );
     job.append(
         " ×",
         0.0_f32,
         egui::TextFormat::simple(
-            FontId::monospace(10.0_f32),
+            FontId::new(10.0_f32, theme::font_mono_bold()),
             palette.ink_on(palette.muted, fill),
         ),
     );
@@ -2431,7 +2621,8 @@ fn dismissible_chip(
         egui::Button::new(job)
             .fill(fill)
             .stroke(Stroke::new(0.8_f32, palette.border_for(tone)))
-            .corner_radius(5)
+            .corner_radius(4)
+            .min_size(egui::vec2(0.0_f32, 19.0_f32))
             .small(),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2446,13 +2637,7 @@ fn paint_micro_pill(
     bg: Color32,
     border: Color32,
 ) {
-    let galley = egui::WidgetText::from(
-        RichText::new(text)
-            .monospace()
-            .strong()
-            .size(9.5_f32),
-    )
-    .into_galley(
+    let galley = egui::WidgetText::from(design::mono_bold(text, 9.5_f32)).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
@@ -2476,41 +2661,6 @@ fn paint_micro_pill(
     );
 }
 
-fn build_ext_summary_job(
-    ext_summary: &[(String, usize, Color32)],
-    max_items: usize,
-    palette: theme::Palette,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    for (idx, (code, n, col)) in ext_summary.iter().take(max_items).enumerate() {
-        if idx > 0 {
-            job.append(
-                " · ",
-                0.0_f32,
-                egui::TextFormat::simple(FontId::monospace(9.5_f32), palette.muted),
-            );
-        }
-        job.append(
-            code,
-            0.0_f32,
-            egui::TextFormat::simple(FontId::monospace(9.5_f32), palette.ink(*col)),
-        );
-        job.append(
-            &format!(" {n}"),
-            0.0_f32,
-            egui::TextFormat::simple(FontId::monospace(9.5_f32), palette.muted),
-        );
-    }
-    if ext_summary.len() > max_items {
-        job.append(
-            &format!(" +{}", ext_summary.len() - max_items),
-            0.0_f32,
-            egui::TextFormat::simple(FontId::monospace(9.5_f32), palette.muted),
-        );
-    }
-    job
-}
-
 fn paint_human_crest(ui: &mut Ui, size: f32, palette: theme::Palette) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
     ui.painter().rect_filled(rect, 5, palette.plinth);
@@ -2524,7 +2674,7 @@ fn paint_human_crest(ui: &mut Ui, size: f32, palette: theme::Palette) {
         ui.painter(),
         rect.shrink(3.5_f32),
         Icon::People,
-        palette.muted,
+        palette.ink_on(palette.muted, palette.plinth),
     );
 }
 

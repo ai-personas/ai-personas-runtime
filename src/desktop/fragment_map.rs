@@ -167,9 +167,7 @@ fn node_card(
                             |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(title)
-                                            .size(13.0_f32)
-                                            .strong()
+                                        design::semibold(title, 13.0_f32)
                                             .color(p.ink_on(p.text, fill)),
                                     )
                                     .truncate()
@@ -222,8 +220,6 @@ impl App {
     pub(super) fn persona_relationships(&mut self, ui: &mut Ui, snapshot: &Value) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        theme::header(ui, Icon::People, "Fragment relationships", "RECORDED LINKS");
-        ui.add_space(4.0_f32);
         ui.add(
             egui::Label::new(
                 RichText::new(
@@ -503,7 +499,7 @@ impl App {
                         design::divider_h(ui);
                         ui.add_space(6.0_f32);
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(s(entry, "path"));
+                            ui.label(design::semibold(s(entry, "path"), 14.0_f32).color(p.text));
                             if entry["retired"] == true {
                                 design::pill_tag(ui, "RETIRED", theme::ACCENT, true, false);
                             }

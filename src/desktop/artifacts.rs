@@ -7,7 +7,7 @@ use super::renderers::{
 use super::{data_view, design, document, mesh, theme};
 use eframe::{egui, glow};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -24,8 +24,7 @@ mod input;
 mod byte_view;
 #[path = "file_formats.rs"]
 mod formats;
-#[path = "office_view.rs"]
-mod office;
+use super::office_view as office;
 #[path = "logic_trace.rs"]
 mod logic_trace;
 #[path = "sound_view.rs"]
@@ -46,77 +45,85 @@ pub(super) use loader::read_file;
 pub(super) use native_preview::{cam_layers, Cancellation as PreviewCancellation};
 pub(super) use viewed_member::{MemberTarget, ViewedMember};
 
+struct MagicGuardedRenderer {
+    inner: Arc<dyn renderers::FileRenderer>,
+    allowed_magic_formats: &'static [&'static str],
+}
+
+impl MagicGuardedRenderer {
+    fn new(
+        inner: Arc<dyn renderers::FileRenderer>,
+        allowed_magic_formats: &'static [&'static str],
+    ) -> Arc<dyn renderers::FileRenderer> {
+        Arc::new(Self {
+            inner,
+            allowed_magic_formats,
+        })
+    }
+}
+
+impl renderers::FileRenderer for MagicGuardedRenderer {
+    fn descriptor(&self) -> &renderers::RendererDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16> {
+        if matches!(
+            probe.confidence,
+            renderers::ProbeConfidence::MagicBytes | renderers::ProbeConfidence::ContainerInspect
+        ) && !self
+            .allowed_magic_formats
+            .iter()
+            .any(|&fmt| probe.format_id.eq_ignore_ascii_case(fmt))
+        {
+            return None;
+        }
+        self.inner.score(probe, profile)
+    }
+
+    fn render(&self, input: &renderers::RenderInput) -> Result<Box<dyn RenderedView>, String> {
+        self.inner.render(input)
+    }
+
+    fn runs_external_process(&self) -> bool {
+        self.inner.runs_external_process()
+    }
+}
+
+pub(crate) fn register_native_viewers(reg: &mut renderers::RendererRegistry) {
+    reg.register(MagicGuardedRenderer::new(
+        database::sqlite_renderer(),
+        &["sqlite"],
+    ));
+    reg.register(MagicGuardedRenderer::new(
+        sound::wav_renderer(),
+        &["wav"],
+    ));
+    reg.register(MagicGuardedRenderer::new(
+        sound::midi_renderer(),
+        &["mid", "midi"],
+    ));
+    reg.register(MagicGuardedRenderer::new(
+        stitch::embroidery_renderer(),
+        &["dst"],
+    ));
+    reg.register(MagicGuardedRenderer::new(
+        sequence::animation_renderer(),
+        &["gif", "webp", "png", "apng"],
+    ));
+    reg.register(MagicGuardedRenderer::new(
+        mesh::mesh_renderer(),
+        &["stl", "obj", "glb", "gltf", "3mf"],
+    ));
+    reg.register(byte_view::hex_renderer());
+}
+
 static NEXT_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
 const NARROW_SWITCHER_THRESHOLD_PX: f32 = 440.0;
 const FIND_OVERLAY_HEIGHT_PX: f32 = 34.0;
 const FIND_OVERLAY_RIGHT_INSET_PX: f32 = 24.0;
 const INFO_PILL_HEIGHT_PX: f32 = 22.0;
-const HUD_SAFE_ZONES_KEY: &str = "personas-viewer-shell-hud-safe-zones";
-const GERBER_CANVAS_RENDERER_ID: &str = "builtin.gerber_canvas";
-
-fn publish_hud_safe_zones(ctx: &egui::Context, zones: renderers::shell::HudSafeZones) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(HUD_SAFE_ZONES_KEY), zones));
-}
-
-fn is_gerber_or_excellon_meta(meta: &FileMeta) -> bool {
-    if !meta
-        .offers
-        .iter()
-        .any(|o| o.id == GERBER_CANVAS_RENDERER_ID)
-    {
-        return false;
-    }
-    let fmt = meta.probe.format_id.as_str();
-    let mfmt = meta.format_id.as_str();
-    let ext = meta.probe.ext.as_str();
-    matches!(fmt, "gerber" | "excellon")
-        || matches!(
-            mfmt,
-            "gerber"
-                | "excellon"
-                | "gbr"
-                | "ger"
-                | "gtl"
-                | "gbl"
-                | "gts"
-                | "gbs"
-                | "gto"
-                | "gbo"
-                | "gtp"
-                | "gbp"
-                | "gko"
-                | "gml"
-                | "gm1"
-                | "gm2"
-                | "gm3"
-                | "drl"
-                | "xln"
-                | "exc"
-        )
-        || matches!(
-            ext,
-            "gbr"
-                | "ger"
-                | "gerber"
-                | "gtl"
-                | "gbl"
-                | "gts"
-                | "gbs"
-                | "gto"
-                | "gbo"
-                | "gtp"
-                | "gbp"
-                | "gko"
-                | "gml"
-                | "gm1"
-                | "gm2"
-                | "gm3"
-                | "drl"
-                | "xln"
-                | "exc"
-        )
-        || renderers::probe::is_numbered_gerber_ext(ext)
-}
+const MAX_EXTERNAL_TEMP_DIRS: usize = 16;
 
 #[derive(Clone)]
 enum Source {
@@ -201,6 +208,76 @@ enum WasmSort {
     KindAsc,
     KindDesc,
 }
+enum SidebarRow {
+    Folder { path: PathBuf, empty: bool },
+    File(usize),
+}
+struct SidebarListCache {
+    catalog_version: u64,
+    folder: PathBuf,
+    filter: String,
+    kind: usize,
+    rows: Vec<SidebarRow>,
+}
+impl SidebarListCache {
+    fn new() -> Self {
+        Self {
+            catalog_version: u64::MAX,
+            folder: PathBuf::new(),
+            filter: String::new(),
+            kind: usize::MAX,
+            rows: Vec::new(),
+        }
+    }
+}
+enum ArchiveRow {
+    Folder { name: String, count: usize },
+    File(usize),
+}
+struct ArchiveListCache {
+    serial: u64,
+    directory: String,
+    filter: String,
+    sort: ArchiveSort,
+    total_uncompressed: u64,
+    has_subline: bool,
+    rows: Vec<ArchiveRow>,
+}
+impl ArchiveListCache {
+    fn new() -> Self {
+        Self {
+            serial: u64::MAX,
+            directory: String::new(),
+            filter: String::new(),
+            sort: ArchiveSort::NameAsc,
+            total_uncompressed: 0,
+            has_subline: false,
+            rows: Vec::new(),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum WasmRow {
+    Header { is_imports: bool, count: usize },
+    Empty { is_imports: bool, total_empty: bool },
+    Symbol { is_imports: bool, entry_idx: usize, row_idx: usize },
+}
+struct WasmListCache {
+    serial: u64,
+    filter: String,
+    sort: WasmSort,
+    rows: Vec<WasmRow>,
+}
+impl WasmListCache {
+    fn new() -> Self {
+        Self {
+            serial: u64::MAX,
+            filter: String::new(),
+            sort: WasmSort::NameAsc,
+            rows: Vec::new(),
+        }
+    }
+}
 struct SupportRoute {
     label: &'static str,
     extensions: String,
@@ -270,7 +347,7 @@ enum Request {
     ),
 }
 enum Response {
-    Catalog(u64, Result<Catalog, String>),
+    Catalog(u64, Result<Catalog, String>, Vec<PathBuf>),
     Preview(u64, Result<Decoded, String>),
     AltRegistry(u64, String, Result<Decoded, String>),
     AltSource(u64, Result<Decoded, String>),
@@ -290,6 +367,7 @@ enum ExternalEvent {
 
 pub struct Viewer {
     instance_id: u64,
+    ctx: egui::Context,
     tx: mpsc::Sender<Request>,
     rx: mpsc::Receiver<Response>,
     serial: u64,
@@ -310,9 +388,12 @@ pub struct Viewer {
     loading_converter: Option<String>,
     cancelled: bool,
     catalog: Catalog,
+    catalog_dirs: Vec<PathBuf>,
+    catalog_version: u64,
     folder: PathBuf,
     filter: String,
     kind: usize,
+    sidebar_cache: SidebarListCache,
     show_hidden: bool,
     selected: Option<PathBuf>,
     source: Option<Source>,
@@ -323,11 +404,15 @@ pub struct Viewer {
     primary_renderer_id: Option<String>,
     alt_views: HashMap<String, Box<dyn RenderedView>>,
     alt_source: Option<Decoded>,
+    primary_text_line_starts: Vec<usize>,
+    alt_source_line_starts: Vec<usize>,
     alt_hex: Option<byte_view::Page>,
     alt_loading: bool,
     alt_started: Option<Instant>,
     alt_error: Option<String>,
     alt_hex_text: bool,
+    alt_source_text: bool,
+    host_owns_actions: bool,
     native_document: Option<Arc<native_preview::Document>>,
     native_fallback_diag: Option<String>,
     texture: Option<egui::TextureHandle>,
@@ -335,7 +420,7 @@ pub struct Viewer {
     show_stitch_travel: bool,
     image_zoom: f32,
     image_pan: egui::Vec2,
-    white_paper: bool,
+    white_paper: Option<bool>,
     image_mat: ImageMat,
     source_text: bool,
     code_wrap: bool,
@@ -350,9 +435,11 @@ pub struct Viewer {
     archive_filter: String,
     archive_folders: super::folder_nav::Folders,
     archive_sort: ArchiveSort,
+    archive_cache: ArchiveListCache,
     focus_archive_filter: bool,
     wasm_filter: String,
     wasm_sort: WasmSort,
+    wasm_cache: WasmListCache,
     focus_wasm_filter: bool,
     find_open: bool,
     find_query: String,
@@ -361,7 +448,7 @@ pub struct Viewer {
     find_scroll_pending: bool,
     last_dispatched_find: String,
     open_info_popover: bool,
-    toast: Option<(String, Instant)>,
+    toast: Option<(String, Instant, bool)>,
     details: Option<String>,
     error: Option<String>,
     gl: Option<Arc<glow::Context>>,
@@ -379,7 +466,7 @@ impl Viewer {
         let (tx, requests) = mpsc::channel();
         let (external_tx, external_rx) = mpsc::channel();
         let (responses, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let worker_ctx = ctx.clone();
         std::thread::spawn(move || {
             while let Ok(mut request) = requests.recv() {
                 // Only the latest queued selection needs decoding. Running
@@ -389,10 +476,16 @@ impl Viewer {
                 }
                 let response = match request {
                     Request::Scan(id, root, hidden) => {
-                        Response::Catalog(id, loader::scan(&root, hidden))
+                        let cat = loader::scan(&root, hidden);
+                        let dirs = if cat.is_ok() {
+                            scan_subdirs(&root, hidden)
+                        } else {
+                            Vec::new()
+                        };
+                        Response::Catalog(id, cat, dirs)
                     }
                     Request::Recorded(id, source) => {
-                        Response::Catalog(id, loader::recorded(source))
+                        Response::Catalog(id, loader::recorded(source), Vec::new())
                     }
                     Request::Load(id, source, cancel) => {
                         Response::Preview(id, loader::decode(&source, &cancel))
@@ -425,11 +518,12 @@ impl Viewer {
                 if responses.send(response).is_err() {
                     break;
                 }
-                ctx.request_repaint();
+                worker_ctx.request_repaint();
             }
         });
         Self {
             instance_id: NEXT_VIEWER_ID.fetch_add(1, Ordering::Relaxed),
+            ctx: ctx.clone(),
             tx,
             rx,
             serial: 0,
@@ -453,9 +547,12 @@ impl Viewer {
                 files: Vec::new(),
                 note: String::new(),
             },
+            catalog_dirs: Vec::new(),
+            catalog_version: 0,
             folder: PathBuf::new(),
             filter: String::new(),
             kind: 0,
+            sidebar_cache: SidebarListCache::new(),
             show_hidden: false,
             selected: None,
             source: None,
@@ -466,11 +563,15 @@ impl Viewer {
             primary_renderer_id: None,
             alt_views: HashMap::new(),
             alt_source: None,
+            primary_text_line_starts: Vec::new(),
+            alt_source_line_starts: Vec::new(),
             alt_hex: None,
             alt_loading: false,
             alt_started: None,
             alt_error: None,
             alt_hex_text: false,
+            alt_source_text: true,
+            host_owns_actions: false,
             native_document: None,
             native_fallback_diag: None,
             texture: None,
@@ -478,7 +579,7 @@ impl Viewer {
             show_stitch_travel: false,
             image_zoom: 1.0_f32,
             image_pan: egui::Vec2::ZERO,
-            white_paper: true,
+            white_paper: None,
             image_mat: ImageMat::Paper,
             source_text: false,
             code_wrap: false,
@@ -486,16 +587,22 @@ impl Viewer {
             text_page: 0,
             data_mode: 0,
             dataset: 0,
-            office: office::View::default(),
+            office: {
+                let mut view = office::View::default();
+                view.set_hosted_chrome(true);
+                view
+            },
             logic: Default::default(),
             citation_filter: None,
             citation_request: None,
             archive_filter: String::new(),
             archive_folders: Default::default(),
             archive_sort: ArchiveSort::NameAsc,
+            archive_cache: ArchiveListCache::new(),
             focus_archive_filter: false,
             wasm_filter: String::new(),
             wasm_sort: WasmSort::NameAsc,
+            wasm_cache: WasmListCache::new(),
             focus_wasm_filter: false,
             find_open: false,
             find_query: String::new(),
@@ -584,14 +691,15 @@ impl Viewer {
         self.load_started = None;
         self.loading_converter = None;
     }
-    #[allow(dead_code)]
-    pub fn preview_ui(&mut self, ui: &mut egui::Ui) {
-        self.poll(ui.ctx());
-        self.preview(ui, true);
-    }
     pub fn embedded_ui(&mut self, ui: &mut egui::Ui) {
+        self.embedded_ui_with_header(ui, false);
+    }
+    pub fn embedded_ui_with_header(&mut self, ui: &mut egui::Ui, show_header: bool) {
         self.poll(ui.ctx());
-        self.preview(ui, false);
+        self.preview(ui, show_header);
+    }
+    pub fn set_host_owns_actions(&mut self, owns: bool) {
+        self.host_owns_actions = owns;
     }
     pub(super) fn preview_kind_label(&self) -> &str {
         self.preview_kind()
@@ -602,11 +710,44 @@ impl Viewer {
     pub(super) fn current_source_name(&self) -> Option<String> {
         self.source.as_ref().map(|s| s.name())
     }
-    pub(super) fn current_source_label(&self) -> Option<String> {
-        self.source.as_ref().map(Source::label)
+    pub(super) fn current_openable_path(
+        &self,
+    ) -> Option<(PathBuf, Option<Arc<tempfile::TempDir>>)> {
+        let mut cur = self.source.as_ref()?;
+        while let Source::Member { container, .. } = cur {
+            cur = container.as_ref();
+        }
+        match cur {
+            Source::File(path) => Some((path.clone(), None)),
+            Source::Snapshot {
+                path, _directory, ..
+            } => Some((path.clone(), Some(Arc::clone(_directory)))),
+            Source::Member { .. } => None,
+        }
     }
     pub(super) fn workspace_file_count(&self) -> usize {
         self.catalog.files.len()
+    }
+    pub(super) fn current_folder(&self) -> &Path {
+        &self.folder
+    }
+    pub(super) fn navigate_parent_folder(&mut self) {
+        self.folder.pop();
+    }
+    pub(super) fn current_folder_is_empty(&self) -> bool {
+        if self.folder.as_os_str().is_empty() || self.loading {
+            return false;
+        }
+        let has_files = self
+            .catalog
+            .files
+            .iter()
+            .any(|e| e.path.starts_with(&self.folder));
+        let has_subdirs = self
+            .catalog_dirs
+            .iter()
+            .any(|d| d != &self.folder && d.starts_with(&self.folder));
+        !has_files && !has_subdirs
     }
     pub(super) fn sync_workspace_catalog(
         &mut self,
@@ -644,19 +785,34 @@ impl Viewer {
         let dark = ui.visuals().dark_mode;
         let mut opened_file = false;
 
+        let inner_w = ui.available_width().max(1.0_f32);
+        ui.set_max_width(inner_w);
         ui.spacing_mut().item_spacing.y = 5.0_f32;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0_f32;
-            let search_w = (ui.available_width() - 28.0_f32).max(80.0_f32);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Find workspace files…")
-                    .desired_width(search_w),
-            );
-            if theme::icon_button(ui, theme::Icon::Refresh, "Refresh workspace files").clicked() {
-                self.initialized = false;
-            }
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, 24.0_f32),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                if theme::icon_button(ui, theme::Icon::Refresh, "Refresh workspace files").clicked()
+                {
+                    self.initialized = false;
+                    self.catalog_version = self.catalog_version.wrapping_add(1);
+                    self.sidebar_cache.rows.clear();
+                    self.sidebar_cache.catalog_version = u64::MAX;
+                    if !root.as_os_str().is_empty() {
+                        document::forget_local_images(ui.ctx());
+                        self.scan(root, None);
+                    }
+                }
+                let search_w = ui.available_width().max(60.0_f32);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Find workspace files…")
+                        .desired_width(search_w),
+                );
+            },
+        );
 
         let kinds = [
             "All formats",
@@ -669,63 +825,94 @@ impl Viewer {
             "Electronics",
             "Audio & video",
         ];
-        egui::Sides::new()
-            .height(22.0_f32)
-            .shrink_left()
-            .spacing(6.0_f32)
-            .show(
-                ui,
-                |ui| {
-                    let combo_w = ui.available_width().clamp(84.0_f32, 160.0_f32);
-                    egui::ComboBox::from_id_salt(("ws-sidebar-kind", self.instance_id))
-                        .selected_text(kinds[self.kind])
-                        .width(combo_w)
-                        .show_ui(ui, |ui| {
-                            for (i, name) in kinds.iter().enumerate() {
-                                ui.selectable_value(&mut self.kind, i, *name);
-                            }
-                        });
-                },
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0_f32;
-                        let hid_active = self.show_hidden;
-                        let hid_fill = if hid_active { p.selection } else { p.field };
-                        let hid_fg = if hid_active {
-                            p.ink_on(p.accent, hid_fill)
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, 22.0_f32),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let hid_active = self.show_hidden;
+                let hid_fill = if hid_active { p.selection } else { p.field };
+                let hid_fg = if hid_active {
+                    p.ink_on(p.accent, hid_fill)
+                } else {
+                    p.muted
+                };
+                if ui
+                    .add(
+                        egui::Button::new(if hid_active {
+                            design::semibold("Hidden", 10.5_f32).color(hid_fg)
                         } else {
-                            p.muted
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Hidden")
-                                        .size(10.5_f32)
-                                        .color(hid_fg),
-                                )
-                                .fill(hid_fill)
-                                .stroke(egui::Stroke::new(0.75_f32, p.hairline))
-                                .corner_radius(4)
-                                .min_size(egui::vec2(0.0_f32, 20.0_f32)),
-                            )
-                            .on_hover_text("Include hidden & cache files")
-                            .clicked()
-                        {
-                            self.show_hidden = !self.show_hidden;
-                            self.initialized = false;
-                        }
-                    });
-                },
-            );
+                            design::medium("Hidden", 10.5_f32).color(hid_fg)
+                        })
+                        .fill(hid_fill)
+                        .stroke(egui::Stroke::new(0.75_f32, p.hairline))
+                        .corner_radius(4)
+                        .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text("Include hidden & cache files")
+                    .clicked()
+                {
+                    self.show_hidden = !self.show_hidden;
+                    self.initialized = false;
+                    self.catalog_version = self.catalog_version.wrapping_add(1);
+                    self.sidebar_cache.rows.clear();
+                    self.sidebar_cache.catalog_version = u64::MAX;
+                    if !root.as_os_str().is_empty() {
+                        document::forget_local_images(ui.ctx());
+                        self.scan(root, None);
+                    }
+                }
+                let left_w = ui.available_width().max(60.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 22.0_f32),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        let combo_w = (left_w - 2.0_f32).max(60.0_f32);
+                        egui::ComboBox::from_id_salt(("ws-sidebar-kind", self.instance_id))
+                            .selected_text(kinds[self.kind])
+                            .width(combo_w)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in kinds.iter().enumerate() {
+                                    ui.selectable_value(&mut self.kind, i, *name);
+                                }
+                            });
+                    },
+                );
+            },
+        );
 
-        egui::Sides::new()
-            .height(20.0_f32)
-            .shrink_left()
-            .spacing(4.0_f32)
-            .show(
-                ui,
-                |ui| {
-                    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, 20.0_f32),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                let count_str = if self.loading && self.source.is_none() {
+                    "Scanning…".to_owned()
+                } else {
+                    let n = self.catalog.files.len();
+                    format!("{n}")
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(count_str)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
+                )
+                .on_hover_text(&self.catalog.note);
+                let left_w = ui.available_width().max(40.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 20.0_f32),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
                         ui.spacing_mut().item_spacing.x = 4.0_f32;
                         if ui
                             .add_enabled(
@@ -752,168 +939,335 @@ impl Viewer {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Workspace".into());
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(folder_lbl)
-                                    .size(11.5_f32)
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .truncate(),
+                            egui::Label::new(design::semibold(folder_lbl, 11.5_f32).color(p.text))
+                                .truncate(),
                         )
                         .on_hover_text(format!("{}\n{}", root.display(), self.catalog.note));
-                    });
-                },
-                |ui| {
-                    let count_str = if self.loading && self.source.is_none() {
-                        "Scanning…".to_owned()
-                    } else {
-                        let n = self.catalog.files.len();
-                        format!("{n}")
-                    };
-                    ui.label(
-                        egui::RichText::new(count_str)
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(p.muted),
-                    )
-                    .on_hover_text(&self.catalog.note);
-                },
-            );
+                    },
+                );
+            },
+        );
 
         ui.separator();
 
-        let filtered = !self.filter.trim().is_empty() || self.kind != 0;
-        let query = self.filter.to_lowercase();
-        let mut folders = BTreeSet::new();
-        let mut entries = Vec::new();
-        for (i, entry) in self.catalog.files.iter().enumerate() {
-            if filtered {
-                if entry.path.to_string_lossy().to_lowercase().contains(&query)
-                    && (self.kind == 0 || category(&entry.path) == self.kind)
-                {
-                    entries.push(i);
-                }
-            } else if let Ok(relative) = entry.path.strip_prefix(&self.folder) {
-                let mut parts = relative.components();
-                let first = parts.next();
-                if parts.next().is_some() {
-                    if let Some(c) = first {
-                        folders.insert(self.folder.join(c));
+        let filter_trimmed = self.filter.trim();
+        let cache_dirty = self.sidebar_cache.catalog_version != self.catalog_version
+            || self.sidebar_cache.folder != self.folder
+            || self.sidebar_cache.filter != filter_trimmed
+            || self.sidebar_cache.kind != self.kind;
+        if cache_dirty {
+            let filtered = !filter_trimmed.is_empty() || self.kind != 0;
+            let query = filter_trimmed.to_lowercase();
+            let mut folders = BTreeSet::new();
+            let mut non_empty_folders: HashSet<PathBuf> = HashSet::new();
+            let mut entries = Vec::new();
+            for (i, entry) in self.catalog.files.iter().enumerate() {
+                if filtered {
+                    if entry.path.to_string_lossy().to_lowercase().contains(&query)
+                        && (self.kind == 0 || category(&entry.path) == self.kind)
+                    {
+                        entries.push(i);
                     }
-                } else {
-                    entries.push(i);
+                } else if let Ok(relative) = entry.path.strip_prefix(&self.folder) {
+                    let mut parts = relative.components();
+                    let first = parts.next();
+                    if parts.next().is_some() {
+                        if let Some(c) = first {
+                            let child = self.folder.join(c);
+                            folders.insert(child.clone());
+                            non_empty_folders.insert(child);
+                        }
+                    } else {
+                        entries.push(i);
+                    }
                 }
             }
+            if !filtered {
+                for dir in &self.catalog_dirs {
+                    if let Ok(relative) = dir.strip_prefix(&self.folder) {
+                        let mut parts = relative.components();
+                        if let Some(first) = parts.next() {
+                            let child = self.folder.join(first);
+                            folders.insert(child.clone());
+                            if parts.next().is_some() {
+                                non_empty_folders.insert(child);
+                            }
+                        }
+                    }
+                }
+            } else if self.kind == 0 && !query.is_empty() {
+                for dir in &self.catalog_dirs {
+                    if dir.to_string_lossy().to_lowercase().contains(&query) {
+                        folders.insert(dir.clone());
+                        let has_files = self.catalog.files.iter().any(|e| e.path.starts_with(dir));
+                        let has_subs = self
+                            .catalog_dirs
+                            .iter()
+                            .any(|d| d != dir && d.starts_with(dir));
+                        if has_files || has_subs {
+                            non_empty_folders.insert(dir.clone());
+                        }
+                    }
+                }
+            }
+            self.sidebar_cache.rows.clear();
+            self.sidebar_cache
+                .rows
+                .reserve(folders.len() + entries.len());
+            for folder in folders {
+                let empty = !non_empty_folders.contains(&folder);
+                self.sidebar_cache
+                    .rows
+                    .push(SidebarRow::Folder { path: folder, empty });
+            }
+            for idx in entries {
+                self.sidebar_cache.rows.push(SidebarRow::File(idx));
+            }
+            self.sidebar_cache.catalog_version = self.catalog_version;
+            self.sidebar_cache.folder = self.folder.clone();
+            self.sidebar_cache.filter = filter_trimmed.to_owned();
+            self.sidebar_cache.kind = self.kind;
         }
 
         let mut open_idx = None;
-        egui::ScrollArea::vertical()
-            .id_salt(("ws-sidebar-list", self.instance_id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                if folders.is_empty() && entries.is_empty() && !self.catalog.files.is_empty() {
-                    ui.weak("No workspace files match this filter.");
-                }
-                let folder_ink = p.ink(theme::ACCENT);
-                for folder in folders {
-                    ui.horizontal(|ui| {
-                        theme::glyph(ui, theme::Icon::Folder, folder_ink);
-                        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        let mut enter_folder: Option<PathBuf> = None;
+        let mut go_parent = false;
+        let row_count = self.sidebar_cache.rows.len();
+        const SIDEBAR_ROW_H: f32 = 24.0_f32;
+        if row_count == 0 {
+            egui::ScrollArea::vertical()
+                .id_salt(("ws-sidebar-list", self.instance_id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(inner_w);
+                    if !filter_trimmed.is_empty() || self.kind != 0 {
+                        ui.weak("No workspace files match this filter.");
+                    } else if !self.folder.as_os_str().is_empty() {
+                        ui.add_space(6.0_f32);
+                        ui.weak("This folder is empty.");
+                        ui.add_space(4.0_f32);
                         if ui
-                            .add_sized(
-                                [ui.available_width(), 22.0_f32],
-                                egui::Button::new(name)
-                                    .right_text("")
-                                    .frame(false)
-                                    .truncate(),
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("↑ Parent folder").size(11.5_f32),
+                                )
+                                .small(),
                             )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.folder = folder;
+                            go_parent = true;
                         }
-                    });
-                }
-                for index in entries {
-                    let e = &self.catalog.files[index];
-                    let label = e
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let selected = self.selected.as_ref() == Some(&e.path);
-                    let pres = renderers::probe_path(&label, None);
-                    let row_bg = if selected {
-                        p.selection
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    };
-                    let row = egui::Frame::new()
-                        .fill(row_bg)
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(5, 2))
-                        .show(ui, |ui| {
-                            egui::Sides::new()
-                                .height(20.0_f32)
-                                .shrink_left()
-                                .spacing(5.0_f32)
-                                .show(
-                                    ui,
-                                    |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                            format_tag_pill(ui, pres.tag, pres.color, p, dark);
-                                            let txt = egui::RichText::new(&label)
-                                                .size(12.0_f32)
-                                                .color(if selected {
-                                                    p.ink_on(p.text, row_bg)
-                                                } else {
-                                                    p.text
-                                                });
-                                            let txt = if selected { txt.strong() } else { txt };
-                                            ui.add(
-                                                egui::Label::new(txt)
-                                                    .truncate()
-                                                    .selectable(false),
-                                            );
-                                        });
-                                    },
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(size_label(e.size))
-                                                .monospace()
-                                                .size(10.0_f32)
-                                                .color(p.muted),
-                                        );
-                                    },
-                                );
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("{}\n{}", e.path.display(), size_label(e.size)));
-                    if row.clicked() {
-                        open_idx = Some(index);
+                    } else if !self.loading && self.error.is_none() && !self.cancelled {
+                        ui.weak("No visible files in the working folder.");
                     }
-                }
-                if self.catalog.files.is_empty()
-                    && !self.loading
-                    && self.error.is_none()
-                    && !self.cancelled
-                {
-                    ui.weak("No visible files in the working folder.");
-                }
-            });
+                });
+        } else {
+            let folder_ink = p.ink(theme::ACCENT);
+            egui::ScrollArea::vertical()
+                .id_salt(("ws-sidebar-list", self.instance_id))
+                .auto_shrink([false, false])
+                .show_rows(ui, SIDEBAR_ROW_H, row_count, |ui, row_range| {
+                    let list_w = ui.available_width().min(inner_w).max(60.0_f32);
+                    ui.set_max_width(list_w);
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    let end = row_range.end.min(self.sidebar_cache.rows.len());
+                    let start = row_range.start.min(end);
+                    let content_w = (list_w - 10.0_f32).max(40.0_f32);
+                    for row in &self.sidebar_cache.rows[start..end] {
+                        match row {
+                            SidebarRow::Folder { path: folder, empty } => {
+                                let empty = *empty;
+                                let name =
+                                    folder.file_name().unwrap_or_default().to_string_lossy();
+                                let row_resp = egui::Frame::new()
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(5, 2))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(content_w, 20.0_f32),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(content_w);
+                                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                if empty {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new("· empty")
+                                                                .monospace()
+                                                                .size(10.0_f32)
+                                                                .color(p.muted),
+                                                        )
+                                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                                        .selectable(false),
+                                                    );
+                                                }
+                                                let left_w = ui.available_width().max(24.0_f32);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(left_w, 20.0_f32),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(left_w);
+                                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                        theme::glyph(
+                                                            ui,
+                                                            theme::Icon::Folder,
+                                                            if empty { p.muted } else { folder_ink },
+                                                        );
+                                                        let txt = if empty {
+                                                            egui::RichText::new(name.as_ref())
+                                                                .size(12.0_f32)
+                                                                .color(p.muted)
+                                                        } else {
+                                                            design::medium(
+                                                                name.as_ref(),
+                                                                12.0_f32,
+                                                            )
+                                                            .color(p.text)
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(txt)
+                                                                .truncate()
+                                                                .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if empty {
+                                        format!("{}/ · empty folder", folder.display())
+                                    } else {
+                                        format!("{}/", folder.display())
+                                    });
+                                if row_resp.clicked() {
+                                    enter_folder = Some(folder.clone());
+                                }
+                            }
+                            SidebarRow::File(index) => {
+                                let Some(e) = self.catalog.files.get(*index) else {
+                                    continue;
+                                };
+                                let label = e
+                                    .path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+                                let selected = self.selected.as_ref() == Some(&e.path);
+                                let pres = renderers::probe_path(label.as_ref(), None);
+                                let row_bg = if selected {
+                                    p.selection
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                };
+                                let row_resp = egui::Frame::new()
+                                    .fill(row_bg)
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(5, 2))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(content_w, 20.0_f32),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(content_w);
+                                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(size_label(e.size))
+                                                            .monospace()
+                                                            .size(10.0_f32)
+                                                            .color(p.muted),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                                    .selectable(false),
+                                                );
+                                                let left_w = ui.available_width().max(24.0_f32);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(left_w, 20.0_f32),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(left_w);
+                                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                        format_tag_pill(
+                                                            ui, pres.tag, pres.color, p, dark,
+                                                        );
+                                                        let name_w =
+                                                            ui.available_width().max(12.0_f32);
+                                                        let name_font = if selected {
+                                                            egui::FontId::new(
+                                                                12.0_f32,
+                                                                theme::font_semibold(),
+                                                            )
+                                                        } else {
+                                                            egui::FontId::proportional(12.0_f32)
+                                                        };
+                                                        let shown = middle_elide_filename(
+                                                            ui,
+                                                            label.as_ref(),
+                                                            name_font,
+                                                            name_w,
+                                                        );
+                                                        let txt = if selected {
+                                                            design::semibold(shown, 12.0_f32)
+                                                                .color(p.ink_on(p.text, row_bg))
+                                                        } else {
+                                                            egui::RichText::new(shown)
+                                                                .size(12.0_f32)
+                                                                .color(p.text)
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(txt)
+                                                                .truncate()
+                                                                .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_ui(|ui| {
+                                        ui.label(format!(
+                                            "{}\n{}",
+                                            e.path.display(),
+                                            size_label(e.size)
+                                        ));
+                                    });
+                                if row_resp.clicked() {
+                                    open_idx = Some(*index);
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
+        if go_parent {
+            self.folder.pop();
+        }
+        if let Some(folder) = enter_folder {
+            self.folder = folder;
+        }
 
         if let Some(index) = open_idx {
-            let entry = &self.catalog.files[index];
-            self.selected = Some(entry.path.clone());
-            self.details = entry.details.clone();
-            let source = entry.source.clone();
-            self.trail.clear();
-            self.load(source);
-            opened_file = true;
+            if let Some(entry) = self.catalog.files.get(index) {
+                self.selected = Some(entry.path.clone());
+                self.details = entry.details.clone();
+                let source = entry.source.clone();
+                self.trail.clear();
+                self.load(source);
+                opened_file = true;
+            }
         }
         opened_file
     }
@@ -959,7 +1313,17 @@ impl Viewer {
             self.find_open = false;
             self.find_query.clear();
             self.find_match_idx = 0;
+            self.find_scroll_pending = false;
             self.last_dispatched_find.clear();
+            self.office.set_search(String::new());
+            self.table.set_filter(String::new());
+            if let Some(Body::Registry(view)) = self.decoded.as_mut().map(|d| &mut d.body) {
+                view.on_command(ViewCommand::Find(String::new()), &self.ctx);
+            }
+            for view in self.alt_views.values_mut() {
+                view.on_command(ViewCommand::Find(String::new()), &self.ctx);
+            }
+            self.ctx.request_repaint();
             return true;
         }
         false
@@ -1004,6 +1368,10 @@ impl Viewer {
             self.loading_converter = None;
             self.catalog.files.clear();
             self.catalog.note.clear();
+            self.catalog_dirs.clear();
+            self.catalog_version = self.catalog_version.wrapping_add(1);
+            self.sidebar_cache.rows.clear();
+            self.sidebar_cache.catalog_version = u64::MAX;
             self.selected = None;
             self.source = None;
             self.trail.clear();
@@ -1032,11 +1400,14 @@ impl Viewer {
         self.primary_renderer_id = None;
         self.alt_views.clear();
         self.alt_source = None;
+        self.primary_text_line_starts.clear();
+        self.alt_source_line_starts.clear();
         self.alt_hex = None;
         self.alt_loading = false;
         self.alt_started = None;
         self.alt_error = None;
         self.alt_hex_text = false;
+        self.alt_source_text = true;
         self.native_document = None;
         self.native_fallback_diag = None;
         self.texture = None;
@@ -1045,7 +1416,7 @@ impl Viewer {
         self.show_stitch_travel = false;
         self.image_zoom = 1.0_f32;
         self.image_pan = egui::Vec2::ZERO;
-        self.white_paper = true;
+        self.white_paper = None;
         self.image_mat = ImageMat::Paper;
         self.source_text = false;
         self.code_wrap = false;
@@ -1054,14 +1425,19 @@ impl Viewer {
         self.data_mode = 0;
         self.dataset = 0;
         self.office = office::View::default();
+        self.office.set_hosted_chrome(true);
         self.logic = Default::default();
         self.cancelled = false;
         self.archive_filter.clear();
         self.archive_folders.directory.clear();
         self.archive_sort = ArchiveSort::NameAsc;
+        self.archive_cache.serial = u64::MAX;
+        self.archive_cache.rows.clear();
         self.focus_archive_filter = false;
         self.wasm_filter.clear();
         self.wasm_sort = WasmSort::NameAsc;
+        self.wasm_cache.serial = u64::MAX;
+        self.wasm_cache.rows.clear();
         self.focus_wasm_filter = false;
         self.find_open = false;
         self.find_query.clear();
@@ -1071,6 +1447,7 @@ impl Viewer {
         self.last_dispatched_find.clear();
         self.open_info_popover = false;
         self.toast = None;
+        self.external_error = None;
         if let Some(model) = &mut self.model {
             model.reset();
         }
@@ -1083,11 +1460,15 @@ impl Viewer {
         self.load_started = Some(Instant::now());
         let name = source.name();
         let ext = extension(Path::new(&name));
-        self.loading_converter = native_preview::route(&ext)
-            .map(|r| r.label.to_owned())
-            .or_else(|| {
-                matches!(ext.as_str(), "zst" | "tzst").then(|| "Zstandard stream".to_owned())
-            });
+        self.loading_converter = if matches!(ext.as_str(), "html" | "htm" | "xhtml") {
+            None
+        } else {
+            native_preview::route(&ext)
+                .map(|r| r.label.to_owned())
+                .or_else(|| {
+                    matches!(ext.as_str(), "zst" | "tzst").then(|| "Zstandard stream".to_owned())
+                })
+        };
         self.source = Some(source.clone());
         if self
             .tx
@@ -1116,19 +1497,6 @@ impl Viewer {
         match &slot {
             ViewSlot::Primary => {
                 self.active_slot = ViewSlot::Primary;
-                if matches!(
-                    self.decoded.as_ref().map(|d| &d.body),
-                    Some(Body::Text(_, true) | Body::Html(_) | Body::Table(..))
-                ) {
-                    self.source_text = false;
-                }
-                if matches!(
-                    self.decoded.as_ref().map(|d| &d.body),
-                    Some(Body::Parameters(..))
-                ) && self.data_mode == 2
-                {
-                    self.data_mode = 0;
-                }
                 if self.texture.is_none()
                     && !self.loading
                     && self.error.is_none()
@@ -1277,6 +1645,10 @@ impl Viewer {
         self.initialized = true;
         self.catalog.files.clear();
         self.catalog.note.clear();
+        self.catalog_dirs.clear();
+        self.catalog_version = self.catalog_version.wrapping_add(1);
+        self.sidebar_cache.rows.clear();
+        self.sidebar_cache.catalog_version = u64::MAX;
         self.folder.clear();
         self.selected = None;
         self.source = None;
@@ -1304,8 +1676,9 @@ impl Viewer {
         }
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some((_, at)) = &self.toast {
-            if at.elapsed() >= Duration::from_secs(3) {
+        if let Some((_, at, is_err)) = &self.toast {
+            let ttl = if *is_err { 5 } else { 3 };
+            if at.elapsed() >= Duration::from_secs(ttl) {
                 self.toast = None;
             }
         }
@@ -1316,15 +1689,24 @@ impl Viewer {
                         self.external_pending = None;
                     }
                     match result {
-                        Ok(Some(dir)) => self.external_files.push(dir),
+                        Ok(Some(dir)) => {
+                            self.external_files.push(dir);
+                            if self.external_files.len() > MAX_EXTERNAL_TEMP_DIRS {
+                                let excess = self.external_files.len() - MAX_EXTERNAL_TEMP_DIRS;
+                                self.external_files.drain(..excess);
+                            }
+                        }
                         Ok(None) => {}
                         Err(error) if id == self.external_serial => {
-                            self.external_error = Some(error)
+                            self.toast =
+                                Some((concise_external_toast(&error), Instant::now(), true));
+                            self.external_error = Some(error);
                         }
                         Err(_) => {}
                     }
                 }
                 ExternalEvent::Failed(id, error) if id == self.external_serial => {
+                    self.toast = Some((concise_external_toast(&error), Instant::now(), true));
                     self.external_error = Some(error);
                 }
                 ExternalEvent::Failed(_, _) => {}
@@ -1332,12 +1714,16 @@ impl Viewer {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Response::Catalog(id, result) if id == self.serial => {
+                Response::Catalog(id, result, dirs) if id == self.serial => {
                     self.loading = false;
                     self.load_started = None;
                     self.loading_converter = None;
                     match result {
-                        Ok(c) => self.catalog = c,
+                        Ok(c) => {
+                            self.catalog = c;
+                            self.catalog_dirs = dirs;
+                            self.catalog_version = self.catalog_version.wrapping_add(1);
+                        }
                         Err(e) => self.error = Some(e),
                     }
                 }
@@ -1389,32 +1775,29 @@ impl Viewer {
                                 Body::Native(document) => Some(document.clone()),
                                 _ => None,
                             };
+                            self.primary_text_line_starts = match &body {
+                                Body::Text(text, _)
+                                | Body::Table(_, text)
+                                | Body::Parameters(_, text, _)
+                                    if text.len() > 64 * 1024 =>
+                                {
+                                    compute_line_starts(text)
+                                }
+                                _ => Vec::new(),
+                            };
                             self.decoded = Some(Decoded {
                                 body,
                                 note,
                                 meta: None,
                             });
                             if let Some(document) = self.native_document() {
-                                self.white_paper = document.white_background;
+                                self.white_paper = Some(document.white_background);
                                 self.image_mat = if document.white_background {
                                     ImageMat::Paper
                                 } else {
                                     ImageMat::Dark
                                 };
-                                let prefer_gerber_canvas = self
-                                    .file_meta
-                                    .as_ref()
-                                    .is_some_and(is_gerber_or_excellon_meta);
-                                if prefer_gerber_canvas {
-                                    // Prefer pure-Rust interactive Gerber Canvas over external
-                                    // SVG `Rendered`; keep `Rendered` available as a secondary
-                                    // pill and load its native page lazily if selected.
-                                    self.switch_view(ViewSlot::Registry(
-                                        GERBER_CANVAS_RENDERER_ID.to_owned(),
-                                    ));
-                                } else {
-                                    self.load_native_page(document, 0);
-                                }
+                                self.load_native_page(document, 0);
                             }
                         }
                         Err(e) => self.error = Some(e),
@@ -1450,6 +1833,15 @@ impl Viewer {
                             if self.file_meta.is_none() {
                                 self.file_meta = decoded.meta.clone();
                             }
+                            if let Body::Bytes(page) = &decoded.body {
+                                self.alt_source_text = page.prefer_text;
+                            }
+                            self.alt_source_line_starts = match &decoded.body {
+                                Body::Text(text, _) if text.len() > 64 * 1024 => {
+                                    compute_line_starts(text)
+                                }
+                                _ => Vec::new(),
+                            };
                             self.alt_source = Some(decoded);
                             self.alt_error = None;
                         }
@@ -1553,6 +1945,16 @@ impl Viewer {
                                     other
                                 }
                             };
+                            self.primary_text_line_starts = match &body {
+                                Body::Text(text, _)
+                                | Body::Table(_, text)
+                                | Body::Parameters(_, text, _)
+                                    if text.len() > 64 * 1024 =>
+                                {
+                                    compute_line_starts(text)
+                                }
+                                _ => Vec::new(),
+                            };
                             self.decoded = Some(Decoded {
                                 body,
                                 note,
@@ -1627,8 +2029,9 @@ impl Viewer {
                 ui.label("Any readable file can switch non-destructively between rendered, structured, source, and paged hexadecimal views.");
                 ui.label("TAR packages use Python 3. Additional archive formats use the system libarchive library.");
                 ui.separator();
+                let text_col = theme::palette(ui).text;
                 for route in support_routes() {
-                    ui.strong(route.label);
+                    ui.label(design::semibold(route.label, theme::BODY_TEXT).color(text_col));
                     ui.weak(route.extensions.as_str());
                     match &route.availability {
                         Ok(()) => { ui.label("Executable found; rendering is checked when the file opens."); }
@@ -1664,6 +2067,9 @@ impl Viewer {
                     .changed()
             {
                 self.initialized = false;
+                self.catalog_version = self.catalog_version.wrapping_add(1);
+                self.sidebar_cache.rows.clear();
+                self.sidebar_cache.catalog_version = u64::MAX;
             }
         });
         if let Some(message) = self.citation_filter.clone() {
@@ -1699,6 +2105,7 @@ impl Viewer {
             let filtered=!self.filter.trim().is_empty() || self.kind!=0;
             let query=self.filter.to_lowercase();
             let mut folders=BTreeSet::new();
+            let mut non_empty_folders: HashSet<PathBuf> = HashSet::new();
             let mut entries=Vec::new();
             for (i,entry) in self.catalog.files.iter().enumerate() {
                 if self.citation_filter.as_ref().is_some_and(|id| entry.citation_message.as_ref() != Some(id)) { continue; }
@@ -1706,37 +2113,60 @@ impl Viewer {
                     if entry.path.to_string_lossy().to_lowercase().contains(&query) && (self.kind==0 || category(&entry.path)==self.kind) {entries.push(i);}
                 } else if let Ok(relative)=entry.path.strip_prefix(&self.folder) {
                     let mut parts=relative.components();let first=parts.next();
-                    if parts.next().is_some(){if let Some(c)=first{folders.insert(self.folder.join(c));}}
+                    if parts.next().is_some(){if let Some(c)=first{let child=self.folder.join(c);folders.insert(child.clone());non_empty_folders.insert(child);}}
                     else {entries.push(i);}
                 }
             }
+            if !filtered && !self.recorded {
+                for dir in &self.catalog_dirs {
+                    if let Ok(relative) = dir.strip_prefix(&self.folder) {
+                        let mut parts = relative.components();
+                        if let Some(first) = parts.next() {
+                            let child = self.folder.join(first);
+                            folders.insert(child.clone());
+                            if parts.next().is_some() {
+                                non_empty_folders.insert(child);
+                            }
+                        }
+                    }
+                }
+            }
             egui::ScrollArea::vertical().id_salt("artifact-list").show(ui,|ui|{
-                if folders.is_empty() && entries.is_empty() && !self.catalog.files.is_empty() { ui.weak("No files match the current search, format, and citation filters."); }
+                if folders.is_empty() && entries.is_empty() {
+                    if filtered || self.citation_filter.is_some() {
+                        ui.weak("No files match the current search, format, and citation filters.");
+                    } else if !self.folder.as_os_str().is_empty() {
+                        ui.weak("This folder is empty.");
+                    }
+                }
                 let folder_ink = theme::palette(ui).ink(theme::ACCENT);
                 for folder in folders {
+                    let empty = !non_empty_folders.contains(&folder);
                     ui.horizontal(|ui|{
-                        theme::glyph(ui,theme::Icon::Folder,folder_ink);
+                        theme::glyph(ui,theme::Icon::Folder,if empty { theme::palette(ui).muted } else { folder_ink });
                         let name=folder.file_name().unwrap_or_default().to_string_lossy();
-                        if ui.add_sized([ui.available_width(), 22.0_f32], egui::Button::new(name).right_text("").frame(false).truncate()).clicked(){self.folder=folder;}
+                        let right = if empty { "· empty" } else { "" };
+                        if ui.add_sized([ui.available_width(), 22.0_f32], egui::Button::new(name).right_text(egui::RichText::new(right).small().weak()).frame(false).truncate()).clicked(){self.folder=folder;}
                     });
                 }
                 for index in entries {
-                    let e=&self.catalog.files[index];
+                    let Some(e) = self.catalog.files.get(index) else { continue; };
                     let label=e.path.file_name().unwrap_or_default().to_string_lossy();
                     let selected=self.selected.as_ref()==Some(&e.path);
                     let response=ui.add_sized([ui.available_width(), 23.0_f32], egui::Button::new(label).right_text(egui::RichText::new(size_label(e.size)).small().weak()).selected(selected).frame(selected).truncate());
                     if response.on_hover_text(format!("{}\n{}",e.path.display(),size_label(e.size))).clicked(){open=Some(index);}
                 }
-                if self.catalog.files.is_empty() && !self.loading && self.error.is_none() && !self.cancelled {ui.weak(if self.recorded{"No delivered or cited files yet. Check Workspace files for other produced work."}else{"No visible files in the working folder."});}
+                if self.catalog.files.is_empty() && self.catalog_dirs.is_empty() && !self.loading && self.error.is_none() && !self.cancelled {ui.weak(if self.recorded{"No delivered or cited files yet. Check Workspace files for other produced work."}else{"No visible files in the working folder."});}
             });
         });
         if let Some(index) = open {
-            let entry = &self.catalog.files[index];
-            self.selected = Some(entry.path.clone());
-            self.details = entry.details.clone();
-            let source = entry.source.clone();
-            self.trail.clear();
-            self.load(source);
+            if let Some(entry) = self.catalog.files.get(index) {
+                self.selected = Some(entry.path.clone());
+                self.details = entry.details.clone();
+                let source = entry.source.clone();
+                self.trail.clear();
+                self.load(source);
+            }
         }
         egui::CentralPanel::default()
             .frame(
@@ -1891,15 +2321,16 @@ impl Viewer {
                 continue;
             }
             let duplicated_builtin = match (offer.id.as_str(), primary_body) {
-                ("builtin.json_tree", Some(Body::Parameters(..))) => true,
                 ("builtin.office", Some(Body::Book(_))) => true,
-                ("builtin.csv_table", Some(Body::Table(..))) => true,
+                ("builtin.sqlite", Some(Body::Database(_))) => true,
+                ("builtin.audio_wave", Some(Body::Wave(_))) => true,
+                ("builtin.midi_score", Some(Body::Score(_))) => true,
+                ("builtin.embroidery", Some(Body::Stitches(_))) => true,
+                ("builtin.mesh", Some(Body::Mesh(_))) => true,
                 (
-                    "builtin.image" | "builtin.svg",
+                    "builtin.image" | "builtin.svg" | "builtin.animation",
                     Some(Body::Image(..) | Body::UploadedImage(_) | Body::Animation(_)),
                 ) if !native_active => true,
-                ("builtin.markdown", Some(Body::Text(_, true))) => true,
-                ("builtin.html", Some(Body::Html(_))) => true,
                 _ => false,
             };
             if duplicated_builtin {
@@ -1914,17 +2345,24 @@ impl Viewer {
             pills.push((ViewSlot::Registry(offer.id), offer.label, offer.description));
         }
 
-        let primary_has_text = matches!(
-            self.decoded.as_ref().map(|d| &d.body),
+        let meta_is_text = self.file_meta.as_ref().is_some_and(|m| {
+            let binary_magic = matches!(
+                m.probe.confidence,
+                renderers::ProbeConfidence::MagicBytes
+                    | renderers::ProbeConfidence::ContainerInspect
+            ) && !m.probe.format_id.eq_ignore_ascii_case("rtf");
+            (m.is_text || m.probe.is_text) && !binary_magic
+        });
+        let primary_has_text = match self.decoded.as_ref().map(|d| &d.body) {
             Some(
                 Body::Text(_, true)
-                    | Body::Html(_)
-                    | Body::Table(..)
-                    | Body::Parameters(..)
-                    | Body::Registry(_)
-            )
-        );
-        let meta_is_text = self.file_meta.as_ref().is_some_and(|m| m.is_text);
+                | Body::Html(_)
+                | Body::Table(..)
+                | Body::Parameters(..),
+            ) => true,
+            Some(Body::Registry(_)) => meta_is_text,
+            _ => false,
+        };
         if (meta_is_text || primary_has_text)
             && !pills
                 .iter()
@@ -1946,24 +2384,42 @@ impl Viewer {
                 "Inspect paged hexadecimal bytes without losing the primary view".to_owned(),
             ));
         }
-        if self
-            .file_meta
-            .as_ref()
-            .is_some_and(is_gerber_or_excellon_meta)
-        {
-            if let Some(pos) = pills.iter().position(|(slot, _, _)| {
-                matches!(slot, ViewSlot::Registry(id) if id == GERBER_CANVAS_RENDERER_ID)
-            }) {
-                if pos > 0 {
-                    let gerber_pill = pills.remove(pos);
-                    pills.insert(0, gerber_pill);
-                }
-            }
-        }
         pills
     }
 
+    fn is_active_hex_view(&self) -> bool {
+        match &self.active_slot {
+            ViewSlot::Hex => true,
+            ViewSlot::Primary => match self.decoded.as_ref().map(|d| &d.body) {
+                Some(Body::Bytes(_)) => true,
+                Some(Body::Registry(v)) => v.renderer_id() == "builtin.hex",
+                _ => false,
+            },
+            ViewSlot::Registry(id) => self
+                .alt_views
+                .get(id)
+                .is_some_and(|v| v.renderer_id() == "builtin.hex"),
+            ViewSlot::Source => {
+                !matches!(
+                    self.decoded.as_ref().map(|d| &d.body),
+                    Some(
+                        Body::Text(..)
+                            | Body::Table(..)
+                            | Body::Parameters(..)
+                            | Body::Html(_)
+                    )
+                ) && matches!(
+                    self.alt_source.as_ref().map(|d| &d.body),
+                    Some(Body::Bytes(_))
+                )
+            }
+        }
+    }
+
     fn active_supports_find(&self) -> bool {
+        if self.is_active_hex_view() {
+            return false;
+        }
         match &self.active_slot {
             ViewSlot::Source => true,
             ViewSlot::Hex => false,
@@ -1972,7 +2428,14 @@ impl Viewer {
                 .get(id)
                 .is_some_and(|v| v.capabilities().searchable),
             ViewSlot::Primary => match self.decoded.as_ref().map(|d| &d.body) {
-                Some(Body::Text(..) | Body::Archive(..) | Body::Wasm(..)) => true,
+                Some(
+                    Body::Text(..)
+                    | Body::Table(..)
+                    | Body::Archive(..)
+                    | Body::Wasm(..)
+                    | Body::Html(_)
+                    | Body::Book(_),
+                ) => true,
                 Some(Body::Registry(v)) => v.capabilities().searchable,
                 _ => false,
             },
@@ -1980,8 +2443,12 @@ impl Viewer {
     }
 
     fn active_view_capabilities(&self) -> (bool, bool, bool, bool) {
+        if self.is_active_hex_view() {
+            return (false, false, false, false);
+        }
         match &self.active_slot {
             ViewSlot::Source => {
+                let is_html = matches!(self.decoded.as_ref().map(|d| &d.body), Some(Body::Html(_)));
                 let has_text = matches!(
                     self.decoded.as_ref().map(|d| &d.body),
                     Some(Body::Text(..) | Body::Table(..) | Body::Parameters(..))
@@ -1989,7 +2456,7 @@ impl Viewer {
                     self.alt_source.as_ref().map(|d| &d.body),
                     Some(Body::Text(..))
                 );
-                (has_text, self.code_wrap, false, has_text)
+                (has_text || is_html, self.code_wrap, false, has_text)
             }
             ViewSlot::Hex => (false, false, false, false),
             ViewSlot::Registry(id) => self
@@ -1997,15 +2464,32 @@ impl Viewer {
                 .get(id)
                 .map(|v| {
                     let c = v.capabilities();
-                    (c.wrappable, self.registry_wrap, c.zoomable, c.copyable)
+                    (
+                        c.wrappable,
+                        self.registry_wrap,
+                        c.zoomable && !v.has_own_hud(),
+                        c.copyable,
+                    )
                 })
                 .unwrap_or((false, false, false, false)),
             ViewSlot::Primary => match self.decoded.as_ref().map(|d| &d.body) {
                 Some(Body::Registry(v)) => {
                     let c = v.capabilities();
-                    (c.wrappable, self.registry_wrap, c.zoomable, c.copyable)
+                    (
+                        c.wrappable,
+                        self.registry_wrap,
+                        c.zoomable && !v.has_own_hud(),
+                        c.copyable,
+                    )
                 }
                 Some(Body::Text(_, false)) => (true, self.code_wrap, false, true),
+                Some(Body::Html(_)) => (true, self.code_wrap, false, false),
+                Some(Body::Book(book)) => (
+                    false,
+                    false,
+                    false,
+                    book.active_plain_text(&self.office).is_some(),
+                ),
                 Some(Body::Text(_, true) | Body::Table(..) | Body::Parameters(..)) => {
                     (false, false, false, true)
                 }
@@ -2090,6 +2574,9 @@ impl Viewer {
                 Some(Body::Text(text, _)) => Some((text.clone(), "Copied source")),
                 Some(Body::Table(_, text)) => Some((text.clone(), "Copied raw table")),
                 Some(Body::Parameters(_, text, _)) => Some((text.clone(), "Copied JSON")),
+                Some(Body::Book(book)) => book
+                    .active_plain_text(&self.office)
+                    .map(|text| (text, "Copied text")),
                 _ => None,
             },
             _ => None,
@@ -2104,11 +2591,8 @@ impl Viewer {
             return false;
         };
         let pills = self.build_view_pills();
-        if pills.is_empty() && !show_header && self.trail.is_empty() {
-            return false;
-        }
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
+        let show_archive_back = !self.trail.is_empty() && !self.host_owns_actions;
+        let show_actions_menu = !self.host_owns_actions;
         let searchable = self.active_supports_find();
         let (can_wrap, wrap_active, can_fit, can_copy) = self.active_view_capabilities();
         let has_json_datasets = self.active_slot == ViewSlot::Primary
@@ -2118,7 +2602,32 @@ impl Viewer {
             );
         let is_media = category(Path::new(&source.name())) == 8
             || self.native_document.as_ref().is_some_and(|d| d.media)
-            || matches!(self.decoded.as_ref().map(|d| &d.body), Some(Body::Wave(_)));
+            || match self.decoded.as_ref().map(|d| &d.body) {
+                Some(Body::Wave(_) | Body::Score(_)) => true,
+                Some(Body::Registry(v)) => {
+                    matches!(v.renderer_id(), "builtin.audio_wave" | "builtin.midi_score")
+                }
+                _ => false,
+            };
+        let is_hex_view = self.is_active_hex_view();
+        let has_any_right_action = is_media
+            || has_json_datasets
+            || can_wrap
+            || can_fit
+            || can_copy
+            || searchable
+            || (is_hex_view && self.file_meta.is_some());
+        if (pills.is_empty() && !show_header && !show_archive_back)
+            || (!show_header
+                && !show_archive_back
+                && !show_actions_menu
+                && pills.len() <= 1
+                && !has_any_right_action)
+        {
+            return false;
+        }
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let can_ext = self.external_pending.is_none();
         let name = source.name();
         let source_label = source.label();
@@ -2175,6 +2684,7 @@ impl Viewer {
         let mut do_external: Option<(Source, OpenWith)> = None;
         let mut do_copy_path = false;
         let mut do_open_info = false;
+        let active_slot = self.active_slot.clone();
 
         let bar = egui::Frame::new()
             .fill(p.header)
@@ -2191,7 +2701,7 @@ impl Viewer {
                         |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                if !self.trail.is_empty() {
+                                if show_archive_back {
                                     let back_btn = egui::Button::new(
                                         egui::RichText::new("← Archive")
                                             .size(11.5_f32)
@@ -2220,27 +2730,28 @@ impl Viewer {
                                     let max_name_w = if pills.is_empty() {
                                         ui.available_width().max(64.0_f32)
                                     } else if narrow_switcher {
-                                        (ui.available_width() * 0.30_f32).clamp(52.0_f32, 120.0_f32)
+                                        (ui.available_width() * 0.34_f32).clamp(64.0_f32, 140.0_f32)
                                     } else {
-                                        (ui.available_width() * 0.34_f32).clamp(68.0_f32, 220.0_f32)
+                                        (ui.available_width() * 0.42_f32).clamp(80.0_f32, 280.0_f32)
                                     };
+                                    let name_font =
+                                        egui::FontId::new(12.5_f32, theme::font_semibold());
+                                    let display_name = middle_elide_filename(
+                                        ui,
+                                        &name,
+                                        name_font.clone(),
+                                        (max_name_w - 6.0_f32).max(24.0_f32),
+                                    );
                                     let natural_w = ui
                                         .painter()
-                                        .layout_no_wrap(
-                                            name.clone(),
-                                            egui::FontId::proportional(12.5_f32),
-                                            p.text,
-                                        )
+                                        .layout_no_wrap(display_name.clone(), name_font, p.text)
                                         .size()
                                         .x
                                         + 6.0_f32;
                                     ui.add_sized(
                                         [natural_w.min(max_name_w), 20.0_f32],
                                         egui::Label::new(
-                                            egui::RichText::new(&name)
-                                                .size(12.5_f32)
-                                                .strong()
-                                                .color(p.text),
+                                            design::semibold(&display_name, 12.5_f32).color(p.text),
                                         )
                                         .truncate()
                                         .halign(egui::Align::Min),
@@ -2254,7 +2765,7 @@ impl Viewer {
                                 if narrow_switcher {
                                     let active_label = pills
                                         .iter()
-                                        .find(|(slot, _, _)| slot == &self.active_slot)
+                                        .find(|(slot, _, _)| slot == &active_slot)
                                         .map(|(_, label, _)| label.as_str())
                                         .unwrap_or_else(|| pills[0].1.as_str());
                                     let btn_label = format!("View: {active_label} ▾");
@@ -2264,10 +2775,7 @@ impl Viewer {
                                     let compact_btn = ui
                                         .add(
                                             egui::Button::new(
-                                                egui::RichText::new(btn_label)
-                                                    .size(11.5_f32)
-                                                    .strong()
-                                                    .color(fg),
+                                                design::semibold(btn_label, 11.5_f32).color(fg),
                                             )
                                             .fill(fill)
                                             .stroke(egui::Stroke::new(0.9_f32, stroke_col))
@@ -2289,20 +2797,17 @@ impl Viewer {
                                         .show(|ui| {
                                             ui.spacing_mut().item_spacing.y = 2.0_f32;
                                             for (slot, label, tip) in &pills {
-                                                let active = &self.active_slot == slot;
+                                                let active = &active_slot == slot;
                                                 let row_label = if active {
                                                     format!("✓  {label}")
                                                 } else {
                                                     format!("    {label}")
                                                 };
                                                 let rich = if active {
-                                                    egui::RichText::new(row_label)
-                                                        .size(12.0_f32)
-                                                        .strong()
+                                                    design::semibold(row_label, 12.0_f32)
                                                         .color(p.ink(p.accent))
                                                 } else {
-                                                    egui::RichText::new(row_label)
-                                                        .size(12.0_f32)
+                                                    design::medium(row_label, 12.0_f32)
                                                         .color(p.text)
                                                 };
                                                 let resp = ui
@@ -2333,7 +2838,7 @@ impl Viewer {
                                 } else {
                                     for &idx in &visible_indices {
                                         let (slot, label, tip) = &pills[idx];
-                                        let active = &self.active_slot == slot;
+                                        let active = &active_slot == slot;
                                         let fill = if active { p.selection } else { p.field };
                                         let fg = if active {
                                             p.ink_on(p.accent, fill)
@@ -2345,12 +2850,11 @@ impl Viewer {
                                         } else {
                                             p.hairline
                                         };
-                                        let mut rt = egui::RichText::new(label)
-                                            .size(11.5_f32)
-                                            .color(fg);
-                                        if active {
-                                            rt = rt.strong();
-                                        }
+                                        let rt = if active {
+                                            design::semibold(label, 11.5_f32).color(fg)
+                                        } else {
+                                            design::medium(label, 11.5_f32).color(fg)
+                                        };
                                         let resp = ui
                                             .add(
                                                 egui::Button::new(rt)
@@ -2373,14 +2877,12 @@ impl Viewer {
                                     if !overflow_indices.is_empty() {
                                         let more_lbl = format!("+{} ▾", overflow_indices.len());
                                         ui.menu_button(
-                                            egui::RichText::new(more_lbl)
-                                                .size(11.5_f32)
-                                                .color(p.muted),
+                                            design::medium(more_lbl, 11.5_f32).color(p.muted),
                                             |ui| {
                                                 ui.set_min_width(160.0_f32);
                                                 for &idx in &overflow_indices {
                                                     let (slot, label, tip) = &pills[idx];
-                                                    let active = &self.active_slot == slot;
+                                                    let active = &active_slot == slot;
                                                     if ui
                                                         .selectable_label(active, label)
                                                         .on_hover_text(tip)
@@ -2401,8 +2903,7 @@ impl Viewer {
                                 ui.spacing_mut().item_spacing.x = 4.0_f32;
                                 if is_media {
                                     let play_btn = egui::Button::new(
-                                        egui::RichText::new("▶ Play")
-                                            .size(11.0_f32)
+                                        design::semibold("▶ Play", 11.0_f32)
                                             .color(p.ink_on(p.accent, p.field)),
                                     )
                                     .fill(p.field)
@@ -2411,16 +2912,18 @@ impl Viewer {
                                     .min_size(egui::vec2(0.0_f32, 22.0_f32));
                                     if ui
                                         .add_enabled(can_ext, play_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("Play in external media player")
                                         .clicked()
                                     {
-                                        let how = if matches!(
-                                            self.decoded.as_ref().map(|d| &d.body),
-                                            Some(Body::Score(_))
-                                        ) {
-                                            OpenWith::Default
-                                        } else {
-                                            OpenWith::Player
+                                        let how = match self.decoded.as_ref().map(|d| &d.body) {
+                                            Some(Body::Score(_)) => OpenWith::Default,
+                                            Some(Body::Registry(v))
+                                                if v.renderer_id() == "builtin.midi_score" =>
+                                            {
+                                                OpenWith::Default
+                                            }
+                                            _ => OpenWith::Player,
                                         };
                                         do_external = Some((source.clone(), how));
                                     }
@@ -2465,19 +2968,20 @@ impl Viewer {
                                     trigger_copy = true;
                                 }
                                 if searchable
-                                    && slim_bar_btn(ui, "🔍", self.find_open, p)
+                                    && slim_bar_icon_btn(ui, theme::Icon::Search, self.find_open, p)
                                         .on_hover_text("Find in view (Ctrl+F)")
                                         .clicked()
                                 {
                                     toggle_find = true;
                                 }
 
+                                // Docked File Info & Provenance pill (never floats over document/code/notebook content)
+                                self.render_docked_info_pill(ui, bar_avail_w);
+
                                 // Overflow `[⋯]` popover menu: Actions, Open external, Copy path, Diagnostics, File info
+                                if show_actions_menu {
                                 ui.menu_button(
-                                    egui::RichText::new("⋯")
-                                        .size(13.0_f32)
-                                        .strong()
-                                        .color(p.muted),
+                                    design::semibold("⋯", 13.0_f32).color(p.muted),
                                     |ui| {
                                         ui.set_min_width(210.0_f32);
                                         if ui.button("Reload preview").clicked() {
@@ -2546,7 +3050,13 @@ impl Viewer {
                                             ui.menu_button("Diagnostics", |ui| {
                                                 ui.set_max_width(420.0_f32);
                                                 if let Some(ref fb) = fallback_diag {
-                                                    ui.strong("Native converter fallback");
+                                                    ui.label(
+                                                        design::semibold(
+                                                            "Native converter fallback",
+                                                            theme::SMALL_TEXT,
+                                                        )
+                                                        .color(p.text),
+                                                    );
                                                     egui::ScrollArea::vertical()
                                                         .id_salt("menu-fb-diag")
                                                         .max_height(120.0_f32)
@@ -2593,7 +3103,13 @@ impl Viewer {
                                                 }
                                                 if let Some(ref det) = details_copy {
                                                     ui.separator();
-                                                    ui.strong("Source & qualifications");
+                                                    ui.label(
+                                                        design::semibold(
+                                                            "Source & qualifications",
+                                                            theme::SMALL_TEXT,
+                                                        )
+                                                        .color(p.text),
+                                                    );
                                                     egui::ScrollArea::vertical()
                                                         .id_salt("menu-details-diag")
                                                         .max_height(140.0_f32)
@@ -2613,6 +3129,7 @@ impl Viewer {
                                         }
                                     },
                                 );
+                                }
                             });
                         },
                     );
@@ -2641,16 +3158,15 @@ impl Viewer {
         if trigger_copy {
             if self.is_active_registry_view() {
                 self.dispatch_registry_command(ViewCommand::Copy, ui.ctx());
-                self.toast = Some(("Copied".into(), Instant::now()));
+                self.toast = Some(("Copied".into(), Instant::now(), false));
             } else if let Some((text, msg)) = self.active_copyable_text() {
                 ui.ctx().copy_text(text);
-                self.toast = Some((msg.into(), Instant::now()));
+                self.toast = Some((msg.into(), Instant::now(), false));
             }
         }
         if toggle_find {
             if self.find_open {
                 self.dismiss_find();
-                self.dispatch_registry_command(ViewCommand::Find(String::new()), ui.ctx());
             } else {
                 self.focus_find();
             }
@@ -2663,13 +3179,14 @@ impl Viewer {
         }
         if do_copy_path {
             ui.ctx().copy_text(source_label);
-            self.toast = Some(("Copied path".into(), Instant::now()));
+            self.toast = Some(("Copied path".into(), Instant::now(), false));
         }
         if let Some((src, how)) = do_external {
             self.open_in(ui.ctx(), src, how);
         }
         if do_open_info {
             self.open_info_popover = true;
+            ui.ctx().request_repaint();
         }
         back
     }
@@ -2721,6 +3238,18 @@ impl Viewer {
             });
         let reg_status = self.active_registry_find_status();
         let is_reg = self.is_active_registry_view();
+        let table_status = (self.active_slot == ViewSlot::Primary)
+            .then(|| match self.decoded.as_ref().map(|d| &d.body) {
+                Some(Body::Table(rows, _)) => self.table.filter_match_count(rows),
+                _ => None,
+            })
+            .flatten();
+        let book_matches = (self.active_slot == ViewSlot::Primary)
+            .then(|| match self.decoded.as_ref().map(|d| &d.body) {
+                Some(Body::Book(book)) => book.find_match_count(&self.office),
+                _ => None,
+            })
+            .flatten();
 
         let status_label: Option<(String, bool)> = if let Some((total, line_no, _)) = text_match_info
         {
@@ -2730,11 +3259,17 @@ impl Viewer {
                 let cur = (self.find_match_idx % total) + 1;
                 Some((format!("{cur}/{total} · L{line_no}"), false))
             }
-        } else if let Some((cur, total)) = reg_status {
+        } else if let Some((cur, total)) = reg_status.or(table_status) {
             if total == 0 {
                 Some(("0/0".into(), true))
             } else {
                 Some((format!("{cur}/{total}"), false))
+            }
+        } else if let Some(total) = book_matches {
+            if total == 0 {
+                Some(("0/0".into(), true))
+            } else {
+                Some((format!("{total}"), false))
             }
         } else {
             None
@@ -2918,20 +3453,17 @@ impl Viewer {
 
         if close_find {
             self.dismiss_find();
-            self.dispatch_registry_command(ViewCommand::Find(String::new()), ui.ctx());
         }
         if step != 0 || query_changed || close_find {
             ui.ctx().request_repaint();
         }
     }
 
-    /// Sleek 22px bottom-right floating translucent info micro-pill (`14.2 KiB · UTF-8` + vector info icon)
-    /// opening a crisp File Info & Provenance Popover (0px permanent bottom strip!).
-    fn render_floating_info_pill(&mut self, ui: &mut egui::Ui, viewport_rect: egui::Rect) {
-        if self.source.is_none()
-            || viewport_rect.width() < 150.0_f32
-            || viewport_rect.height() < 60.0_f32
-        {
+    /// Docked 22px header-bar File Info & Provenance pill (`14.2 KiB · UTF-8` + vector info icon,
+    /// or compact icon-only button on narrow panes) opening a crisp File Info & Provenance Popover.
+    /// Docked directly in the slim chrome bar so it NEVER floats over document, notebook, hex, or diff content.
+    fn render_docked_info_pill(&mut self, ui: &mut egui::Ui, bar_avail_w: f32) {
+        if self.source.is_none() {
             return;
         }
         let Some(meta) = self.file_meta.clone() else {
@@ -2939,7 +3471,11 @@ impl Viewer {
         };
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let chips = self.active_registry_chips();
+        let source_name = self
+            .source
+            .as_ref()
+            .map(Source::name)
+            .unwrap_or_default();
         let source_label = self
             .source
             .as_ref()
@@ -2949,404 +3485,383 @@ impl Viewer {
             Some(Source::Snapshot { sha256, .. }) => Some(sha256.clone()),
             _ => None,
         };
-        let toast_msg = self.toast.as_ref().map(|(msg, _)| msg.clone());
-        if toast_msg.is_some() {
+        let toast_info = self
+            .toast
+            .as_ref()
+            .map(|(msg, _, is_err)| (msg.clone(), *is_err));
+        if toast_info.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
-        let decoded_note = self
-            .decoded
-            .as_ref()
-            .map(|d| d.note.clone())
-            .unwrap_or_default();
-        let fallback_diag = self.native_fallback_diag.clone();
-        let details_copy = self.details.clone();
-        let kind_label = self.preview_kind().to_owned();
 
+        if let Some((msg, is_err)) = &toast_info {
+            let tone = if *is_err { theme::ACCENT } else { theme::GREEN };
+            let t_bg = p
+                .panel
+                .lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.16_f32 });
+            let t_fg = p.ink_on(tone, t_bg);
+            egui::Frame::new()
+                .fill(t_bg)
+                .stroke(egui::Stroke::new(0.75_f32, t_fg.gamma_multiply(0.45_f32)))
+                .corner_radius(11)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(t_fg),
+                    );
+                });
+        }
+
+        let compact = bar_avail_w < 560.0_f32;
         let pill_summary = format!("{} · {}", size_label(meta.size), meta.encoding);
-        let measured_summary_w = egui::WidgetText::from(
-            egui::RichText::new(&pill_summary)
-                .monospace()
-                .size(10.5_f32),
-        )
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        )
-        .size()
-        .x;
-        // Left padding (10px) + summary text + gap (6px) + 11x11 vector info icon centered at right - 11px (16.5px).
-        let ideal_pill_w = (measured_summary_w + 33.0_f32)
-            .ceil()
-            .clamp(86.0_f32, 260.0_f32);
-        let toast_w = toast_msg.as_ref().map_or(0.0_f32, |m| {
-            ui.painter()
-                .layout_no_wrap(m.clone(), egui::FontId::monospace(10.5_f32), p.text)
-                .size()
-                .x
-                + 24.0_f32
-        });
-        let max_total_w = (viewport_rect.width() - 20.0_f32).max(86.0_f32);
-        let show_toast = toast_msg.is_some() && max_total_w >= toast_w + 96.0_f32;
-        let effective_toast_w = if show_toast { toast_w } else { 0.0_f32 };
-        let alloc_pill_w = ideal_pill_w.min((max_total_w - effective_toast_w).max(86.0_f32));
-        let total_w = (alloc_pill_w + effective_toast_w).min(max_total_w);
         let pill_h = INFO_PILL_HEIGHT_PX;
-        let anchor_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                (viewport_rect.right() - 12.0_f32 - total_w).max(viewport_rect.left() + 8.0_f32),
-                viewport_rect.bottom() - 10.0_f32 - pill_h,
-            ),
-            egui::vec2(total_w, pill_h),
-        );
+        let alloc_pill_w = if compact {
+            24.0_f32
+        } else {
+            let measured_summary_w = egui::WidgetText::from(
+                egui::RichText::new(&pill_summary)
+                    .monospace()
+                    .size(10.5_f32),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .x;
+            (measured_summary_w + 30.0_f32)
+                .ceil()
+                .clamp(82.0_f32, 220.0_f32)
+        };
+
         let info_popup_id = ui.id().with(("artifact-file-info-popover", self.instance_id));
         let popup_open = egui::Popup::is_id_open(ui.ctx(), info_popup_id);
         let mut copied_toast: Option<String> = None;
 
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .id_salt(("artifact-info-pill-scope", self.instance_id))
-                .max_rect(anchor_rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
+        let (pill_rect, pill_resp) =
+            ui.allocate_exact_size(egui::vec2(alloc_pill_w, pill_h), egui::Sense::click());
+        pill_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("File info: {pill_summary}"),
+            )
+        });
 
-                let (pill_rect, pill_resp) = ui.allocate_exact_size(
-                    egui::vec2(alloc_pill_w, pill_h),
-                    egui::Sense::click(),
-                );
-                pill_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        true,
-                        format!("File info: {pill_summary}"),
-                    )
+        let hovered = pill_resp.hovered();
+        let pill_bg = if popup_open {
+            p.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 })
+        } else if hovered {
+            p.hover
+        } else {
+            p.field
+        };
+        let pill_border = if popup_open || pill_resp.has_focus() {
+            p.accent
+        } else if hovered {
+            p.border
+        } else {
+            p.hairline
+        };
+        let text_col = if hovered || popup_open {
+            p.ink_on(p.text, pill_bg)
+        } else {
+            p.ink_on(p.muted, pill_bg)
+        };
+        let icon_col = if hovered || popup_open {
+            p.ink_on(p.accent, pill_bg)
+        } else {
+            p.ink_on(p.muted, pill_bg)
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            pill_rect,
+            egui::CornerRadius::same(11),
+            pill_bg,
+            egui::Stroke::new(0.8_f32, pill_border),
+            egui::StrokeKind::Inside,
+        );
+
+        let cy = pill_rect.center().y;
+        if compact {
+            let icon_rect = egui::Rect::from_center_size(
+                pill_rect.center(),
+                egui::vec2(11.0_f32, 11.0_f32),
+            );
+            paint_info_icon(painter, icon_rect, icon_col);
+        } else {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(pill_rect.right() - 10.5_f32, cy),
+                egui::vec2(11.0_f32, 11.0_f32),
+            );
+            let text_x = pill_rect.left() + 9.0_f32;
+            let text_max_w = (icon_rect.left() - 5.0_f32 - text_x).max(16.0_f32);
+            let summary_galley = egui::WidgetText::from(
+                egui::RichText::new(&pill_summary)
+                    .monospace()
+                    .size(10.5_f32),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                text_max_w,
+                egui::FontSelection::Default,
+            );
+            painter.galley(
+                egui::pos2(text_x, cy - summary_galley.size().y * 0.5_f32),
+                summary_galley,
+                text_col,
+            );
+            paint_info_icon(painter, icon_rect, icon_col);
+        }
+
+        let pill_resp = pill_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("File info & provenance ({pill_summary})"));
+
+        if self.open_info_popover {
+            egui::Popup::open_id(ui.ctx(), info_popup_id);
+            self.open_info_popover = false;
+        }
+
+        let pop_w = 328.0_f32.min((ui.ctx().content_rect().width() - 28.0_f32).max(200.0_f32));
+        egui::Popup::from_toggle_button_response(&pill_resp)
+            .id(info_popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(pop_w)
+            .show(|ui| {
+                // Lazily collect registry metadata chips & diagnostics only while popover is open.
+                let chips = self.active_registry_chips();
+                let decoded_note = self
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.note.clone())
+                    .unwrap_or_default();
+                let fallback_diag = self.native_fallback_diag.clone();
+                let details_copy = self.details.clone();
+                let kind_label = self.preview_kind().to_owned();
+
+                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                let fmt_tag = if meta.format_id.is_empty() {
+                    meta.probe.presentation.tag.to_owned()
+                } else {
+                    meta.format_id.to_uppercase()
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    format_tag_pill(
+                        ui,
+                        &fmt_tag,
+                        meta.probe.presentation.color,
+                        p,
+                        dark,
+                    );
+                    ui.label(
+                        design::semibold(meta.probe.presentation.display_name, 12.5_f32)
+                            .color(p.text),
+                    );
                 });
-
-                let hovered = pill_resp.hovered();
-                let glass_bg = if dark {
-                    egui::Color32::from_rgba_unmultiplied(
-                        28,
-                        30,
-                        34,
-                        if hovered || popup_open { 240 } else { 224 },
+                if !source_name.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            design::semibold(&source_name, 12.0_f32).color(p.text),
+                        )
+                        .wrap()
+                        .selectable(true),
                     )
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(
-                        249,
-                        247,
-                        241,
-                        if hovered || popup_open { 246 } else { 232 },
-                    )
-                };
-                let glass_border = if popup_open || pill_resp.has_focus() {
-                    p.accent
-                } else if hovered {
-                    p.muted
-                } else if dark {
-                    egui::Color32::from_rgba_unmultiplied(84, 88, 94, 175)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(178, 173, 162, 185)
-                };
-                let text_col = if hovered || popup_open {
-                    p.ink_on(p.text, glass_bg)
-                } else {
-                    p.ink_on(p.muted, glass_bg)
-                };
-                let icon_col = if hovered || popup_open {
-                    p.ink_on(p.accent, glass_bg)
-                } else {
-                    p.ink_on(p.muted, glass_bg)
-                };
-
-                let painter = ui.painter();
-                painter.rect(
-                    pill_rect,
-                    egui::CornerRadius::same(11),
-                    glass_bg,
-                    egui::Stroke::new(0.85_f32, glass_border),
-                    egui::StrokeKind::Inside,
-                );
-
-                let cy = pill_rect.center().y;
-                let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(pill_rect.right() - 11.0_f32, cy),
-                    egui::vec2(11.0_f32, 11.0_f32),
-                );
-                let text_x = pill_rect.left() + 10.0_f32;
-                let text_max_w = (icon_rect.left() - 6.0_f32 - text_x).max(16.0_f32);
-                let summary_galley = egui::WidgetText::from(
-                    egui::RichText::new(&pill_summary)
-                        .monospace()
-                        .size(10.5_f32),
-                )
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Truncate),
-                    text_max_w,
-                    egui::FontSelection::Default,
-                );
-                painter.galley(
-                    egui::pos2(text_x, cy - summary_galley.size().y * 0.5_f32),
-                    summary_galley,
-                    text_col,
-                );
-                paint_info_icon(painter, icon_rect, icon_col);
-
-                let pill_resp = pill_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("File info, encoding, converter & provenance");
-
-                if show_toast {
-                    if let Some(msg) = &toast_msg {
-                        let t_bg = p
-                            .panel
-                            .lerp_to_gamma(theme::GREEN, if dark { 0.24_f32 } else { 0.16_f32 });
-                        let t_fg = p.ink_on(theme::GREEN, t_bg);
-                        egui::Frame::new()
-                            .fill(t_bg)
-                            .stroke(egui::Stroke::new(0.75_f32, t_fg.gamma_multiply(0.45_f32)))
-                            .corner_radius(11)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .monospace()
-                                        .size(10.5_f32)
-                                        .color(t_fg),
-                                );
-                            });
-                    }
+                    .on_hover_text(&source_label);
                 }
+                ui.separator();
 
-                if self.open_info_popover {
-                    egui::Popup::open_id(ui.ctx(), info_popup_id);
-                    self.open_info_popover = false;
-                }
-
-                let pop_w = 328.0_f32.min((ui.ctx().content_rect().width() - 28.0_f32).max(200.0_f32));
-                egui::Popup::from_toggle_button_response(&pill_resp)
-                    .id(info_popup_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .width(pop_w)
-                    .show(|ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0_f32;
-                        let fmt_tag = if meta.format_id.is_empty() {
-                            meta.probe.presentation.tag.to_owned()
-                        } else {
-                            meta.format_id.to_uppercase()
-                        };
+                egui::Grid::new(("file-info-grid", self.instance_id))
+                    .num_columns(2)
+                    .spacing([10.0_f32, 4.0_f32])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Confidence").size(11.0_f32).color(p.muted));
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            format_tag_pill(
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            viewer_pill(
                                 ui,
-                                &fmt_tag,
-                                meta.probe.presentation.color,
+                                meta.probe.confidence.short_label(),
+                                p.accent,
                                 p,
-                                dark,
                             );
-                            ui.label(
-                                egui::RichText::new(meta.probe.presentation.display_name)
-                                    .strong()
-                                    .size(12.5_f32)
-                                    .color(p.text),
-                            );
-                        });
-                        ui.separator();
-
-                        egui::Grid::new(("file-info-grid", self.instance_id))
-                            .num_columns(2)
-                            .spacing([10.0_f32, 4.0_f32])
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new("Confidence").size(11.0_f32).color(p.muted));
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                    viewer_pill(
-                                        ui,
-                                        meta.probe.confidence.short_label(),
-                                        p.accent,
-                                        p,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(
-                                                meta.probe.confidence.description(),
-                                            )
-                                            .size(11.0_f32)
-                                            .color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                                ui.end_row();
-
-                                ui.label(egui::RichText::new("Size").size(11.0_f32).color(p.muted));
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} ({} bytes)",
-                                        size_label(meta.size),
-                                        format_u64(meta.size)
-                                    ))
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(p.text),
-                                );
-                                ui.end_row();
-
-                                ui.label(egui::RichText::new("Encoding").size(11.0_f32).color(p.muted));
-                                let enc_text = if meta.line_ending.is_empty() {
-                                    meta.encoding.to_owned()
-                                } else {
-                                    format!("{} · {}", meta.encoding, meta.line_ending)
-                                };
-                                ui.label(
-                                    egui::RichText::new(enc_text)
-                                        .monospace()
-                                        .size(11.0_f32)
-                                        .color(p.text),
-                                );
-                                ui.end_row();
-
-                                ui.label(egui::RichText::new("Viewer").size(11.0_f32).color(p.muted));
-                                let viewer_desc = match &meta.converter_label {
-                                    Some(conv) if conv != &kind_label => {
-                                        format!("{kind_label} ({conv})")
-                                    }
-                                    _ => kind_label.clone(),
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(viewer_desc)
-                                            .size(11.0_f32)
-                                            .color(p.text),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.end_row();
-
-                                ui.label(egui::RichText::new("Provenance").size(11.0_f32).color(p.muted));
-                                if let Some(ref sha) = snapshot_sha {
-                                    let short = &sha[..sha.len().min(16)];
-                                    let sha_btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(format!("sha256:{short}…"))
-                                                    .monospace()
-                                                    .size(11.0_f32)
-                                                    .color(p.ink_on(theme::GREEN, p.field)),
-                                            )
-                                            .fill(p.field)
-                                            .stroke(egui::Stroke::new(0.75_f32, p.hairline))
-                                            .corner_radius(4),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!(
-                                            "Verified SHA-256 (click to copy)\n{sha}"
-                                        ));
-                                    if sha_btn.clicked() {
-                                        ui.ctx().copy_text(sha.clone());
-                                        copied_toast = Some("Copied SHA-256".into());
-                                    }
-                                } else {
-                                    let prov_btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(&meta.provenance)
-                                                    .monospace()
-                                                    .size(11.0_f32)
-                                                    .color(p.text),
-                                            )
-                                            .frame(false)
-                                            .truncate(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("{source_label}\nClick to copy path"));
-                                    if prov_btn.clicked() {
-                                        ui.ctx().copy_text(source_label.clone());
-                                        copied_toast = Some("Copied path".into());
-                                    }
-                                }
-                                ui.end_row();
-                            });
-
-                        if !chips.is_empty() {
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                                for chip in &chips {
-                                    let col = chip.tone.unwrap_or(p.muted);
-                                    viewer_pill(ui, &chip.label, col, p);
-                                }
-                            });
-                        }
-
-                        if !decoded_note.is_empty() {
-                            ui.separator();
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&decoded_note)
+                                    egui::RichText::new(meta.probe.confidence.description())
                                         .size(11.0_f32)
                                         .color(p.muted),
                                 )
-                                .wrap()
-                                .selectable(true),
+                                .wrap(),
                             );
+                        });
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Size").size(11.0_f32).color(p.muted));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({} bytes)",
+                                size_label(meta.size),
+                                format_u64(meta.size)
+                            ))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.text),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Encoding").size(11.0_f32).color(p.muted));
+                        let enc_text = if meta.line_ending.is_empty() {
+                            meta.encoding.to_owned()
+                        } else {
+                            format!("{} · {}", meta.encoding, meta.line_ending)
+                        };
+                        ui.label(
+                            egui::RichText::new(enc_text)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.text),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Viewer").size(11.0_f32).color(p.muted));
+                        let viewer_desc = match &meta.converter_label {
+                            Some(conv) if conv != &kind_label => {
+                                format!("{kind_label} ({conv})")
+                            }
+                            _ => kind_label.clone(),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(viewer_desc)
+                                    .size(11.0_f32)
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Provenance").size(11.0_f32).color(p.muted));
+                        if let Some(ref sha) = snapshot_sha {
+                            let short = &sha[..sha.len().min(16)];
+                            let sha_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("sha256:{short}…"))
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(p.ink_on(theme::GREEN, p.field)),
+                                    )
+                                    .fill(p.field)
+                                    .stroke(egui::Stroke::new(0.75_f32, p.hairline))
+                                    .corner_radius(4),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Verified SHA-256 (click to copy)\n{sha}"
+                                ));
+                            if sha_btn.clicked() {
+                                ui.ctx().copy_text(sha.clone());
+                                copied_toast = Some("Copied SHA-256".into());
+                            }
+                        } else {
+                            let prov_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(&meta.provenance)
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(p.text),
+                                    )
+                                    .frame(false)
+                                    .truncate(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{source_label}\nClick to copy path"));
+                            if prov_btn.clicked() {
+                                ui.ctx().copy_text(source_label.clone());
+                                copied_toast = Some("Copied path".into());
+                            }
                         }
-                        if let Some(ref fb) = fallback_diag {
-                            ui.separator();
-                            ui.collapsing("Native fallback diagnostics", |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("info-pop-fb")
-                                    .max_height(110.0_f32)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(fb)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    });
-                            });
-                        }
-                        if let Some(ref det) = details_copy {
-                            ui.separator();
-                            ui.collapsing("Source & qualifications", |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("info-pop-det")
-                                    .max_height(120.0_f32)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(det)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    });
-                            });
+                        ui.end_row();
+                    });
+
+                if !chips.is_empty() {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        for chip in &chips {
+                            let col = chip.tone.unwrap_or(p.muted);
+                            viewer_pill(ui, &chip.label, col, p);
                         }
                     });
-            },
-        );
+                }
+
+                if !decoded_note.is_empty() {
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&decoded_note)
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                }
+                if let Some(ref fb) = fallback_diag {
+                    ui.separator();
+                    ui.collapsing("Native fallback diagnostics", |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("info-pop-fb")
+                            .max_height(110.0_f32)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fb)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    });
+                }
+                if let Some(ref det) = details_copy {
+                    ui.separator();
+                    ui.collapsing("Source & qualifications", |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("info-pop-det")
+                            .max_height(120.0_f32)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(det)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    });
+                }
+            });
 
         if let Some(msg) = copied_toast {
-            self.toast = Some((msg, Instant::now()));
+            self.toast = Some((msg, Instant::now(), false));
         }
     }
 
-    fn compute_hud_safe_zones(
-        &self,
-        ui: &egui::Ui,
-        viewport_rect: egui::Rect,
-    ) -> renderers::shell::HudSafeZones {
+    fn compute_hud_safe_zones(&self, viewport_rect: egui::Rect) -> renderers::shell::HudSafeZones {
         let find_visible = self.find_open
             && viewport_rect.width() >= 160.0_f32
             && viewport_rect.height() >= 44.0_f32;
@@ -3356,54 +3871,10 @@ impl Viewer {
             0.0_f32
         };
 
-        let (bottom_right_width, bottom_right_height) = if self.source.is_some()
-            && viewport_rect.width() >= 150.0_f32
-            && viewport_rect.height() >= 60.0_f32
-        {
-            if let Some(meta) = &self.file_meta {
-                let p = theme::palette(ui);
-                let pill_summary = format!("{} · {}", size_label(meta.size), meta.encoding);
-                let measured_summary_w = egui::WidgetText::from(
-                    egui::RichText::new(&pill_summary)
-                        .monospace()
-                        .size(10.5_f32),
-                )
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::FontSelection::Default,
-                )
-                .size()
-                .x;
-                let ideal_pill_w = (measured_summary_w + 33.0_f32)
-                    .ceil()
-                    .clamp(86.0_f32, 260.0_f32);
-                let toast_w = self.toast.as_ref().map_or(0.0_f32, |(msg, _)| {
-                    ui.painter()
-                        .layout_no_wrap(msg.clone(), egui::FontId::monospace(10.5_f32), p.text)
-                        .size()
-                        .x
-                        + 24.0_f32
-                });
-                let max_total_w = (viewport_rect.width() - 20.0_f32).max(86.0_f32);
-                let show_toast = self.toast.is_some() && max_total_w >= toast_w + 96.0_f32;
-                let effective_toast_w = if show_toast { toast_w } else { 0.0_f32 };
-                let alloc_pill_w =
-                    ideal_pill_w.min((max_total_w - effective_toast_w).max(86.0_f32));
-                let total_w = (alloc_pill_w + effective_toast_w).min(max_total_w);
-                (total_w + 12.0_f32, INFO_PILL_HEIGHT_PX + 10.0_f32)
-            } else {
-                (0.0_f32, 0.0_f32)
-            }
-        } else {
-            (0.0_f32, 0.0_f32)
-        };
-
         renderers::shell::HudSafeZones {
             top_right_inset,
-            bottom_right_width,
-            bottom_right_height,
+            bottom_right_width: 0.0_f32,
+            bottom_right_height: 0.0_f32,
         }
     }
 
@@ -3429,8 +3900,6 @@ impl Viewer {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.dismiss_find();
-            self.dispatch_registry_command(ViewCommand::Find(String::new()), ui.ctx());
-            ui.ctx().request_repaint();
         }
 
         // Single sleek 32px unified hairline bar (replaces giant 55px serif header + card chrome).
@@ -3456,12 +3925,54 @@ impl Viewer {
             });
         }
         if let Some(error) = self.external_error.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
-                if ui.small_button("Dismiss").clicked() {
-                    self.external_error = None;
-                }
-            });
+            let p = theme::palette(ui);
+            let dark = ui.visuals().dark_mode;
+            let bg = p
+                .panel
+                .lerp_to_gamma(theme::ACCENT, if dark { 0.18_f32 } else { 0.10_f32 });
+            let fg = p.ink_on(theme::ACCENT, bg);
+            let bar = egui::Frame::new()
+                .fill(bg)
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(1.0_f32));
+                    egui::Sides::new()
+                        .height(20.0_f32)
+                        .shrink_left()
+                        .spacing(8.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        design::medium(&error, 11.5_f32).color(fg),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Dismiss")
+                                                .size(11.0_f32)
+                                                .color(fg),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.external_error = None;
+                                }
+                            },
+                        );
+                });
+            let r = bar.response.rect;
+            ui.painter().line_segment(
+                [r.left_bottom(), r.right_bottom()],
+                egui::Stroke::new(1.0_f32, p.hairline),
+            );
         }
         if self.active_slot != ViewSlot::Primary {
             if let Some(diag) = self.native_fallback_diag.clone() {
@@ -3530,7 +4041,7 @@ impl Viewer {
         // Native document page controls (only when Primary view is active and document has pages/layers)
         if self.active_slot == ViewSlot::Primary {
             if let Some(document) = self.native_document() {
-                let has_page_controls = document.pdf_count().is_some()
+                let has_page_controls = document.pdf_count().is_some_and(|c| c > 1)
                     || document.layers.is_some()
                     || document.labels.len() > 1;
                 if has_page_controls {
@@ -3542,7 +4053,7 @@ impl Viewer {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width().max(1.0_f32));
                             ui.horizontal_wrapped(|ui| {
-                                if let Some(count) = document.pdf_count() {
+                                if let Some(count) = document.pdf_count().filter(|&c| c > 1) {
                                     let mut number = page + 1;
                                     ui.push_id(("page-reader", self.serial), |ui| {
                                         page_view::navigation(
@@ -3610,12 +4121,13 @@ impl Viewer {
         // with 0px vertical shift across ALL slots (Primary, Registry, Source, Hex), and publish
         // the shared 4-zone HUD safe-zone contract so canvas-first viewers never collide with them.
         let viewport_rect = ui.available_rect_before_wrap();
-        let safe_zones = self.compute_hud_safe_zones(ui, viewport_rect);
-        publish_hud_safe_zones(ui.ctx(), safe_zones);
+        let safe_zones = self.compute_hud_safe_zones(viewport_rect);
+        renderers::shell::set_hud_safe_zones(ui.ctx(), safe_zones);
         self.render_preview_body(ui);
-        publish_hud_safe_zones(ui.ctx(), renderers::shell::HudSafeZones::default());
-        self.render_find_overlay(ui, viewport_rect);
-        self.render_floating_info_pill(ui, viewport_rect);
+        renderers::shell::set_hud_safe_zones(ui.ctx(), renderers::shell::HudSafeZones::default());
+        if self.active_supports_find() {
+            self.render_find_overlay(ui, viewport_rect);
+        }
     }
 
     fn render_preview_body(&mut self, ui: &mut egui::Ui) {
@@ -3709,10 +4221,22 @@ impl Viewer {
                             .map(|s| extension(Path::new(&s.name())))
                             .unwrap_or_default();
                         let serial = self.serial;
-                        match self.decoded.as_ref().map(|d| &d.body) {
+                        let html_id = format!("html-{}-{}", self.instance_id, self.serial);
+                        let html_query = if self.find_open {
+                            self.find_query.as_str()
+                        } else {
+                            ""
+                        };
+                        match self.decoded.as_mut().map(|d| &mut d.body) {
                             Some(Body::Html(doc)) => {
                                 let mut show_src = true;
-                                doc.show(ui, &mut show_src, &mut self.text_page);
+                                doc.show_hosted(
+                                    ui,
+                                    &html_id,
+                                    &mut show_src,
+                                    html_query,
+                                    self.code_wrap,
+                                );
                                 if !show_src {
                                     deferred_switch = Some(ViewSlot::Primary);
                                 }
@@ -3725,6 +4249,7 @@ impl Viewer {
                                     serial,
                                     &mut self.text_page,
                                     self.code_wrap,
+                                    Some(&self.primary_text_line_starts),
                                 );
                             }
                             Some(Body::Table(_, text)) => {
@@ -3735,6 +4260,7 @@ impl Viewer {
                                     serial,
                                     &mut self.text_page,
                                     self.code_wrap,
+                                    Some(&self.primary_text_line_starts),
                                 );
                             }
                             Some(Body::Parameters(_, text, _)) => {
@@ -3745,6 +4271,7 @@ impl Viewer {
                                     serial,
                                     &mut self.text_page,
                                     self.code_wrap,
+                                    Some(&self.primary_text_line_starts),
                                 );
                             }
                             _ => {
@@ -3761,11 +4288,13 @@ impl Viewer {
                                                 serial,
                                                 &mut self.text_page,
                                                 self.code_wrap,
+                                                Some(&self.alt_source_line_starts),
                                             );
                                         }
                                         Body::Bytes(page) => {
-                                            let mut text_mode = true;
-                                            if let Some(index) = page.ui(ui, &mut text_mode) {
+                                            if let Some(index) =
+                                                page.ui(ui, &mut self.alt_source_text)
+                                            {
                                                 deferred_alt_byte_page = Some((
                                                     page.file.clone(),
                                                     index,
@@ -3781,12 +4310,14 @@ impl Viewer {
                     }
                     ViewSlot::Registry(id) => {
                         if let Some(view) = self.alt_views.get_mut(&id) {
-                            if self.find_open && self.find_query != self.last_dispatched_find {
-                                view.on_command(
-                                    ViewCommand::Find(self.find_query.clone()),
-                                    ui.ctx(),
-                                );
-                                self.last_dispatched_find = self.find_query.clone();
+                            let desired = if self.find_open {
+                                self.find_query.as_str()
+                            } else {
+                                ""
+                            };
+                            if desired != self.last_dispatched_find {
+                                view.on_command(ViewCommand::Find(desired.to_owned()), ui.ctx());
+                                self.last_dispatched_find = desired.to_owned();
                             }
                             view.ui(ui, &mut deferred_actions);
                         }
@@ -3824,6 +4355,7 @@ impl Viewer {
                     self.alt_views.remove(id);
                 } else if target == ViewSlot::Source {
                     self.alt_source = None;
+                    self.alt_source_line_starts.clear();
                 } else if target == ViewSlot::Hex {
                     self.alt_hex = None;
                 }
@@ -3945,23 +4477,6 @@ impl Viewer {
                         )
                         .color(p.muted),
                     );
-                    ui.add_space(10.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        for tag in [
-                            "CSV / BOM",
-                            "CODE / JSON",
-                            "NOTEBOOK",
-                            "DIFF / DIAGRAM",
-                            "SVG / PNG",
-                            "GERBER / CAD",
-                            "MARKDOWN",
-                            "PDF",
-                            "3D MESH",
-                            "ARCHIVES",
-                        ] {
-                            viewer_pill(ui, tag, p.muted, p);
-                        }
-                    });
                 });
             design::specimen_card_chrome(
                 ui.painter(),
@@ -4007,21 +4522,31 @@ impl Viewer {
         if let Some(decoded) = self.decoded.as_mut() {
             match &mut decoded.body {
                 Body::Registry(view) => {
-                    if self.find_open && self.find_query != self.last_dispatched_find {
-                        view.on_command(ViewCommand::Find(self.find_query.clone()), ui.ctx());
-                        self.last_dispatched_find = self.find_query.clone();
+                    let desired = if self.find_open {
+                        self.find_query.as_str()
+                    } else {
+                        ""
+                    };
+                    if desired != self.last_dispatched_find {
+                        view.on_command(ViewCommand::Find(desired.to_owned()), ui.ctx());
+                        self.last_dispatched_find = desired.to_owned();
                     }
                     view.ui(ui, &mut shell_actions);
                 }
                 Body::Animation(sequence) => {
+                    let default_white = !ui.visuals().dark_mode;
+                    let mut white = self.white_paper.unwrap_or(default_white);
                     sequence.ui(
                         ui,
                         &mut self.animation,
                         &mut self.texture,
                         &mut self.image_zoom,
                         &mut self.image_pan,
-                        &mut self.white_paper,
+                        &mut white,
                     );
+                    if white != self.white_paper.unwrap_or(default_white) {
+                        self.white_paper = Some(white);
+                    }
                 }
                 Body::Image(_, info) | Body::UploadedImage(info) => {
                     image_preview_mat(
@@ -4033,7 +4558,7 @@ impl Viewer {
                         info,
                         self.orientation,
                     );
-                    self.white_paper = self.image_mat == ImageMat::Paper;
+                    self.white_paper = Some(self.image_mat == ImageMat::Paper);
                 }
                 Body::Native(_) => {
                     image_preview_mat(
@@ -4045,7 +4570,7 @@ impl Viewer {
                         &self.native_info,
                         self.orientation,
                     );
-                    self.white_paper = self.image_mat == ImageMat::Paper;
+                    self.white_paper = Some(self.image_mat == ImageMat::Paper);
                 }
                 Body::Mesh(mesh) => deferred_mesh = Some(Arc::clone(mesh)),
                 Body::Wasm(module, size) => {
@@ -4081,6 +4606,7 @@ impl Viewer {
                             }
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.wasm_filter)
+                                    .id(ui.make_persistent_id(("wasm-symbol-filter", self.instance_id)))
                                     .hint_text("Filter symbols…")
                                     .desired_width(180.0_f32),
                             );
@@ -4091,221 +4617,321 @@ impl Viewer {
                         });
                     });
                     ui.add_space(6.0_f32);
-                    let filter_q = self.wasm_filter.trim().to_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt(("module-interface", self.serial))
-                        .auto_shrink([false, false])
+                    let filter_trimmed = self.wasm_filter.trim();
+                    let wasm_dirty = self.wasm_cache.serial != self.serial
+                        || self.wasm_cache.filter != filter_trimmed
+                        || self.wasm_cache.sort != self.wasm_sort;
+                    if wasm_dirty {
+                        let filter_q = filter_trimmed.to_lowercase();
+                        self.wasm_cache.rows.clear();
+                        for (is_imports, entries) in [
+                            (false, &module.exports),
+                            (true, &module.imports),
+                        ] {
+                            let mut indices: Vec<usize> = entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (n, k))| {
+                                    filter_q.is_empty()
+                                        || n.to_lowercase().contains(&filter_q)
+                                        || k.to_lowercase().contains(&filter_q)
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            match self.wasm_sort {
+                                WasmSort::NameAsc => {
+                                    indices.sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0))
+                                }
+                                WasmSort::NameDesc => {
+                                    indices.sort_by(|&a, &b| entries[b].0.cmp(&entries[a].0))
+                                }
+                                WasmSort::KindAsc => indices.sort_by(|&a, &b| {
+                                    entries[a]
+                                        .1
+                                        .cmp(&entries[b].1)
+                                        .then(entries[a].0.cmp(&entries[b].0))
+                                }),
+                                WasmSort::KindDesc => indices.sort_by(|&a, &b| {
+                                    entries[b]
+                                        .1
+                                        .cmp(&entries[a].1)
+                                        .then(entries[a].0.cmp(&entries[b].0))
+                                }),
+                            }
+                            self.wasm_cache.rows.push(WasmRow::Header {
+                                is_imports,
+                                count: indices.len(),
+                            });
+                            if indices.is_empty() {
+                                self.wasm_cache.rows.push(WasmRow::Empty {
+                                    is_imports,
+                                    total_empty: entries.is_empty(),
+                                });
+                            } else {
+                                for (row_idx, entry_idx) in indices.into_iter().enumerate() {
+                                    self.wasm_cache.rows.push(WasmRow::Symbol {
+                                        is_imports,
+                                        entry_idx,
+                                        row_idx,
+                                    });
+                                }
+                            }
+                        }
+                        self.wasm_cache.serial = self.serial;
+                        self.wasm_cache.filter = filter_trimmed.to_owned();
+                        self.wasm_cache.sort = self.wasm_sort;
+                    }
+
+                    const WASM_ROW_H: f32 = 30.0_f32;
+                    let mut next_sort: Option<WasmSort> = None;
+                    let frame = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(0)
                         .show(ui, |ui| {
-                            for (section_idx, (heading, entries)) in [
-                                ("Exports", &module.exports),
-                                ("Imports", &module.imports),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                if section_idx > 0 {
-                                    ui.add_space(10.0_f32);
-                                }
-                                let mut filtered: Vec<(&str, &str)> = entries
-                                    .iter()
-                                    .filter(|(n, k)| {
-                                        filter_q.is_empty()
-                                            || n.to_lowercase().contains(&filter_q)
-                                            || k.to_lowercase().contains(&filter_q)
-                                    })
-                                    .map(|(n, k)| (n.as_str(), k.as_str()))
-                                    .collect();
-                                match self.wasm_sort {
-                                    WasmSort::NameAsc => filtered.sort_by(|a, b| a.0.cmp(b.0)),
-                                    WasmSort::NameDesc => filtered.sort_by(|a, b| b.0.cmp(a.0)),
-                                    WasmSort::KindAsc => {
-                                        filtered.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)))
-                                    }
-                                    WasmSort::KindDesc => {
-                                        filtered.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)))
-                                    }
-                                }
-                                let frame = egui::Frame::new()
-                                    .fill(p.panel)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(6)
-                                    .inner_margin(0)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width().max(1.0_f32));
-                                        // Table header bar
-                                        egui::Frame::new()
-                                            .fill(p.header)
-                                            .inner_margin(egui::Margin::symmetric(10, 6))
-                                            .show(ui, |ui| {
-                                                let cur_sort = self.wasm_sort;
-                                                let (left_sort, right_sort) = egui::Sides::new()
-                                                    .height(20.0_f32)
-                                                    .shrink_left()
-                                                    .spacing(8.0_f32)
-                                                    .show(
-                                                        ui,
-                                                        |ui| -> Option<WasmSort> {
-                                                            let name_lbl = match cur_sort {
-                                                                WasmSort::NameAsc => {
-                                                                    format!(
-                                                                        "{heading} ({})  ▲",
-                                                                        filtered.len()
-                                                                    )
-                                                                }
-                                                                WasmSort::NameDesc => {
-                                                                    format!(
-                                                                        "{heading} ({})  ▼",
-                                                                        filtered.len()
-                                                                    )
-                                                                }
-                                                                _ => format!(
-                                                                    "{heading} ({})",
-                                                                    filtered.len()
-                                                                ),
-                                                            };
-                                                            if ui
-                                                                .add(
-                                                                    egui::Button::new(
-                                                                        egui::RichText::new(
-                                                                            name_lbl,
-                                                                        )
-                                                                        .size(12.0_f32)
-                                                                        .strong()
-                                                                        .color(p.text),
-                                                                    )
-                                                                    .frame(false),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                Some(match cur_sort {
-                                                                    WasmSort::NameAsc => {
-                                                                        WasmSort::NameDesc
-                                                                    }
-                                                                    _ => WasmSort::NameAsc,
-                                                                })
-                                                            } else {
-                                                                None
-                                                            }
-                                                        },
-                                                        |ui| -> Option<WasmSort> {
-                                                            let kind_lbl = match cur_sort {
-                                                                WasmSort::KindAsc => "Signature  ▲",
-                                                                WasmSort::KindDesc => "Signature  ▼",
-                                                                _ => "Signature",
-                                                            };
-                                                            if ui
-                                                                .add(
-                                                                    egui::Button::new(
-                                                                        egui::RichText::new(kind_lbl)
-                                                                            .size(12.0_f32)
-                                                                            .color(p.muted),
-                                                                    )
-                                                                    .frame(false),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                Some(match cur_sort {
-                                                                    WasmSort::KindAsc => WasmSort::KindDesc,
-                                                                    _ => WasmSort::KindAsc,
-                                                                })
-                                                            } else {
-                                                                None
-                                                            }
-                                                        },
-                                                    );
-                                                if let Some(next) = left_sort.or(right_sort) {
-                                                    self.wasm_sort = next;
-                                                }
-                                            });
-                                        if filtered.is_empty() {
-                                            egui::Frame::new()
-                                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                                .show(ui, |ui| {
-                                                    ui.weak(if entries.is_empty() {
-                                                        format!("No {} declared.", heading.to_lowercase())
-                                                    } else {
-                                                        "No matching symbols.".into()
-                                                    });
-                                                });
-                                        }
-                                        for (row_idx, (sym_name, sym_kind)) in
-                                            filtered.into_iter().enumerate()
-                                        {
-                                            let row_bg = if row_idx % 2 == 1 {
-                                                p.field
-                                            } else {
-                                                p.panel
-                                            };
-                                            let (k_tag, k_hue) = wasm_kind_tag(sym_kind);
-                                            egui::Frame::new()
-                                                .fill(row_bg)
-                                                .inner_margin(egui::Margin::symmetric(10, 5))
-                                                .show(ui, |ui| {
-                                                    egui::Sides::new()
-                                                        .height(20.0_f32)
-                                                        .shrink_left()
-                                                        .spacing(10.0_f32)
-                                                        .show(
-                                                            ui,
-                                                            |ui| {
-                                                                format_tag_pill(
-                                                                    ui, k_tag, k_hue, p, dark,
+                            ui.set_width(ui.available_width().max(1.0_f32));
+                            ui.spacing_mut().item_spacing.y = 0.0_f32;
+                            let cur_sort = self.wasm_sort;
+                            let row_count = self.wasm_cache.rows.len();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("module-interface", self.serial))
+                                .auto_shrink([false, false])
+                                .show_rows(ui, WASM_ROW_H, row_count, |ui, row_range| {
+                                    ui.spacing_mut().item_spacing.y = 0.0_f32;
+                                    let end = row_range.end.min(self.wasm_cache.rows.len());
+                                    let start = row_range.start.min(end);
+                                    for &row in &self.wasm_cache.rows[start..end] {
+                                        match row {
+                                            WasmRow::Header { is_imports, count } => {
+                                                let heading =
+                                                    if is_imports { "Imports" } else { "Exports" };
+                                                egui::Frame::new()
+                                                    .fill(p.header)
+                                                    .inner_margin(egui::Margin::symmetric(10, 5))
+                                                    .show(ui, |ui| {
+                                                        let (left_sort, right_sort) =
+                                                            egui::Sides::new()
+                                                                .height(20.0_f32)
+                                                                .shrink_left()
+                                                                .spacing(8.0_f32)
+                                                                .show(
+                                                                    ui,
+                                                                    |ui| -> Option<WasmSort> {
+                                                                        let name_lbl = match cur_sort
+                                                                        {
+                                                                            WasmSort::NameAsc => {
+                                                                                format!(
+                                                                                    "{heading} ({count})  ▲"
+                                                                                )
+                                                                            }
+                                                                            WasmSort::NameDesc => {
+                                                                                format!(
+                                                                                    "{heading} ({count})  ▼"
+                                                                                )
+                                                                            }
+                                                                            _ => format!(
+                                                                                "{heading} ({count})"
+                                                                            ),
+                                                                        };
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    design::semibold(
+                                                                                        name_lbl,
+                                                                                        12.0_f32,
+                                                                                    )
+                                                                                    .color(p.text),
+                                                                                )
+                                                                                .frame(false),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            Some(match cur_sort {
+                                                                                WasmSort::NameAsc => {
+                                                                                    WasmSort::NameDesc
+                                                                                }
+                                                                                _ => {
+                                                                                    WasmSort::NameAsc
+                                                                                }
+                                                                            })
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    },
+                                                                    |ui| -> Option<WasmSort> {
+                                                                        let kind_lbl = match cur_sort
+                                                                        {
+                                                                            WasmSort::KindAsc => {
+                                                                                "Signature  ▲"
+                                                                            }
+                                                                            WasmSort::KindDesc => {
+                                                                                "Signature  ▼"
+                                                                            }
+                                                                            _ => "Signature",
+                                                                        };
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    design::medium(
+                                                                                        kind_lbl,
+                                                                                        12.0_f32,
+                                                                                    )
+                                                                                    .color(p.muted),
+                                                                                )
+                                                                                .frame(false),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            Some(match cur_sort {
+                                                                                WasmSort::KindAsc => {
+                                                                                    WasmSort::KindDesc
+                                                                                }
+                                                                                _ => {
+                                                                                    WasmSort::KindAsc
+                                                                                }
+                                                                            })
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    },
                                                                 );
-                                                                let resp = ui
-                                                                    .add(
+                                                        if let Some(s) = left_sort.or(right_sort) {
+                                                            next_sort = Some(s);
+                                                        }
+                                                    });
+                                            }
+                                            WasmRow::Empty {
+                                                is_imports,
+                                                total_empty,
+                                            } => {
+                                                egui::Frame::new()
+                                                    .fill(p.panel)
+                                                    .inner_margin(egui::Margin::symmetric(10, 5))
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_height(20.0_f32);
+                                                        ui.weak(if total_empty {
+                                                            if is_imports {
+                                                                "No imports declared."
+                                                            } else {
+                                                                "No exports declared."
+                                                            }
+                                                        } else {
+                                                            "No matching symbols."
+                                                        });
+                                                    });
+                                            }
+                                            WasmRow::Symbol {
+                                                is_imports,
+                                                entry_idx,
+                                                row_idx,
+                                            } => {
+                                                let entries = if is_imports {
+                                                    &module.imports
+                                                } else {
+                                                    &module.exports
+                                                };
+                                                let (sym_name, sym_kind) = &entries[entry_idx];
+                                                let row_bg = if row_idx % 2 == 1 {
+                                                    p.field
+                                                } else {
+                                                    p.panel
+                                                };
+                                                let (k_tag, k_hue) = wasm_kind_tag(sym_kind);
+                                                egui::Frame::new()
+                                                    .fill(row_bg)
+                                                    .inner_margin(egui::Margin::symmetric(10, 5))
+                                                    .show(ui, |ui| {
+                                                        egui::Sides::new()
+                                                            .height(20.0_f32)
+                                                            .shrink_left()
+                                                            .spacing(10.0_f32)
+                                                            .show(
+                                                                ui,
+                                                                |ui| {
+                                                                    format_tag_pill(
+                                                                        ui, k_tag, k_hue, p, dark,
+                                                                    );
+                                                                    let resp = ui
+                                                                        .add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    sym_name
+                                                                                        .as_str(),
+                                                                                )
+                                                                                .monospace()
+                                                                                .size(12.5_f32)
+                                                                                .color(p.text),
+                                                                            )
+                                                                            .truncate()
+                                                                            .sense(
+                                                                                egui::Sense::click(),
+                                                                            ),
+                                                                        )
+                                                                        .on_hover_ui(|ui| {
+                                                                            ui.label(format!(
+                                                                                "{sym_name}\nClick to copy symbol"
+                                                                            ));
+                                                                        });
+                                                                    if resp.clicked() {
+                                                                        ui.ctx().copy_text(
+                                                                            sym_name.clone(),
+                                                                        );
+                                                                        copy_toast = Some(format!(
+                                                                            "Copied {sym_name}"
+                                                                        ));
+                                                                    }
+                                                                },
+                                                                |ui| {
+                                                                    ui.add(
                                                                         egui::Label::new(
                                                                             egui::RichText::new(
-                                                                                sym_name,
+                                                                                sym_kind.as_str(),
                                                                             )
-                                                                            .monospace()
-                                                                            .size(12.5_f32)
-                                                                            .color(p.text),
-                                                                        )
-                                                                        .truncate()
-                                                                        .sense(egui::Sense::click()),
-                                                                    )
-                                                                    .on_hover_text(format!(
-                                                                        "{sym_name}\nClick to copy symbol"
-                                                                    ));
-                                                                if resp.clicked() {
-                                                                    ui.ctx().copy_text(
-                                                                        sym_name.to_owned(),
-                                                                    );
-                                                                    copy_toast = Some(format!(
-                                                                        "Copied {sym_name}"
-                                                                    ));
-                                                                }
-                                                            },
-                                                            |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(sym_kind)
                                                                             .monospace()
                                                                             .size(11.5_f32)
                                                                             .color(p.muted),
+                                                                        )
+                                                                        .truncate(),
                                                                     )
-                                                                    .truncate(),
-                                                                )
-                                                                .on_hover_text(sym_kind);
-                                                            },
-                                                        );
-                                                });
+                                                                    .on_hover_text(
+                                                                        sym_kind.as_str(),
+                                                                    );
+                                                                },
+                                                            );
+                                                    });
+                                            }
                                         }
-                                    });
-                                design::specimen_card_chrome(
-                                    ui.painter(),
-                                    frame.response.rect,
-                                    6.0_f32,
-                                    None,
-                                    p,
-                                    dark,
-                                );
-                            }
+                                    }
+                                });
                         });
+                    if let Some(next) = next_sort {
+                        self.wasm_sort = next;
+                    }
+                    design::specimen_card_chrome(
+                        ui.painter(),
+                        frame.response.rect,
+                        6.0_f32,
+                        None,
+                        p,
+                        dark,
+                    );
                 }
                 Body::Html(document) => {
+                    let html_id = format!("html-{}-{}", self.instance_id, self.serial);
+                    let html_query = if self.find_open {
+                        self.find_query.as_str()
+                    } else {
+                        ""
+                    };
                     let mut show_src = false;
-                    document.show(ui, &mut show_src, &mut self.text_page);
+                    document.show_hosted(
+                        ui,
+                        &html_id,
+                        &mut show_src,
+                        html_query,
+                        self.code_wrap,
+                    );
                     if show_src {
                         deferred_switch = Some(ViewSlot::Source);
                     }
@@ -4314,7 +4940,7 @@ impl Viewer {
                     let p = theme::palette(ui);
                     let paged = text.len() > 64 * 1024;
                     if *markdown {
-                        if !is_file_source {
+                        if !is_file_source && text.contains("![") {
                             egui::Frame::new()
                                 .fill(p.panel)
                                 .inner_margin(egui::Margin::symmetric(14, 4))
@@ -4330,7 +4956,12 @@ impl Viewer {
                                 });
                         }
                         let (shown, _) = if paged {
-                            source_page_with_line(ui, text, &mut self.text_page)
+                            source_page_with_line(
+                                ui,
+                                text,
+                                &mut self.text_page,
+                                Some(&self.primary_text_line_starts),
+                            )
                         } else {
                             (text.as_str(), 1)
                         };
@@ -4361,6 +4992,7 @@ impl Viewer {
                                                     active_match: self.find_match_idx,
                                                     scroll_to_match: scroll_match,
                                                     scroll_to_heading: None,
+                                                    ..Default::default()
                                                 },
                                             );
                                             let end_idx = ui.painter().add(egui::Shape::Noop);
@@ -4385,17 +5017,25 @@ impl Viewer {
                             self.serial,
                             &mut self.text_page,
                             self.code_wrap,
+                            Some(&self.primary_text_line_starts),
                         );
                     }
                 }
                 Body::Table(rows, _) => {
+                    self.table.set_hosted_chrome(true);
+                    let desired = if self.find_open {
+                        self.find_query.as_str()
+                    } else {
+                        ""
+                    };
+                    if desired != self.last_dispatched_find {
+                        self.table.set_filter(desired.to_owned());
+                        self.last_dispatched_find = desired.to_owned();
+                    }
                     self.table.ui(ui, rows);
                 }
                 Body::Parameters(value, _, datasets) => {
                     let p = theme::palette(ui);
-                    if self.data_mode == 2 {
-                        self.data_mode = 0;
-                    }
                     if self.data_mode == 1 && !datasets.is_empty() {
                         let before = self.dataset;
                         let label = |dataset: &data_view::Dataset| {
@@ -4452,7 +5092,11 @@ impl Viewer {
                     let dark = ui.visuals().dark_mode;
                     let p = theme::palette(ui);
                     let n = entries.len();
-                    let total_uncompressed: u64 = entries.iter().map(|e| e.size).sum();
+                    if self.archive_cache.serial != self.serial {
+                        self.archive_cache.total_uncompressed =
+                            entries.iter().map(|e| e.size).sum();
+                    }
+                    let total_uncompressed = self.archive_cache.total_uncompressed;
                     let pkg_tag = match format {
                         ArchiveFormat::Zip => "ZIP",
                         ArchiveFormat::Tar => "TAR",
@@ -4483,6 +5127,7 @@ impl Viewer {
                             }
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.archive_filter)
+                                    .id(ui.make_persistent_id(("archive-entry-filter", self.instance_id)))
                                     .hint_text("Filter archive entries…")
                                     .desired_width(210.0_f32),
                             );
@@ -4516,14 +5161,12 @@ impl Viewer {
                                 );
                             }
                             let at_root = self.archive_folders.directory.is_empty();
-                            let root_txt = egui::RichText::new("Package root")
-                                .size(theme::SMALL_TEXT)
-                                .color(if at_root {
-                                    p.text
-                                } else {
-                                    p.ink_on(p.accent, p.canvas)
-                                });
-                            let root_txt = if at_root { root_txt.strong() } else { root_txt };
+                            let root_txt = if at_root {
+                                design::semibold("Package root", theme::SMALL_TEXT).color(p.text)
+                            } else {
+                                design::medium("Package root", theme::SMALL_TEXT)
+                                    .color(p.ink_on(p.accent, p.canvas))
+                            };
                             if ui
                                 .add(egui::Button::new(root_txt).frame(false))
                                 .clicked()
@@ -4546,14 +5189,12 @@ impl Viewer {
                                             .color(p.muted),
                                     );
                                     let is_last = i + 1 == parts.len();
-                                    let seg_txt = egui::RichText::new(*part)
-                                        .size(theme::SMALL_TEXT)
-                                        .color(if is_last {
-                                            p.text
-                                        } else {
-                                            p.ink_on(p.accent, p.canvas)
-                                        });
-                                    let seg_txt = if is_last { seg_txt.strong() } else { seg_txt };
+                                    let seg_txt = if is_last {
+                                        design::semibold(*part, theme::SMALL_TEXT).color(p.text)
+                                    } else {
+                                        design::medium(*part, theme::SMALL_TEXT)
+                                            .color(p.ink_on(p.accent, p.canvas))
+                                    };
                                     if ui
                                         .add(egui::Button::new(seg_txt).frame(false))
                                         .clicked()
@@ -4574,66 +5215,95 @@ impl Viewer {
                     }
                     ui.add_space(4.0_f32);
 
-                    let rows = library_folders::entries(
-                        filter
-                            .is_empty()
-                            .then_some(self.archive_folders.directory.as_str()),
-                        entries
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| {
-                                filter.is_empty() || e.name.to_lowercase().contains(&filter)
-                            })
-                            .map(|(i, e)| (i, e.name.as_str())),
-                    );
+                    let archive_dirty = self.archive_cache.serial != self.serial
+                        || self.archive_cache.directory != self.archive_folders.directory
+                        || self.archive_cache.filter != filter
+                        || self.archive_cache.sort != self.archive_sort;
+                    if archive_dirty {
+                        let rows = library_folders::entries(
+                            filter
+                                .is_empty()
+                                .then_some(self.archive_folders.directory.as_str()),
+                            entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, e)| {
+                                    filter.is_empty() || e.name.to_lowercase().contains(&filter)
+                                })
+                                .map(|(i, e)| (i, e.name.as_str())),
+                        );
 
-                    let mut folders_out: Vec<(String, usize)> = Vec::new();
-                    let mut files_out: Vec<usize> = Vec::new();
-                    for row in rows {
-                        match row {
-                            FolderEntry::Folder { name, files } => folders_out.push((name, files)),
-                            FolderEntry::File(i) => files_out.push(i),
-                        }
-                    }
-                    if matches!(self.archive_sort, ArchiveSort::NameDesc) {
-                        folders_out.reverse();
-                    }
-                    files_out.sort_by(|&a, &b| {
-                        let ea = &entries[a];
-                        let eb = &entries[b];
-                        let na = library_folders::split(&ea.name).1;
-                        let nb = library_folders::split(&eb.name).1;
-                        match self.archive_sort {
-                            ArchiveSort::NameAsc => na
-                                .to_ascii_lowercase()
-                                .cmp(&nb.to_ascii_lowercase())
-                                .then(ea.index.cmp(&eb.index)),
-                            ArchiveSort::NameDesc => nb
-                                .to_ascii_lowercase()
-                                .cmp(&na.to_ascii_lowercase())
-                                .then(ea.index.cmp(&eb.index)),
-                            ArchiveSort::SizeDesc => eb
-                                .size
-                                .cmp(&ea.size)
-                                .then(na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())),
-                            ArchiveSort::SizeAsc => ea
-                                .size
-                                .cmp(&eb.size)
-                                .then(na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())),
-                            ArchiveSort::TypeAsc => {
-                                let ta = renderers::probe_path(&ea.name, None).tag;
-                                let tb = renderers::probe_path(&eb.name, None).tag;
-                                ta.cmp(tb)
-                                    .then(na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase()))
-                            }
-                            ArchiveSort::TypeDesc => {
-                                let ta = renderers::probe_path(&ea.name, None).tag;
-                                let tb = renderers::probe_path(&eb.name, None).tag;
-                                tb.cmp(ta)
-                                    .then(na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase()))
+                        let mut folders_out: Vec<(String, usize)> = Vec::new();
+                        let mut files_out: Vec<usize> = Vec::new();
+                        for row in rows {
+                            match row {
+                                FolderEntry::Folder { name, files } => {
+                                    folders_out.push((name, files))
+                                }
+                                FolderEntry::File(i) => files_out.push(i),
                             }
                         }
-                    });
+                        if matches!(self.archive_sort, ArchiveSort::NameDesc) {
+                            folders_out.reverse();
+                        }
+                        files_out.sort_by(|&a, &b| {
+                            let ea = &entries[a];
+                            let eb = &entries[b];
+                            let na = library_folders::split(&ea.name).1;
+                            let nb = library_folders::split(&eb.name).1;
+                            match self.archive_sort {
+                                ArchiveSort::NameAsc => na
+                                    .to_ascii_lowercase()
+                                    .cmp(&nb.to_ascii_lowercase())
+                                    .then(ea.index.cmp(&eb.index)),
+                                ArchiveSort::NameDesc => nb
+                                    .to_ascii_lowercase()
+                                    .cmp(&na.to_ascii_lowercase())
+                                    .then(ea.index.cmp(&eb.index)),
+                                ArchiveSort::SizeDesc => eb
+                                    .size
+                                    .cmp(&ea.size)
+                                    .then(na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())),
+                                ArchiveSort::SizeAsc => ea
+                                    .size
+                                    .cmp(&eb.size)
+                                    .then(na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())),
+                                ArchiveSort::TypeAsc => {
+                                    let ta = renderers::probe_path(&ea.name, None).tag;
+                                    let tb = renderers::probe_path(&eb.name, None).tag;
+                                    ta.cmp(tb).then(
+                                        na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase()),
+                                    )
+                                }
+                                ArchiveSort::TypeDesc => {
+                                    let ta = renderers::probe_path(&ea.name, None).tag;
+                                    let tb = renderers::probe_path(&eb.name, None).tag;
+                                    tb.cmp(ta).then(
+                                        na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase()),
+                                    )
+                                }
+                            }
+                        });
+                        let has_subline = !filter.is_empty()
+                            || files_out.iter().any(|&i| entries[i].note.is_some());
+                        self.archive_cache.rows.clear();
+                        self.archive_cache
+                            .rows
+                            .reserve(folders_out.len() + files_out.len());
+                        for (name, count) in folders_out {
+                            self.archive_cache
+                                .rows
+                                .push(ArchiveRow::Folder { name, count });
+                        }
+                        for i in files_out {
+                            self.archive_cache.rows.push(ArchiveRow::File(i));
+                        }
+                        self.archive_cache.serial = self.serial;
+                        self.archive_cache.directory = self.archive_folders.directory.clone();
+                        self.archive_cache.filter = filter.clone();
+                        self.archive_cache.sort = self.archive_sort;
+                        self.archive_cache.has_subline = has_subline;
+                    }
 
                     let mut enter_folder: Option<String> = None;
                     let catalog_frame = egui::Frame::new()
@@ -4648,6 +5318,8 @@ impl Viewer {
                                 .fill(p.header)
                                 .inner_margin(egui::Margin::symmetric(10, 5))
                                 .show(ui, |ui| {
+                                    ui.spacing_mut().interact_size.y = 20.0_f32;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0_f32, 0.0_f32);
                                     let cur_sort = self.archive_sort;
                                     let (left_sort, right_sort) = egui::Sides::new()
                                         .height(20.0_f32)
@@ -4664,12 +5336,11 @@ impl Viewer {
                                                 if ui
                                                     .add(
                                                         egui::Button::new(
-                                                            egui::RichText::new(name_lbl)
-                                                                .size(12.0_f32)
-                                                                .strong()
+                                                            design::semibold(name_lbl, 12.0_f32)
                                                                 .color(p.text),
                                                         )
-                                                        .frame(false),
+                                                        .frame(false)
+                                                        .min_size(egui::vec2(0.0_f32, 20.0_f32)),
                                                     )
                                                     .clicked()
                                                 {
@@ -4694,11 +5365,11 @@ impl Viewer {
                                                 if ui
                                                     .add(
                                                         egui::Button::new(
-                                                            egui::RichText::new(type_lbl)
-                                                                .size(12.0_f32)
+                                                            design::medium(type_lbl, 12.0_f32)
                                                                 .color(p.muted),
                                                         )
-                                                        .frame(false),
+                                                        .frame(false)
+                                                        .min_size(egui::vec2(0.0_f32, 20.0_f32)),
                                                     )
                                                     .clicked()
                                                 {
@@ -4710,7 +5381,7 @@ impl Viewer {
                                                     });
                                                 }
                                                 ui.allocate_ui_with_layout(
-                                                    egui::vec2(76.0_f32, 18.0_f32),
+                                                    egui::vec2(76.0_f32, 20.0_f32),
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
                                                     ),
@@ -4723,11 +5394,16 @@ impl Viewer {
                                                         if ui
                                                             .add(
                                                                 egui::Button::new(
-                                                                    egui::RichText::new(size_lbl)
-                                                                        .size(12.0_f32)
-                                                                        .color(p.muted),
+                                                                    design::medium(
+                                                                        size_lbl,
+                                                                        12.0_f32,
+                                                                    )
+                                                                    .color(p.muted),
                                                                 )
-                                                                .frame(false),
+                                                                .frame(false)
+                                                                .min_size(egui::vec2(
+                                                                    0.0_f32, 20.0_f32,
+                                                                )),
                                                             )
                                                             .clicked()
                                                         {
@@ -4748,219 +5424,281 @@ impl Viewer {
                                     }
                                 });
 
-                            egui::ScrollArea::vertical()
-                                .id_salt((
-                                    "archive",
-                                    self.serial,
-                                    &self.archive_folders.directory,
-                                    &filter,
-                                ))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    if folders_out.is_empty() && files_out.is_empty() {
-                                        egui::Frame::new()
-                                            .inner_margin(egui::Margin::symmetric(10, 10))
-                                            .show(ui, |ui| {
-                                                ui.weak("No matching entries.");
-                                            });
-                                        return;
-                                    }
-                                    let mut row_num = 0usize;
-                                    for (fname, fcount) in folders_out {
-                                        let row_bg = if row_num % 2 == 1 {
-                                            p.field
-                                        } else {
-                                            p.panel
-                                        };
-                                        row_num += 1;
-                                        let next_path = library_folders::child(
-                                            &self.archive_folders.directory,
-                                            &fname,
-                                        );
-                                        egui::Frame::new()
-                                            .fill(row_bg)
-                                            .inner_margin(egui::Margin::symmetric(10, 5))
-                                            .show(ui, |ui| {
-                                                egui::Sides::new()
-                                                    .height(22.0_f32)
-                                                    .shrink_left()
-                                                    .spacing(8.0_f32)
-                                                    .show(
-                                                        ui,
-                                                        |ui| {
-                                                            theme::glyph(
-                                                                ui,
-                                                                theme::Icon::Folder,
-                                                                p.ink_on(theme::ACCENT, row_bg),
-                                                            );
-                                                            if ui
-                                                                .add(
-                                                                    egui::Button::new(
-                                                                        egui::RichText::new(&fname)
-                                                                            .strong()
-                                                                            .color(p.text),
-                                                                    )
-                                                                    .frame(false)
-                                                                    .truncate(),
-                                                                )
-                                                                .on_hover_text(format!(
-                                                                    "{next_path}/ · {fcount} {}",
-                                                                    if fcount == 1 {
-                                                                        "file"
-                                                                    } else {
-                                                                        "files"
-                                                                    }
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                enter_folder =
-                                                                    Some(next_path.clone());
-                                                            }
-                                                        },
-                                                        |ui| {
-                                                            ui.spacing_mut().item_spacing.x =
-                                                                12.0_f32;
-                                                            format_tag_pill(
-                                                                ui,
-                                                                "DIR",
-                                                                theme::ACCENT,
-                                                                p,
-                                                                dark,
-                                                            );
-                                                            ui.allocate_ui_with_layout(
-                                                                egui::vec2(76.0_f32, 18.0_f32),
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new(
-                                                                            format!(
-                                                                                "{fcount} {}",
-                                                                                if fcount == 1 {
-                                                                                    "file"
-                                                                                } else {
-                                                                                    "files"
-                                                                                }
-                                                                            ),
-                                                                        )
-                                                                        .monospace()
-                                                                        .size(11.5_f32)
-                                                                        .color(p.muted),
-                                                                    );
-                                                                },
-                                                            );
-                                                        },
+                            let total_rows = self.archive_cache.rows.len();
+                            let inner_h = if self.archive_cache.has_subline {
+                                36.0_f32
+                            } else {
+                                22.0_f32
+                            };
+                            let row_h = inner_h + 10.0_f32;
+                            if total_rows == 0 {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(10, 10))
+                                    .show(ui, |ui| {
+                                        ui.weak("No matching entries.");
+                                    });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt((
+                                        "archive",
+                                        self.serial,
+                                        &self.archive_folders.directory,
+                                        &filter,
+                                    ))
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, row_h, total_rows, |ui, row_range| {
+                                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                                        let end = row_range.end.min(self.archive_cache.rows.len());
+                                        let start = row_range.start.min(end);
+                                        for (offset, row) in
+                                            self.archive_cache.rows[start..end].iter().enumerate()
+                                        {
+                                            let row_num = start + offset;
+                                            let row_bg = if row_num % 2 == 1 {
+                                                p.field
+                                            } else {
+                                                p.panel
+                                            };
+                                            match row {
+                                                ArchiveRow::Folder {
+                                                    name: fname,
+                                                    count: fcount,
+                                                } => {
+                                                    let fcount = *fcount;
+                                                    let next_path = library_folders::child(
+                                                        &self.archive_folders.directory,
+                                                        fname,
                                                     );
-                                            });
-                                    }
-                                    for i in files_out {
-                                        let entry = &entries[i];
-                                        let row_bg = if row_num % 2 == 1 {
-                                            p.field
-                                        } else {
-                                            p.panel
-                                        };
-                                        row_num += 1;
-                                        let (parent, name) = library_folders::split(&entry.name);
-                                        let pres = renderers::probe_path(&entry.name, None);
-                                        ui.push_id(entry.index, |ui| {
-                                            egui::Frame::new()
-                                                .fill(row_bg)
-                                                .inner_margin(egui::Margin::symmetric(10, 5))
-                                                .show(ui, |ui| {
-                                                    egui::Sides::new()
-                                                        .height(22.0_f32)
-                                                        .shrink_left()
-                                                        .spacing(10.0_f32)
-                                                        .show(
-                                                            ui,
-                                                            |ui| {
-                                                                ui.vertical(|ui| {
-                                                                    ui.spacing_mut().item_spacing.y = 1.0_f32;
-                                                                    if ui
-                                                                        .add_enabled(
-                                                                            entry.note.is_none(),
-                                                                            egui::Button::new(
-                                                                                egui::RichText::new(name)
-                                                                                    .color(if entry.note.is_none() {
-                                                                                        p.text
-                                                                                    } else {
-                                                                                        p.muted
-                                                                                    }),
-                                                                            )
-                                                                            .frame(false)
-                                                                            .truncate(),
-                                                                        )
-                                                                        .on_hover_text(&entry.name)
-                                                                        .clicked()
-                                                                    {
-                                                                        archive_entry = Some((
-                                                                            *format,
-                                                                            entry.index,
-                                                                            entry.name.clone(),
-                                                                            container_override.clone(),
-                                                                        ));
-                                                                    }
-                                                                    if !filter.is_empty() && !parent.is_empty() {
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                egui::RichText::new(parent)
-                                                                                    .monospace()
-                                                                                    .size(11.0_f32)
-                                                                                    .color(p.muted),
-                                                                            )
-                                                                            .truncate(),
-                                                                        )
-                                                                        .on_hover_text(parent);
-                                                                    }
-                                                                    if let Some(note) = &entry.note {
-                                                                        ui.label(
-                                                                            egui::RichText::new(note)
-                                                                                .size(11.0_f32)
-                                                                                .color(p.muted),
-                                                                        );
-                                                                    }
-                                                                });
-                                                            },
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    12.0_f32;
-                                                                format_tag_pill(
+                                                    egui::Frame::new()
+                                                        .fill(row_bg)
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            10, 5,
+                                                        ))
+                                                        .show(ui, |ui| {
+                                                            egui::Sides::new()
+                                                                .height(inner_h)
+                                                                .shrink_left()
+                                                                .spacing(8.0_f32)
+                                                                .show(
                                                                     ui,
-                                                                    pres.tag,
-                                                                    pres.color,
-                                                                    p,
-                                                                    dark,
-                                                                );
-                                                                ui.allocate_ui_with_layout(
-                                                                    egui::vec2(76.0_f32, 18.0_f32),
-                                                                    egui::Layout::right_to_left(
-                                                                        egui::Align::Center,
-                                                                    ),
                                                                     |ui| {
-                                                                        ui.label(
-                                                                            egui::RichText::new(
-                                                                                size_label(
-                                                                                    entry.size,
-                                                                                ),
+                                                                        theme::glyph(
+                                                                            ui,
+                                                                            theme::Icon::Folder,
+                                                                            p.ink_on(
+                                                                                theme::ACCENT,
+                                                                                row_bg,
+                                                                            ),
+                                                                        );
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    design::semibold(
+                                                                                        fname,
+                                                                                        14.5_f32,
+                                                                                    )
+                                                                                    .color(p.text),
+                                                                                )
+                                                                                .frame(false)
+                                                                                .truncate(),
                                                                             )
-                                                                            .monospace()
-                                                                            .size(11.5_f32)
-                                                                            .color(p.muted),
-                                                                        )
-                                                                        .on_hover_text(format!(
-                                                                            "{} bytes",
-                                                                            format_u64(entry.size)
-                                                                        ));
+                                                                            .on_hover_ui(|ui| {
+                                                                                ui.label(format!(
+                                                                                    "{next_path}/ · {fcount} {}",
+                                                                                    if fcount == 1 {
+                                                                                        "file"
+                                                                                    } else {
+                                                                                        "files"
+                                                                                    }
+                                                                                ));
+                                                                            })
+                                                                            .clicked()
+                                                                        {
+                                                                            enter_folder = Some(
+                                                                                next_path.clone(),
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                    |ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = 12.0_f32;
+                                                                        format_tag_pill(
+                                                                            ui,
+                                                                            "DIR",
+                                                                            theme::ACCENT,
+                                                                            p,
+                                                                            dark,
+                                                                        );
+                                                                        ui.allocate_ui_with_layout(
+                                                                            egui::vec2(
+                                                                                76.0_f32, 22.0_f32,
+                                                                            ),
+                                                                            egui::Layout::right_to_left(
+                                                                                egui::Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                ui.label(
+                                                                                    egui::RichText::new(
+                                                                                        format!(
+                                                                                            "{fcount} {}",
+                                                                                            if fcount == 1 {
+                                                                                                "file"
+                                                                                            } else {
+                                                                                                "files"
+                                                                                            }
+                                                                                        ),
+                                                                                    )
+                                                                                    .monospace()
+                                                                                    .size(11.5_f32)
+                                                                                    .color(p.muted),
+                                                                                );
+                                                                            },
+                                                                        );
                                                                     },
                                                                 );
-                                                            },
-                                                        );
-                                                });
-                                        });
-                                    }
-                                });
+                                                        });
+                                                }
+                                                ArchiveRow::File(i) => {
+                                                    let entry = &entries[*i];
+                                                    let (parent, name) =
+                                                        library_folders::split(&entry.name);
+                                                    let pres =
+                                                        renderers::probe_path(&entry.name, None);
+                                                    ui.push_id(entry.index, |ui| {
+                                                        egui::Frame::new()
+                                                            .fill(row_bg)
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                10, 5,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                egui::Sides::new()
+                                                                    .height(inner_h)
+                                                                    .shrink_left()
+                                                                    .spacing(10.0_f32)
+                                                                    .show(
+                                                                        ui,
+                                                                        |ui| {
+                                                                            ui.vertical(|ui| {
+                                                                                ui.spacing_mut()
+                                                                                    .item_spacing
+                                                                                    .y = 1.0_f32;
+                                                                                if ui
+                                                                                    .add_enabled(
+                                                                                        entry
+                                                                                            .note
+                                                                                            .is_none(),
+                                                                                        egui::Button::new(
+                                                                                            egui::RichText::new(name)
+                                                                                                .color(if entry.note.is_none() {
+                                                                                                    p.text
+                                                                                                } else {
+                                                                                                    p.muted
+                                                                                                }),
+                                                                                        )
+                                                                                        .frame(false)
+                                                                                        .truncate(),
+                                                                                    )
+                                                                                    .on_hover_text(
+                                                                                        &entry.name,
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    archive_entry = Some((
+                                                                                        *format,
+                                                                                        entry.index,
+                                                                                        entry
+                                                                                            .name
+                                                                                            .clone(),
+                                                                                        container_override
+                                                                                            .clone(),
+                                                                                    ));
+                                                                                }
+                                                                                if !filter.is_empty()
+                                                                                    && !parent
+                                                                                        .is_empty()
+                                                                                {
+                                                                                    ui.add(
+                                                                                        egui::Label::new(
+                                                                                            egui::RichText::new(parent)
+                                                                                                .monospace()
+                                                                                                .size(11.0_f32)
+                                                                                                .color(p.muted),
+                                                                                        )
+                                                                                        .truncate(),
+                                                                                    )
+                                                                                    .on_hover_text(
+                                                                                        parent,
+                                                                                    );
+                                                                                } else if let Some(
+                                                                                    note,
+                                                                                ) = &entry.note
+                                                                                {
+                                                                                    ui.add(
+                                                                                        egui::Label::new(
+                                                                                            egui::RichText::new(note)
+                                                                                                .size(11.0_f32)
+                                                                                                .color(p.muted),
+                                                                                        )
+                                                                                        .truncate(),
+                                                                                    );
+                                                                                }
+                                                                            });
+                                                                        },
+                                                                        |ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .x = 12.0_f32;
+                                                                            format_tag_pill(
+                                                                                ui,
+                                                                                pres.tag,
+                                                                                pres.color,
+                                                                                p,
+                                                                                dark,
+                                                                            );
+                                                                            ui.allocate_ui_with_layout(
+                                                                                egui::vec2(
+                                                                                    76.0_f32,
+                                                                                    22.0_f32,
+                                                                                ),
+                                                                                egui::Layout::right_to_left(
+                                                                                    egui::Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.label(
+                                                                                        egui::RichText::new(
+                                                                                            size_label(
+                                                                                                entry
+                                                                                                    .size,
+                                                                                            ),
+                                                                                        )
+                                                                                        .monospace()
+                                                                                        .size(
+                                                                                            11.5_f32,
+                                                                                        )
+                                                                                        .color(
+                                                                                            p.muted,
+                                                                                        ),
+                                                                                    )
+                                                                                    .on_hover_ui(
+                                                                                        |ui| {
+                                                                                            ui.label(format!(
+                                                                                                "{} bytes",
+                                                                                                format_u64(entry.size)
+                                                                                            ));
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    );
+                                                            });
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    });
+                            }
                         });
                     design::specimen_card_chrome(
                         ui.painter(),
@@ -4979,7 +5717,18 @@ impl Viewer {
                         deferred_db = Some((page.db.clone(), table, index));
                     }
                 }
-                Body::Book(book) => book.ui(ui, &mut self.office, &mut self.table),
+                Body::Book(book) => {
+                    let desired = if self.find_open {
+                        self.find_query.as_str()
+                    } else {
+                        ""
+                    };
+                    if desired != self.last_dispatched_find {
+                        self.office.set_search(desired.to_owned());
+                        self.last_dispatched_find = desired.to_owned();
+                    }
+                    book.ui(ui, &mut self.office, &mut self.table);
+                }
                 Body::Wave(wave) => wave.ui(ui),
                 Body::Score(score) => score.ui(ui),
                 Body::Logic(trace) => {
@@ -5003,7 +5752,7 @@ impl Viewer {
         }
 
         if let Some(msg) = copy_toast {
-            self.toast = Some((msg, Instant::now()));
+            self.toast = Some((msg, Instant::now(), false));
         }
         if let Some((db, table, index)) = deferred_db {
             self.serial += 1;
@@ -5060,7 +5809,7 @@ impl Viewer {
             match action {
                 ShellAction::CopyText(text) => {
                     ctx.copy_text(text);
-                    self.toast = Some(("Copied to clipboard".into(), Instant::now()));
+                    self.toast = Some(("Copied to clipboard".into(), Instant::now(), false));
                 }
                 ShellAction::OpenExternal => {
                     if let Some(source) = self.source.clone() {
@@ -5105,10 +5854,10 @@ impl Viewer {
                 }
                 ShellAction::NavigateLink(link) => {
                     ctx.copy_text(link.clone());
-                    self.toast = Some((format!("Copied link: {link}"), Instant::now()));
+                    self.toast = Some((format!("Copied link: {link}"), Instant::now(), false));
                 }
                 ShellAction::Toast(msg) => {
-                    self.toast = Some((msg, Instant::now()));
+                    self.toast = Some((msg, Instant::now(), false));
                 }
             }
         }
@@ -5171,11 +5920,13 @@ impl Viewer {
                         PathBuf::from("xdg-open")
                     }
                 });
-                let player = matches!(how, OpenWith::Player)
+                let is_player = matches!(how, OpenWith::Player);
+                let player = is_player
                     .then(|| native_preview::executable("ffplay"))
                     .flatten();
+                let using_ffplay = player.is_some();
                 let used_default_windows_opener =
-                    cfg!(target_os = "windows") && player.is_none() && !chose_app;
+                    cfg!(target_os = "windows") && !using_ffplay && !chose_app;
                 let mut playback = if let Some(player) = player {
                     let mut command = std::process::Command::new(player);
                     command.args([
@@ -5189,26 +5940,77 @@ impl Viewer {
                         "-i",
                     ]);
                     command
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::piped());
+                    command
                 } else {
                     std::process::Command::new(command)
                 };
                 ai_personas::platform::configure_no_window(&mut playback);
-                #[cfg(target_os = "windows")]
-                let path = ai_personas::platform::canonicalize(&path).unwrap_or(path);
-                let mut child = playback
-                    .arg(&path)
-                    .spawn()
-                    .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+                let path = ai_personas::platform::canonicalize(&path).unwrap_or_else(|_| {
+                    if path.is_relative() {
+                        match std::env::current_dir() {
+                            Ok(cwd) => cwd.join(&path),
+                            Err(_) => Path::new(".").join(&path),
+                        }
+                    } else {
+                        path
+                    }
+                });
+                let mut child = playback.arg(&path).spawn().map_err(|e| {
+                    if is_player {
+                        "Audio playback unavailable on this system".to_owned()
+                    } else {
+                        format!("Could not open {}: {e}", path.display())
+                    }
+                })?;
+                let stderr_pipe = using_ffplay.then(|| child.stderr.take()).flatten();
                 let errors = tx.clone();
                 let repaint = ctx.clone();
                 let label = source.label();
                 std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    let mut reported = false;
+                    let mut stderr_buf = String::new();
+                    if let Some(stderr) = stderr_pipe {
+                        let reader = std::io::BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if !reported && is_fatal_audio_error(&line) {
+                                reported = true;
+                                let _ = errors.send(ExternalEvent::Failed(
+                                    id,
+                                    "Audio playback unavailable on this system".into(),
+                                ));
+                                repaint.request_repaint();
+                            }
+                            if stderr_buf.len() < 4096 {
+                                if !stderr_buf.is_empty() {
+                                    stderr_buf.push('\n');
+                                }
+                                stderr_buf.push_str(&line);
+                            }
+                        }
+                    }
                     if let Ok(status) = child.wait() {
-                        if !status.success() && !used_default_windows_opener {
-                            let _ = errors.send(ExternalEvent::Failed(
-                                id,
-                                format!("The external application for {label} exited with {status}. Choose another application with Open with…"),
-                            ));
+                        if !reported && !status.success() && !used_default_windows_opener {
+                            let message = if is_player {
+                                if stderr_buf.trim().is_empty() || is_audio_stderr(&stderr_buf) {
+                                    "Audio playback unavailable on this system".to_owned()
+                                } else {
+                                    let first = stderr_buf
+                                        .lines()
+                                        .map(str::trim)
+                                        .find(|l| !l.is_empty())
+                                        .unwrap_or("playback failed");
+                                    format!("Audio playback unavailable on this system ({first})")
+                                }
+                            } else {
+                                format!(
+                                    "The external application for {label} exited with {status}. Choose another application with Open with…"
+                                )
+                            };
+                            let _ = errors.send(ExternalEvent::Failed(id, message));
                             repaint.request_repaint();
                         }
                     }
@@ -5231,6 +6033,47 @@ fn bar_hairline_sep(ui: &mut egui::Ui, p: theme::Palette) {
     );
 }
 
+fn slim_bar_icon_btn(
+    ui: &mut egui::Ui,
+    icon: theme::Icon,
+    active: bool,
+    p: theme::Palette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0_f32, 22.0_f32), egui::Sense::click());
+    let fill = if active {
+        p.selection
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.field
+    };
+    let fg = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.ink_on(p.muted, fill)
+    };
+    let stroke = if active {
+        fg.gamma_multiply(0.55_f32)
+    } else if resp.hovered() {
+        p.border
+    } else {
+        p.hairline
+    };
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            5,
+            fill,
+            egui::Stroke::new(0.75_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(12.0_f32));
+        theme::paint_icon(painter, icon_rect, icon, fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn slim_bar_btn(
     ui: &mut egui::Ui,
     label: &str,
@@ -5248,10 +6091,11 @@ fn slim_bar_btn(
     } else {
         p.hairline
     };
-    let mut rt = egui::RichText::new(label).size(11.0_f32).color(fg);
-    if active {
-        rt = rt.strong();
-    }
+    let rt = if active {
+        design::semibold(label, 11.0_f32).color(fg)
+    } else {
+        design::medium(label, 11.0_f32).color(fg)
+    };
     ui.add(
         egui::Button::new(rt)
             .fill(fill)
@@ -5278,38 +6122,12 @@ fn paint_info_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
 
 /// Calm 12 Hz painted arc indicator (avoids 60+ Hz spinner redraw burn).
 pub(super) fn paint_calm_arc(ui: &mut egui::Ui, diameter: f32, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(diameter), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let t = ui.input(|i| i.time);
-        let painter = ui.painter();
-        let center = rect.center();
-        let radius = (diameter * 0.5_f32 - 1.5_f32).max(2.0_f32);
-        painter.circle_stroke(
-            center,
-            radius,
-            egui::Stroke::new(1.5_f32, color.gamma_multiply(0.18_f32)),
-        );
-        let start = (t * 2.8_f64) as f32;
-        let sweep = std::f32::consts::PI * 1.35_f32;
-        const SEGMENTS: usize = 18;
-        let mut pts = Vec::with_capacity(SEGMENTS + 1);
-        for i in 0..=SEGMENTS {
-            let frac = i as f32 / SEGMENTS as f32;
-            let a = start + frac * sweep;
-            pts.push(egui::pos2(
-                center.x + a.cos() * radius,
-                center.y + a.sin() * radius,
-            ));
-        }
-        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.75_f32, color)));
-        ui.ctx()
-            .request_repaint_after(design::calm_animation_interval(83));
-    }
+    design::inline_calm_spinner(ui, diameter, color);
 }
 
 fn viewer_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, p: theme::Palette) {
     let fg = p.ink_on(color, p.plinth);
-    let font = egui::FontId::monospace(11.5_f32);
+    let font = egui::FontId::new(11.5_f32, theme::font_mono_bold());
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let size = galley.size() + egui::vec2(14.0_f32, 4.0_f32);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -5345,7 +6163,7 @@ fn format_tag_pill(
         .lerp_to_gamma(hue, if dark { 0.24_f32 } else { 0.14_f32 });
     let fg = p.ink_on(hue, fill);
     let border = fg.gamma_multiply(0.32_f32);
-    let font = egui::FontId::monospace(10.5_f32);
+    let font = egui::FontId::new(11.0_f32, theme::font_mono_bold());
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let size = galley.size() + egui::vec2(10.0_f32, 3.0_f32);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -5414,11 +6232,12 @@ fn render_code_plate(
     serial: u64,
     text_page: &mut usize,
     code_wrap: bool,
+    line_starts: Option<&[usize]>,
 ) {
     let p = theme::palette(ui);
     let paged = text.len() > 64 * 1024;
     let (shown, start_line) = if paged {
-        source_page_with_line(ui, text, text_page)
+        source_page_with_line(ui, text, text_page, line_starts)
     } else {
         (text, 1)
     };
@@ -5464,7 +6283,7 @@ fn render_loading_card(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 paint_calm_arc(ui, 16.0_f32, p.accent);
-                ui.label(egui::RichText::new(label).strong().color(p.text));
+                ui.label(design::semibold(label, 15.5_f32).color(p.text));
                 if let Some(conv) = converter {
                     viewer_pill(ui, conv, p.accent, p);
                 }
@@ -5660,24 +6479,34 @@ fn render_note_banner(ui: &mut egui::Ui, note: &str, calm: bool) {
                 }
             });
     } else if calm {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&headline)
-                    .size(11.5_f32)
-                    .color(p.muted),
-            )
-            .truncate(),
-        )
-        .on_hover_text(&headline);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&headline)
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&headline);
+            });
     } else {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&headline)
-                    .small()
-                    .color(p.ink(theme::ACCENT)),
-            )
-            .wrap(),
-        );
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&headline)
+                            .small()
+                            .color(p.ink(theme::ACCENT)),
+                    )
+                    .wrap(),
+                );
+            });
     }
 }
 
@@ -5757,15 +6586,16 @@ fn image_hud_btn(
     active_fill: egui::Color32,
     mono: bool,
 ) -> egui::Response {
-    let mut rt = egui::RichText::new(label)
-        .size(11.0_f32)
-        .color(if active { active_fg } else { fg });
-    if mono {
-        rt = rt.monospace();
-    }
-    if active {
-        rt = rt.strong();
-    }
+    let col = if active { active_fg } else { fg };
+    let rt = match (mono, active) {
+        (true, true) => design::mono_bold(label, 11.0_f32).color(col),
+        (true, false) => egui::RichText::new(label)
+            .monospace()
+            .size(11.0_f32)
+            .color(col),
+        (false, true) => design::semibold(label, 11.0_f32).color(col),
+        (false, false) => design::medium(label, 11.0_f32).color(col),
+    };
     ui.add(
         egui::Button::new(rt)
             .fill(if active {
@@ -5919,41 +6749,25 @@ fn image_preview_mat(
             }
             ImageMat::Checker => {
                 let vis = target.intersect(rect);
-                if vis.width() > 0.0_f32 && vis.height() > 0.0_f32 {
-                    let cell =
-                        14.0_f32.max(((vis.width() * vis.height()) / 2400.0_f32).sqrt());
-                    let light = egui::Color32::from_rgb(232, 232, 230);
-                    let dark_sq = egui::Color32::from_rgb(198, 198, 194);
-                    painter.rect_filled(vis, 0, light);
-                    let c0 = ((vis.left() - target.left()) / cell)
-                        .floor()
-                        .max(0.0_f32) as i32;
-                    let c1 = ((vis.right() - target.left()) / cell)
-                        .ceil()
-                        .max(0.0_f32) as i32;
-                    let r0 = ((vis.top() - target.top()) / cell)
-                        .floor()
-                        .max(0.0_f32) as i32;
-                    let r1 = ((vis.bottom() - target.top()) / cell)
-                        .ceil()
-                        .max(0.0_f32) as i32;
-                    for row in r0..=r1 {
-                        for col in c0..=c1 {
-                            if (row + col) & 1 != 0 {
-                                let tile = egui::Rect::from_min_size(
-                                    egui::pos2(
-                                        target.left() + (col as f32) * cell,
-                                        target.top() + (row as f32) * cell,
-                                    ),
-                                    egui::Vec2::splat(cell),
-                                )
-                                .intersect(vis);
-                                if tile.width() > 0.0_f32 && tile.height() > 0.0_f32 {
-                                    painter.rect_filled(tile, 0, dark_sq);
-                                }
-                            }
-                        }
-                    }
+                if vis.width() > 0.0_f32
+                    && vis.height() > 0.0_f32
+                    && vis.width().is_finite()
+                    && vis.height().is_finite()
+                {
+                    let tex = artifacts_checkerboard_texture(painter.ctx());
+                    const CELL: f32 = 12.0_f32;
+                    let period = CELL * 2.0_f32;
+                    let uv = egui::Rect::from_min_max(
+                        egui::pos2(
+                            (vis.left() - target.left()) / period,
+                            (vis.top() - target.top()) / period,
+                        ),
+                        egui::pos2(
+                            (vis.right() - target.left()) / period,
+                            (vis.bottom() - target.top()) / period,
+                        ),
+                    );
+                    painter.image(tex.id(), vis, uv, egui::Color32::WHITE);
                 }
             }
             ImageMat::Dark => {}
@@ -5972,39 +6786,6 @@ fn image_preview_mat(
             ),
             egui::StrokeKind::Outside,
         );
-
-        // Delicate specimen corner crop marks when specimen fits cleanly inside stage.
-        if target.width() + 18.0_f32 < rect.width() && target.height() + 18.0_f32 < rect.height() {
-            let crop_col = if light_stage {
-                egui::Color32::from_rgba_unmultiplied(92, 88, 80, 110)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(210, 206, 198, 72)
-            };
-            let crop_stroke = egui::Stroke::new(0.85_f32, crop_col);
-            let gap = 3.0_f32;
-            let arm = 6.0_f32;
-            for (cx, cy, sx, sy) in [
-                (target.left(), target.top(), -1.0_f32, -1.0_f32),
-                (target.right(), target.top(), 1.0_f32, -1.0_f32),
-                (target.left(), target.bottom(), -1.0_f32, 1.0_f32),
-                (target.right(), target.bottom(), 1.0_f32, 1.0_f32),
-            ] {
-                painter.line_segment(
-                    [
-                        egui::pos2(cx + sx * gap, cy),
-                        egui::pos2(cx + sx * (gap + arm), cy),
-                    ],
-                    crop_stroke,
-                );
-                painter.line_segment(
-                    [
-                        egui::pos2(cx, cy + sy * gap),
-                        egui::pos2(cx, cy + sy * (gap + arm)),
-                    ],
-                    crop_stroke,
-                );
-            }
-        }
 
         // Precision pixel calibration grid overlay locked to image coordinates.
         if show_grid && factor > 1e-3_f32 {
@@ -6092,64 +6873,6 @@ fn image_preview_mat(
                 }
             }
         }
-    }
-
-    // Precision viewfinder calibration corner brackets + mid-edge vernier ticks.
-    if rect.width() > 64.0_f32 && rect.height() > 64.0_f32 {
-        let inset = 9.0_f32;
-        let arm = 11.0_f32;
-        let bracket_col = if light_stage {
-            egui::Color32::from_rgb(138, 72, 48).gamma_multiply(0.75_f32)
-        } else {
-            p.accent.gamma_multiply(0.72_f32)
-        };
-        let tick_col = if light_stage {
-            egui::Color32::from_rgba_unmultiplied(92, 88, 80, 120)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(192, 194, 198, 92)
-        };
-        let bracket = egui::Stroke::new(1.25_f32, bracket_col);
-        let vernier = egui::Stroke::new(1.0_f32, tick_col);
-        for (cx, cy, dx, dy) in [
-            (rect.left() + inset, rect.top() + inset, arm, arm),
-            (rect.right() - inset, rect.top() + inset, -arm, arm),
-            (rect.left() + inset, rect.bottom() - inset, arm, -arm),
-            (rect.right() - inset, rect.bottom() - inset, -arm, -arm),
-        ] {
-            painter.line_segment([egui::pos2(cx, cy), egui::pos2(cx + dx, cy)], bracket);
-            painter.line_segment([egui::pos2(cx, cy), egui::pos2(cx, cy + dy)], bracket);
-        }
-        let vtick = 5.0_f32;
-        let mid_x = rect.center().x;
-        let mid_y = rect.center().y;
-        painter.line_segment(
-            [
-                egui::pos2(mid_x, rect.top() + 3.0_f32),
-                egui::pos2(mid_x, rect.top() + 3.0_f32 + vtick),
-            ],
-            vernier,
-        );
-        painter.line_segment(
-            [
-                egui::pos2(mid_x, rect.bottom() - 3.0_f32 - vtick),
-                egui::pos2(mid_x, rect.bottom() - 3.0_f32),
-            ],
-            vernier,
-        );
-        painter.line_segment(
-            [
-                egui::pos2(rect.left() + 3.0_f32, mid_y),
-                egui::pos2(rect.left() + 3.0_f32 + vtick, mid_y),
-            ],
-            vernier,
-        );
-        painter.line_segment(
-            [
-                egui::pos2(rect.right() - 3.0_f32 - vtick, mid_y),
-                egui::pos2(rect.right() - 3.0_f32, mid_y),
-            ],
-            vernier,
-        );
     }
 
     // Subtle non-colliding corner HUD pills (grid pitch at bottom-left, live hover px at top-left).
@@ -6382,19 +7105,56 @@ fn category(path: &Path) -> usize {
         return 5;
     }
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico" | "dxf" | "qoi" | "tga" | "hdr" | "dds" | "avif" | "heic" | "exr" | "jxl" | "psd" | "jp2" | "pcx" | "ppm" | "pgm" => 1,
+        "png" | "apng" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico" | "dxf" | "qoi" | "tga" | "hdr" | "dds" | "avif" | "heic" | "exr" | "jxl" | "psd" | "jp2" | "pcx" | "ppm" | "pgm" => 1,
         "stl" | "obj" | "glb" | "gltf" | "3mf" | "scad" | "step" | "stp" | "iges" | "igs" | "blend" | "fcstd" => 2,
         "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "yaml" | "yml" | "toml" | "ini" | "xml" | "h5" | "hdf5" | "hdf" | "sqlite" | "sqlite3" | "db" | "xlsx" | "xls" | "xlsm" | "xlsb" | "xlam" | "ods" => 4,
         "vcd" | "kicad_pcb" | "kicad_sch" | "kicad_pro" | "kicad_mod" | "kicad_sym" | "gbrjob" | "net" | "brd" | "sch" | "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gko" | "gml" | "gm1" | "drl" | "xln" | "exc" => 7,
         ext if ext.strip_prefix('g').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) => 7,
         "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "mp4" | "mov" | "webm" | "avi" | "mkv" | "m4v" | "mid" | "midi" | "opus" | "aif" | "aiff" | "mpg" | "mpeg" | "ogv" | "wmv" | "flv" => 8,
-        "bin" | "dwg" | "wasm" => 6,
+        "bin" | "dst" | "dwg" | "wasm" => 6,
         _ => 3,
     }
 }
+fn artifacts_checkerboard_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("artifacts-image-mat-checkerboard-gpu-2x2-v1");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let light = egui::Color32::from_rgb(232, 232, 230);
+    let dark_sq = egui::Color32::from_rgb(198, 198, 194);
+    let img = egui::ColorImage {
+        size: [2, 2],
+        source_size: egui::vec2(2.0_f32, 2.0_f32),
+        pixels: vec![light, dark_sq, dark_sq, light],
+    };
+    let tex = ctx.load_texture(
+        "artifacts-image-mat-checkerboard",
+        img,
+        egui::TextureOptions::NEAREST_REPEAT,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity((text.len() / 48).clamp(1, 65_536));
+    starts.push(0);
+    for (idx, &b) in text.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
 // Each boundary depends only on its page number. Nearby line endings give
 // readable excerpts, including when the source contains a single long line.
-fn source_page_with_line<'a>(ui: &mut egui::Ui, text: &'a str, page: &mut usize) -> (&'a str, usize) {
+fn source_page_with_line<'a>(
+    ui: &mut egui::Ui,
+    text: &'a str,
+    page: &mut usize,
+    line_starts: Option<&[usize]>,
+) -> (&'a str, usize) {
     const CHUNK: usize = 12 * 1024;
     let pages = text.len().div_ceil(CHUNK).max(1);
     *page = (*page).min(pages - 1);
@@ -6438,7 +7198,11 @@ fn source_page_with_line<'a>(ui: &mut egui::Ui, text: &'a str, page: &mut usize)
             .map_or(end, |i| end.saturating_sub(512) + i + 1)
     };
     let (start, end) = (bound(*page), bound(*page + 1));
-    let start_line = text[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+    let start_line = if let Some(starts) = line_starts.filter(|s| !s.is_empty()) {
+        starts.partition_point(|&off| off <= start).max(1)
+    } else {
+        text[..start].bytes().filter(|&b| b == b'\n').count() + 1
+    };
     ui.small(format!(
         "Source bytes {}–{} of {} · starting at line {}",
         start + 1,
@@ -6450,19 +7214,167 @@ fn source_page_with_line<'a>(ui: &mut egui::Ui, text: &'a str, page: &mut usize)
 }
 
 pub(super) fn source_page<'a>(ui: &mut egui::Ui, text: &'a str, page: &mut usize) -> &'a str {
-    source_page_with_line(ui, text, page).0
+    source_page_with_line(ui, text, page, None).0
 }
 
 fn size_label(size: u64) -> String {
-    if size >= 1024 * 1024 * 1024 {
-        format!("{:.1} GiB", size as f64 / 1_073_741_824.0_f64)
-    } else if size >= 1024 * 1024 {
-        format!("{:.1} MiB", size as f64 / 1_048_576.0_f64)
-    } else if size >= 1024 {
-        format!("{:.1} KiB", size as f64 / 1024.0_f64)
-    } else {
-        format!("{size} B")
+    super::fmt::format_bytes(size)
+}
+
+fn scan_subdirs(root: &Path, show_hidden: bool) -> Vec<PathBuf> {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !show_hidden
+                && (name.starts_with('.')
+                    || matches!(name.as_ref(), "__pycache__" | "node_modules"))
+            {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let path = entry.path();
+                if let Ok(rel) = path.strip_prefix(&root) {
+                    if !rel.as_os_str().is_empty() {
+                        dirs.push(rel.to_path_buf());
+                    }
+                }
+                stack.push(path);
+            }
+        }
     }
+    dirs.sort();
+    dirs
+}
+
+fn is_fatal_audio_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("audio open failed")
+        || lower.contains("failed to open audio")
+        || lower.contains("could not open audio")
+        || lower.contains("cannot open audio")
+        || lower.contains("no available audio device")
+        || lower.contains("could not initialize sdl")
+        || lower.contains("sdl_openaudio")
+        || lower.contains("no soundcard")
+}
+
+fn is_audio_stderr(text: &str) -> bool {
+    if is_fatal_audio_error(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("alsa")
+        || lower.contains("pulseaudio")
+        || lower.contains("pipewire")
+        || lower.contains("audio device")
+        || lower.contains("sdl")
+}
+
+fn concise_external_toast(error: &str) -> String {
+    if error.starts_with("Audio playback unavailable") {
+        "Audio playback unavailable".to_owned()
+    } else {
+        "External launch failed".to_owned()
+    }
+}
+
+fn middle_elide_filename(
+    ui: &egui::Ui,
+    name: &str,
+    font_id: egui::FontId,
+    max_width: f32,
+) -> String {
+    let measure = |s: &str| -> f32 {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font_id.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    if name.is_empty() || max_width <= 0.0_f32 || measure(name) <= max_width {
+        return name.to_owned();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let n = chars.len();
+    if n <= 2 {
+        return name.to_owned();
+    }
+
+    let ext_chars = name
+        .rfind('.')
+        .filter(|&dot| dot > 0 && name.len() - dot >= 2 && name.len() - dot <= 12)
+        .map(|dot| name[dot..].chars().count())
+        .unwrap_or(0);
+
+    let ellipsis_w = measure("…");
+    if ellipsis_w >= max_width {
+        return "…".to_owned();
+    }
+
+    let target_suffix_w = (max_width - ellipsis_w) * 0.42_f32;
+    let mut suffix_len = ext_chars.min(n.saturating_sub(1));
+    let max_suffix_len = n.saturating_sub(2).max(suffix_len);
+    while suffix_len < max_suffix_len {
+        let cand_len = suffix_len + 1;
+        let cand: String = chars[n - cand_len..].iter().collect();
+        if measure(&cand) <= target_suffix_w {
+            suffix_len = cand_len;
+        } else {
+            break;
+        }
+    }
+    while suffix_len > ext_chars && chars[n - suffix_len].is_whitespace() {
+        suffix_len -= 1;
+    }
+
+    let build_candidate = |p_len: usize, s_len: usize| -> String {
+        let mut p_end = p_len.min(n.saturating_sub(s_len));
+        while p_end > 1 && (chars[p_end - 1] == '.' || chars[p_end - 1].is_whitespace()) {
+            p_end -= 1;
+        }
+        let mut out = String::with_capacity(name.len());
+        for &c in &chars[..p_end] {
+            out.push(c);
+        }
+        out.push('…');
+        for &c in &chars[n - s_len..] {
+            out.push(c);
+        }
+        out
+    };
+
+    while suffix_len > 0 && measure(&build_candidate(1, suffix_len)) > max_width {
+        suffix_len -= 1;
+    }
+
+    let max_prefix = n.saturating_sub(suffix_len).saturating_sub(1);
+    let mut lo = 0usize;
+    let mut hi = max_prefix;
+    let mut best = build_candidate(0, suffix_len);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = build_candidate(mid, suffix_len);
+        if measure(&cand) <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn format_u64(n: u64) -> String {

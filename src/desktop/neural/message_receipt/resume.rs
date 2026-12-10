@@ -65,23 +65,18 @@ impl Request {
         let p = theme::palette(ui);
         card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            eyebrow(ui, &format!("ACTIVITY   /   REQUEST #{}", self.event));
-            ui.add(
-                egui::Label::new(crate::desktop::neural::inbox::safe_display(
-                    &format!("Decision requested from {name}"),
-                    22.0_f32,
-                    p.text,
-                ))
-                .wrap(),
-            );
+            ui.label(design::semibold(format!("Requested from {name}"), 14.5_f32).color(p.text));
             ui.small(format!(
                 "{} · {} · Brief {}",
                 self.operator,
                 time_label(r["created"].as_i64().unwrap_or_default()),
                 edition(&r["brief"])
             ));
-            ui.add_space(6.0_f32);
-            ui.add(egui::Label::new(s(r, "reason")).selectable(true).wrap());
+            let reason = s(r, "reason");
+            if !reason.trim().is_empty() {
+                ui.add_space(6.0_f32);
+                document::message_markdown(ui, reason);
+            }
             let previous = &r["preserved"];
             ui.add_space(4.0_f32);
             egui::CollapsingHeader::new(format!(
@@ -91,7 +86,10 @@ impl Request {
             ))
             .id_salt((self.event, "preserved-choice"))
             .show(ui, |ui| {
-                ui.label(s(previous, "reason"));
+                let prev_reason = s(previous, "reason");
+                if !prev_reason.trim().is_empty() {
+                    document::message_markdown(ui, prev_reason);
+                }
                 ui.small(format!(
                     "Participation edition {} registered the request without changing that choice.",
                     edition(&r["registered_participation"])
@@ -149,7 +147,13 @@ impl Request {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         if let Some(error) = a["unavailable"].as_str() {
-                            ui.strong(format!("{}. Evidence unavailable", i + 1));
+                            ui.label(
+                                design::semibold(
+                                    format!("{}. Evidence unavailable", i + 1),
+                                    14.0_f32,
+                                )
+                                .color(p.text),
+                            );
                             ui.colored_label(ui.visuals().error_fg_color, error);
                             return;
                         }
@@ -177,10 +181,7 @@ impl Request {
                             p.text
                         };
                         ui.label(
-                            RichText::new(format!("{}. {what}", i + 1))
-                                .size(15.5_f32)
-                                .strong()
-                                .color(color),
+                            design::semibold(format!("{}. {what}", i + 1), 15.5_f32).color(color),
                         )
                         .on_hover_text(s(a, "invocation"));
                         let verified = a["binding"].is_string();
@@ -198,9 +199,13 @@ impl Request {
                         };
                         ui.small(format!("{words} · Brief {}", edition(&input["brief"])))
                             .on_hover_text(s(a, "snapshot"));
-                        if let Some(note) = c["purpose"].as_str().or(c["reason"].as_str()) {
+                        if let Some(note) = c["purpose"]
+                            .as_str()
+                            .or(c["reason"].as_str())
+                            .filter(|t| !t.trim().is_empty())
+                        {
                             ui.add_space(3.0_f32);
-                            ui.add(egui::Label::new(note).wrap().selectable(true));
+                            document::message_markdown(ui, note);
                         }
                         if let Some(tools) =
                             a["tools_chosen"].as_array().filter(|t| !t.is_empty())

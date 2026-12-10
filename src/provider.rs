@@ -5,6 +5,8 @@
 //! There is no credential discovery, refresh, subprocess, retry, or fallback.
 
 pub(crate) mod onboarding;
+mod sse_frame;
+mod error_classify;
 mod sse;
 mod public_reply;
 mod reply_progress;
@@ -1066,6 +1068,48 @@ pub struct StreamDiagnostic {
     pub rule: &'static str,
     pub field: Option<&'static str>,
 }
+impl StreamDiagnostic {
+    fn new(stage: &'static str, event_index: Option<u64>, rule: &'static str) -> Self {
+        Self {
+            stage,
+            event_index,
+            event_type: None,
+            event_type_sha256: None,
+            remote_error_type: None,
+            remote_error_code: None,
+            remote_error_type_sha256: None,
+            remote_error_code_sha256: None,
+            incomplete_reason: None,
+            incomplete_reason_sha256: None,
+            item_status: None,
+            rule,
+            field: None,
+        }
+    }
+
+    fn with_field(mut self, field: &'static str) -> Self {
+        self.field = Some(field);
+        self
+    }
+
+    fn with_event_type(mut self, event_type: Option<&'static str>) -> Self {
+        self.event_type = event_type;
+        self
+    }
+
+    fn with_incomplete_reason(mut self, reason: &'static str) -> Self {
+        self.incomplete_reason = Some(reason);
+        self
+    }
+
+    fn with_remote_error(mut self, labels: error_classify::RemoteErrorLabels) -> Self {
+        self.remote_error_type = labels.error_type;
+        self.remote_error_code = labels.error_code;
+        self.remote_error_type_sha256 = labels.error_type_sha256;
+        self.remote_error_code_sha256 = labels.error_code_sha256;
+        self
+    }
+}
 /// An observed provider response identifier, retained only in the protected host
 /// receipt. Observation does not establish protocol binding, completion or retrieval authority.
 /// Requests still use store:false; no remote retrieval or automatic retry is added.
@@ -1160,6 +1204,18 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
 fn parse_imf_fixdate_unix(raw: &str) -> Option<i64> {
     // Example: "Wed, 21 Oct 2015 07:28:00 GMT"
     let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
@@ -1190,9 +1246,10 @@ fn parse_imf_fixdate_unix(raw: &str) -> Option<i64> {
     let hour: u32 = hms_parts.next()?.parse().ok()?;
     let minute: u32 = hms_parts.next()?.parse().ok()?;
     let second: u32 = hms_parts.next()?.parse().ok()?;
+    let max_day = days_in_month(year, month);
     if hms_parts.next().is_some()
         || !(1970..=9999).contains(&year)
-        || !(1..=31).contains(&day)
+        || !(1..=max_day).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60
@@ -2597,59 +2654,31 @@ impl DirectCall {
                     receipt.http_status = Some(response.status);
                     receipt.rate_limit = response.rate_limit;
                     if response.status != 200 {
-                        let capture = http_error_capture.insert((
-                            http_error::Capture::new(
-                                error_secrets.clone(),
-                                audit.input_history.is_some(),
-                            ),
-                            false,
-                        ));
-                        let mut body = response.body;
                         let err_deadline =
                             (tokio::time::Instant::now() + error_body_timeout).min(total_deadline);
-                        loop {
-                            tokio::task::yield_now().await;
-                            match tokio::time::timeout_at(err_deadline, body.read()).await {
-                                Ok(Ok(Some(bytes))) => {
-                                    if !capture.0.push(&bytes) {
-                                        return Err(Failure::HttpStatus);
-                                    }
-                                }
-                                Ok(Ok(None)) => {
-                                    capture.1 = true;
-                                    return Err(Failure::HttpStatus);
-                                }
-                                Ok(Err(err)) => return Err(err),
-                                Err(_) => return Err(Failure::HttpStatus),
-                            }
-                        }
+                        read_bounded_error_body(
+                            &mut http_error_capture,
+                            response.body,
+                            error_secrets.clone(),
+                            audit.input_history.is_some(),
+                            err_deadline,
+                            true,
+                        )
+                        .await?;
+                        return Err(Failure::HttpStatus);
                     }
                     if !response.is_unencoded_sse {
-                        let capture = http_error_capture.insert((
-                            http_error::Capture::new(
-                                error_secrets.clone(),
-                                audit.input_history.is_some(),
-                            ),
-                            false,
-                        ));
-                        let mut body = response.body;
                         let ct_deadline =
                             (tokio::time::Instant::now() + error_body_timeout).min(total_deadline);
-                        loop {
-                            tokio::task::yield_now().await;
-                            match tokio::time::timeout_at(ct_deadline, body.read()).await {
-                                Ok(Ok(Some(bytes))) => {
-                                    if !capture.0.push(&bytes) {
-                                        break;
-                                    }
-                                }
-                                Ok(Ok(None)) => {
-                                    capture.1 = true;
-                                    break;
-                                }
-                                Ok(Err(_)) | Err(_) => break,
-                            }
-                        }
+                        let _ = read_bounded_error_body(
+                            &mut http_error_capture,
+                            response.body,
+                            error_secrets.clone(),
+                            audit.input_history.is_some(),
+                            ct_deadline,
+                            false,
+                        )
+                        .await;
                         return Err(Failure::ContentType);
                     }
                     let mut body = response.body;
@@ -2759,6 +2788,32 @@ impl DirectCall {
                 attempt: receipt,
             })
         })
+    }
+}
+async fn read_bounded_error_body(
+    slot: &mut Option<(http_error::Capture, bool)>,
+    mut body: Box<dyn HttpBody>,
+    secrets: [Secret; 2],
+    private_input: bool,
+    deadline: tokio::time::Instant,
+    propagate_read_error: bool,
+) -> Result<(), Failure> {
+    let capture = slot.insert((http_error::Capture::new(secrets, private_input), false));
+    loop {
+        tokio::task::yield_now().await;
+        match tokio::time::timeout_at(deadline, body.read()).await {
+            Ok(Ok(Some(bytes))) => {
+                if !capture.0.push(&bytes) {
+                    return Ok(());
+                }
+            }
+            Ok(Ok(None)) => {
+                capture.1 = true;
+                return Ok(());
+            }
+            Ok(Err(err)) if propagate_read_error => return Err(err),
+            Ok(Err(_)) | Err(_) => return Ok(()),
+        }
     }
 }
 fn attempt_error(failure: Failure, receipt: AttemptReceipt) -> ProviderError {

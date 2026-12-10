@@ -3,7 +3,7 @@ mod receipts;
 use super::{context, failure, store, Result};
 use receipts::Call;
 use rusqlite::Connection;
-use serde::{ser::SerializeMap, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -245,21 +245,7 @@ fn render_ordered_data(data: &Value, data_order: Option<&Value>) -> Result<Strin
     let (Some(order), Some(fields)) = (order, data.as_object()) else {
         return Ok(serde_json::to_string(data)?);
     };
-    let mut remaining: BTreeMap<&str, &Value> =
-        fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::new(&mut bytes);
-    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
-    for name in order {
-        if let Some(val) = remaining.remove(name) {
-            map.serialize_entry(name, val)?;
-        }
-    }
-    for (key, val) in remaining {
-        map.serialize_entry(key, val)?;
-    }
-    map.end()?;
-    Ok(String::from_utf8(bytes)?)
+    super::serialize_ordered_json(fields, &order, false)
 }
 
 #[derive(Deserialize)]

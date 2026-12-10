@@ -10,8 +10,11 @@ pub(super) fn show(ui: &mut Ui, row: &Value, invocation: &str) {
     egui::CollapsingHeader::new(format!("Resource maintenance · {}", title(kind)))
         .id_salt(("declared-resources", invocation))
         .show(ui, |ui| {
-            if let Some(reason) = declaration["reason"].as_str() {
-                ui.add(egui::Label::new(reason).wrap());
+            if let Some(reason) = declaration["reason"]
+                .as_str()
+                .filter(|t| !t.trim().is_empty())
+            {
+                document::message_markdown(ui, reason);
             } else {
                 muted_note(ui, "No readable reason in this response.");
             }

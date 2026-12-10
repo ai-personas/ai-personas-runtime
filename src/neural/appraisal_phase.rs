@@ -17,7 +17,7 @@ use crate::{
     provider,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{ser::SerializeMap, Deserialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -583,15 +583,13 @@ fn compact_tool_status(tool: &str, result: &Value) -> Option<Value> {
     }
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
+fn truncate_preview(text: &str, max_bytes: usize) -> String {
+    let prefix = super::truncate_utf8(text, max_bytes);
+    if prefix.len() == text.len() {
+        text.to_owned()
+    } else {
+        format!("{prefix}… [truncated {} bytes]", text.len() - prefix.len())
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}… [truncated {} bytes]", &text[..end], text.len() - end)
 }
 
 fn compact_event(db: &Connection, event: &Value) -> Value {
@@ -606,7 +604,7 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
             }
             let serialized = serde_json::to_string(&result).unwrap_or_default();
             if serialized.len() > 1000 {
-                let result_preview = truncate_utf8(&serialized, 1000);
+                let result_preview = truncate_preview(&serialized, 1000);
                 let mut result_refs = BTreeSet::new();
                 collect_refs(&result, &mut result_refs);
                 for r in result_refs {
@@ -624,7 +622,7 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
     let result_status = body.get("result_status").cloned();
     let body_str = serde_json::to_string(&body).unwrap_or_default();
     let compact_body = if body_str.len() > 1600 {
-        let preview = truncate_utf8(&body_str, 1600);
+        let preview = truncate_preview(&body_str, 1600);
         let mut preserved_refs = BTreeSet::new();
         // 1. Keep every verified handle from truncated result_preview or the uncompacted body
         //    that remains visible inside `preview`.
@@ -959,10 +957,7 @@ fn text_contains_handle(text: &str, handle: &str) -> bool {
 
 fn handle_exists_in_store(db: &Connection, handle: &str) -> bool {
     if let Some(digest) = handle.strip_prefix("object:") {
-        return digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        return super::is_sha256_hex(digest)
             && db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)",
@@ -1364,26 +1359,8 @@ fn render_payload(payload: &Value, order: &[String]) -> Result<String> {
     let fields = payload
         .as_object()
         .ok_or_else(|| failure("appraisal payload is not a JSON object"))?;
-    let mut remaining: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::new(&mut bytes);
-    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
-    for name in order {
-        if !remaining.remove(name.as_str()) {
-            return Err(failure(
-                "appraisal payload order has an unknown or duplicate field",
-            ));
-        }
-        let val = fields
-            .get(name.as_str())
-            .ok_or_else(|| failure("appraisal payload order references missing field"))?;
-        map.serialize_entry(name, val)?;
-    }
-    if !remaining.is_empty() {
-        return Err(failure("appraisal payload order omits fields"));
-    }
-    map.end()?;
-    Ok(String::from_utf8(bytes)?)
+    let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+    super::serialize_ordered_json(fields, &order_refs, true)
 }
 
 struct PreparedAppraisal {
@@ -1640,7 +1617,7 @@ fn prepare(
                     "reference": r.reference.handle(),
                     "owner": r.body["owner"],
                     "state": r.body["state"],
-                    "description": truncate_utf8(r.body["description"].as_str().unwrap_or(""), 240),
+                    "description": truncate_preview(r.body["description"].as_str().unwrap_or(""), 240),
                     "remaining": r.body["remaining"],
                 })
             })
@@ -1760,7 +1737,7 @@ fn prepare(
         };
         let need_standing = json!({
             "brief": work_rec.reference.handle(),
-            "original_need_excerpt": truncate_utf8(
+            "original_need_excerpt": truncate_preview(
                 work_rec.body["original_need"].as_str().unwrap_or(""),
                 400,
             ),
@@ -1831,7 +1808,7 @@ fn prepare(
                                 "reference": rec["reference"],
                                 "kind": rec["kind"],
                                 "actor": rec["actor"],
-                                "text": truncate_utf8(text, 1200),
+                                "text": truncate_preview(text, 1200),
                             }),
                         );
                     }
@@ -1880,7 +1857,7 @@ fn prepare(
                         "reference": format!("experience:event-{seq}@1"),
                         "kind": kind,
                         "actor": op_actor,
-                        "text": truncate_utf8(text, 1200),
+                        "text": truncate_preview(text, 1200),
                     }),
                 );
             }
@@ -1919,7 +1896,7 @@ fn prepare(
                     .max(0) as u64
                 };
                 let reply_body: Value = store::object(db, &reply_digest)?;
-                let preview = truncate_utf8(reply_body["text"].as_str().unwrap_or(""), 240);
+                let preview = truncate_preview(reply_body["text"].as_str().unwrap_or(""), 240);
                 Some(json!({
                     "latest_user_reply_event": format!("experience:event-{reply_seq}@1"),
                     "latest_user_reply_preview": preview,
@@ -1956,7 +1933,7 @@ fn prepare(
         let work_view = json!({
             "reference": work_rec.reference.handle(),
             "kind": work_rec.body["kind"],
-            "original_need": truncate_utf8(work_rec.body["original_need"].as_str().unwrap_or(""), 2000),
+            "original_need": truncate_preview(work_rec.body["original_need"].as_str().unwrap_or(""), 2000),
             "amendments": work_rec.body["amendments"],
         });
 

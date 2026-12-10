@@ -36,12 +36,22 @@ pub(super) fn show(
     caption: &str,
     inspect: &mut Option<Link>,
 ) {
+    let p = theme::palette(ui);
     egui::CollapsingHeader::new(format!("{caption} · brief {}", revision(handle)))
         .id_salt((caption, handle))
         .show(ui, |ui| {
             ui.small(handle);
-            ui.strong(format!("Original request · {}", s(body, "requester")));
-            ui.label(s(body, "original_need"));
+            ui.label(
+                design::semibold(
+                    format!("Original request · {}", s(body, "requester")),
+                    14.0_f32,
+                )
+                .color(p.text),
+            );
+            let original_need = s(body, "original_need");
+            if !original_need.trim().is_empty() {
+                document::message_markdown(ui, original_need);
+            }
             if let Some(edition) = body["from_edition"].as_str() {
                 if ui
                     .link("Starting edition ↗")
@@ -68,8 +78,17 @@ pub(super) fn show(
                 .enumerate()
             {
                 ui.push_id(index, |ui| {
-                    ui.strong(format!("Amendment {} · {}", index + 1, s(change, "author")));
-                    ui.label(s(change, "text"));
+                    ui.label(
+                        design::semibold(
+                            format!("Amendment {} · {}", index + 1, s(change, "author")),
+                            14.0_f32,
+                        )
+                        .color(p.text),
+                    );
+                    let amendment_text = s(change, "text");
+                    if !amendment_text.trim().is_empty() {
+                        document::message_markdown(ui, amendment_text);
+                    }
                     files(ui, &change["attachments"]);
                 });
             }

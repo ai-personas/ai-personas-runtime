@@ -1,11 +1,129 @@
-use super::{input, theme};
+use super::{design, input, theme};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
-use std::{fmt::Write, fs::File, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    fs::File,
+    sync::{Arc, Mutex},
+};
 
 const PAGE_BYTES: u64 = 4096;
 const WINDOW_4K: usize = 4096;
 const WINDOW_16K: usize = 16 * 1024;
 const MAX_SEARCH_MATCHES: usize = 4096;
+const HEX_ROW_CACHE_CAP: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SearchCacheKey {
+    search_query: String,
+    search_hex: bool,
+    window_offset: u64,
+    window_size: usize,
+}
+
+#[derive(Clone, Default)]
+struct SearchCache {
+    key: Option<SearchCacheKey>,
+    matches: Arc<Vec<usize>>,
+    match_len: usize,
+    valid: bool,
+    rev: u64,
+}
+
+impl SearchCache {
+    fn matches_key(
+        &self,
+        search_query: &str,
+        search_hex: bool,
+        window_offset: u64,
+        window_size: usize,
+    ) -> bool {
+        self.key.as_ref().is_some_and(|k| {
+            k.search_query == search_query
+                && k.search_hex == search_hex
+                && k.window_offset == window_offset
+                && k.window_size == window_size
+        })
+    }
+
+    fn ensure(
+        &mut self,
+        slice: &[u8],
+        search_query: &str,
+        search_hex: bool,
+        window_offset: u64,
+    ) {
+        let window_size = slice.len();
+        if self.matches_key(search_query, search_hex, window_offset, window_size) {
+            return;
+        }
+        let (hits, match_len, valid) = find_matches(slice, search_query, search_hex);
+        self.matches = Arc::new(hits);
+        self.match_len = match_len;
+        self.valid = valid;
+        self.rev = self.rev.wrapping_add(1);
+        self.key = Some(SearchCacheKey {
+            search_query: search_query.to_owned(),
+            search_hex,
+            window_offset,
+            window_size,
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct HexRowGalleyKey {
+    row_addr: u64,
+    dark: bool,
+    selected_byte: Option<u8>,
+    search_rev: u64,
+}
+
+#[derive(Default)]
+struct HexRowGalleyCache {
+    epoch: u64,
+    tick: u64,
+    entries: HashMap<HexRowGalleyKey, (u64, u8, Arc<egui::Galley>)>,
+}
+
+impl HexRowGalleyCache {
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.entries.clear();
+            self.tick = 0;
+            self.epoch = epoch;
+        }
+    }
+
+    fn get(&mut self, key: HexRowGalleyKey, chunk_len: u8) -> Option<Arc<egui::Galley>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some((last, len, galley)) = self.entries.get_mut(&key) {
+            if *len == chunk_len {
+                *last = tick;
+                return Some(Arc::clone(galley));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: HexRowGalleyKey, chunk_len: u8, galley: Arc<egui::Galley>) {
+        if self.entries.len() >= HEX_ROW_CACHE_CAP && !self.entries.contains_key(&key) {
+            let mut ticks: Vec<u64> = self.entries.values().map(|(t, _, _)| *t).collect();
+            let evict_n = HEX_ROW_CACHE_CAP / 4;
+            let (_, nth, _) = ticks.select_nth_unstable(evict_n);
+            let cutoff = *nth;
+            self.entries.retain(|_, (t, _, _)| *t > cutoff);
+            if self.entries.len() >= HEX_ROW_CACHE_CAP {
+                self.entries.clear();
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, chunk_len, galley));
+    }
+}
+
+type FooterGalleyKey = (u64, u64, bool, u64);
 
 #[derive(Clone)]
 struct ByteUiState {
@@ -19,6 +137,9 @@ struct ByteUiState {
     search_query: String,
     search_hex: bool,
     match_index: usize,
+    search_cache: SearchCache,
+    row_galleys: Arc<Mutex<HexRowGalleyCache>>,
+    footer_galley: Arc<Mutex<Option<(FooterGalleyKey, Arc<egui::Galley>)>>>,
 }
 
 impl ByteUiState {
@@ -34,14 +155,15 @@ impl ByteUiState {
             search_query: String::new(),
             search_hex: false,
             match_index: 0,
+            search_cache: SearchCache::default(),
+            row_galleys: Arc::new(Mutex::new(HexRowGalleyCache::default())),
+            footer_galley: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-pub(super) struct Page {
-    pub file: Arc<File>,
-    pub prefer_text: bool,
-    pub length: u64,
+struct ByteWindow {
+    length: u64,
     file_key: (u64, u64, u64),
     index: u64,
     bytes: Vec<u8>,
@@ -49,6 +171,12 @@ pub(super) struct Page {
     len_16k: usize,
     text_4k: String,
     text_16k: String,
+}
+
+pub(super) struct Page {
+    pub file: Arc<File>,
+    pub prefer_text: bool,
+    window: ByteWindow,
 }
 
 fn parse_offset(input: &str) -> Option<u64> {
@@ -102,39 +230,41 @@ fn parse_hex_needle(input: &str) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn find_matches(slice: &[u8], query: &str, hex_mode: bool) -> (Vec<(usize, usize)>, bool) {
+fn find_matches(slice: &[u8], query: &str, hex_mode: bool) -> (Vec<usize>, usize, bool) {
     if query.trim().is_empty() || slice.is_empty() {
-        return (Vec::new(), true);
+        return (Vec::new(), 0, true);
     }
     let mut hits = Vec::new();
     if hex_mode {
         let Some(needle) = parse_hex_needle(query) else {
-            return (Vec::new(), false);
+            return (Vec::new(), 0, false);
         };
-        if !needle.is_empty() && needle.len() <= slice.len() {
-            for (pos, win) in slice.windows(needle.len()).enumerate() {
+        let nlen = needle.len();
+        if nlen > 0 && nlen <= slice.len() {
+            for (pos, win) in slice.windows(nlen).enumerate() {
                 if win == needle.as_slice() {
-                    hits.push((pos, needle.len()));
+                    hits.push(pos);
                     if hits.len() >= MAX_SEARCH_MATCHES {
                         break;
                     }
                 }
             }
         }
-        (hits, true)
+        (hits, nlen, true)
     } else {
         let needle = query.as_bytes();
-        if !needle.is_empty() && needle.len() <= slice.len() {
-            for (pos, win) in slice.windows(needle.len()).enumerate() {
+        let nlen = needle.len();
+        if nlen > 0 && nlen <= slice.len() {
+            for (pos, win) in slice.windows(nlen).enumerate() {
                 if win.eq_ignore_ascii_case(needle) {
-                    hits.push((pos, needle.len()));
+                    hits.push(pos);
                     if hits.len() >= MAX_SEARCH_MATCHES {
                         break;
                     }
                 }
             }
         }
-        (hits, true)
+        (hits, nlen, true)
     }
 }
 
@@ -196,10 +326,11 @@ fn compact_tab(ui: &mut Ui, active: bool, label: &str, p: theme::Palette) -> egu
     } else {
         p.muted
     };
-    let mut rt = RichText::new(label).size(12.0_f32).color(fg);
-    if active {
-        rt = rt.strong();
-    }
+    let rt = if active {
+        design::semibold(label, 12.0_f32).color(fg)
+    } else {
+        design::medium(label, 12.0_f32).color(fg)
+    };
     ui.add(
         egui::Button::new(rt)
             .small()
@@ -264,18 +395,39 @@ impl Page {
         let meta = file.metadata().map_err(|e| e.to_string())?;
         let length = meta.len();
         let file_key = ai_personas::platform::file_identity_key(&meta);
-        let index = index.min(length.saturating_sub(1) / PAGE_BYTES);
-        let offset = index.saturating_mul(PAGE_BYTES);
-        let bytes = input::read_at(&file, offset, WINDOW_16K + 4)?;
-        let len_4k = bytes.len().min(WINDOW_4K);
-        let len_16k = bytes.len().min(WINDOW_16K);
-        let head = input::read_at(&file, 0, 4)?;
-        let bom = &head[..head.len().min(4)];
-        let text_4k = page_text(&bytes, len_4k, index, bom);
-        let text_16k = page_text(&bytes, len_16k, index, bom);
+        let window = ByteWindow::from_file(&file, length, file_key, index)?;
         Ok(Self {
             file,
             prefer_text: false,
+            window,
+        })
+    }
+
+    pub fn ui(&self, ui: &mut Ui, text: &mut bool) -> Option<u64> {
+        let state_id = ui.id().with("byte-inspector-state");
+        let mut state = ui
+            .data(|d| d.get_temp::<ByteUiState>(state_id))
+            .filter(|s| s.file_key == self.window.file_key)
+            .unwrap_or_else(|| ByteUiState::new(self.window.file_key));
+        let requested_page = self.window.ui_with_state(ui, text, &mut state, false);
+        ui.data_mut(|d| d.insert_temp(state_id, state));
+        requested_page
+    }
+}
+
+impl ByteWindow {
+    fn from_parts(
+        length: u64,
+        file_key: (u64, u64, u64),
+        index: u64,
+        bytes: Vec<u8>,
+        bom: &[u8],
+    ) -> Self {
+        let len_4k = bytes.len().min(WINDOW_4K);
+        let len_16k = bytes.len().min(WINDOW_16K);
+        let text_4k = page_text(&bytes, len_4k, index, bom);
+        let text_16k = page_text(&bytes, len_16k, index, bom);
+        Self {
             length,
             file_key,
             index,
@@ -284,17 +436,31 @@ impl Page {
             len_16k,
             text_4k,
             text_16k,
-        })
+        }
     }
 
-    pub fn ui(&self, ui: &mut Ui, text: &mut bool) -> Option<u64> {
-        let p = theme::palette(ui);
+    fn from_file(
+        file: &File,
+        length: u64,
+        file_key: (u64, u64, u64),
+        index: u64,
+    ) -> Result<Self, String> {
+        let index = index.min(length.saturating_sub(1) / PAGE_BYTES);
+        let offset = index.saturating_mul(PAGE_BYTES);
+        let bytes = input::read_at(file, offset, WINDOW_16K + 4)?;
+        let head = input::read_at(file, 0, 4)?;
+        let bom = &head[..head.len().min(4)];
+        Ok(Self::from_parts(length, file_key, index, bytes, bom))
+    }
 
-        let state_id = ui.id().with("byte-inspector-state");
-        let mut state = ui
-            .data(|d| d.get_temp::<ByteUiState>(state_id))
-            .filter(|s| s.file_key == self.file_key)
-            .unwrap_or_else(|| ByteUiState::new(self.file_key));
+    fn ui_with_state(
+        &self,
+        ui: &mut Ui,
+        text: &mut bool,
+        state: &mut ByteUiState,
+        wrap_text: bool,
+    ) -> Option<u64> {
+        let p = theme::palette(ui);
 
         let active_len = (if state.window_16k {
             self.len_16k
@@ -341,14 +507,20 @@ impl Page {
             state.selected = None;
         }
 
-        // Compute search matches inside the active window.
-        let (matches, search_valid) = find_matches(slice, &state.search_query, state.search_hex);
-        if !matches.is_empty() && state.match_index >= matches.len() {
+        // Compute or reuse cached search matches inside the active window.
+        state
+            .search_cache
+            .ensure(slice, &state.search_query, state.search_hex, base_offset);
+        if !state.search_cache.matches.is_empty()
+            && state.match_index >= state.search_cache.matches.len()
+        {
             state.match_index = 0;
         }
+        let show_window_size = self.length > PAGE_BYTES;
+        let show_page_nav = show_window_size && total_windows > 1;
 
         // Single slim 28px frameless hairline bar:
-        // [Hex | Text] · [4K | 16K] · [◀ N/M ▶] · [0x… offset] · [Find… Hex/ASCII] · [Copy ▾]
+        // [Hex | Text] · ([4K | 16K] · [◀ N/M ▶] when >4 KiB) · [0x… offset] · [Find… Hex/ASCII] · [Copy ▾]
         let avail_bar_w = ui.available_width().max(1.0_f32);
         let bar_resp = ui.scope(|ui| {
             ui.set_width(avail_bar_w);
@@ -357,7 +529,7 @@ impl Page {
             ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
 
             let render_copy_menu = |ui: &mut Ui, selected: Option<u64>| {
-                ui.menu_button(RichText::new("Copy ▾").size(12.0_f32).color(p.text), |ui| {
+                ui.menu_button(design::medium("Copy ▾", 12.0_f32).color(p.text), |ui| {
                     if ui
                         .button("Copy Hex dump")
                         .on_hover_text("Copy formatted hex dump of the current window")
@@ -398,93 +570,95 @@ impl Page {
                     *text = true;
                 }
 
-                ui.separator();
-
-                for (label, is_16k) in [("4K", false), ("16K", true)] {
-                    let active = state.window_16k == is_16k;
-                    let fill = if active {
-                        p.plinth
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let fg = if active {
-                        p.ink_on(p.accent, fill)
-                    } else {
-                        p.muted
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(label)
-                                    .monospace()
-                                    .size(11.5_f32)
-                                    .color(fg),
+                if show_window_size {
+                    ui.separator();
+                    for (label, is_16k) in [("4K", false), ("16K", true)] {
+                        let active = state.window_16k == is_16k;
+                        let fill = if active {
+                            p.plinth
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let fg = if active {
+                            p.ink_on(p.accent, fill)
+                        } else {
+                            p.muted
+                        };
+                        let win_rt = if active {
+                            design::mono_bold(label, 11.5_f32).color(fg)
+                        } else {
+                            RichText::new(label).monospace().size(11.5_f32).color(fg)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(win_rt)
+                                    .small()
+                                    .fill(fill)
+                                    .stroke(if active {
+                                        Stroke::new(0.75_f32, p.hairline)
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .frame_when_inactive(active)
+                                    .corner_radius(4),
                             )
-                            .small()
-                            .fill(fill)
-                            .stroke(if active {
-                                Stroke::new(0.75_f32, p.hairline)
-                            } else {
-                                Stroke::NONE
-                            })
-                            .frame_when_inactive(active)
-                            .corner_radius(4),
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Bytes displayed per page window (4 KiB / 16 KiB)")
+                            .clicked()
+                        {
+                            state.window_16k = is_16k;
+                        }
+                    }
+                }
+
+                if show_page_nav {
+                    ui.separator();
+                    // Page navigation: [◀ N/M ▶]
+                    let mut target_win = current_window;
+                    if ui
+                        .add_enabled(
+                            self.index > 0,
+                            egui::Button::new(RichText::new("◀").size(11.0_f32)).small(),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Bytes displayed per page window (4 KiB / 16 KiB)")
+                        .on_hover_text("Previous page")
                         .clicked()
                     {
-                        state.window_16k = is_16k;
-                    }
-                }
-
-                ui.separator();
-
-                // Page navigation: [◀ N/M ▶]
-                let mut target_win = current_window;
-                if ui
-                    .add_enabled(
-                        self.index > 0,
-                        egui::Button::new(RichText::new("◀").size(11.0_f32)).small(),
-                    )
-                    .on_hover_text("Previous page")
-                    .clicked()
-                {
-                    state.pending_target = None;
-                    *requested_page = Some(self.index.saturating_sub(step_pages));
-                }
-                if ui
-                    .add(egui::DragValue::new(&mut target_win).range(1..=total_windows))
-                    .on_hover_text("Jump to page window")
-                    .changed()
-                {
-                    let next_idx = target_win
-                        .saturating_sub(1)
-                        .saturating_mul(step_pages)
-                        .min(max_page_index);
-                    if next_idx != self.index {
                         state.pending_target = None;
-                        *requested_page = Some(next_idx);
+                        *requested_page = Some(self.index.saturating_sub(step_pages));
                     }
-                }
-                ui.label(
-                    RichText::new(format!("/{total_windows}"))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
-                );
-                if ui
-                    .add_enabled(
-                        window_end < self.length,
-                        egui::Button::new(RichText::new("▶").size(11.0_f32)).small(),
-                    )
-                    .on_hover_text("Next page")
-                    .clicked()
-                {
-                    let next_idx = self.index.saturating_add(step_pages).min(max_page_index);
-                    if next_idx != self.index {
-                        state.pending_target = None;
-                        *requested_page = Some(next_idx);
+                    if ui
+                        .add(egui::DragValue::new(&mut target_win).range(1..=total_windows))
+                        .on_hover_text("Jump to page window")
+                        .changed()
+                    {
+                        let next_idx = target_win
+                            .saturating_sub(1)
+                            .saturating_mul(step_pages)
+                            .min(max_page_index);
+                        if next_idx != self.index {
+                            state.pending_target = None;
+                            *requested_page = Some(next_idx);
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!("/{total_windows}"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    if ui
+                        .add_enabled(
+                            window_end < self.length,
+                            egui::Button::new(RichText::new("▶").size(11.0_f32)).small(),
+                        )
+                        .on_hover_text("Next page")
+                        .clicked()
+                    {
+                        let next_idx = self.index.saturating_add(step_pages).min(max_page_index);
+                        if next_idx != self.index {
+                            state.pending_target = None;
+                            *requested_page = Some(next_idx);
+                        }
                     }
                 }
 
@@ -534,14 +708,8 @@ impl Page {
                     }
                 }
                 if let Some(err) = &state.goto_error {
-                    ui.label(
-                        RichText::new("!")
-                            .monospace()
-                            .strong()
-                            .size(12.0_f32)
-                            .color(p.ink(theme::ACCENT)),
-                    )
-                    .on_hover_text(err);
+                    ui.label(design::mono_bold("!", 12.0_f32).color(p.ink(theme::ACCENT)))
+                        .on_hover_text(err);
                 }
 
                 if !*text {
@@ -584,18 +752,21 @@ impl Page {
                     } else {
                         p.muted
                     };
+                    let mode_rt = if state.search_hex {
+                        design::mono_bold("Hex", 11.0_f32).color(mode_fg)
+                    } else {
+                        RichText::new("ASCII")
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(mode_fg)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(if state.search_hex { "Hex" } else { "ASCII" })
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(mode_fg),
-                            )
-                            .small()
-                            .fill(mode_fill)
-                            .stroke(Stroke::new(0.75_f32, p.hairline))
-                            .corner_radius(4),
+                            egui::Button::new(mode_rt)
+                                .small()
+                                .fill(mode_fill)
+                                .stroke(Stroke::new(0.75_f32, p.hairline))
+                                .corner_radius(4),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Switch search mode between ASCII text and Hex bytes")
@@ -604,17 +775,26 @@ impl Page {
                         state.search_hex = !state.search_hex;
                         state.match_index = 0;
                     }
+                    state.search_cache.ensure(
+                        slice,
+                        &state.search_query,
+                        state.search_hex,
+                        base_offset,
+                    );
+                    if !state.search_cache.matches.is_empty()
+                        && state.match_index >= state.search_cache.matches.len()
+                    {
+                        state.match_index = 0;
+                    }
+                    let matches_ref = Arc::clone(&state.search_cache.matches);
+                    let search_valid = state.search_cache.valid;
                     if !state.search_query.trim().is_empty() {
                         if !search_valid {
                             ui.label(
-                                RichText::new("!")
-                                    .monospace()
-                                    .strong()
-                                    .size(11.5_f32)
-                                    .color(p.ink(theme::ACCENT)),
+                                design::mono_bold("!", 11.5_f32).color(p.ink(theme::ACCENT)),
                             )
                             .on_hover_text("Invalid hex byte pattern");
-                        } else if matches.is_empty() {
+                        } else if matches_ref.is_empty() {
                             ui.label(
                                 RichText::new("0")
                                     .monospace()
@@ -629,19 +809,20 @@ impl Page {
                                 .add(egui::Button::new(RichText::new("◀").size(10.5_f32)).small())
                                 .on_hover_text("Previous match")
                                 .clicked();
-                            let cap_note = if matches.len() >= MAX_SEARCH_MATCHES {
+                            let cap_note = if matches_ref.len() >= MAX_SEARCH_MATCHES {
                                 "+"
                             } else {
                                 ""
                             };
                             ui.label(
-                                RichText::new(format!(
-                                    "{}/{}{cap_note}",
-                                    state.match_index.saturating_add(1),
-                                    matches.len()
-                                ))
-                                .monospace()
-                                .size(11.0_f32)
+                                design::mono_bold(
+                                    format!(
+                                        "{}/{}{cap_note}",
+                                        state.match_index.saturating_add(1),
+                                        matches_ref.len()
+                                    ),
+                                    11.0_f32,
+                                )
                                 .color(p.ink(p.amber)),
                             );
                             let next_hit = ui
@@ -653,13 +834,13 @@ impl Page {
                                 state.match_index = state
                                     .match_index
                                     .checked_sub(1)
-                                    .unwrap_or_else(|| matches.len().saturating_sub(1));
+                                    .unwrap_or_else(|| matches_ref.len().saturating_sub(1));
                             } else if next_hit {
                                 state.match_index =
-                                    state.match_index.saturating_add(1) % matches.len();
+                                    state.match_index.saturating_add(1) % matches_ref.len();
                             }
                             if prev_hit || next_hit || find_edit.changed() {
-                                if let Some(&(pos, _)) = matches.get(state.match_index) {
+                                if let Some(&pos) = matches_ref.get(state.match_index) {
                                     state.pending_target = None;
                                     state.selected =
                                         Some(base_offset.saturating_add(pos as u64));
@@ -671,13 +852,21 @@ impl Page {
                 }
             };
 
-            let single_row_min_w = if *text {
+            let chrome_discount = if !show_window_size {
+                180.0_f32
+            } else if !show_page_nav {
+                110.0_f32
+            } else {
+                0.0_f32
+            };
+            let single_row_min_w = (if *text {
                 470.0_f32
             } else if !state.search_query.trim().is_empty() {
                 720.0_f32
             } else {
                 640.0_f32
-            };
+            } - chrome_discount)
+                .max(280.0_f32);
             if avail_bar_w >= single_row_min_w {
                 let selected_snapshot = state.selected;
                 egui::Sides::new()
@@ -687,7 +876,7 @@ impl Page {
                     .show(
                         ui,
                         |ui| {
-                            render_left(ui, text, &mut state, &mut requested_page);
+                            render_left(ui, text, &mut *state, &mut requested_page);
                         },
                         |ui| {
                             render_copy_menu(ui, selected_snapshot);
@@ -695,7 +884,7 @@ impl Page {
                     );
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    render_left(ui, text, &mut state, &mut requested_page);
+                    render_left(ui, text, &mut *state, &mut requested_page);
                     ui.separator();
                     render_copy_menu(ui, state.selected);
                 });
@@ -708,6 +897,22 @@ impl Page {
             Stroke::new(1.0_f32, p.hairline),
         );
         ui.add_space(4.0_f32);
+
+        // Recompute slice in case the 4K/16K toggle changed inside the toolbar, and ensure cache sync.
+        let active_len = (if state.window_16k {
+            self.len_16k
+        } else {
+            self.len_4k
+        })
+        .min(self.bytes.len());
+        let slice = &self.bytes[..active_len];
+        let window_end = base_offset.saturating_add(slice.len() as u64);
+        state
+            .search_cache
+            .ensure(slice, &state.search_query, state.search_hex, base_offset);
+        let matches = Arc::clone(&state.search_cache.matches);
+        let match_len = state.search_cache.match_len;
+        let search_rev = state.search_cache.rev;
 
         // Keyboard arrow nudging in Hex mode when not typing in an input.
         if !*text && !slice.is_empty() && !ui.ctx().wants_keyboard_input() {
@@ -770,24 +975,49 @@ impl Page {
                     } else {
                         &self.text_4k
                     };
-                    egui::ScrollArea::both()
-                        .id_salt(("bytes-text", self.index, state.window_16k))
-                        .max_height(main_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::new().inner_margin(12).show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(body).monospace())
-                                        .selectable(true),
-                                );
+                    if wrap_text {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("bytes-text-wrap", self.index, state.window_16k))
+                            .max_height(main_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(body).monospace())
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                });
                             });
-                        });
+                    } else {
+                        egui::ScrollArea::both()
+                            .id_salt(("bytes-text", self.index, state.window_16k))
+                            .max_height(main_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(body).monospace())
+                                            .selectable(true),
+                                    );
+                                });
+                            });
+                    }
                 } else {
                     ui.allocate_ui_with_layout(
                         egui::vec2(frame_w, grid_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            self.hex_grid(ui, slice, base_offset, grid_h, &matches, &mut state);
+                            self.hex_grid(
+                                ui,
+                                slice,
+                                base_offset,
+                                grid_h,
+                                &matches,
+                                match_len,
+                                search_rev,
+                                &mut *state,
+                            );
                         },
                     );
                     if show_inspector {
@@ -795,27 +1025,39 @@ impl Page {
                             .selected
                             .filter(|&off| off >= base_offset && off < window_end)
                             .unwrap_or(base_offset);
-                        self.data_inspector_footer(ui, base_offset, inspected, frame_w, footer_h);
+                        self.data_inspector_footer(
+                            ui,
+                            base_offset,
+                            inspected,
+                            frame_w,
+                            footer_h,
+                            &state.footer_galley,
+                        );
                     }
                 }
             });
 
-        ui.data_mut(|d| d.insert_temp(state_id, state));
         requested_page
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hex_grid(
         &self,
         ui: &mut Ui,
         slice: &[u8],
         base_offset: u64,
         total_h: f32,
-        matches: &[(usize, usize)],
+        matches: &[usize],
+        match_len: usize,
+        search_rev: u64,
         state: &mut ByteUiState,
     ) {
+        let dark = ui.visuals().dark_mode;
+        let galley_epoch = theme::galley_epoch(ui.ctx());
         let p = theme::palette(ui);
         let mono = FontId::monospace(12.5_f32);
-        let header_font = FontId::monospace(11.5_f32);
+        let mono_bold = FontId::new(12.5_f32, theme::font_mono_bold());
+        let header_font = FontId::new(11.5_f32, theme::font_mono_bold());
         let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(6.5_f32);
 
         let pad_x = 12.0_f32;
@@ -845,14 +1087,18 @@ impl Page {
         let high_col = p.ink_on(Color32::from_rgb(138, 166, 232), p.panel);
         let match_fill = p.amber.gamma_multiply(0.28_f32);
         let hover_fill = p.hover;
+        let row_galleys = Arc::clone(&state.row_galleys);
 
         // Build fast lookup for whether a byte index lies in a search match.
         let is_in_match = |byte_idx: usize| -> bool {
-            let p_idx = matches.partition_point(|&(start, _)| start <= byte_idx);
+            if match_len == 0 {
+                return false;
+            }
+            let p_idx = matches.partition_point(|&start| start <= byte_idx);
             p_idx
                 .checked_sub(1)
                 .and_then(|i| matches.get(i))
-                .is_some_and(|&(start, len)| byte_idx < start.saturating_add(len))
+                .is_some_and(|&start| byte_idx < start.saturating_add(match_len))
         };
 
         egui::ScrollArea::horizontal()
@@ -929,6 +1175,14 @@ impl Page {
                 }
 
                 vscroll.show_rows(ui, row_h, num_rows, |ui, row_range| {
+                    let mut row_cache_guard = row_galleys.lock().ok();
+                    if let Some(cache) = row_cache_guard.as_deref_mut() {
+                        cache.sync_epoch(galley_epoch);
+                    }
+                    let dim_byte_col = p.muted_subtle();
+                    let sel_ink = p.ink_on(p.accent, p.selection);
+                    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
                     for row in row_range {
                         let start = row.saturating_mul(16);
                         if start >= slice.len() {
@@ -975,7 +1229,7 @@ impl Page {
 
                         let rp = ui.painter().with_clip_rect(rrect);
                         let row_bg = if selected_col.is_some() {
-                            p.selection.gamma_multiply(0.24_f32)
+                            p.panel.lerp_to_gamma(p.selection, 0.24_f32)
                         } else if row % 2 == 1 {
                             p.field
                         } else {
@@ -995,32 +1249,15 @@ impl Page {
                             Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.75_f32)),
                         );
 
-                        let cy = rrect.center().y;
-                        const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-                        let mut row_job = egui::text::LayoutJob::default();
-                        row_job.wrap.max_width = f32::INFINITY;
-
-                        let off_color = if selected_col.is_some() {
-                            p.accent
-                        } else {
-                            p.muted
-                        };
-                        let off_str = format!("{row_abs:08X}");
-                        row_job.append(
-                            &off_str,
-                            0.0_f32,
-                            egui::TextFormat::simple(mono.clone(), off_color),
-                        );
-                        let mut cur_x = x_off + 8.0_f32 * char_w;
-
-                        // Pass 1: cell highlight backgrounds + append hex pairs to single row LayoutJob
-                        let mut asc_entries: [(char, Color32); 16] = [('·', p.muted); 16];
-                        for (col, &byte) in chunk.iter().enumerate() {
+                        // Cell highlight backgrounds (search matches, hover, selection)
+                        for col in 0..chunk.len() {
                             let local_idx = start.saturating_add(col);
                             let is_sel = selected_col == Some(col);
                             let is_hov = hovered_col == Some(col);
                             let is_hit = is_in_match(local_idx);
-
+                            if !(is_hit || is_hov || is_sel) {
+                                continue;
+                            }
                             let hx = rrect.left() + hex_col_x(col);
                             let hcell = Rect::from_min_max(
                                 Pos2::new(hx - 1.5_f32, rrect.top() + 1.5_f32),
@@ -1031,7 +1268,6 @@ impl Page {
                                 Pos2::new(ax, rrect.top() + 1.5_f32),
                                 Pos2::new(ax + asc_cell_w, rrect.bottom() - 1.5_f32),
                             );
-
                             if is_hit {
                                 rp.rect_filled(hcell, 3.0_f32, match_fill);
                                 rp.rect_filled(acell, 2.0_f32, match_fill);
@@ -1056,55 +1292,115 @@ impl Page {
                                     egui::StrokeKind::Inside,
                                 );
                             }
-
-                            let (hex_color, asc_color, asc_ch) = if byte == 0 {
-                                (
-                                    p.muted.gamma_multiply(0.42_f32),
-                                    p.muted.gamma_multiply(0.32_f32),
-                                    '·',
-                                )
-                            } else if byte == b' ' || byte.is_ascii_graphic() {
-                                (p.text, printable_col, byte as char)
-                            } else if byte < 0x20 || byte == 0x7F {
-                                (ctrl_col, ctrl_col.gamma_multiply(0.65_f32), '·')
-                            } else {
-                                (high_col, p.muted.gamma_multiply(0.45_f32), '·')
-                            };
-
-                            let hex_buf = [
-                                HEX_DIGITS[(byte >> 4) as usize],
-                                HEX_DIGITS[(byte & 0x0f) as usize],
-                            ];
-                            let hex_str = std::str::from_utf8(&hex_buf).unwrap_or("00");
-                            let target_hx = hex_col_x(col) + (hex_cell_w - 3.5_f32) * 0.5_f32 - char_w;
-                            let lead_h = (target_hx - cur_x).max(0.0_f32);
-                            row_job.append(
-                                hex_str,
-                                lead_h,
-                                egui::TextFormat::simple(
-                                    mono.clone(),
-                                    if is_sel { p.accent } else { hex_color },
-                                ),
-                            );
-                            cur_x += lead_h + 2.0_f32 * char_w;
-                            asc_entries[col] = (asc_ch, if is_sel { p.accent } else { asc_color });
                         }
 
-                        // Pass 2: append ASCII glyphs into the same single row LayoutJob
-                        let mut char_buf = [0u8; 4];
-                        for (col, &(asc_ch, asc_col)) in asc_entries.iter().take(chunk.len()).enumerate() {
-                            let target_ax = asc_col_x(col) + (asc_cell_w - char_w) * 0.5_f32;
-                            let lead_a = (target_ax - cur_x).max(0.0_f32);
-                            let asc_str = asc_ch.encode_utf8(&mut char_buf);
-                            row_job.append(
-                                asc_str,
-                                lead_a,
-                                egui::TextFormat::simple(mono.clone(), asc_col),
-                            );
-                            cur_x += lead_a + char_w;
-                        }
+                        let row_key = HexRowGalleyKey {
+                            row_addr: row_abs,
+                            dark,
+                            selected_byte: selected_col.map(|c| c as u8),
+                            search_rev,
+                        };
+                        let chunk_len_u8 = chunk.len() as u8;
+                        let cached = row_cache_guard
+                            .as_deref_mut()
+                            .and_then(|cache| cache.get(row_key, chunk_len_u8));
+                        let galley = match cached {
+                            Some(g) => g,
+                            None => {
+                                let mut row_job = egui::text::LayoutJob::default();
+                                row_job.wrap.max_width = f32::INFINITY;
 
-                        let galley = ui.fonts_mut(|f| f.layout_job(row_job));
+                                let off_color = if selected_col.is_some() {
+                                    p.ink_on(p.accent, row_bg)
+                                } else {
+                                    p.muted
+                                };
+                                let off_str = format!("{row_abs:08X}");
+                                row_job.append(
+                                    &off_str,
+                                    0.0_f32,
+                                    egui::TextFormat::simple(
+                                        if selected_col.is_some() {
+                                            mono_bold.clone()
+                                        } else {
+                                            mono.clone()
+                                        },
+                                        off_color,
+                                    ),
+                                );
+                                let mut cur_x = x_off + 8.0_f32 * char_w;
+                                let ctrl_asc_col = p.ink_on(ctrl_col, row_bg);
+                                let mut asc_entries: [(char, Color32); 16] = [('·', p.muted); 16];
+
+                                for (col, &byte) in chunk.iter().enumerate() {
+                                    let is_sel = selected_col == Some(col);
+                                    let (hex_color, asc_color, asc_ch) = if byte == 0 {
+                                        (dim_byte_col, dim_byte_col, '·')
+                                    } else if byte == b' ' || byte.is_ascii_graphic() {
+                                        (p.text, printable_col, byte as char)
+                                    } else if byte < 0x20 || byte == 0x7F {
+                                        (ctrl_col, ctrl_asc_col, '·')
+                                    } else {
+                                        (high_col, dim_byte_col, '·')
+                                    };
+
+                                    let hex_buf = [
+                                        HEX_DIGITS[(byte >> 4) as usize],
+                                        HEX_DIGITS[(byte & 0x0f) as usize],
+                                    ];
+                                    let hex_str = std::str::from_utf8(&hex_buf).unwrap_or("00");
+                                    let target_hx =
+                                        hex_col_x(col) + (hex_cell_w - 3.5_f32) * 0.5_f32 - char_w;
+                                    let lead_h = (target_hx - cur_x).max(0.0_f32);
+                                    row_job.append(
+                                        hex_str,
+                                        lead_h,
+                                        egui::TextFormat::simple(
+                                            if is_sel {
+                                                mono_bold.clone()
+                                            } else {
+                                                mono.clone()
+                                            },
+                                            if is_sel { sel_ink } else { hex_color },
+                                        ),
+                                    );
+                                    cur_x += lead_h + 2.0_f32 * char_w;
+                                    asc_entries[col] =
+                                        (asc_ch, if is_sel { sel_ink } else { asc_color });
+                                }
+
+                                let mut char_buf = [0u8; 4];
+                                for (col, &(asc_ch, asc_col)) in
+                                    asc_entries.iter().take(chunk.len()).enumerate()
+                                {
+                                    let target_ax =
+                                        asc_col_x(col) + (asc_cell_w - char_w) * 0.5_f32;
+                                    let lead_a = (target_ax - cur_x).max(0.0_f32);
+                                    let asc_str = asc_ch.encode_utf8(&mut char_buf);
+                                    row_job.append(
+                                        asc_str,
+                                        lead_a,
+                                        egui::TextFormat::simple(
+                                            if selected_col == Some(col) {
+                                                mono_bold.clone()
+                                            } else {
+                                                mono.clone()
+                                            },
+                                            asc_col,
+                                        ),
+                                    );
+                                    cur_x += lead_a + char_w;
+                                }
+
+                                let built = ui.fonts_mut(|f| f.layout_job(row_job));
+                                if let Some(cache) = row_cache_guard.as_deref_mut() {
+                                    cache.insert(row_key, chunk_len_u8, Arc::clone(&built));
+                                }
+                                built
+                            }
+                        };
+
+                        let cy = rrect.center().y;
                         rp.galley(
                             Pos2::new(rrect.left() + x_off, cy - galley.size().y * 0.5_f32),
                             galley,
@@ -1122,7 +1418,10 @@ impl Page {
         selected_offset: u64,
         width: f32,
         height: f32,
+        footer_cache: &Arc<Mutex<Option<(FooterGalleyKey, Arc<egui::Galley>)>>>,
     ) {
+        let dark = ui.visuals().dark_mode;
+        let galley_epoch = theme::galley_epoch(ui.ctx());
         let p = theme::palette(ui);
         let (frect, resp) =
             ui.allocate_exact_size(egui::vec2(width.max(1.0_f32), height), egui::Sense::click());
@@ -1155,99 +1454,130 @@ impl Page {
         }
         let b0 = tail[0];
         let u16_le = tail.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-        let u16_be = tail.get(0..2).map(|b| u16::from_be_bytes([b[0], b[1]]));
         let u32_le = tail
             .get(0..4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        let u32_be = tail
-            .get(0..4)
-            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
         let f32_le = tail
             .get(0..4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        let (utf8_short, utf8_verbose) = decode_utf8_preview(tail);
 
-        let mono = FontId::monospace(11.0_f32);
-        let inner = frect.shrink2(egui::vec2(10.0_f32, 0.0_f32));
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let right_pad = 10.0_f32
+            + if safe.bottom_right_width > 0.0_f32 {
+                safe.bottom_right_width + 8.0_f32
+            } else {
+                0.0_f32
+            };
+        let inner = Rect::from_min_max(
+            Pos2::new(frect.left() + 10.0_f32, frect.top()),
+            Pos2::new(
+                (frect.right() - right_pad).max(frect.left() + 10.0_f32),
+                frect.bottom(),
+            ),
+        );
         let cp = ui.painter().with_clip_rect(inner);
         let cy = frect.center().y;
-        let mut x = inner.left();
 
-        let draw_text = |x_cur: &mut f32, text: &str, col: Color32| {
-            if *x_cur >= inner.right() {
-                return;
-            }
-            let galley = cp.layout_no_wrap(text.to_owned(), mono.clone(), col);
-            let w = galley.size().x;
-            cp.galley(Pos2::new(*x_cur, cy - galley.size().y * 0.5_f32), galley, col);
-            *x_cur += w;
-        };
-        let draw_sep = |x_cur: &mut f32| {
-            *x_cur += 7.0_f32;
-            if *x_cur < inner.right() {
-                cp.vline(
-                    *x_cur,
-                    (frect.top() + 5.0_f32)..=(frect.bottom() - 5.0_f32),
-                    Stroke::new(0.75_f32, p.hairline),
+        let fkey: FooterGalleyKey = (base_offset, selected_offset, dark, galley_epoch);
+        let cached = footer_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().filter(|(k, _)| *k == fkey).map(|(_, g)| Arc::clone(g)));
+        let galley = match cached {
+            Some(g) => g,
+            None => {
+                let mono = FontId::monospace(11.0_f32);
+                let mono_bold = FontId::new(11.0_f32, theme::font_mono_bold());
+                let (utf8_short, _) = decode_utf8_preview(tail);
+                let sep_col = p.hairline.lerp_to_gamma(p.muted, 0.35_f32);
+                let accent_fg = p.ink_on(p.accent, p.header);
+                let utf8_fg = p.ink_on(Color32::from_rgb(56, 186, 152), p.header);
+                let fmt_lbl = egui::TextFormat::simple(mono.clone(), p.muted);
+                let fmt_val = egui::TextFormat::simple(mono_bold.clone(), p.text);
+                let fmt_sep = egui::TextFormat::simple(mono, sep_col);
+
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                job.append(
+                    &format!("0x{selected_offset:08X}"),
+                    0.0_f32,
+                    egui::TextFormat::simple(mono_bold.clone(), accent_fg),
                 );
+                job.append("  │  ", 0.0_f32, fmt_sep.clone());
+                job.append("u8 ", 0.0_f32, fmt_lbl.clone());
+                job.append(&format!("{b0}"), 0.0_f32, fmt_val.clone());
+                job.append(" · i8 ", 0.0_f32, fmt_lbl.clone());
+                job.append(&format!("{}", b0 as i8), 0.0_f32, fmt_val.clone());
+                if let Some(le) = u16_le {
+                    job.append("  │  ", 0.0_f32, fmt_sep.clone());
+                    job.append("u16 ", 0.0_f32, fmt_lbl.clone());
+                    job.append(&format!("{le}"), 0.0_f32, fmt_val.clone());
+                }
+                if let Some(le) = u32_le {
+                    job.append("  │  ", 0.0_f32, fmt_sep.clone());
+                    job.append("u32 ", 0.0_f32, fmt_lbl.clone());
+                    job.append(&format!("{le}"), 0.0_f32, fmt_val.clone());
+                }
+                if let Some(f) = f32_le {
+                    job.append("  │  ", 0.0_f32, fmt_sep.clone());
+                    job.append("f32 ", 0.0_f32, fmt_lbl.clone());
+                    job.append(&format_f32_clean(f), 0.0_f32, fmt_val);
+                }
+                job.append("  │  ", 0.0_f32, fmt_sep);
+                job.append("UTF-8 ", 0.0_f32, fmt_lbl);
+                job.append(
+                    &utf8_short,
+                    0.0_f32,
+                    egui::TextFormat::simple(mono_bold, utf8_fg),
+                );
+
+                let built = cp.layout_job(job);
+                if let Ok(mut guard) = footer_cache.lock() {
+                    *guard = Some((fkey, Arc::clone(&built)));
+                }
+                built
             }
-            *x_cur += 7.0_f32;
+        };
+        cp.galley(
+            Pos2::new(inner.left(), cy - galley.size().y * 0.5_f32),
+            galley,
+            p.text,
+        );
+
+        let build_summary = || {
+            let u16_be = tail.get(0..2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+            let u32_be = tail
+                .get(0..4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            let (_, utf8_verbose) = decode_utf8_preview(tail);
+            let mut summary = format!(
+                "Offset: 0x{selected_offset:08X} ({selected_offset})\nu8: {b0} · i8: {} · bin: 0b{b0:08b}",
+                b0 as i8
+            );
+            if let (Some(le), Some(be)) = (u16_le, u16_be) {
+                let _ = write!(summary, "\nu16: {le} (LE) · {be} (BE)");
+            }
+            if let (Some(le), Some(be)) = (u32_le, u32_be) {
+                let _ = write!(summary, "\nu32: {le} (LE) · {be} (BE)");
+            }
+            if let Some(f) = f32_le {
+                let _ = write!(summary, "\nf32: {} (LE)", format_f32_clean(f));
+            }
+            let _ = write!(summary, "\nUTF-8: {utf8_verbose}");
+            summary
         };
 
-        draw_text(&mut x, &format!("0x{selected_offset:08X}"), p.accent);
-        draw_sep(&mut x);
-        draw_text(&mut x, "u8 ", p.muted);
-        draw_text(&mut x, &format!("{b0}"), p.text);
-        draw_text(&mut x, " · i8 ", p.muted);
-        draw_text(&mut x, &format!("{}", b0 as i8), p.text);
-        if let Some(le) = u16_le {
-            draw_sep(&mut x);
-            draw_text(&mut x, "u16 ", p.muted);
-            draw_text(&mut x, &format!("{le}"), p.text);
-        }
-        if let Some(le) = u32_le {
-            draw_sep(&mut x);
-            draw_text(&mut x, "u32 ", p.muted);
-            draw_text(&mut x, &format!("{le}"), p.text);
-        }
-        if let Some(f) = f32_le {
-            draw_sep(&mut x);
-            draw_text(&mut x, "f32 ", p.muted);
-            draw_text(&mut x, &format_f32_clean(f), p.text);
-        }
-        draw_sep(&mut x);
-        draw_text(&mut x, "UTF-8 ", p.muted);
-        draw_text(
-            &mut x,
-            &utf8_short,
-            p.ink_on(Color32::from_rgb(56, 186, 152), p.header),
-        );
-
-        let mut tip = format!(
-            "Offset: 0x{selected_offset:08X} ({selected_offset})\nu8: {b0} · i8: {} · bin: 0b{b0:08b}",
-            b0 as i8
-        );
-        if let (Some(le), Some(be)) = (u16_le, u16_be) {
-            let _ = write!(tip, "\nu16: {le} (LE) · {be} (BE)");
-        }
-        if let (Some(le), Some(be)) = (u32_le, u32_be) {
-            let _ = write!(tip, "\nu32: {le} (LE) · {be} (BE)");
-        }
-        if let Some(f) = f32_le {
-            let _ = write!(tip, "\nf32: {} (LE)", format_f32_clean(f));
-        }
-        let _ = write!(tip, "\nUTF-8: {utf8_verbose}\n\nClick to copy decoded inspector values");
-
-        if resp
+        let resp = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip.clone())
-            .clicked()
-        {
-            ui.ctx().copy_text(
-                tip.strip_suffix("\n\nClick to copy decoded inspector values")
-                    .unwrap_or(&tip)
-                    .to_owned(),
-            );
+            .on_hover_ui(|ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.add(egui::Label::new(format!(
+                    "{}\n\nClick to copy decoded inspector values",
+                    build_summary()
+                )));
+            });
+        if resp.clicked() {
+            ui.ctx().copy_text(build_summary());
         }
     }
 }
@@ -1298,4 +1628,378 @@ fn page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
         .count();
     let tail_end = end.saturating_add(continuation).min(bytes.len());
     String::from_utf8_lossy(&bytes[start.min(end)..tail_end]).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// First-class `RendererRegistry` wrapper for rich Hex inspector (`builtin.hex`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn hex_renderer() -> Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::hex_renderer()
+}
+
+mod renderer_adapter {
+    use super::{
+        find_matches, format_hex_dump, parse_hex_needle, ByteUiState, ByteWindow, PAGE_BYTES,
+        WINDOW_16K,
+    };
+    use crate::desktop::{
+        renderers::{
+            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+        },
+        theme,
+    };
+    use eframe::egui::{self, RichText, Ui};
+    use std::{
+        fs::File,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+    };
+
+    static NEXT_MEMORY_KEY: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) fn hex_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(HexRenderer::new())
+    }
+
+    enum ByteSource {
+        Memory {
+            bytes: Arc<[u8]>,
+            key: (u64, u64, u64),
+        },
+        File {
+            file: Arc<File>,
+            length: u64,
+            key: (u64, u64, u64),
+        },
+    }
+
+    impl ByteSource {
+        fn read_window(&self, index: u64) -> Result<ByteWindow, String> {
+            match self {
+                Self::Memory { bytes, key } => {
+                    let length = bytes.len() as u64;
+                    let clamped = index.min(length.saturating_sub(1) / PAGE_BYTES);
+                    let start = usize::try_from(clamped.saturating_mul(PAGE_BYTES))
+                        .unwrap_or(bytes.len())
+                        .min(bytes.len());
+                    let end = start.saturating_add(WINDOW_16K + 4).min(bytes.len());
+                    let slice = bytes[start..end].to_vec();
+                    let bom = &bytes[..bytes.len().min(4)];
+                    Ok(ByteWindow::from_parts(length, *key, clamped, slice, bom))
+                }
+                Self::File { file, length, key } => {
+                    let current_len = file.metadata().map(|m| m.len()).unwrap_or(*length);
+                    ByteWindow::from_file(file, current_len, *key, index)
+                }
+            }
+        }
+    }
+
+    struct HexRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl HexRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.hex",
+                    "Hex",
+                    RendererGroup::Binary,
+                    10,
+                    None,
+                    true,
+                    "Paged hexadecimal, ASCII/UTF-8, offset jump, byte search, and live data inspector",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for HexRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, _probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            Some(10)
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let source = if let Some(buf) = &input.bytes {
+                let id = NEXT_MEMORY_KEY.fetch_add(1, Ordering::Relaxed);
+                ByteSource::Memory {
+                    bytes: Arc::clone(buf),
+                    key: (0, id, buf.len() as u64),
+                }
+            } else if let Some(path) = &input.path {
+                let file = ai_personas::platform::open_nonblocking_read(path)
+                    .map_err(|e| format!("Could not open file for hex view: {e}"))?;
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("Could not read file metadata: {e}"))?;
+                if !meta.is_file() {
+                    return Err("Select a regular file.".into());
+                }
+                let length = meta.len();
+                let key = ai_personas::platform::file_identity_key(&meta);
+                ByteSource::File {
+                    file: Arc::new(file),
+                    length,
+                    key,
+                }
+            } else {
+                return Err("No file path or byte buffer available for Hex view.".into());
+            };
+
+            let window = source.read_window(0)?;
+            let state = ByteUiState::new(window.file_key);
+            Ok(Box::new(HexRenderedView {
+                source,
+                window,
+                state,
+                text_mode: false,
+                wrap_text: false,
+                load_error: None,
+            }))
+        }
+    }
+
+    struct HexRenderedView {
+        source: ByteSource,
+        window: ByteWindow,
+        state: ByteUiState,
+        text_mode: bool,
+        wrap_text: bool,
+        load_error: Option<String>,
+    }
+
+    impl HexRenderedView {
+        fn active_slice(&self) -> &[u8] {
+            let len = (if self.state.window_16k {
+                self.window.len_16k
+            } else {
+                self.window.len_4k
+            })
+            .min(self.window.bytes.len());
+            &self.window.bytes[..len]
+        }
+
+        fn active_text(&self) -> &str {
+            if self.state.window_16k {
+                &self.window.text_16k
+            } else {
+                &self.window.text_4k
+            }
+        }
+
+        fn base_offset(&self) -> u64 {
+            self.window.index.saturating_mul(PAGE_BYTES)
+        }
+
+        fn ensure_search_cache(&mut self) {
+            let base = self.base_offset();
+            let len = (if self.state.window_16k {
+                self.window.len_16k
+            } else {
+                self.window.len_4k
+            })
+            .min(self.window.bytes.len());
+            let slice = &self.window.bytes[..len];
+            self.state.search_cache.ensure(
+                slice,
+                &self.state.search_query,
+                self.state.search_hex,
+                base,
+            );
+        }
+
+        fn cached_matches(&self) -> (Arc<Vec<usize>>, bool) {
+            let slice = self.active_slice();
+            let base = self.base_offset();
+            if self.state.search_cache.matches_key(
+                &self.state.search_query,
+                self.state.search_hex,
+                base,
+                slice.len(),
+            ) {
+                (
+                    Arc::clone(&self.state.search_cache.matches),
+                    self.state.search_cache.valid,
+                )
+            } else {
+                let (hits, _, valid) =
+                    find_matches(slice, &self.state.search_query, self.state.search_hex);
+                (Arc::new(hits), valid)
+            }
+        }
+
+        fn step_match(&mut self, forward: bool) {
+            self.ensure_search_cache();
+            let matches = Arc::clone(&self.state.search_cache.matches);
+            let valid = self.state.search_cache.valid;
+            if !valid || matches.is_empty() {
+                self.state.match_index = 0;
+                return;
+            }
+            let cur = self.state.match_index.min(matches.len() - 1);
+            self.state.match_index = if forward {
+                (cur + 1) % matches.len()
+            } else if cur == 0 {
+                matches.len() - 1
+            } else {
+                cur - 1
+            };
+            if let Some(&pos) = matches.get(self.state.match_index) {
+                self.state.pending_target = None;
+                self.state.selected = Some(self.base_offset().saturating_add(pos as u64));
+                self.state.scroll_to_row = Some(pos / 16);
+            }
+        }
+    }
+
+    impl RenderedView for HexRenderedView {
+        fn renderer_id(&self) -> &str {
+            "builtin.hex"
+        }
+
+        fn label(&self) -> &str {
+            "Hex"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: true,
+                copyable: true,
+                zoomable: false,
+                wrappable: true,
+            }
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::Find(query) => {
+                    if self.state.search_query != query {
+                        self.state.search_query = query;
+                        self.state.match_index = 0;
+                        let trimmed = self.state.search_query.trim();
+                        if (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
+                            && parse_hex_needle(trimmed).is_some()
+                        {
+                            self.state.search_hex = true;
+                        }
+                        self.ensure_search_cache();
+                        if self.state.search_cache.valid {
+                            if let Some(&pos) = self.state.search_cache.matches.first() {
+                                self.state.pending_target = None;
+                                self.state.selected =
+                                    Some(self.base_offset().saturating_add(pos as u64));
+                                self.state.scroll_to_row = Some(pos / 16);
+                            }
+                        }
+                    }
+                }
+                ViewCommand::Copy => {
+                    let payload = if self.text_mode {
+                        self.active_text().to_owned()
+                    } else {
+                        format_hex_dump(self.base_offset(), self.active_slice())
+                    };
+                    ctx.copy_text(payload);
+                }
+                ViewCommand::ToggleWrap => {
+                    self.wrap_text = !self.wrap_text;
+                }
+                ViewCommand::ResetZoom => {}
+            }
+        }
+
+        fn find_next(&mut self) {
+            self.step_match(true);
+        }
+
+        fn find_prev(&mut self) {
+            self.step_match(false);
+        }
+
+        fn find_status(&self) -> Option<(usize, usize)> {
+            if self.state.search_query.trim().is_empty() {
+                return None;
+            }
+            let (matches, valid) = self.cached_matches();
+            if !valid || matches.is_empty() {
+                Some((0, 0))
+            } else {
+                let cur = self.state.match_index.min(matches.len() - 1) + 1;
+                Some((cur, matches.len()))
+            }
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let step_pages: u64 = if self.state.window_16k { 4 } else { 1 };
+            let window_bytes: u64 = step_pages.saturating_mul(PAGE_BYTES);
+            let total_windows = self.window.length.div_ceil(window_bytes).max(1);
+            let current_window = (self.window.index / step_pages)
+                .saturating_add(1)
+                .min(total_windows);
+            let mut chips = vec![
+                MetadataChip::plain(format!("Page {current_window} / {total_windows}")),
+                MetadataChip::plain(if self.state.window_16k {
+                    "16 KiB/page"
+                } else {
+                    "4 KiB/page"
+                }),
+                MetadataChip::plain("16 B/row"),
+            ];
+            if !self.state.search_query.trim().is_empty() {
+                let (matches, valid) = self.cached_matches();
+                let count = if valid { matches.len() } else { 0 };
+                chips.push(MetadataChip::tinted(
+                    format!(
+                        "{count} {} (this page)",
+                        if count == 1 { "match" } else { "matches" }
+                    ),
+                    if count > 0 {
+                        theme::GREEN
+                    } else {
+                        theme::ACCENT
+                    },
+                ));
+            }
+            chips
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            if let Some(err) = &self.load_error {
+                let p = theme::palette(ui);
+                ui.label(
+                    RichText::new(err)
+                        .size(theme::SMALL_TEXT)
+                        .color(p.ink(theme::ACCENT)),
+                );
+                ui.add_space(4.0_f32);
+            }
+            if let Some(next_page) = self.window.ui_with_state(
+                ui,
+                &mut self.text_mode,
+                &mut self.state,
+                self.wrap_text,
+            ) {
+                match self.source.read_window(next_page) {
+                    Ok(win) => {
+                        self.window = win;
+                        self.ensure_search_cache();
+                        self.load_error = None;
+                        ui.ctx().request_repaint();
+                    }
+                    Err(err) => {
+                        self.load_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
 }

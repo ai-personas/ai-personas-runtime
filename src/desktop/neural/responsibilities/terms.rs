@@ -92,9 +92,7 @@ fn entry(
                     ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
                 paint_human_crest(ui, crest_r, theme::ACCENT, false);
                 ui.label(
-                    RichText::new(format!("Operator · {author}"))
-                        .size(12.5_f32)
-                        .strong(),
+                    design::semibold(format!("Operator · {author}"), 12.5_f32).color(p.text),
                 );
             } else {
                 let author_name = member_label(member_labels, author);
@@ -102,10 +100,7 @@ fn entry(
                     ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
                 paint_member_sigil(ui, sig_r, author, author_name, sigils);
                 ui.label(
-                    RichText::new(author_name)
-                        .size(12.5_f32)
-                        .strong()
-                        .color(p.ink(persona_color(author))),
+                    design::semibold(author_name, 12.5_f32).color(p.ink(persona_color(author))),
                 )
                 .on_hover_text(author);
             }
@@ -118,32 +113,42 @@ fn entry(
                 ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
             paint_member_sigil(ui, sig_r, subject, subj_name, sigils);
             ui.label(
-                RichText::new(subj_name)
-                    .size(12.5_f32)
-                    .strong()
-                    .color(p.ink(persona_color(subject))),
+                design::semibold(subj_name, 12.5_f32).color(p.ink(persona_color(subject))),
             )
             .on_hover_text(subject);
         }
-        link(ui, &format!("#{} ↗", e["event"]), &e["reference"], action);
+        let event_link_label = match kind {
+            "invitation" => format!("Invitation #{} ↗", e["event"]),
+            "contribution_proposal" => format!("Proposal #{} ↗", e["event"]),
+            "invitation_response" if b["accept"] == true => format!("Accepted #{} ↗", e["event"]),
+            "invitation_response" => format!("Declined #{} ↗", e["event"]),
+            "commitment_changed" => format!("Revision #{} ↗", e["event"]),
+            "participation_left" => format!("Departure #{} ↗", e["event"]),
+            _ => format!("Event #{} ↗", e["event"]),
+        };
+        link(ui, &event_link_label, &e["reference"], action);
         if e["decision"].is_string() {
             let proof = match s(e, "binding") {
                 "provider_output" => "Matched the original provider final and ordered input",
                 "provider_completion" => "Matched the provider completion and ordered input",
                 _ => "Matched the retained accepted choice and ordered input",
             };
+            let decision_ref = s(e, "decision");
             if ui
                 .small_button("Choice ↗")
-                .on_hover_text(format!("{proof}\n{}", s(e, "decision")))
+                .on_hover_ui(|ui| {
+                    ui.label(proof);
+                    ui.weak(decision_ref);
+                })
                 .clicked()
             {
-                *action = Some(Action::Inspect(s(e, "decision").into()));
+                *action = Some(Action::Inspect(decision_ref.into()));
             }
             link(ui, "Result ↗", &e["result"], action);
         }
     });
-    if let Some(offer) = e["contribution"].as_str() {
-        ui.add(egui::Label::new(offer).wrap());
+    if let Some(offer) = e["contribution"].as_str().filter(|t| !t.trim().is_empty()) {
+        scoped_markdown(ui, offer, 13.5_f32);
     }
     if e["previous_participation"].is_string() {
         link(
@@ -165,20 +170,25 @@ fn entry(
         });
     }
     if kind == "unavailable" {
-        ui.add(egui::Label::new(s(e, "reason")).wrap());
+        let reason = s(e, "reason");
+        if !reason.trim().is_empty() {
+            scoped_markdown(ui, reason, 13.5_f32);
+        }
         return;
     }
     if let Some(text) = b["commitment"]
         .as_str()
-        .filter(|t| !t.is_empty() && b["accept"] != false)
+        .filter(|t| !t.trim().is_empty() && b["accept"] != false)
     {
-        ui.add(egui::Label::new(text).wrap());
+        scoped_markdown(ui, text, 13.5_f32);
     }
     if kind == "commitment_changed" {
         link(ui, "Previous wording ↗", &b["previous"], action);
     }
-    if let Some(reason) = b["reason"].as_str() {
-        ui.add(egui::Label::new(RichText::new(format!("Reason · {reason}")).small()).wrap());
+    if let Some(reason) = b["reason"].as_str().filter(|t| !t.trim().is_empty()) {
+        ui.add_space(2.0_f32);
+        ui.label(design::caption("Reason", p.muted));
+        scoped_markdown(ui, reason, 13.5_f32);
     }
     for seq in items(e, "unmatched_incoming") {
         ui.small(format!(
@@ -195,7 +205,7 @@ fn entry(
                     .and_then(|s| s.strip_prefix("experience:event-"))
                     .and_then(|s| s.strip_suffix("@1"))
                 {
-                    link(ui, &format!("#{n} ↗"), r, action);
+                    link(ui, &format!("Offer #{n} ↗"), r, action);
                 }
             }
         });
@@ -208,6 +218,7 @@ pub(super) fn show(
     work: &str,
     cursor: i64,
     members: &[Value],
+    member_controls: &BTreeMap<String, MemberControl>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     panel: &mut Option<Panel>,
 ) -> Option<Action> {
@@ -224,8 +235,9 @@ pub(super) fn show(
     let palette = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        ui.spacing_mut().item_spacing.x = 8.0_f32;
         eyebrow(ui, "AI PERSONA PARTICIPATION");
+        ui.label(RichText::new("·").small().color(palette.muted_subtle()));
         ui.label(
             RichText::new("Select a persona to inspect posted terms")
                 .small()
@@ -239,16 +251,32 @@ pub(super) fn show(
             let actor = s(m, "actor");
             let label = member_label(&member_labels, actor);
             let hue = persona_color(actor);
-            let (status, pip_col) = if m["pending_resume"].is_object() {
-                ("resume requested", palette.amber)
+            let is_stopped = m["state"] == "accepted" && s(&m["continuation"], "kind") == "stop";
+            let hold = (m["state"] == "accepted" && !is_stopped)
+                .then(|| member_controls.get(actor))
+                .flatten();
+            let (status, pip_col, status_tone) = if let Some(hold) = hold {
+                if hold.state == "canceled" {
+                    ("Joined · canceled", theme::ACCENT, Some(theme::ACCENT))
+                } else {
+                    ("Joined · paused", palette.amber, Some(palette.amber))
+                }
+            } else if m["pending_resume"].is_object() {
+                ("Resume requested", palette.amber, None)
             } else if m["state"] == "accepted" {
                 match s(&m["continuation"], "kind") {
-                    "stop" => ("accepted · stopped", palette.muted),
-                    "wait" => ("accepted · waiting", TEAL),
-                    _ => ("accepted", theme::GREEN),
+                    "stop" => ("Stopped after finishing", palette.muted, None),
+                    "wait" => ("Joined · waiting", TEAL, None),
+                    _ => ("Joined · active", theme::GREEN, None),
                 }
             } else {
-                (s(m, "state"), palette.muted)
+                match s(m, "state") {
+                    "invited" => ("Invited", palette.muted, None),
+                    "departed" => ("Departed", palette.muted, None),
+                    "declined" => ("Declined", palette.muted, None),
+                    "activity ended" => ("Activity ended", palette.muted, None),
+                    other => (other, palette.muted, None),
+                }
             };
             let on = panel.as_ref().is_some_and(|p| p.actor == actor);
             let base_fill = if on {
@@ -257,6 +285,28 @@ pub(super) fn show(
                 palette.panel
             };
             let ink = palette.ink_on(hue, base_fill);
+            let status_color = status_tone.map_or(palette.muted, |tone| {
+                palette.ink_on(tone, base_fill)
+            });
+            let pill_hover = if let Some(hold) = hold {
+                let heading = if hold.state == "canceled" {
+                    format!("Scheduling canceled ({})", hold.scope_label())
+                } else {
+                    format!("Scheduling paused ({})", hold.scope_label())
+                };
+                if hold.reason.is_empty() {
+                    format!(
+                        "{heading}\nClick to inspect posted terms and recorded continuation"
+                    )
+                } else {
+                    format!(
+                        "{heading}: {}\nClick to inspect posted terms and recorded continuation",
+                        excerpt(&hold.reason, 160)
+                    )
+                }
+            } else {
+                "Read posted offers, the persona’s choices and its recorded continuation".to_owned()
+            };
             ui.push_id(actor, |ui| {
                 let bg_slot = ui.painter().add(egui::Shape::Noop);
                 let pill = egui::Frame::new()
@@ -274,10 +324,11 @@ pub(super) fn show(
                             paint_member_sigil(ui, sig_rect, actor, label, sigils);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(label)
-                                        .size(12.5_f32)
-                                        .strong()
-                                        .color(if on { ink } else { palette.text }),
+                                    design::semibold(label, 12.5_f32).color(if on {
+                                        ink
+                                    } else {
+                                        palette.text
+                                    }),
                                 )
                                 .selectable(false),
                             );
@@ -290,14 +341,12 @@ pub(super) fn show(
                                 2.5_f32,
                                 palette.ink_on(pip_col, base_fill),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(status)
-                                        .size(11.5_f32)
-                                        .color(palette.muted),
-                                )
-                                .selectable(false),
-                            );
+                            let status_rt = if status_tone.is_some() {
+                                design::medium(status, 11.5_f32).color(status_color)
+                            } else {
+                                RichText::new(status).size(11.5_f32).color(status_color)
+                            };
+                            ui.add(egui::Label::new(status_rt).selectable(false));
                         });
                     });
                 let rect = pill.response.rect;
@@ -305,9 +354,7 @@ pub(super) fn show(
                 let resp = ui
                     .interact(rect, hit_id, egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(
-                        "Read posted offers, the persona’s choices and its recorded continuation",
-                    );
+                    .on_hover_text(pill_hover);
                 let hovered = resp.hovered() || resp.has_focus();
                 let fill = if on {
                     if hovered {
@@ -326,6 +373,8 @@ pub(super) fn show(
                     Stroke::new(1.1_f32, palette.border_for(hue))
                 } else if hovered {
                     Stroke::new(1.0_f32, palette.border_for(hue))
+                } else if let Some(tone) = status_tone {
+                    Stroke::new(0.95_f32, palette.border_for(tone))
                 } else {
                     Stroke::new(0.9_f32, palette.border)
                 };
@@ -397,18 +446,28 @@ pub(super) fn show(
                     });
                 });
             });
+            let active_hold = (member["state"] == "accepted"
+                && s(&member["continuation"], "kind") != "stop")
+                .then(|| member_controls.get(&p.actor))
+                .flatten();
             ui.horizontal_wrapped(|ui| {
                 let label = member_label(&member_labels, &p.actor);
                 let (sig_rect, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::hover());
                 paint_member_sigil(ui, sig_rect, &p.actor, label, sigils);
                 ui.label(
-                    RichText::new(label)
-                        .size(19.0_f32)
-                        .strong()
+                    design::semibold(label, 19.0_f32)
                         .color(palette.ink_on(actor_hue, palette.panel)),
                 )
                 .on_hover_text(&p.actor);
+                if let Some(hold) = active_hold {
+                    let (hold_label, hold_tone) = if hold.state == "canceled" {
+                        ("Canceled", theme::ACCENT)
+                    } else {
+                        ("Paused", palette.amber)
+                    };
+                    design::pill_tag(ui, hold_label, hold_tone, false, true);
+                }
                 link(
                     ui,
                     "Current participation ↗",
@@ -416,11 +475,81 @@ pub(super) fn show(
                     &mut action,
                 );
             });
+            if let Some(hold) = active_hold {
+                let hold_tone = if hold.state == "canceled" {
+                    theme::ACCENT
+                } else {
+                    palette.amber
+                };
+                let hold_fill = palette.wash(hold_tone);
+                let hold_ink = palette.ink_on(hold_tone, hold_fill);
+                let body_ink = palette.ink_on(palette.text, hold_fill);
+                ui.add_space(4.0_f32);
+                egui::Frame::new()
+                    .fill(hold_fill)
+                    .stroke(Stroke::new(0.85_f32, palette.border_for(hold_tone)))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                            ui.label(
+                                design::semibold(
+                                    if hold.state == "canceled" {
+                                        "Scheduling canceled"
+                                    } else {
+                                        "Scheduling paused"
+                                    },
+                                    12.5_f32,
+                                )
+                                .color(hold_ink),
+                            );
+                            meta_chip(ui, hold.scope_label(), hold_tone, Some(hold.scope.as_str()));
+                            if let Some(rec) = hold.record.as_deref() {
+                                if ui
+                                    .small_button("Control record ↗")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(rec)
+                                    .clicked()
+                                {
+                                    action = Some(Action::Inspect(rec.into()));
+                                }
+                            }
+                        });
+                        if !hold.reason.is_empty() {
+                            ui.add_space(2.0_f32);
+                            let concise = excerpt(&hold.reason, 220);
+                            let lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&concise).size(12.0_f32).color(body_ink),
+                                )
+                                .wrap(),
+                            );
+                            if concise != hold.reason {
+                                lbl.on_hover_text(&hold.reason);
+                            }
+                        }
+                    });
+                ui.add_space(2.0_f32);
+            }
             if member["state"] == "accepted" {
                 let c = &member["continuation"];
                 if let Some(reason) = c["purpose"].as_str().or(c["reason"].as_str()) {
-                    ui.collapsing(format!("Recorded continuation · {}", s(c, "kind")), |ui| {
-                        ui.add(egui::Label::new(reason).wrap());
+                    let cont_label = match s(c, "kind") {
+                        "stop" => "Stopped after finishing",
+                        "wait" => "Waiting for next signal",
+                        "ready" if active_hold.is_some() => "Ready on resume (held while paused)",
+                        "ready" => "Ready to continue",
+                        "continue" if active_hold.is_some() => {
+                            "Continuing on resume (held while paused)"
+                        }
+                        "continue" => "Continuing work",
+                        other if !other.is_empty() => other,
+                        _ => "Continuation",
+                    };
+                    ui.collapsing(format!("Recorded continuation · {cont_label}"), |ui| {
+                        scoped_markdown(ui, reason, 13.5_f32);
                         if c["kind"] == "wait" {
                             ui.horizontal_wrapped(|ui| {
                                 ui.small("Wake on:");

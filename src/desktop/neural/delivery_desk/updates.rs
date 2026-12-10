@@ -205,13 +205,7 @@ fn lifecycle_pill(ui: &mut Ui, label: &str, color: Color32, active: bool, hover:
         (p.field, Stroke::new(0.75_f32, p.border))
     };
     let ink = if active { p.ink_on(color, fill) } else { p.muted };
-    let galley = egui::WidgetText::from(
-        RichText::new(label)
-            .monospace()
-            .size(9.5_f32)
-            .strong()
-            .color(ink),
-    )
+    let galley = egui::WidgetText::from(design::mono_bold(label, 9.5_f32).color(ink))
     .into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
@@ -583,7 +577,11 @@ impl App {
                                                     );
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(author).strong(),
+                                                            design::semibold(
+                                                                author,
+                                                                theme::BODY_TEXT,
+                                                            )
+                                                            .color(colors.text),
                                                         )
                                                         .selectable(false),
                                                     );
@@ -603,7 +601,11 @@ impl App {
                                                     );
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(display_name).strong(),
+                                                            design::semibold(
+                                                                display_name,
+                                                                theme::BODY_TEXT,
+                                                            )
+                                                            .color(colors.text),
                                                         )
                                                         .selectable(false),
                                                     );
@@ -664,8 +666,7 @@ impl App {
                                             ui.add_space(2.0_f32);
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(criterion)
-                                                        .strong()
+                                                    design::semibold(criterion, theme::BODY_TEXT)
                                                         .color(colors.text),
                                                 )
                                                 .wrap()
@@ -678,7 +679,7 @@ impl App {
                                         ui.add_space(4.0_f32);
                                         ui.separator();
                                         ui.add_space(4.0_f32);
-                                        ui.add(egui::Label::new(finding).wrap().selectable(true));
+                                        document::message_markdown(ui, finding);
                                         if !sources.is_empty() {
                                             ui.add_space(4.0_f32);
                                             ui.horizontal_wrapped(|ui| {
@@ -717,8 +718,12 @@ impl App {
                                                 .inner_margin(egui::Margin::symmetric(8, 6))
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
-                                                    ui.strong(
-                                                        "Reviewer’s files · not part of the issued package",
+                                                    ui.label(
+                                                        design::semibold(
+                                                            "Reviewer’s files · not part of the issued package",
+                                                            theme::BODY_TEXT,
+                                                        )
+                                                        .color(colors.text),
                                                     );
                                                     for f in attachments {
                                                         if let Some(file) =
@@ -848,7 +853,11 @@ impl App {
                                             (!work_id.is_empty()).then_some(work_id),
                                         );
                                     }
-                                    ui.strong(display_name).on_hover_text(issuer);
+                                    ui.label(
+                                        design::semibold(display_name, theme::BODY_TEXT)
+                                            .color(colors.text),
+                                    )
+                                    .on_hover_text(issuer);
                                     compact_check_pill(ui, cited_tally);
                                     ui.weak(match (in_evidence, in_review_inputs) {
                                         (true, true) => {
@@ -861,7 +870,7 @@ impl App {
                                 ui.add_space(2.0_f32);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .link(RichText::new(title).strong())
+                                        .link(design::semibold(title, theme::BODY_TEXT))
                                         .on_hover_text(format!("Open this later edition\n{reference}"))
                                         .clicked()
                                     {
@@ -899,7 +908,13 @@ impl App {
                                         true,
                                         "This later record could not be confirmed",
                                     );
-                                    ui.strong("A later record could not be confirmed");
+                                    ui.label(
+                                        design::semibold(
+                                            "A later record could not be confirmed",
+                                            theme::BODY_TEXT,
+                                        )
+                                        .color(colors.text),
+                                    );
                                     retry |= ui.small_button("Retry lookup").clicked();
                                 });
                                 ui.add_space(2.0_f32);

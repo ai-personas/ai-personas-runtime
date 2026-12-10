@@ -87,6 +87,151 @@ pub struct CodexModelCatalogue {
     pub capability_verified: bool,
 }
 
+fn open_codex_factory<E>(
+    executable: &std::path::Path,
+    host_home: &std::path::Path,
+    codex_home: &std::path::Path,
+    create_codex_home: bool,
+    cancellation: p::Cancellation,
+    unavailable: E,
+) -> Result<super::codex_jsonrpc::ProcessJsonRpcPeerFactory, E> {
+    let build = || -> Option<super::codex_jsonrpc::ProcessJsonRpcPeerFactory> {
+        let executable = std::fs::canonicalize(executable).ok()?;
+        let host_home = std::fs::canonicalize(host_home).ok()?;
+        // A first Codex sign-in may create its selected home; status never does.
+        if create_codex_home {
+            crate::platform::create_private_dir_all(codex_home).ok()?;
+        }
+        let codex_home = std::fs::canonicalize(codex_home).ok()?;
+        if !executable.is_file() || !host_home.is_dir() || !codex_home.is_dir() {
+            return None;
+        }
+        Some(
+            super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
+                executable,
+                vec!["app-server".into()],
+                host_home,
+                codex_home,
+            )
+            .with_cancellation(cancellation),
+        )
+    };
+    build().ok_or(unavailable)
+}
+
+fn open_codex_rpc<E>(
+    executable: &std::path::Path,
+    host_home: &std::path::Path,
+    codex_home: &std::path::Path,
+    create_codex_home: bool,
+    cancellation: p::Cancellation,
+    unavailable: E,
+) -> Result<
+    super::codex_jsonrpc::AuthOnlyJsonRpc<super::codex_jsonrpc::ProcessJsonRpcPeerFactory>,
+    E,
+> {
+    open_codex_factory(
+        executable,
+        host_home,
+        codex_home,
+        create_codex_home,
+        cancellation,
+        unavailable,
+    )
+    .map(super::codex_jsonrpc::AuthOnlyJsonRpc::new)
+}
+
+fn rpc_send(
+    peer: &mut impl super::codex_jsonrpc::JsonRpcPeer,
+    value: serde_json::Value,
+) -> Result<(), super::codex_jsonrpc::RpcError> {
+    let mut bytes =
+        serde_json::to_vec(&value).map_err(|_| super::codex_jsonrpc::RpcError::MalformedFrame)?;
+    bytes.push(b'\n');
+    peer.write_frame(&bytes)
+}
+
+fn rpc_response(
+    peer: &mut impl super::codex_jsonrpc::JsonRpcPeer,
+    expected_id: u64,
+) -> Result<serde_json::Value, super::codex_jsonrpc::RpcError> {
+    use super::codex_jsonrpc::RpcError;
+    use serde_json::Value;
+    loop {
+        let bytes = peer.read_frame()?;
+        if bytes.is_empty() || !bytes.ends_with(b"\n") {
+            return Err(RpcError::MalformedFrame);
+        }
+        let value = parse_json(&bytes[..bytes.len() - 1]).map_err(|_| RpcError::MalformedFrame)?;
+        let object = value.as_object().ok_or(RpcError::MalformedFrame)?;
+        if object.get("jsonrpc").is_some_and(|v| v.as_str() != Some("2.0")) {
+            return Err(RpcError::MalformedFrame);
+        }
+        let has_id = object.contains_key("id");
+        let has_method = object.contains_key("method");
+        let has_result = object.contains_key("result");
+        let has_error = object.contains_key("error");
+        if has_method && has_id {
+            return Err(RpcError::MalformedFrame);
+        }
+        if !has_id {
+            if object.get("method").and_then(Value::as_str).is_none() || has_result || has_error {
+                return Err(RpcError::MalformedFrame);
+            }
+            continue;
+        }
+        if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            return Err(RpcError::OutOfOrderResponse);
+        }
+        if has_result == has_error {
+            return Err(RpcError::MalformedFrame);
+        }
+        if has_error {
+            return Err(RpcError::RemoteError);
+        }
+        return object.get("result").cloned().ok_or(RpcError::InvalidResponse);
+    }
+}
+
+fn rpc_initialize(
+    peer: &mut impl super::codex_jsonrpc::JsonRpcPeer,
+) -> Result<(), super::codex_jsonrpc::RpcError> {
+    use super::codex_jsonrpc::RpcError;
+    rpc_send(
+        peer,
+        serde_json::json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "ai-personas-runtime",
+                    "title": "Personas account and model setup",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {}
+            }
+        }),
+    )?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InitializeResponse {
+        user_agent: String,
+        codex_home: String,
+        platform_family: String,
+        platform_os: String,
+    }
+    let initialized: InitializeResponse =
+        serde_json::from_value(rpc_response(peer, 1)?).map_err(|_| RpcError::InvalidResponse)?;
+    if initialized.user_agent.is_empty()
+        || !std::path::Path::new(&initialized.codex_home).is_absolute()
+        || initialized.platform_family.is_empty()
+        || initialized.platform_os.is_empty()
+    {
+        return Err(RpcError::InvalidResponse);
+    }
+    rpc_send(peer, serde_json::json!({"method": "initialized"}))
+}
+
 /// Graphical account status/sign-in. All output is a deliberate metadata
 /// projection; bearer tokens never cross this helper boundary.
 pub fn codex_account(
@@ -94,21 +239,14 @@ pub fn codex_account(
     login: Option<bool>, cancellation: p::Cancellation, event: impl FnMut(serde_json::Value),
 ) -> Result<serde_json::Value, super::onboarding::Code> {
     use super::onboarding::Code;
-    let executable = std::fs::canonicalize(executable).map_err(|_| Code::CredentialUnavailable)?;
-    let host_home = std::fs::canonicalize(host_home).map_err(|_| Code::CredentialUnavailable)?;
-    // A first Codex sign-in may create its selected home; status never does.
-    if login.is_some() {
-        crate::platform::create_private_dir_all(codex_home)
-            .map_err(|_| Code::CredentialUnavailable)?;
-    }
-    let codex_home = std::fs::canonicalize(codex_home).map_err(|_| Code::CredentialUnavailable)?;
-    if !executable.is_file() || !host_home.is_dir() || !codex_home.is_dir() {
-        return Err(Code::CredentialUnavailable);
-    }
-    let factory = super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
-        executable, vec!["app-server".into()], host_home, codex_home,
-    ).with_cancellation(cancellation);
-    let rpc = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
+    let rpc = open_codex_rpc(
+        executable,
+        host_home,
+        codex_home,
+        login.is_some(),
+        cancellation,
+        Code::CredentialUnavailable,
+    )?;
     match login {
         Some(device) => rpc.account_login(device, event),
         None => rpc.account_read(),
@@ -128,37 +266,76 @@ pub fn codex_account_snapshot(
     codex_home: &std::path::Path,
     cancellation: p::Cancellation,
 ) -> Result<serde_json::Value, super::onboarding::Code> {
+    use super::codex_jsonrpc::{JsonRpcPeer, JsonRpcPeerFactory, RpcError};
     use super::onboarding::Code;
-    let executable = std::fs::canonicalize(executable).map_err(|_| Code::CredentialUnavailable)?;
-    let host_home = std::fs::canonicalize(host_home).map_err(|_| Code::CredentialUnavailable)?;
-    let codex_home = std::fs::canonicalize(codex_home).map_err(|_| Code::CredentialUnavailable)?;
-    if !executable.is_file() || !host_home.is_dir() || !codex_home.is_dir() {
-        return Err(Code::CredentialUnavailable);
-    }
-    let factory = super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
+    let map_error = |error| match error {
+        RpcError::Cancelled => Code::Cancelled,
+        _ => Code::CredentialUnavailable,
+    };
+    let factory = open_codex_factory(
         executable,
-        vec!["app-server".into()],
         host_home,
         codex_home,
-    )
-    .with_cancellation(cancellation);
-    let rpc = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
-    let mut meta = rpc.account_read().map_err(|error| match error {
-        super::codex_jsonrpc::RpcError::Cancelled => Code::Cancelled,
-        _ => Code::CredentialUnavailable,
-    })?;
-    if meta["connected"].as_bool() == Some(true) {
-        if let Ok(status) = rpc.acquire() {
-            if status.auth_method == Some(CodexAuthMethod::Chatgpt) {
-                if let Some(token) = status.auth_token {
+        false,
+        cancellation,
+        Code::CredentialUnavailable,
+    )?;
+    let mut peer = factory.open().map_err(map_error)?;
+    let result = (|| -> Result<serde_json::Value, RpcError> {
+        rpc_initialize(&mut peer)?;
+        rpc_send(
+            &mut peer,
+            serde_json::json!({"id": 2, "method": "account/read", "params": {"refreshToken": false}}),
+        )?;
+        let response = rpc_response(&mut peer, 2)?;
+        let account = response.get("account").ok_or(RpcError::InvalidResponse)?;
+        if !account.is_null() && !account.is_object() {
+            return Err(RpcError::InvalidResponse);
+        }
+        let mut meta = serde_json::json!({
+            "connected": account["type"] == "chatgpt",
+            "kind": account["type"].as_str(),
+            "email": account["email"].as_str(),
+            "plan": account["planType"].as_str(),
+            "inference_performed": false,
+        });
+        if meta["connected"].as_bool() == Some(true) {
+            let status = (|| -> Result<(Option<String>, Option<String>), RpcError> {
+                rpc_send(
+                    &mut peer,
+                    serde_json::json!({
+                        "id": 3,
+                        "method": "getAuthStatus",
+                        "params": {"includeToken": true, "refreshToken": false}
+                    }),
+                )?;
+                let result = rpc_response(&mut peer, 3)?;
+                let object = result.as_object().ok_or(RpcError::InvalidResponse)?;
+                let auth_method = match object.get("authMethod") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    None | Some(serde_json::Value::Null) => None,
+                    _ => return Err(RpcError::InvalidResponse),
+                };
+                let auth_token = match object.get("authToken") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    None | Some(serde_json::Value::Null) => None,
+                    _ => return Err(RpcError::InvalidResponse),
+                };
+                Ok((auth_method, auth_token))
+            })();
+            if let Ok((Some(method), Some(token))) = status {
+                if method == "chatgpt" {
                     if let Ok((account_id, _expiry)) = token_identity_and_expiry(&token) {
-                        meta["account_sha256"] = serde_json::Value::String(account_digest(&account_id));
+                        meta["account_sha256"] =
+                            serde_json::Value::String(account_digest(&account_id));
                     }
                 }
             }
         }
-    }
-    Ok(meta)
+        Ok(meta)
+    })();
+    peer.close().map_err(map_error)?;
+    result.map_err(map_error)
 }
 
 /// Discover models and reasoning options through the selected Codex CLI.
@@ -178,21 +355,19 @@ pub fn catalogue_codex_cancellable(
     cancellation: p::Cancellation,
 ) -> Result<CodexModelCatalogue, super::onboarding::Code> {
     use super::onboarding::Code;
-    let executable = std::fs::canonicalize(executable).map_err(|_| Code::CatalogueUnavailable)?;
-    let host_home = std::fs::canonicalize(host_home).map_err(|_| Code::CatalogueUnavailable)?;
-    let codex_home = std::fs::canonicalize(codex_home).map_err(|_| Code::CatalogueUnavailable)?;
-    if !executable.is_file() || !host_home.is_dir() || !codex_home.is_dir() {
-        return Err(Code::CatalogueUnavailable);
-    }
-    let factory = super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
-        executable, vec!["app-server".into()], host_home, codex_home,
-    ).with_cancellation(cancellation);
-    let models = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory)
-        .request_models()
-        .map_err(|error| match error {
-            super::codex_jsonrpc::RpcError::Cancelled => Code::Cancelled,
-            _ => Code::CatalogueUnavailable,
-        })?;
+    let models = open_codex_rpc(
+        executable,
+        host_home,
+        codex_home,
+        false,
+        cancellation,
+        Code::CatalogueUnavailable,
+    )?
+    .request_models()
+    .map_err(|error| match error {
+        super::codex_jsonrpc::RpcError::Cancelled => Code::Cancelled,
+        _ => Code::CatalogueUnavailable,
+    })?;
     Ok(CodexModelCatalogue { models, inference_performed: false, capability_verified: false })
 }
 
@@ -229,16 +404,15 @@ pub fn configure_codex_cancellable(
             || value.chars().any(|c| c.is_whitespace() || c.is_control())) {
             return Err(p::Failure::Configuration);
         }
-        let executable = std::fs::canonicalize(executable).map_err(|_| p::Failure::CredentialMissing)?;
-        let host_home = std::fs::canonicalize(host_home).map_err(|_| p::Failure::CredentialMissing)?;
-        let codex_home = std::fs::canonicalize(codex_home).map_err(|_| p::Failure::CredentialMissing)?;
-        if !executable.is_file() || !host_home.is_dir() || !codex_home.is_dir() {
-            return Err(p::Failure::CredentialMissing);
-        }
-        let factory = super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
-            executable, vec!["app-server".into()], host_home, codex_home,
-        ).with_cancellation(cancellation);
-        let status = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory).acquire()?;
+        let status = open_codex_rpc(
+            executable,
+            host_home,
+            codex_home,
+            false,
+            cancellation,
+            p::Failure::CredentialMissing,
+        )?
+        .acquire()?;
         if status.auth_method != Some(CodexAuthMethod::Chatgpt) {
             return Err(p::Failure::GrantMismatch);
         }

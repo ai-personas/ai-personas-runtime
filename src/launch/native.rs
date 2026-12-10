@@ -55,23 +55,12 @@ pub async fn native_run(
         let provider = provider::DirectProvider::new(
             settings.clone(),
             source.clone(),
-            Arc::new(provider::ReqwestTransport::new()?),
+            provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?;
         Ok((source, provider))
     })
     .await
-}
-
-/// Explicit foreground continuation. This creates no work or opportunity and
-/// retains native_run's execution owner and exact saved provider bindings.
-pub async fn native_continue_delegation(
-    root: &Path,
-    operator: &str,
-    vault: &Path,
-    grant: &str,
-) -> Result<Output> {
-    native_run(root, operator, vault, NativeInput::Delegation(grant)).await
 }
 
 fn binding(saved: &Saved) -> Result<serde_json::Value> {
@@ -282,7 +271,7 @@ pub(super) async fn run_session_owned(
     let provider = provider::DirectProvider::new(
         settings,
         source.clone(),
-        Arc::new(provider::ReqwestTransport::new()?),
+        provider::ReqwestTransport::shared()?,
         Arc::new(provider::SystemClock),
     )?;
     let mut driver = NativeDriver {

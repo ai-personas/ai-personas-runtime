@@ -3,11 +3,202 @@ use crate::desktop::renderers::kicad::diff::{
     paint_kicad_diff_interactive, KicadDiffViewState,
 };
 use crate::desktop::renderers::{probe_path, ShellAction};
+use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
+
+const PAIR_STATE_LRU_CAP: usize = 4;
+const MAX_CONCURRENT_IMAGE_DIFF_DECODES: usize = 2;
+
+#[derive(Clone)]
+struct PairStateLru<V> {
+    entries: VecDeque<((String, String), V)>,
+}
+
+impl<V> Default for PairStateLru<V> {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+}
+
+impl<V: Clone> PairStateLru<V> {
+    fn get(&mut self, previous_ref: &str, current_ref: &str) -> Option<V> {
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|((p, c), _)| p == previous_ref && c == current_ref)?;
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        self.entries.back().map(|(_, v)| v.clone())
+    }
+
+    fn insert(&mut self, previous_ref: &str, current_ref: &str, value: V) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|((p, c), _)| p == previous_ref && c == current_ref)
+        {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= PAIR_STATE_LRU_CAP {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back(((previous_ref.to_owned(), current_ref.to_owned()), value));
+    }
+}
+
+fn kicad_ui_state_lru_id() -> egui::Id {
+    egui::Id::new("file-history-kicad-diff-state-lru-v1")
+}
+
+fn image_diff_mode_lru_id() -> egui::Id {
+    egui::Id::new("file-history-image-diff-mode-lru-v1")
+}
+
+#[derive(Clone, Copy)]
+struct PixelDiffMetrics {
+    resized: bool,
+    overlap_changed_pct: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ImageDiffJobKey {
+    previous_ref: String,
+    current_ref: String,
+    is_svg: bool,
+}
+
+struct DecodedImageDiffPayload {
+    before: Option<Result<(egui::ColorImage, u32, u32), String>>,
+    after: Result<(egui::ColorImage, u32, u32), String>,
+}
+
+#[derive(Default)]
+struct ImageDiffAsyncInner {
+    desired: Option<ImageDiffJobKey>,
+    in_flight: HashSet<ImageDiffJobKey>,
+    ready: Option<(ImageDiffJobKey, DecodedImageDiffPayload)>,
+}
+
+#[derive(Clone, Default)]
+struct ImageDiffAsyncHandle(Arc<Mutex<ImageDiffAsyncInner>>);
+
+fn image_diff_async_state_id() -> egui::Id {
+    egui::Id::new("file-history-image-diff-async-v1")
+}
+
+#[derive(Default)]
+struct PixelDiffAsyncInner {
+    desired: Option<ImageDiffJobKey>,
+    in_flight: HashSet<ImageDiffJobKey>,
+    ready: Option<(ImageDiffJobKey, Result<(egui::ColorImage, PixelDiffMetrics), String>)>,
+}
+
+#[derive(Clone, Default)]
+struct PixelDiffAsyncHandle(Arc<Mutex<PixelDiffAsyncInner>>);
+
+fn pixel_diff_async_state_id() -> egui::Id {
+    egui::Id::new("file-history-pixel-diff-async-v1")
+}
 
 #[derive(Clone, Default)]
 struct KicadComparisonUiState {
     kicad_diff_state: KicadDiffViewState,
     show_kicad_line_diff: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ImageDiffMode {
+    #[default]
+    SideBySide,
+    PixelDiff,
+    AfterOnly,
+    BeforeOnly,
+}
+
+const IMAGE_DIFF_LRU_CAP: usize = 12;
+
+#[derive(Clone)]
+struct DecodedImageSide {
+    texture: egui::TextureHandle,
+    orig_w: u32,
+    orig_h: u32,
+}
+
+#[derive(Clone)]
+struct CachedImageDiff {
+    before: Option<Result<DecodedImageSide, String>>,
+    after: Result<DecodedImageSide, String>,
+    pixel_diff: Option<Result<(egui::TextureHandle, PixelDiffMetrics), String>>,
+}
+
+#[derive(Clone)]
+struct ImageDiffCacheEntry {
+    previous_ref: String,
+    current_ref: String,
+    is_svg: bool,
+    value: CachedImageDiff,
+}
+
+#[derive(Clone, Default)]
+struct ImageDiffLruCache {
+    entries: VecDeque<ImageDiffCacheEntry>,
+}
+
+impl ImageDiffLruCache {
+    fn get(
+        &mut self,
+        previous_ref: &str,
+        current_ref: &str,
+        is_svg: bool,
+    ) -> Option<CachedImageDiff> {
+        let pos = self.entries.iter().rposition(|entry| {
+            entry.is_svg == is_svg
+                && entry.previous_ref == previous_ref
+                && entry.current_ref == current_ref
+        })?;
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        self.entries.back().map(|entry| entry.value.clone())
+    }
+
+    fn insert(
+        &mut self,
+        previous_ref: String,
+        current_ref: String,
+        is_svg: bool,
+        value: CachedImageDiff,
+    ) {
+        if let Some(pos) = self.entries.iter().rposition(|entry| {
+            entry.is_svg == is_svg
+                && entry.previous_ref == previous_ref
+                && entry.current_ref == current_ref
+        }) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= IMAGE_DIFF_LRU_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(ImageDiffCacheEntry {
+            previous_ref,
+            current_ref,
+            is_svg,
+            value,
+        });
+    }
+}
+
+fn image_diff_lru_cache_id() -> egui::Id {
+    egui::Id::new("file-history-image-diff-lru")
 }
 
 fn revision(reference: &str) -> &str {
@@ -76,7 +267,7 @@ fn status_pill(ui: &mut Ui, text: &str, tone: Color32, surface: Color32, dark: b
     let fill = surface.lerp_to_gamma(tone, if dark { 0.22_f32 } else { 0.14_f32 });
     let ink = p.ink_on(tone, fill);
     let border = ink.gamma_multiply(0.40_f32);
-    let galley = egui::WidgetText::from(RichText::new(text).monospace().strong().size(10.0_f32))
+    let galley = egui::WidgetText::from(design::mono_bold(text, 10.0_f32))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
@@ -216,45 +407,67 @@ impl App {
         let p = theme::palette(ui);
         let history = &self.file_history;
         let loaded = history.page.result.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0_f32;
-            let mut focus = |ui: &mut Ui, label: String, r: &str| {
-                if r == history.selected || history.page.pending.is_some() {
-                    ui.label(RichText::new(label).size(12.5_f32).color(p.muted))
-                        .on_hover_text(r);
-                } else if ui
-                    .link(RichText::new(label).size(12.5_f32))
-                    .on_hover_text(r)
-                    .clicked()
-                {
-                    *action = Some(Action::Select(r.into()));
-                }
-            };
-            focus(
-                ui,
-                format!("Opened revision {}", revision(&history.opened)),
-                &history.opened,
-            );
-            if let Some(Ok(page)) = &loaded {
-                match page["current_reference"].as_str() {
-                    Some(current) => {
+        let current_ref = loaded
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|page| page["current_reference"].as_str());
+        let current_unavailable = loaded
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|page| page["current_reference"].is_null()));
+        let viewing_opened = history.selected == history.opened;
+        let opened_is_head = current_ref == Some(history.opened.as_str());
+        let viewing_head = current_ref == Some(history.selected.as_str());
+        let show_nav_strip = !viewing_head
+            || !viewing_opened
+            || !opened_is_head
+            || current_unavailable
+            || history.page.pending.is_some();
+        if show_nav_strip {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let mut focus = |ui: &mut Ui, label: String, r: &str| {
+                    if r == history.selected || history.page.pending.is_some() {
+                        ui.label(RichText::new(label).size(12.5_f32).color(p.muted))
+                            .on_hover_text(r);
+                    } else if ui
+                        .link(RichText::new(label).size(12.5_f32))
+                        .on_hover_text(r)
+                        .clicked()
+                    {
+                        *action = Some(Action::Select(r.into()));
+                    }
+                };
+                if opened_is_head {
+                    if let Some(current) = current_ref {
+                        focus(
+                            ui,
+                            format!("Current head {}", revision(current)),
+                            current,
+                        );
+                    }
+                } else {
+                    focus(
+                        ui,
+                        format!("Opened revision {}", revision(&history.opened)),
+                        &history.opened,
+                    );
+                    if let Some(current) = current_ref {
                         ui.weak("·");
                         focus(ui, format!("Current head {}", revision(current)), current);
-                    }
-                    None => {
+                    } else if current_unavailable {
                         ui.weak("·  Current head unavailable");
                     }
                 }
-            }
-            if history.page.pending.is_some() {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(13.0_f32), egui::Sense::hover());
-                design::calm_spinner(ui, rect, p.ink(theme::TEAL));
-            }
-        });
-        ui.add_space(4.0_f32);
-        design::divider_h(ui);
-        ui.add_space(6.0_f32);
+                if history.page.pending.is_some() {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(13.0_f32), egui::Sense::hover());
+                    design::calm_spinner(ui, rect, p.ink(theme::TEAL));
+                }
+            });
+            ui.add_space(4.0_f32);
+            design::divider_h(ui);
+            ui.add_space(6.0_f32);
+        }
 
         let page = match loaded {
             None => {
@@ -338,6 +551,11 @@ impl App {
         }
 
         let dark = ui.visuals().dark_mode;
+        let max_bytes: u64 = rows(page)
+            .iter()
+            .filter_map(|r| r["bytes"].as_u64())
+            .max()
+            .unwrap_or(0);
         for row in rows(page) {
             let reference = s(row, "reference");
             ui.push_id(reference, |ui| {
@@ -357,24 +575,46 @@ impl App {
                 };
                 let text_ink = p.ink_on(p.text, highlight);
                 let muted_ink = p.ink_on(p.muted, highlight);
+                let delta_pill: Option<(String, Color32)> = match row["changes"]["content"].as_str() {
+                    Some("created") => Some(("initial".to_owned(), TEAL)),
+                    Some("unchanged") => Some(("meta only".to_owned(), p.muted)),
+                    Some("changed") => match row["changes"]["bytes_delta"].as_i64() {
+                        Some(d) if d > 0 => Some((format!("+{}", size(d as u64)), theme::GREEN)),
+                        Some(d) if d < 0 => {
+                            Some((format!("−{}", size(d.unsigned_abs())), theme::CORAL))
+                        }
+                        Some(0) => Some(("±0 B".to_owned(), theme::ACCENT)),
+                        _ => Some(("changed".to_owned(), theme::ACCENT)),
+                    },
+                    _ if row["previous"].is_null() && row["bytes"].is_u64() => {
+                        Some(("initial".to_owned(), TEAL))
+                    }
+                    _ => None,
+                };
 
                 let response = egui::Frame::new()
                     .fill(highlight)
                     .stroke(Stroke::new(if selected { 1.1_f32 } else { 0.85_f32 }, border))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 8,
+                        bottom: 10,
+                    })
                     .corner_radius(6)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 4.0_f32;
 
-                        // Row 1: Revision title + crisp status pills
+                        // Row 1: Revision title + crisp status & delta pills
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                             ui.label(
-                                RichText::new(format!("Revision {}", revision(reference)))
-                                    .size(13.5_f32)
-                                    .strong()
-                                    .color(text_ink),
+                                design::semibold(
+                                    format!("Revision {}", revision(reference)),
+                                    13.5_f32,
+                                )
+                                .color(text_ink),
                             );
                             if row["current"] == true {
                                 status_pill(ui, "Current", theme::GREEN, highlight, dark);
@@ -384,6 +624,9 @@ impl App {
                             }
                             if row["retired"] == true {
                                 status_pill(ui, "Retired", p.muted, highlight, dark);
+                            }
+                            if let Some((delta_lbl, delta_col)) = &delta_pill {
+                                status_pill(ui, delta_lbl, *delta_col, highlight, dark);
                             }
                         });
 
@@ -417,9 +660,7 @@ impl App {
                                     };
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(self.label(who))
-                                                .size(12.0_f32)
-                                                .strong()
+                                            design::semibold(self.label(who), 12.0_f32)
                                                 .color(who_col),
                                         )
                                         .truncate()
@@ -495,6 +736,46 @@ impl App {
                     p,
                     dark,
                 );
+                if max_bytes > 0 {
+                    if let Some(b) = row["bytes"].as_u64() {
+                        let frac = (b as f32 / max_bytes as f32).clamp(0.0_f32, 1.0_f32);
+                        let inset_x = 6.0_f32;
+                        let track_w = (response.rect.width() - inset_x * 2.0_f32).max(0.0_f32);
+                        if track_w > 6.0_f32 {
+                            let y_bot = response.rect.bottom() - 2.0_f32;
+                            let y_top = y_bot - 2.0_f32;
+                            let track = egui::Rect::from_min_max(
+                                egui::pos2(response.rect.left() + inset_x, y_top),
+                                egui::pos2(response.rect.right() - inset_x, y_bot),
+                            );
+                            ui.painter().rect_filled(
+                                track,
+                                1.0_f32,
+                                p.border.gamma_multiply(0.32_f32),
+                            );
+                            let fill_w = if b > 0 {
+                                (track_w * frac).max(3.0_f32)
+                            } else {
+                                0.0_f32
+                            };
+                            if fill_w > 0.0_f32 {
+                                let bar_col = if selected {
+                                    p.accent
+                                } else {
+                                    p.ink_on(TEAL, highlight).gamma_multiply(0.75_f32)
+                                };
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        track.min,
+                                        egui::pos2(track.left() + fill_w, track.bottom()),
+                                    ),
+                                    1.0_f32,
+                                    bar_col,
+                                );
+                            }
+                        }
+                    }
+                }
                 let button = ui
                     .interact(response.rect, ui.id().with("select"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -533,9 +814,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
             ui.label(
-                RichText::new(format!("Revision {}", revision(reference)))
-                    .size(19.0_f32)
-                    .strong()
+                design::semibold(format!("Revision {}", revision(reference)), 19.0_f32)
                     .color(p.text),
             );
             design::pill_tag(ui, probed.tag, probed.color, true, false);
@@ -595,67 +874,80 @@ impl App {
         let editor = &row["editor"];
         let origin = &row["content_origin"];
         let same_source = editor.is_object() && editor == origin;
-        if let Some(who) = editor["person"].as_str() {
-            let edit = if same_source && s(editor, "tool") == "asset.save" {
-                "Saved and authored"
-            } else {
-                verb(s(editor, "tool"))
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                let is_persona = self.is_persona(who);
-                if is_persona {
-                    let (sig_rect, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
-                    self.paint_persona_sigil(ui, sig_rect, who, editor["work"].as_str());
-                }
-                ui.label(RichText::new(format!("{edit} by")).color(p.muted));
-                let who_col = if is_persona {
-                    p.ink_on(persona_color(who), p.canvas)
+        let editor_who = editor["person"].as_str();
+        let origin_who = origin["person"].as_str();
+        if editor_who.is_none() && origin_who.is_none() {
+            ui.label(
+                RichText::new("Editor & content origin unverified")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+            self.file_evidence(ui, editor, "Revision", action);
+        } else {
+            if let Some(who) = editor_who {
+                let edit = if same_source && s(editor, "tool") == "asset.save" {
+                    "Saved and authored"
                 } else {
-                    p.text
+                    verb(s(editor, "tool"))
                 };
-                ui.label(RichText::new(self.label(who)).strong().color(who_col))
-                    .on_hover_text(who);
-            });
-        } else {
-            ui.label(RichText::new("Revision editor unverified").color(p.muted));
-        }
-        self.file_evidence(ui, editor, "Revision", action);
-        if same_source {
-            if matches!(s(origin, "tool"), "asset.register" | "asset.import") {
-                ui.weak("Original content author unrecorded");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    let is_persona = self.is_persona(who);
+                    if is_persona {
+                        let (sig_rect, _) = ui
+                            .allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                        self.paint_persona_sigil(ui, sig_rect, who, editor["work"].as_str());
+                    }
+                    ui.label(RichText::new(format!("{edit} by")).color(p.muted));
+                    let who_col = if is_persona {
+                        p.ink_on(persona_color(who), p.canvas)
+                    } else {
+                        p.text
+                    };
+                    ui.label(design::semibold(self.label(who), theme::BODY_TEXT).color(who_col))
+                        .on_hover_text(who);
+                });
+            } else {
+                ui.label(RichText::new("Revision editor unverified").color(p.muted));
             }
-        } else if let Some(who) = origin["person"].as_str() {
-            let role = match s(origin, "tool") {
-                "asset.save" => "Content authored by",
-                "asset.register" => "Content registered by",
-                "asset.import" => "Content imported by",
-                _ => "Content supplied by",
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                if self.is_persona(who) {
-                    let (sig_rect, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
-                    self.paint_persona_sigil(ui, sig_rect, who, origin["work"].as_str());
+            self.file_evidence(ui, editor, "Revision", action);
+            if same_source {
+                if matches!(s(origin, "tool"), "asset.register" | "asset.import") {
+                    ui.weak("Original content author unrecorded");
                 }
-                ui.label(format!("{role} {}", self.label(who)))
-                    .on_hover_text(who);
-                if let Some(source) = origin["reference"].as_str().filter(|r| *r != reference) {
-                    link(
-                        ui,
-                        &format!("Source revision {}", revision(source)),
-                        Some(source),
-                        action,
-                    );
+            } else if let Some(who) = origin_who {
+                let role = match s(origin, "tool") {
+                    "asset.save" => "Content authored by",
+                    "asset.register" => "Content registered by",
+                    "asset.import" => "Content imported by",
+                    _ => "Content supplied by",
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if self.is_persona(who) {
+                        let (sig_rect, _) = ui
+                            .allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
+                        self.paint_persona_sigil(ui, sig_rect, who, origin["work"].as_str());
+                    }
+                    ui.label(format!("{role} {}", self.label(who)))
+                        .on_hover_text(who);
+                    if let Some(source) = origin["reference"].as_str().filter(|r| *r != reference) {
+                        link(
+                            ui,
+                            &format!("Source revision {}", revision(source)),
+                            Some(source),
+                            action,
+                        );
+                    }
+                });
+                if origin["decision"] != editor["decision"]
+                    || origin["receipt"] != editor["receipt"]
+                {
+                    self.file_evidence(ui, origin, "Content", action);
                 }
-            });
-            if origin["decision"] != editor["decision"] || origin["receipt"] != editor["receipt"] {
-                self.file_evidence(ui, origin, "Content", action);
+            } else {
+                ui.weak("Content origin unverified");
             }
-        } else {
-            ui.weak("Content origin unverified");
         }
         let capture = &origin["command_capture"];
         if let Some(capture_path) = capture["path"].as_str() {
@@ -708,8 +1000,11 @@ impl App {
             ],
             None,
         );
-        if tab_changed && self.file_history.detail_tab == DetailTab::Preview {
-            self.file_history.sync_inline_preview(ui.ctx(), &self.root);
+        if tab_changed {
+            self.file_history.tab_user_chosen = true;
+            if self.file_history.detail_tab == DetailTab::Preview {
+                self.file_history.sync_inline_preview(ui.ctx(), &self.root);
+            }
         }
         ui.add_space(6.0_f32);
 
@@ -748,12 +1043,6 @@ impl App {
     ) {
         let p = theme::palette(ui);
         if let Some(previous) = previous {
-            ui.label(
-                RichText::new(format!("Changes from revision {}", revision(previous)))
-                    .size(16.0_f32)
-                    .strong()
-                    .color(p.text),
-            );
             let changed = fields(row);
             if !changed.is_empty() {
                 ui.label(
@@ -761,8 +1050,8 @@ impl App {
                         .size(12.0_f32)
                         .color(p.muted),
                 );
+                ui.add_space(4.0_f32);
             }
-            ui.add_space(4.0_f32);
             let pair_matches = self.file_history.comparison.matches(previous, reference);
             let comp_result = self.file_history.comparison.result.clone();
             if !pair_matches || comp_result.is_none() {
@@ -791,7 +1080,8 @@ impl App {
                                         comparison.after.path.clone(),
                                         rows.iter().map(|l| (l.old, l.new, l.text.clone(), l.gap)),
                                     )
-                                    .with_toolbar(true)
+                                    .with_toolbar(false)
+                                    .with_single_file_header(false)
                                     .with_truncated(*shortened)
                                     .with_id_salt(format!(
                                         "file-history-diff-{}-{}",
@@ -800,7 +1090,7 @@ impl App {
                                     self.file_history.diff_view = Some((
                                         comparison.before.reference.clone(),
                                         comparison.after.reference.clone(),
-                                        diff,
+                                        DiffPanelState::new(diff),
                                     ));
                                 }
                             }
@@ -813,7 +1103,7 @@ impl App {
                                 *a == comparison.before.reference
                                     && *b == comparison.after.reference
                             })
-                            .map(|(_, _, view)| view);
+                            .map(|(_, _, state)| state);
                         show_comparison(ui, &comparison, diff_view, action);
                     }
                     Err(reason) => {
@@ -1013,10 +1303,44 @@ fn fields(row: &Value) -> Vec<String> {
         .collect()
 }
 
+fn build_unified_patch(before_path: &str, after_path: &str, rows: &[compare::Line]) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("--- a/{before_path}\n+++ b/{after_path}\n");
+    let mut hunk: Vec<&compare::Line> = Vec::new();
+    let flush = |out: &mut String, hunk: &mut Vec<&compare::Line>| {
+        if hunk.is_empty() {
+            return;
+        }
+        let old_start = hunk.iter().find_map(|l| l.old).unwrap_or(0);
+        let new_start = hunk.iter().find_map(|l| l.new).unwrap_or(0);
+        let old_count = hunk.iter().filter(|l| l.old.is_some()).count();
+        let new_count = hunk.iter().filter(|l| l.new.is_some()).count();
+        let _ = writeln!(out, "@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+        for l in hunk.drain(..) {
+            let prefix = match (l.old, l.new) {
+                (None, Some(_)) => '+',
+                (Some(_), None) => '-',
+                _ => ' ',
+            };
+            out.push(prefix);
+            out.push_str(&l.text);
+            out.push('\n');
+        }
+    };
+    for line in rows {
+        if line.gap && !hunk.is_empty() {
+            flush(&mut out, &mut hunk);
+        }
+        hunk.push(line);
+    }
+    flush(&mut out, &mut hunk);
+    out
+}
+
 fn show_comparison(
     ui: &mut Ui,
     comparison: &compare::Comparison,
-    diff_view: Option<&mut crate::desktop::renderers::diff::DiffView>,
+    diff_view: Option<&mut DiffPanelState>,
     action: &mut Option<Action>,
 ) {
     let p = theme::palette(ui);
@@ -1024,40 +1348,83 @@ fn show_comparison(
     let previous = &comparison.before;
     let current = &comparison.after;
 
+    let prev_probed = probe_path(&previous.path, None);
+    let curr_probed = probe_path(&current.path, None);
+    let delta = i128::from(current.bytes) - i128::from(previous.bytes);
+    let (delta_str, delta_col) = if delta > 0 {
+        (format!("+{}", size(delta as u64)), p.ink(theme::GREEN))
+    } else if delta < 0 {
+        (
+            format!("−{}", size(delta.unsigned_abs() as u64)),
+            p.ink(theme::CORAL),
+        )
+    } else {
+        ("±0 B".to_owned(), p.muted)
+    };
+
     let card_resp = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .fill(p.panel)
         .stroke(Stroke::new(0.85_f32, p.border))
         .corner_radius(6)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            for (role, file) in [("Previous", previous), ("Selected", current)] {
-                let probed = probe_path(&file.path, None);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    ui.label(RichText::new(role).monospace().size(10.5_f32).color(p.muted));
-                    link(
-                        ui,
-                        &format!("Revision {}", revision(&file.reference)),
-                        Some(&file.reference),
-                        action,
-                    );
-                    design::pill_tag(ui, probed.tag, probed.color, true, false);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                if prev_probed.tag != curr_probed.tag {
+                    design::pill_tag(ui, prev_probed.tag, prev_probed.color, true, false);
+                    ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
+                    design::pill_tag(ui, curr_probed.tag, curr_probed.color, true, false);
+                }
+                link(
+                    ui,
+                    &format!("Rev {}", revision(&previous.reference)),
+                    Some(&previous.reference),
+                    action,
+                );
+                ui.label(
+                    RichText::new(format!("({})", size(previous.bytes)))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.muted),
+                )
+                .on_hover_text(counted(previous.bytes, "byte", "bytes"));
+                ui.label(RichText::new("→").size(12.0_f32).color(p.muted));
+                link(
+                    ui,
+                    &format!("Rev {}", revision(&current.reference)),
+                    Some(&current.reference),
+                    action,
+                );
+                ui.label(
+                    RichText::new(format!("({},", size(current.bytes)))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.muted),
+                )
+                .on_hover_text(counted(current.bytes, "byte", "bytes"));
+                ui.label(
+                    RichText::new(format!("{delta_str})"))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(delta_col),
+                );
+                if previous.format != current.format {
                     ui.label(
-                        RichText::new(format!("{}  ·  {}", file.format, size(file.bytes)))
-                            .size(12.0_f32)
+                        RichText::new(format!("· {} → {}", previous.format, current.format))
+                            .size(11.5_f32)
                             .color(p.muted),
-                    )
-                    .on_hover_text(counted(file.bytes, "byte", "bytes"));
-                    if previous.path != current.path {
-                        ui.label(
-                            RichText::new(&file.path)
-                                .monospace()
-                                .size(11.5_f32)
-                                .color(p.muted),
-                        );
-                    }
-                });
+                    );
+                }
+            });
+            if previous.path != current.path {
+                ui.add_space(2.0_f32);
+                ui.label(
+                    RichText::new(format!("{} → {}", previous.path, current.path))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(p.muted),
+                );
             }
         })
         .response;
@@ -1072,7 +1439,7 @@ fn show_comparison_content(
     previous: &compare::File,
     current: &compare::File,
     content: &compare::Content,
-    diff_view: Option<&mut crate::desktop::renderers::diff::DiffView>,
+    mut diff_view: Option<&mut DiffPanelState>,
     action: &mut Option<Action>,
 ) {
     let p = theme::palette(ui);
@@ -1166,28 +1533,146 @@ fn show_comparison_content(
             }
         }
         compare::Content::Lines {
+            rows,
             added,
             removed,
             shortened,
-            ..
         } => {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                 design::pill_tag(
                     ui,
-                    &format!("+{} added", number(*added as u64)),
+                    &format!("+{}", number(*added as u64)),
                     theme::GREEN,
                     true,
                     false,
                 );
                 design::pill_tag(
                     ui,
-                    &format!("−{} removed", number(*removed as u64)),
+                    &format!("−{}", number(*removed as u64)),
                     theme::CORAL,
                     true,
                     false,
                 );
+                if let Some(panel) = diff_view.as_deref_mut() {
+                    let mut compact = panel.view.is_compact();
+                    if design::segmented_tabs(
+                        ui,
+                        (
+                            "file-history-diff-density",
+                            &previous.reference,
+                            &current.reference,
+                        ),
+                        &mut compact,
+                        &[(false, "Full", None), (true, "Compact", None)],
+                        None,
+                    ) {
+                        panel.view.set_compact(compact);
+                    }
+                    let split_on = panel.view.is_split();
+                    if ui
+                        .add(
+                            egui::Button::new(if split_on {
+                                design::semibold("Split", 11.5_f32)
+                            } else {
+                                design::medium("Split", 11.5_f32)
+                            })
+                            .small()
+                            .selected(split_on),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Toggle side-by-side split view (combines with Full or Compact)",
+                        )
+                        .clicked()
+                    {
+                        panel.view.set_split(!split_on);
+                    }
+                    let wrap_on = panel.view.wrap();
+                    if ui
+                        .add(
+                            egui::Button::new(if wrap_on {
+                                design::semibold("Wrap", 11.5_f32)
+                            } else {
+                                design::medium("Wrap", 11.5_f32)
+                            })
+                            .small()
+                            .selected(wrap_on),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Toggle soft line wrapping")
+                        .clicked()
+                    {
+                        panel.view.toggle_wrap();
+                    }
+                    let find_resp = ui.add(
+                        egui::TextEdit::singleline(&mut panel.query)
+                            .hint_text("Find in diff…")
+                            .desired_width(126.0_f32),
+                    );
+                    if find_resp.changed() {
+                        panel.view.set_query(panel.query.clone());
+                    }
+                    if find_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if ui.input(|i| i.modifiers.shift) {
+                            panel.view.prev_match();
+                        } else {
+                            panel.view.next_match();
+                        }
+                        find_resp.request_focus();
+                    }
+                    if !panel.query.is_empty() {
+                        if ui
+                            .add(egui::Button::new(design::medium("▲", 10.5_f32)).small())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Previous match (Shift+Enter)")
+                            .clicked()
+                        {
+                            panel.view.prev_match();
+                        }
+                        if ui
+                            .add(egui::Button::new(design::medium("▼", 10.5_f32)).small())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Next match (Enter)")
+                            .clicked()
+                        {
+                            panel.view.next_match();
+                        }
+                        if ui
+                            .add(egui::Button::new(design::medium("×", 11.0_f32)).small())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Clear search")
+                            .clicked()
+                        {
+                            panel.query.clear();
+                            panel.view.set_query(String::new());
+                        }
+                    }
+                    let now = ui.input(|i| i.time);
+                    let copied = now < panel.copied_until;
+                    if copied {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    let copy_lbl = if copied { "✓ Copied" } else { "Copy patch" };
+                    let copy_rich = if copied {
+                        design::semibold(copy_lbl, 11.5_f32).color(p.ink(theme::GREEN))
+                    } else {
+                        design::medium(copy_lbl, 11.5_f32)
+                    };
+                    if ui
+                        .add(egui::Button::new(copy_rich).small())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Copy complete unified diff patch")
+                        .clicked()
+                    {
+                        let patch = build_unified_patch(&previous.path, &current.path, rows);
+                        ui.ctx().copy_text(patch);
+                        panel.copied_until = now + 1.5_f64;
+                        ui.ctx().request_repaint();
+                    }
+                }
             });
+            ui.add_space(4.0_f32);
             if *shortened {
                 ui.label(
                     RichText::new(
@@ -1198,7 +1683,7 @@ fn show_comparison_content(
                 );
                 ui.add_space(4.0_f32);
             }
-            if let Some(view) = diff_view {
+            if let Some(panel) = diff_view {
                 let viewport_h = ui.ctx().content_rect().height();
                 let diff_h = (viewport_h * 0.46_f32).clamp(240.0_f32, 540.0_f32);
                 let avail_w = ui.available_width().max(200.0_f32);
@@ -1208,19 +1693,33 @@ fn show_comparison_content(
                     |ui| {
                         ui.set_min_size(egui::vec2(avail_w, diff_h));
                         ui.set_max_height(diff_h);
-                        view.ui(ui);
+                        panel.view.ui(ui);
                     },
                 );
             }
         }
+        compare::Content::ImageDiff {
+            before_bytes,
+            after_bytes,
+            is_svg,
+        } => {
+            show_image_diff_comparison(
+                ui,
+                previous,
+                current,
+                before_bytes.as_ref(),
+                after_bytes,
+                *is_svg,
+                action,
+            );
+        }
         compare::Content::KicadDiff { diff, text_diff } => {
-            let state_id = egui::Id::new((
-                "file-history-kicad-diff-state",
-                &previous.reference,
-                &current.reference,
-            ));
+            let lru_id = kicad_ui_state_lru_id();
             let mut kicad_ui_state = ui
-                .data_mut(|d| d.get_temp::<KicadComparisonUiState>(state_id))
+                .data_mut(|d| {
+                    d.get_temp_mut_or_default::<PairStateLru<KicadComparisonUiState>>(lru_id)
+                        .get(&previous.reference, &current.reference)
+                })
                 .unwrap_or_default();
             let has_line_diff = text_diff.is_some();
             if !has_line_diff {
@@ -1276,7 +1775,10 @@ fn show_comparison_content(
                 );
             }
 
-            ui.data_mut(|d| d.insert_temp(state_id, kicad_ui_state));
+            ui.data_mut(|d| {
+                d.get_temp_mut_or_default::<PairStateLru<KicadComparisonUiState>>(lru_id)
+                    .insert(&previous.reference, &current.reference, kicad_ui_state);
+            });
         }
     }
 }
@@ -1322,4 +1824,849 @@ fn region_source_line(ui: &mut Ui, line: &compare::Line, num_width: usize, is_af
                 );
             });
         });
+}
+
+fn decode_image_for_diff(
+    bytes: &[u8],
+    path: &str,
+    is_svg: bool,
+) -> Result<(egui::ColorImage, u32, u32), String> {
+    if is_svg {
+        let (preview, tree) = ai_personas::vector_preview::render_with_tree(bytes, 2.0_f32, None)?;
+        let pixmap = preview.pixels;
+        let pw = pixmap.width().max(1);
+        let ph = pixmap.height().max(1);
+        let color_image = egui::ColorImage::from_rgba_premultiplied(
+            [pw as usize, ph as usize],
+            pixmap.data(),
+        );
+        let logical = tree.size();
+        let lw = logical.width().round().max(1.0_f32) as u32;
+        let lh = logical.height().round().max(1.0_f32) as u32;
+        return Ok((color_image, lw, lh));
+    }
+
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let make_reader = || -> image::ImageReader<std::io::Cursor<&[u8]>> {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .unwrap_or_else(|_| image::ImageReader::new(std::io::Cursor::new(bytes)));
+        if reader.format().is_none() {
+            if let Some(fmt) = image::ImageFormat::from_extension(ext) {
+                reader.set_format(fmt);
+            }
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+    };
+
+    let decoded = make_reader()
+        .decode()
+        .map_err(|e| format!("Could not decode image: {e}"))?;
+    let orig_w = decoded.width().max(1);
+    let orig_h = decoded.height().max(1);
+    let rgba = if orig_w.max(orig_h) > 1600 {
+        decoded
+            .resize(1600, 1600, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    } else {
+        decoded.into_rgba8()
+    };
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    Ok((color_image, orig_w, orig_h))
+}
+
+fn build_pixel_diff_image(
+    before: &egui::ColorImage,
+    after: &egui::ColorImage,
+) -> (egui::ColorImage, PixelDiffMetrics) {
+    let bw = before.size[0];
+    let bh = before.size[1];
+    let aw = after.size[0];
+    let ah = after.size[1];
+    let w = bw.max(aw).max(1);
+    let h = bh.max(ah).max(1);
+    let overlap_w = bw.min(aw);
+    let overlap_h = bh.min(ah);
+    let resized = bw != aw || bh != ah;
+    let mut pixels = Vec::with_capacity(w * h);
+    let mut changed_overlap = 0u64;
+
+    for y in 0..h {
+        for x in 0..w {
+            let in_before = x < bw && y < bh;
+            let in_after = x < aw && y < ah;
+            if in_before && in_after {
+                let p0 = before.pixels[y * bw + x];
+                let p1 = after.pixels[y * aw + x];
+                let dr = p0.r().abs_diff(p1.r());
+                let dg = p0.g().abs_diff(p1.g());
+                let db = p0.b().abs_diff(p1.b());
+                let da = p0.a().abs_diff(p1.a());
+                let max_d = dr.max(dg).max(db).max(da);
+                if max_d > 6 {
+                    changed_overlap += 1;
+                    let intensity = 0.55_f32 + 0.45_f32 * (f32::from(max_d) / 255.0_f32);
+                    let out_r =
+                        (232.0_f32 * intensity + f32::from(p1.r()) * 0.15_f32).min(255.0_f32) as u8;
+                    let out_g = (72.0_f32 * (1.0_f32 - intensity * 0.4_f32)
+                        + f32::from(p1.g()) * 0.15_f32)
+                        .min(255.0_f32) as u8;
+                    let out_b =
+                        (96.0_f32 * intensity + f32::from(p1.b()) * 0.15_f32).min(255.0_f32) as u8;
+                    let out_a = p0.a().max(p1.a()).max(210);
+                    pixels.push(Color32::from_rgba_unmultiplied(out_r, out_g, out_b, out_a));
+                } else {
+                    let lum = ((u16::from(p1.r()) * 30
+                        + u16::from(p1.g()) * 59
+                        + u16::from(p1.b()) * 11)
+                        / 100) as u8;
+                    let dim_a = (u16::from(p1.a()) * 35 / 100) as u8;
+                    pixels.push(Color32::from_rgba_unmultiplied(lum, lum, lum, dim_a));
+                }
+            } else if in_after {
+                // Newly added canvas area outside prior bounds (distinct cool teal tint).
+                let p1 = after.pixels[y * aw + x];
+                let out_r = ((u16::from(p1.r()) * 35 + 82 * 65) / 100) as u8;
+                let out_g = ((u16::from(p1.g()) * 35 + 190 * 65) / 100) as u8;
+                let out_b = ((u16::from(p1.b()) * 35 + 178 * 65) / 100) as u8;
+                pixels.push(Color32::from_rgba_unmultiplied(
+                    out_r,
+                    out_g,
+                    out_b,
+                    p1.a().max(150),
+                ));
+            } else if in_before {
+                // Cropped/removed canvas area outside new bounds (distinct warm amber tint).
+                let p0 = before.pixels[y * bw + x];
+                let out_r = ((u16::from(p0.r()) * 35 + 224 * 65) / 100) as u8;
+                let out_g = ((u16::from(p0.g()) * 35 + 158 * 65) / 100) as u8;
+                let out_b = ((u16::from(p0.b()) * 35 + 88 * 65) / 100) as u8;
+                pixels.push(Color32::from_rgba_unmultiplied(
+                    out_r,
+                    out_g,
+                    out_b,
+                    p0.a().max(150),
+                ));
+            } else {
+                pixels.push(Color32::TRANSPARENT);
+            }
+        }
+    }
+
+    let overlap_total = (overlap_w as u64).saturating_mul(overlap_h as u64).max(1);
+    let overlap_changed_pct = (changed_overlap as f32 / overlap_total as f32) * 100.0_f32;
+    (
+        egui::ColorImage {
+            size: [w, h],
+            source_size: egui::vec2(w as f32, h as f32),
+            pixels,
+        },
+        PixelDiffMetrics {
+            resized,
+            overlap_changed_pct,
+        },
+    )
+}
+
+fn checkerboard_texture(ctx: &egui::Context, dark: bool) -> egui::TextureHandle {
+    let id = egui::Id::new(("file-history-checkerboard-gpu-2x2-v1", dark));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let (c0, c1) = if dark {
+        (Color32::from_rgb(30, 32, 37), Color32::from_rgb(39, 42, 49))
+    } else {
+        (
+            Color32::from_rgb(241, 239, 234),
+            Color32::from_rgb(228, 225, 218),
+        )
+    };
+    let img = egui::ColorImage {
+        size: [2, 2],
+        source_size: egui::vec2(2.0_f32, 2.0_f32),
+        pixels: vec![c0, c1, c1, c0],
+    };
+    let name = if dark {
+        "file-history-checkerboard-dark"
+    } else {
+        "file-history-checkerboard-light"
+    };
+    let tex = ctx.load_texture(name, img, egui::TextureOptions::NEAREST_REPEAT);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect, dark: bool) {
+    if !(rect.width() > 0.0_f32
+        && rect.height() > 0.0_f32
+        && rect.width().is_finite()
+        && rect.height().is_finite())
+    {
+        return;
+    }
+    let tex = checkerboard_texture(painter.ctx(), dark);
+    const CELL: f32 = 10.0_f32;
+    let period = CELL * 2.0_f32;
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(0.0_f32, 0.0_f32),
+        egui::pos2(rect.width() / period, rect.height() / period),
+    );
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_image_diff_plate(
+    ui: &mut Ui,
+    caption: &str,
+    dims_label: &str,
+    accent: Color32,
+    texture: &egui::TextureHandle,
+    plate_w: f32,
+    plate_h: f32,
+    side_by_side: bool,
+) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    // Reserve 12px right scrollbar gutter so right-aligned % changed / dims never clip under the vertical scrollbar.
+    let width_inset = if side_by_side { 18.0_f32 } else { 26.0_f32 };
+    let frame_resp = egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(0.9_f32, p.border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width((plate_w - width_inset).max(120.0_f32));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(design::semibold(caption, 11.5_f32).color(p.ink(accent)));
+                    if !dims_label.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(dims_label)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(4.0_f32);
+                let canvas_w = ui.available_width().max(110.0_f32);
+                let canvas_h = (plate_h - 32.0_f32).max(140.0_f32);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::hover());
+                paint_checkerboard(ui.painter(), rect, dark);
+                let tex_sz = texture.size_vec2();
+                if tex_sz.x > 0.0_f32 && tex_sz.y > 0.0_f32 {
+                    let inner = rect.shrink(6.0_f32);
+                    let scale = (inner.width() / tex_sz.x)
+                        .min(inner.height() / tex_sz.y)
+                        .min(2.0_f32);
+                    let draw_sz = tex_sz * scale.max(0.01_f32);
+                    let draw_rect = egui::Rect::from_center_size(inner.center(), draw_sz);
+                    ui.painter().image(
+                        texture.id(),
+                        draw_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                ui.painter().rect_stroke(
+                    rect,
+                    4.0_f32,
+                    Stroke::new(0.75_f32, p.hairline),
+                    egui::StrokeKind::Inside,
+                );
+            });
+        })
+        .response;
+    design::specimen_card_chrome(ui.painter(), frame_resp.rect, 6.0_f32, Some(accent), p, dark);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_image_diff_comparison(
+    ui: &mut Ui,
+    previous: &compare::File,
+    current: &compare::File,
+    before_bytes: Option<&Arc<[u8]>>,
+    after_bytes: &Arc<[u8]>,
+    is_svg: bool,
+    action: &mut Option<Action>,
+) {
+    let p = theme::palette(ui);
+    let cache_id = image_diff_lru_cache_id();
+    let mode_lru_id = image_diff_mode_lru_id();
+    let job_key = ImageDiffJobKey {
+        previous_ref: previous.reference.clone(),
+        current_ref: current.reference.clone(),
+        is_svg,
+    };
+
+    let mut cached: CachedImageDiff = if let Some(existing) = ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<ImageDiffLruCache>(cache_id)
+            .get(&previous.reference, &current.reference, is_svg)
+    }) {
+        existing
+    } else {
+        let async_handle = ui.data_mut(|d| {
+            d.get_temp_mut_or_default::<ImageDiffAsyncHandle>(image_diff_async_state_id())
+                .clone()
+        });
+
+        let mut should_spawn = false;
+        let ready_payload: Option<DecodedImageDiffPayload> = {
+            let mut inner = async_handle
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.desired = Some(job_key.clone());
+
+            let ready_matches = inner
+                .ready
+                .as_ref()
+                .is_some_and(|(ready_key, _)| *ready_key == job_key);
+            if ready_matches {
+                inner.ready.take().map(|(_, payload)| payload)
+            } else {
+                inner.ready = None;
+                if !inner.in_flight.contains(&job_key)
+                    && inner.in_flight.len() < MAX_CONCURRENT_IMAGE_DIFF_DECODES
+                {
+                    inner.in_flight.insert(job_key.clone());
+                    should_spawn = true;
+                }
+                None
+            }
+        };
+
+        if should_spawn {
+            let worker_state = Arc::clone(&async_handle.0);
+            let worker_key = job_key.clone();
+            let before_arc = before_bytes.map(Arc::clone);
+            let after_arc = Arc::clone(after_bytes);
+            let prev_path = previous.path.clone();
+            let curr_path = current.path.clone();
+            let ctx_clone = ui.ctx().clone();
+
+            let spawn_res = std::thread::Builder::new()
+                .name("fh-image-diff".to_owned())
+                .spawn(move || {
+                    let computed = catch_unwind(AssertUnwindSafe(|| {
+                        let decoded_before = before_arc
+                            .as_deref()
+                            .map(|b| decode_image_for_diff(b, &prev_path, is_svg));
+                        let decoded_after = decode_image_for_diff(&after_arc, &curr_path, is_svg);
+                        DecodedImageDiffPayload {
+                            before: decoded_before,
+                            after: decoded_after,
+                        }
+                    }));
+                    let payload = computed.unwrap_or_else(|_| DecodedImageDiffPayload {
+                        before: None,
+                        after: Err(
+                            "Image diff worker recovered from an unexpected decode error."
+                                .to_owned(),
+                        ),
+                    });
+                    {
+                        let mut guard = worker_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.in_flight.remove(&worker_key);
+                        if guard.desired.as_ref() == Some(&worker_key) {
+                            guard.ready = Some((worker_key, payload));
+                        }
+                    }
+                    ctx_clone.request_repaint();
+                });
+
+            if let Err(err) = spawn_res {
+                let mut guard = async_handle
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.in_flight.remove(&job_key);
+                if guard.desired.as_ref() == Some(&job_key) {
+                    guard.ready = Some((
+                        job_key.clone(),
+                        DecodedImageDiffPayload {
+                            before: None,
+                            after: Err(format!("Could not start image diff worker: {err}")),
+                        },
+                    ));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        let Some(payload) = ready_payload else {
+            design::state_card(
+                ui,
+                design::StateKind::Loading,
+                if is_svg {
+                    "Rendering SVG diff…"
+                } else {
+                    "Decoding image diff…"
+                },
+                "Decoding revisions in the background.",
+                |_| {},
+            );
+            return;
+        };
+
+        let ctx = ui.ctx();
+        let before = payload.before.map(|res| {
+            res.map(|(img, orig_w, orig_h)| DecodedImageSide {
+                texture: ctx.load_texture(
+                    format!("fh-imgdiff-before-{}", previous.reference),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ),
+                orig_w,
+                orig_h,
+            })
+        });
+        let after = payload.after.map(|(img, orig_w, orig_h)| DecodedImageSide {
+            texture: ctx.load_texture(
+                format!("fh-imgdiff-after-{}", current.reference),
+                img,
+                egui::TextureOptions::LINEAR,
+            ),
+            orig_w,
+            orig_h,
+        });
+        let built = CachedImageDiff {
+            before,
+            after,
+            pixel_diff: None,
+        };
+        ui.data_mut(|d| {
+            d.get_temp_mut_or_default::<ImageDiffLruCache>(cache_id)
+                .insert(
+                    job_key.previous_ref.clone(),
+                    job_key.current_ref.clone(),
+                    job_key.is_svg,
+                    built.clone(),
+                );
+        });
+        built
+    };
+
+    let mut mode = ui
+        .data_mut(|d| {
+            d.get_temp_mut_or_default::<PairStateLru<ImageDiffMode>>(mode_lru_id)
+                .get(&previous.reference, &current.reference)
+        })
+        .unwrap_or(ImageDiffMode::SideBySide);
+    let has_before = cached.before.as_ref().is_some_and(Result::is_ok);
+    if !has_before && matches!(mode, ImageDiffMode::BeforeOnly | ImageDiffMode::PixelDiff) {
+        mode = ImageDiffMode::AfterOnly;
+    }
+
+    // Lazily compute pixel diff on a background thread ONLY when PixelDiff mode is selected.
+    if mode == ImageDiffMode::PixelDiff && has_before && cached.pixel_diff.is_none() {
+        let px_handle = ui.data_mut(|d| {
+            d.get_temp_mut_or_default::<PixelDiffAsyncHandle>(pixel_diff_async_state_id())
+                .clone()
+        });
+        let mut spawn_px = false;
+        let ready_px = {
+            let mut inner = px_handle
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.desired = Some(job_key.clone());
+            if inner
+                .ready
+                .as_ref()
+                .is_some_and(|(ready_key, _)| *ready_key == job_key)
+            {
+                inner.ready.take().map(|(_, res)| res)
+            } else {
+                inner.ready = None;
+                if !inner.in_flight.contains(&job_key)
+                    && inner.in_flight.len() < MAX_CONCURRENT_IMAGE_DIFF_DECODES
+                {
+                    inner.in_flight.insert(job_key.clone());
+                    spawn_px = true;
+                }
+                None
+            }
+        };
+        if spawn_px {
+            if let Some(before_arc) = before_bytes.map(Arc::clone) {
+                let after_arc = Arc::clone(after_bytes);
+                let worker_state = Arc::clone(&px_handle.0);
+                let worker_key = job_key.clone();
+                let prev_path = previous.path.clone();
+                let curr_path = current.path.clone();
+                let ctx_clone = ui.ctx().clone();
+                let spawn_res = std::thread::Builder::new()
+                    .name("fh-pixel-diff".to_owned())
+                    .spawn(move || {
+                        let computed = catch_unwind(AssertUnwindSafe(|| {
+                            let (b_img, _, _) =
+                                decode_image_for_diff(&before_arc, &prev_path, is_svg)?;
+                            let (a_img, _, _) =
+                                decode_image_for_diff(&after_arc, &curr_path, is_svg)?;
+                            Ok(build_pixel_diff_image(&b_img, &a_img))
+                        }));
+                        let res = computed.unwrap_or_else(|_| {
+                            Err("Pixel diff worker recovered from an unexpected error.".to_owned())
+                        });
+                        {
+                            let mut guard = worker_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.in_flight.remove(&worker_key);
+                            if guard.desired.as_ref() == Some(&worker_key) {
+                                guard.ready = Some((worker_key, res));
+                            }
+                        }
+                        ctx_clone.request_repaint();
+                    });
+                if let Err(err) = spawn_res {
+                    let mut guard = px_handle
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.in_flight.remove(&job_key);
+                    if guard.desired.as_ref() == Some(&job_key) {
+                        guard.ready = Some((
+                            job_key.clone(),
+                            Err(format!("Could not start pixel diff worker: {err}")),
+                        ));
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if let Some(res) = ready_px {
+            let ctx = ui.ctx();
+            let uploaded = res.map(|(diff_img, metrics)| {
+                let tex = ctx.load_texture(
+                    format!(
+                        "fh-imgdiff-delta-{}-{}",
+                        previous.reference, current.reference
+                    ),
+                    diff_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                (tex, metrics)
+            });
+            cached.pixel_diff = Some(uploaded);
+            ui.data_mut(|d| {
+                d.get_temp_mut_or_default::<ImageDiffLruCache>(cache_id)
+                    .insert(
+                        job_key.previous_ref.clone(),
+                        job_key.current_ref.clone(),
+                        job_key.is_svg,
+                        cached.clone(),
+                    );
+            });
+        }
+    }
+
+    let Ok(after_side) = &cached.after else {
+        let err = cached
+            .after
+            .as_ref()
+            .err()
+            .map(String::as_str)
+            .unwrap_or("Unable to decode image");
+        design::state_card(
+            ui,
+            design::StateKind::Error,
+            "Visual image diff unavailable",
+            err,
+            |ui| {
+                if theme::tinted_btn(
+                    ui,
+                    &format!("Preview revision {}", revision(&current.reference)),
+                    TEAL,
+                )
+                .clicked()
+                {
+                    *action = Some(Action::Preview(PreviewSide::Selected));
+                }
+            },
+        );
+        return;
+    };
+
+    let dims_differ = cached.before.as_ref().is_some_and(|res| {
+        res.as_ref().is_ok_and(|before_side| {
+            (before_side.orig_w, before_side.orig_h) != (after_side.orig_w, after_side.orig_h)
+        })
+    });
+
+    // Single compact visual diff header bar: format tag, dimensions, pixel delta %, mode tabs.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+        design::pill_tag(
+            ui,
+            if is_svg { "SVG DIFF" } else { "IMAGE DIFF" },
+            if is_svg { theme::GREEN } else { theme::BLUE },
+            true,
+            false,
+        );
+        if let Some(Ok(before_side)) = &cached.before {
+            if dims_differ {
+                design::pill_tag(
+                    ui,
+                    &format!(
+                        "Canvas resized · {}×{} → {}×{}",
+                        before_side.orig_w,
+                        before_side.orig_h,
+                        after_side.orig_w,
+                        after_side.orig_h
+                    ),
+                    theme::ACCENT,
+                    true,
+                    false,
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("{}×{} px", after_side.orig_w, after_side.orig_h))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(p.muted),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new(format!("{}×{} px", after_side.orig_w, after_side.orig_h))
+                    .monospace()
+                    .size(11.0_f32)
+                    .color(p.muted),
+            );
+        }
+        if let Some(Ok((_, metrics))) = &cached.pixel_diff {
+            let pct_label = if dims_differ || metrics.resized {
+                format!("{:.1}% overlap pixels changed", metrics.overlap_changed_pct)
+            } else {
+                format!("{:.1}% pixels changed", metrics.overlap_changed_pct)
+            };
+            design::pill_tag(
+                ui,
+                &pct_label,
+                if metrics.overlap_changed_pct > 0.0_f32 {
+                    theme::CORAL
+                } else {
+                    theme::GREEN
+                },
+                true,
+                false,
+            );
+        }
+        if has_before {
+            let tabs: [(ImageDiffMode, &str, Option<usize>); 4] = [
+                (ImageDiffMode::SideBySide, "Side by side", None),
+                (ImageDiffMode::PixelDiff, "Pixel diff", None),
+                (ImageDiffMode::AfterOnly, "After", None),
+                (ImageDiffMode::BeforeOnly, "Before", None),
+            ];
+            design::segmented_tabs(
+                ui,
+                (
+                    "file-history-imgdiff-tabs",
+                    &previous.reference,
+                    &current.reference,
+                ),
+                &mut mode,
+                &tabs,
+                Some(TEAL),
+            );
+        }
+    });
+    ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<PairStateLru<ImageDiffMode>>(mode_lru_id)
+            .insert(&previous.reference, &current.reference, mode);
+    });
+    ui.add_space(6.0_f32);
+
+    let viewport_h = ui.ctx().content_rect().height();
+    let plate_h = (viewport_h * 0.44_f32).clamp(240.0_f32, 480.0_f32);
+    let avail_w = ui.available_width().max(220.0_f32);
+
+    match mode {
+        ImageDiffMode::SideBySide => {
+            if let Some(Ok(before_side)) = &cached.before {
+                let before_cap = format!("Before · Rev {}", revision(&previous.reference));
+                let after_cap = format!("After · Rev {}", revision(&current.reference));
+                let before_dims = format!(
+                    "{}×{} · {}",
+                    before_side.orig_w,
+                    before_side.orig_h,
+                    size(previous.bytes)
+                );
+                let after_dims = format!(
+                    "{}×{} · {}",
+                    after_side.orig_w,
+                    after_side.orig_h,
+                    size(current.bytes)
+                );
+                if avail_w >= 460.0_f32 {
+                    let gap = 8.0_f32;
+                    let half_w = ((avail_w - 4.0_f32 - gap) * 0.5_f32).max(160.0_f32);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        paint_image_diff_plate(
+                            ui,
+                            &before_cap,
+                            &before_dims,
+                            theme::CORAL,
+                            &before_side.texture,
+                            half_w,
+                            plate_h,
+                            true,
+                        );
+                        paint_image_diff_plate(
+                            ui,
+                            &after_cap,
+                            &after_dims,
+                            theme::GREEN,
+                            &after_side.texture,
+                            half_w,
+                            plate_h,
+                            true,
+                        );
+                    });
+                } else {
+                    let stacked_h = (plate_h * 0.65_f32).clamp(180.0_f32, 320.0_f32);
+                    paint_image_diff_plate(
+                        ui,
+                        &before_cap,
+                        &before_dims,
+                        theme::CORAL,
+                        &before_side.texture,
+                        avail_w,
+                        stacked_h,
+                        false,
+                    );
+                    ui.add_space(6.0_f32);
+                    paint_image_diff_plate(
+                        ui,
+                        &after_cap,
+                        &after_dims,
+                        theme::GREEN,
+                        &after_side.texture,
+                        avail_w,
+                        stacked_h,
+                        false,
+                    );
+                }
+            } else {
+                let after_cap = format!("After · Rev {}", revision(&current.reference));
+                let after_dims = format!(
+                    "{}×{} · {}",
+                    after_side.orig_w,
+                    after_side.orig_h,
+                    size(current.bytes)
+                );
+                paint_image_diff_plate(
+                    ui,
+                    &after_cap,
+                    &after_dims,
+                    theme::GREEN,
+                    &after_side.texture,
+                    avail_w,
+                    plate_h,
+                    false,
+                );
+            }
+        }
+        ImageDiffMode::PixelDiff => match &cached.pixel_diff {
+            Some(Ok((diff_tex, metrics))) => {
+                let dims_lbl = if dims_differ || metrics.resized {
+                    format!(
+                        "Canvas resized · {:.2}% overlap changed",
+                        metrics.overlap_changed_pct
+                    )
+                } else {
+                    format!("{:.2}% changed", metrics.overlap_changed_pct)
+                };
+                paint_image_diff_plate(
+                    ui,
+                    &format!(
+                        "Changed pixels · Rev {} → Rev {}",
+                        revision(&previous.reference),
+                        revision(&current.reference)
+                    ),
+                    &dims_lbl,
+                    theme::CORAL,
+                    diff_tex,
+                    avail_w,
+                    plate_h,
+                    false,
+                );
+            }
+            Some(Err(err)) => {
+                design::state_card(
+                    ui,
+                    design::StateKind::Error,
+                    "Pixel diff unavailable",
+                    err,
+                    |_| {},
+                );
+            }
+            None => {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Computing pixel diff…",
+                    "Comparing overlapping pixels in the background.",
+                    |_| {},
+                );
+            }
+        },
+        ImageDiffMode::AfterOnly => {
+            paint_image_diff_plate(
+                ui,
+                &format!("After · Rev {}", revision(&current.reference)),
+                &format!(
+                    "{}×{} · {}",
+                    after_side.orig_w,
+                    after_side.orig_h,
+                    size(current.bytes)
+                ),
+                theme::GREEN,
+                &after_side.texture,
+                avail_w,
+                plate_h,
+                false,
+            );
+        }
+        ImageDiffMode::BeforeOnly => {
+            if let Some(Ok(before_side)) = &cached.before {
+                paint_image_diff_plate(
+                    ui,
+                    &format!("Before · Rev {}", revision(&previous.reference)),
+                    &format!(
+                        "{}×{} · {}",
+                        before_side.orig_w,
+                        before_side.orig_h,
+                        size(previous.bytes)
+                    ),
+                    theme::CORAL,
+                    &before_side.texture,
+                    avail_w,
+                    plate_h,
+                    false,
+                );
+            }
+        }
+    }
 }

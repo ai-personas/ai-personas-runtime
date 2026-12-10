@@ -84,6 +84,9 @@ struct SqliteUiState {
     sidebar_open: Option<bool>,
     mode: ViewMode,
     sidebar_filter: String,
+    cached_filter_query: Option<String>,
+    cached_obj_count: usize,
+    filtered_indices: Arc<Vec<usize>>,
 }
 
 fn path_id(path: &Path) -> u64 {
@@ -228,14 +231,9 @@ fn mini_pill(ui: &mut Ui, text: &str, fill: Color32, stroke: Color32, fg: Color3
         .inner_margin(egui::Margin::symmetric(6, 1))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.0_f32)
-                        .color(fg),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false),
+                egui::Label::new(design::mono_bold(text, 11.0_f32).color(fg))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             );
         });
 }
@@ -255,6 +253,14 @@ impl Page {
             )?;
             (path, Some(dir))
         };
+        Self::open_staged(path, staging, cancel)
+    }
+
+    fn open_staged(
+        path: PathBuf,
+        staging: Option<tempfile::TempDir>,
+        cancel: &Cancellation,
+    ) -> Result<Self, String> {
         let connection = connect(&path)?;
         let mut query = connection
             .prepare(
@@ -415,9 +421,7 @@ impl Page {
                     ui.set_width(ui.available_width().max(1.0_f32));
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Empty SQLite database")
-                                .size(theme::BODY_TEXT)
-                                .strong()
+                            design::semibold("Empty SQLite database", theme::BODY_TEXT)
                                 .color(p.text),
                         );
                         ui.label(
@@ -503,9 +507,7 @@ impl Page {
                                 ui.set_min_height((avail_h - 18.0_f32).max(160.0_f32));
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Objects")
-                                            .size(theme::SMALL_TEXT)
-                                            .strong()
+                                        design::semibold("Objects", theme::SMALL_TEXT)
                                             .color(p.text),
                                     );
                                     ui.with_layout(
@@ -524,6 +526,7 @@ impl Page {
                                     ui.add_space(4.0_f32);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut state.sidebar_filter)
+                                            .id(ui.make_persistent_id("sqlite-sidebar-filter"))
                                             .hint_text("Filter tables & views…")
                                             .desired_width(ui.available_width().max(80.0_f32)),
                                     );
@@ -531,160 +534,240 @@ impl Page {
                                 ui.add_space(4.0_f32);
                                 ui.separator();
                                 ui.add_space(2.0_f32);
-                                let q = state.sidebar_filter.trim().to_lowercase();
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("sqlite-sidebar-list", self.db.id))
-                                    .max_height((avail_h - 80.0_f32).max(120.0_f32))
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                        let mut shown = 0_usize;
-                                        for (i, obj) in self.db.objects.iter().enumerate() {
-                                            if !q.is_empty()
-                                                && !obj.name.to_lowercase().contains(&q)
-                                            {
-                                                continue;
-                                            }
-                                            shown += 1;
-                                            let selected = i == self.table;
-                                            let row_w = ui.available_width().max(80.0_f32);
-                                            let row_h = 28.0_f32;
-                                            let (row_rect, resp) = ui.allocate_exact_size(
-                                                egui::vec2(row_w, row_h),
-                                                egui::Sense::click(),
-                                            );
-                                            let resp = resp
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            if selected {
-                                                let fill = p.panel.lerp_to_gamma(p.selection, 0.56_f32);
-                                                ui.painter().rect_filled(row_rect, 4, fill);
-                                                let rail_color = match obj.kind {
-                                                    ObjectKind::Table => p.accent,
-                                                    ObjectKind::View => p.ink(theme::BLUE),
-                                                };
-                                                ui.painter().rect_filled(
-                                                    Rect::from_min_size(
-                                                        row_rect.left_top() + egui::vec2(0.0, 3.0),
-                                                        egui::vec2(2.5_f32, row_h - 6.0_f32),
-                                                    ),
-                                                    1,
-                                                    rail_color,
-                                                );
-                                            } else if resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    row_rect,
-                                                    4,
-                                                    p.hover.gamma_multiply(0.65_f32),
-                                                );
-                                            }
-                                            let icon_rect = Rect::from_min_size(
-                                                Pos2::new(
-                                                    row_rect.left() + 7.0_f32,
-                                                    row_rect.center().y - 6.5_f32,
-                                                ),
-                                                egui::vec2(13.0_f32, 13.0_f32),
-                                            );
-                                            let icon_col = if selected {
-                                                match obj.kind {
-                                                    ObjectKind::Table => p.ink(p.accent),
-                                                    ObjectKind::View => p.ink(theme::BLUE),
-                                                }
-                                            } else {
-                                                p.muted
-                                            };
-                                            paint_object_icon(
-                                                ui.painter(),
-                                                icon_rect,
-                                                obj.kind,
-                                                icon_col,
-                                            );
+                                if state.cached_filter_query.as_deref()
+                                    != Some(state.sidebar_filter.as_str())
+                                    || state.cached_obj_count != self.db.objects.len()
+                                {
+                                    let q = state.sidebar_filter.trim().to_lowercase();
+                                    let indices: Vec<usize> = if q.is_empty() {
+                                        (0..self.db.objects.len()).collect()
+                                    } else {
+                                        self.db
+                                            .objects
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(i, obj)| {
+                                                obj.name
+                                                    .to_lowercase()
+                                                    .contains(&q)
+                                                    .then_some(i)
+                                            })
+                                            .collect()
+                                    };
+                                    state.filtered_indices = Arc::new(indices);
+                                    state.cached_filter_query = Some(state.sidebar_filter.clone());
+                                    state.cached_obj_count = self.db.objects.len();
+                                }
+                                let filtered_indices = Arc::clone(&state.filtered_indices);
+                                let row_h = 28.0_f32;
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                    if filtered_indices.is_empty() {
+                                        ui.label(
+                                            RichText::new("No matching tables or views.")
+                                                .size(theme::SMALL_TEXT)
+                                                .color(p.muted),
+                                        );
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("sqlite-sidebar-list", self.db.id))
+                                            .max_height((avail_h - 80.0_f32).max(120.0_f32))
+                                            .auto_shrink([false, true])
+                                            .show_rows(
+                                                ui,
+                                                row_h,
+                                                filtered_indices.len(),
+                                                |ui, row_range| {
+                                                    for pos in row_range {
+                                                        let i = filtered_indices[pos];
+                                                        let obj = &self.db.objects[i];
+                                                        let selected = i == self.table;
+                                                        let row_w =
+                                                            ui.available_width().max(80.0_f32);
+                                                        let (row_rect, resp) = ui
+                                                            .allocate_exact_size(
+                                                                egui::vec2(row_w, row_h),
+                                                                egui::Sense::click(),
+                                                            );
+                                                        let resp = resp.on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                        if selected {
+                                                            let fill = p.panel.lerp_to_gamma(
+                                                                p.selection,
+                                                                0.56_f32,
+                                                            );
+                                                            ui.painter()
+                                                                .rect_filled(row_rect, 4, fill);
+                                                            let rail_color = match obj.kind {
+                                                                ObjectKind::Table => p.accent,
+                                                                ObjectKind::View => {
+                                                                    p.ink(theme::BLUE)
+                                                                }
+                                                            };
+                                                            ui.painter().rect_filled(
+                                                                Rect::from_min_size(
+                                                                    row_rect.left_top()
+                                                                        + egui::vec2(0.0, 3.0),
+                                                                    egui::vec2(
+                                                                        2.5_f32,
+                                                                        row_h - 6.0_f32,
+                                                                    ),
+                                                                ),
+                                                                1,
+                                                                rail_color,
+                                                            );
+                                                        } else if resp.hovered() {
+                                                            ui.painter().rect_filled(
+                                                                row_rect,
+                                                                4,
+                                                                p.hover.gamma_multiply(0.65_f32),
+                                                            );
+                                                        }
+                                                        let icon_rect = Rect::from_min_size(
+                                                            Pos2::new(
+                                                                row_rect.left() + 7.0_f32,
+                                                                row_rect.center().y - 6.5_f32,
+                                                            ),
+                                                            egui::vec2(13.0_f32, 13.0_f32),
+                                                        );
+                                                        let icon_col = if selected {
+                                                            match obj.kind {
+                                                                ObjectKind::Table => {
+                                                                    p.ink(p.accent)
+                                                                }
+                                                                ObjectKind::View => {
+                                                                    p.ink(theme::BLUE)
+                                                                }
+                                                            }
+                                                        } else {
+                                                            p.muted
+                                                        };
+                                                        paint_object_icon(
+                                                            ui.painter(),
+                                                            icon_rect,
+                                                            obj.kind,
+                                                            icon_col,
+                                                        );
 
-                                            // Right-aligned exact row count pill
-                                            let count_str = obj
-                                                .row_count
-                                                .map(format_count_u64)
-                                                .unwrap_or_else(|| "—".to_owned());
-                                            let count_galley = ui.painter().layout_no_wrap(
-                                                count_str.clone(),
-                                                FontId::monospace(10.5_f32),
-                                                if selected { p.text } else { p.muted },
-                                            );
-                                            let pill_w = count_galley.size().x + 10.0_f32;
-                                            let pill_h = 17.0_f32;
-                                            let pill_rect = Rect::from_min_size(
-                                                Pos2::new(
-                                                    row_rect.right() - pill_w - 5.0_f32,
-                                                    row_rect.center().y - pill_h * 0.5_f32,
-                                                ),
-                                                egui::vec2(pill_w, pill_h),
-                                            );
-                                            ui.painter().rect_filled(pill_rect, 4, p.plinth);
-                                            ui.painter().rect_stroke(
-                                                pill_rect,
-                                                4,
-                                                Stroke::new(0.75_f32, p.hairline),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            ui.painter().galley(
-                                                Pos2::new(
-                                                    pill_rect.left() + 5.0_f32,
-                                                    pill_rect.center().y
-                                                        - count_galley.size().y * 0.5_f32,
-                                                ),
-                                                count_galley,
-                                                if selected { p.text } else { p.muted },
-                                            );
+                                                        // Right-aligned exact row count pill
+                                                        let count_str = obj
+                                                            .row_count
+                                                            .map(format_count_u64)
+                                                            .unwrap_or_else(|| "—".to_owned());
+                                                        let count_galley = ui.painter().layout_no_wrap(
+                                                            count_str,
+                                                            if selected {
+                                                                FontId::new(
+                                                                    10.5_f32,
+                                                                    theme::font_mono_bold(),
+                                                                )
+                                                            } else {
+                                                                FontId::monospace(10.5_f32)
+                                                            },
+                                                            if selected { p.text } else { p.muted },
+                                                        );
+                                                        let pill_w =
+                                                            count_galley.size().x + 10.0_f32;
+                                                        let pill_h = 17.0_f32;
+                                                        let pill_rect = Rect::from_min_size(
+                                                            Pos2::new(
+                                                                row_rect.right() - pill_w - 5.0_f32,
+                                                                row_rect.center().y
+                                                                    - pill_h * 0.5_f32,
+                                                            ),
+                                                            egui::vec2(pill_w, pill_h),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            pill_rect, 4, p.plinth,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            pill_rect,
+                                                            4,
+                                                            Stroke::new(0.75_f32, p.hairline),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        ui.painter().galley(
+                                                            Pos2::new(
+                                                                pill_rect.left() + 5.0_f32,
+                                                                pill_rect.center().y
+                                                                    - count_galley.size().y
+                                                                        * 0.5_f32,
+                                                            ),
+                                                            count_galley,
+                                                            if selected { p.text } else { p.muted },
+                                                        );
 
-                                            // Truncated object name between icon and count pill
-                                            let name_left = icon_rect.right() + 6.0_f32;
-                                            let name_max_w =
-                                                (pill_rect.left() - name_left - 5.0_f32).max(16.0_f32);
-                                            let name_fg = if selected { p.text } else { p.text.gamma_multiply(0.92_f32) };
-                                            let mut job = egui::text::LayoutJob::simple_singleline(
-                                                obj.name.clone(),
-                                                FontId::proportional(theme::SMALL_TEXT),
-                                                name_fg,
-                                            );
-                                            job.wrap.max_width = name_max_w;
-                                            job.wrap.max_rows = 1;
-                                            let name_galley = ui.painter().layout_job(job);
-                                            ui.painter().galley(
-                                                Pos2::new(
-                                                    name_left,
-                                                    row_rect.center().y
-                                                        - name_galley.size().y * 0.5_f32,
-                                                ),
-                                                name_galley,
-                                                name_fg,
-                                            );
+                                                        // Truncated object name between icon and count pill
+                                                        let name_left = icon_rect.right() + 6.0_f32;
+                                                        let name_max_w = (pill_rect.left()
+                                                            - name_left
+                                                            - 5.0_f32)
+                                                            .max(16.0_f32);
+                                                        let name_fg = if selected {
+                                                            p.text
+                                                        } else {
+                                                            p.text.gamma_multiply(0.92_f32)
+                                                        };
+                                                        let mut job =
+                                                            egui::text::LayoutJob::simple_singleline(
+                                                                obj.name.clone(),
+                                                                if selected {
+                                                                    FontId::new(
+                                                                        theme::SMALL_TEXT,
+                                                                        theme::font_semibold(),
+                                                                    )
+                                                                } else {
+                                                                    FontId::proportional(
+                                                                        theme::SMALL_TEXT,
+                                                                    )
+                                                                },
+                                                                name_fg,
+                                                            );
+                                                        job.wrap.max_width = name_max_w;
+                                                        job.wrap.max_rows = 1;
+                                                        let name_galley =
+                                                            ui.painter().layout_job(job);
+                                                        ui.painter().galley(
+                                                            Pos2::new(
+                                                                name_left,
+                                                                row_rect.center().y
+                                                                    - name_galley.size().y
+                                                                        * 0.5_f32,
+                                                            ),
+                                                            name_galley,
+                                                            name_fg,
+                                                        );
 
-                                            let tip = match obj.row_count {
-                                                Some(n) => format!(
-                                                    "{} · {}\n{} rows · {} columns",
-                                                    obj.kind.badge(),
-                                                    obj.name,
-                                                    format_count_u64(n),
-                                                    obj.columns.len()
-                                                ),
-                                                None => format!(
-                                                    "{} · {}\n{} columns",
-                                                    obj.kind.badge(),
-                                                    obj.name,
-                                                    obj.columns.len()
-                                                ),
-                                            };
-                                            if resp.on_hover_text(tip).clicked() {
-                                                next_table = i;
-                                            }
-                                        }
-                                        if shown == 0 {
-                                            ui.label(
-                                                RichText::new("No matching tables or views.")
-                                                    .size(theme::SMALL_TEXT)
-                                                    .color(p.muted),
+                                                        let resp = resp.on_hover_ui(|ui| {
+                                                            ui.set_max_width(
+                                                                ui.spacing().tooltip_width,
+                                                            );
+                                                            let tip = match obj.row_count {
+                                                                Some(n) => format!(
+                                                                    "{} · {}\n{} rows · {} columns",
+                                                                    obj.kind.badge(),
+                                                                    obj.name,
+                                                                    format_count_u64(n),
+                                                                    obj.columns.len()
+                                                                ),
+                                                                None => format!(
+                                                                    "{} · {}\n{} columns",
+                                                                    obj.kind.badge(),
+                                                                    obj.name,
+                                                                    obj.columns.len()
+                                                                ),
+                                                            };
+                                                            ui.add(egui::Label::new(tip));
+                                                        });
+                                                        if resp.clicked() {
+                                                            next_table = i;
+                                                        }
+                                                    }
+                                                },
                                             );
-                                        }
-                                    });
+                                    }
+                                });
                             });
                         design::specimen_card_chrome(
                             ui.painter(),
@@ -708,17 +791,30 @@ impl Page {
                 egui::vec2(main_w, avail_h),
                 egui::Layout::top_down(Align::Min),
                 |ui| {
-                    let hdr = egui::Frame::new()
-                        .fill(p.header)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width().max(1.0_f32));
+                            ui.spacing_mut().interact_size.y = 20.0_f32;
+                            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                             ui.horizontal_wrapped(|ui| {
                                 let toggle_text = if sidebar_open { "◧ Hide" } else { "◧ Objects" };
                                 if ui
-                                    .small_button(toggle_text)
+                                    .add(
+                                        egui::Button::new(
+                                            design::medium(toggle_text, 11.5_f32)
+                                                .color(p.ink_on(p.muted, p.field)),
+                                        )
+                                        .fill(p.field)
+                                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                                        .corner_radius(4)
+                                        .min_size(egui::vec2(0.0_f32, 20.0_f32)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text("Toggle tables & views sidebar")
                                     .clicked()
                                 {
@@ -727,11 +823,11 @@ impl Page {
                                 let (badge_tint, badge_fill) = match active_obj.kind {
                                     ObjectKind::Table => (
                                         p.accent,
-                                        p.accent.gamma_multiply(if dark { 0.16 } else { 0.12 }),
+                                        p.panel.lerp_to_gamma(p.accent, 0.15_f32),
                                     ),
                                     ObjectKind::View => (
-                                        theme::BLUE,
-                                        theme::BLUE.gamma_multiply(if dark { 0.18 } else { 0.11 }),
+                                        p.blue,
+                                        p.panel.lerp_to_gamma(p.blue, 0.15_f32),
                                     ),
                                 };
                                 mini_pill(
@@ -742,10 +838,7 @@ impl Page {
                                     p.ink_on(badge_tint, badge_fill),
                                 );
                                 ui.label(
-                                    RichText::new(&active_obj.name)
-                                        .size(theme::SMALL_TEXT)
-                                        .strong()
-                                        .color(p.text),
+                                    design::semibold(&active_obj.name, 12.0_f32).color(p.text),
                                 );
                                 if let Some(total) = active_obj.row_count {
                                     mini_pill(
@@ -761,12 +854,49 @@ impl Page {
                                     );
                                 }
                                 ui.separator();
-                                ui.selectable_value(&mut state.mode, ViewMode::Data, "Data");
-                                ui.selectable_value(
-                                    &mut state.mode,
-                                    ViewMode::Schema,
-                                    "Schema (DDL)",
-                                );
+                                for (mode, label, tip) in [
+                                    (ViewMode::Data, "Data", "Browse rows in this table or view"),
+                                    (
+                                        ViewMode::Schema,
+                                        "Schema",
+                                        "Inspect SQL DDL definition and column types",
+                                    ),
+                                ] {
+                                    let active = state.mode == mode;
+                                    let fill = if active {
+                                        p.selection
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let fg = if active {
+                                        p.ink_on(p.accent, fill)
+                                    } else {
+                                        p.ink_on(p.muted, p.panel)
+                                    };
+                                    let rt = if active {
+                                        design::semibold(label, 11.5_f32).color(fg)
+                                    } else {
+                                        design::medium(label, 11.5_f32).color(fg)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(rt)
+                                                .fill(fill)
+                                                .stroke(if active {
+                                                    Stroke::new(0.75_f32, fg.gamma_multiply(0.45_f32))
+                                                } else {
+                                                    Stroke::NONE
+                                                })
+                                                .corner_radius(4)
+                                                .min_size(egui::vec2(0.0_f32, 20.0_f32)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        state.mode = mode;
+                                    }
+                                }
 
                                 if state.mode == ViewMode::Data {
                                     ui.with_layout(
@@ -776,11 +906,15 @@ impl Page {
                                                 .add_enabled(
                                                     self.more,
                                                     egui::Button::new(
-                                                        RichText::new("Next →")
-                                                            .size(theme::SMALL_TEXT),
+                                                        design::medium("Next →", 11.5_f32)
+                                                            .color(p.ink_on(p.text, p.field)),
                                                     )
-                                                    .small(),
+                                                    .fill(p.field)
+                                                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                                                    .corner_radius(4)
+                                                    .min_size(egui::vec2(0.0_f32, 20.0_f32)),
                                                 )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
                                                 next_index += 1;
@@ -816,11 +950,15 @@ impl Page {
                                                 .add_enabled(
                                                     next_index > 0,
                                                     egui::Button::new(
-                                                        RichText::new("← Prev")
-                                                            .size(theme::SMALL_TEXT),
+                                                        design::medium("← Prev", 11.5_f32)
+                                                            .color(p.ink_on(p.text, p.field)),
                                                     )
-                                                    .small(),
+                                                    .fill(p.field)
+                                                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                                                    .corner_radius(4)
+                                                    .min_size(egui::vec2(0.0_f32, 20.0_f32)),
                                                 )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
                                                 next_index -= 1;
@@ -830,15 +968,7 @@ impl Page {
                                 }
                             });
                         });
-                    design::specimen_card_chrome(
-                        ui.painter(),
-                        hdr.response.rect,
-                        6.0_f32,
-                        None,
-                        p,
-                        dark,
-                    );
-                    ui.add_space(6.0_f32);
+                    ui.add_space(3.0_f32);
 
                     match state.mode {
                         ViewMode::Data => {
@@ -851,10 +981,11 @@ impl Page {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width().max(1.0_f32));
                                         ui.label(
-                                            RichText::new("Could not query rows from this object")
-                                                .size(theme::BODY_TEXT)
-                                                .strong()
-                                                .color(p.ink(p.accent)),
+                                            design::semibold(
+                                                "Could not query rows from this object",
+                                                theme::BODY_TEXT,
+                                            )
+                                            .color(p.ink(p.accent)),
                                         );
                                         ui.add_space(4.0_f32);
                                         ui.add(
@@ -881,6 +1012,16 @@ impl Page {
                                     dark,
                                 );
                             } else {
+                                table_view.set_hosted_chrome(true);
+                                table_view.sync_declared_types(active_obj.columns.iter().map(
+                                    |c: &ColumnInfo| {
+                                        if c.col_type.is_empty() {
+                                            "ANY"
+                                        } else {
+                                            c.col_type.as_str()
+                                        }
+                                    },
+                                ));
                                 table_view.ui_rich(ui, &self.rows, &self.rich_rows, false);
                             }
                         }
@@ -929,10 +1070,11 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                     ui.set_width(ui.available_width().max(1.0_f32));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("{} Definition (DDL)", obj.kind.badge()))
-                                .size(theme::SMALL_TEXT)
-                                .strong()
-                                .color(p.text),
+                            design::semibold(
+                                format!("{} Definition (DDL)", obj.kind.badge()),
+                                theme::SMALL_TEXT,
+                            )
+                            .color(p.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -980,10 +1122,7 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                         ui.set_width(ui.available_width().max(1.0_f32));
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Columns")
-                                    .size(theme::SMALL_TEXT)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold("Columns", theme::SMALL_TEXT).color(p.text),
                             );
                             mini_pill(
                                 ui,
@@ -1000,12 +1139,7 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                             .spacing([14.0_f32, 5.0_f32])
                             .show(ui, |ui| {
                                 for heading in ["#", "Column", "Type", "Flags", "Default"] {
-                                    ui.label(
-                                        RichText::new(heading)
-                                            .size(11.5_f32)
-                                            .strong()
-                                            .color(p.muted),
-                                    );
+                                    ui.label(design::semibold(heading, 11.5_f32).color(p.muted));
                                 }
                                 ui.end_row();
                                 for col in &obj.columns {
@@ -1035,7 +1169,7 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0_f32;
                                         if col.pk > 0 {
-                                            let fill = p.accent.gamma_multiply(0.15_f32);
+                                            let fill = p.panel.lerp_to_gamma(p.accent, 0.15_f32);
                                             mini_pill(
                                                 ui,
                                                 "PK",
@@ -1055,10 +1189,7 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                                         }
                                         if col.pk == 0 && !col.not_null {
                                             ui.label(
-                                                RichText::new("nullable")
-                                                    .size(11.5_f32)
-                                                    .italics()
-                                                    .color(p.muted),
+                                                design::italic("nullable", 11.5_f32).color(p.muted),
                                             );
                                         }
                                     });
@@ -1102,9 +1233,7 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                         ui.set_width(ui.available_width().max(1.0_f32));
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Indexes & Triggers")
-                                    .size(theme::SMALL_TEXT)
-                                    .strong()
+                                design::semibold("Indexes & Triggers", theme::SMALL_TEXT)
                                     .color(p.text),
                             );
                             mini_pill(
@@ -1134,10 +1263,7 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                                     p.ink(p.amber),
                                 );
                                 ui.label(
-                                    RichText::new(&extra.name)
-                                        .monospace()
-                                        .size(theme::SMALL_TEXT)
-                                        .strong()
+                                    design::mono_bold(&extra.name, theme::SMALL_TEXT)
                                         .color(p.text),
                                 );
                                 ui.with_layout(
@@ -1171,4 +1297,382 @@ fn render_schema_ddl(ui: &mut Ui, obj: &DbObject, p: theme::Palette, dark: bool)
                 );
             }
         });
+}
+
+// ---------------------------------------------------------------------------
+// First-class `RendererRegistry` wrapper for SQLite databases (`builtin.sqlite`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn sqlite_renderer() -> Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::sqlite_renderer()
+}
+
+mod renderer_adapter {
+    use super::{format_count_u64, Cancellation, ObjectKind, Page};
+    use crate::desktop::{
+        data_view, design,
+        renderers::{
+            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+        },
+        theme,
+    };
+    use eframe::egui::{self, RichText, Ui};
+    use std::{
+        io::Read,
+        path::Path,
+        sync::{mpsc, Arc},
+    };
+
+    const MAX_SQLITE_BYTES: u64 = 128 * 1024 * 1024;
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+    pub(super) fn sqlite_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(SqliteRenderer::new())
+    }
+
+    fn read_sqlite_header(path: &Path) -> Result<([u8; 16], usize, u64), String> {
+        let mut file = ai_personas::platform::open_nonblocking_read(path)
+            .map_err(|e| format!("Could not open SQLite database: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Could not read SQLite metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err("Select a regular file.".into());
+        }
+        let mut buf = [0u8; 16];
+        let mut read = 0usize;
+        while read < buf.len() {
+            match file.read(&mut buf[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Could not read SQLite header: {e}")),
+            }
+        }
+        Ok((buf, read, meta.len()))
+    }
+
+    struct SqliteRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl SqliteRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.sqlite",
+                    "SQLite Database",
+                    RendererGroup::Structured,
+                    92,
+                    Some(MAX_SQLITE_BYTES),
+                    true,
+                    "Read-only SQLite 3 database inspector with table/view browser, paged rows, and schema DDL",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for SqliteRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            if probe.is_text {
+                return None;
+            }
+            let mime = probe
+                .declared_mime
+                .split(';')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            let matched = probe.format_id.eq_ignore_ascii_case("sqlite")
+                || matches!(
+                    probe.ext.to_ascii_lowercase().as_str(),
+                    "sqlite" | "sqlite3" | "db"
+                )
+                || mime.eq_ignore_ascii_case("application/vnd.sqlite3")
+                || mime.eq_ignore_ascii_case("application/x-sqlite3");
+            matched.then_some(92)
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let cancel = Cancellation::default();
+            let page = if let Some(path) = input.path.as_deref().filter(|p| p.is_file()) {
+                if let Some(buf) = &input.bytes {
+                    if (buf.len() as u64) > MAX_SQLITE_BYTES {
+                        return Err("SQLite database exceeds the 128 MiB preview limit.".into());
+                    }
+                    if !buf.starts_with(SQLITE_MAGIC) {
+                        return Err(
+                            "File bytes do not start with a SQLite 3 database header.".into()
+                        );
+                    }
+                } else {
+                    let (head, n, len) = read_sqlite_header(path)?;
+                    if len > MAX_SQLITE_BYTES {
+                        return Err("SQLite database exceeds the 128 MiB preview limit.".into());
+                    }
+                    if n < SQLITE_MAGIC.len() || &head != SQLITE_MAGIC {
+                        return Err(
+                            "File does not start with a SQLite 3 database header.".into()
+                        );
+                    }
+                }
+                Page::open_staged(path.to_path_buf(), None, &cancel)?
+            } else if let Some(buf) = &input.bytes {
+                if (buf.len() as u64) > MAX_SQLITE_BYTES {
+                    return Err("SQLite database exceeds the 128 MiB preview limit.".into());
+                }
+                if !buf.starts_with(SQLITE_MAGIC) {
+                    return Err("File bytes do not start with a SQLite 3 database header.".into());
+                }
+                let dir = tempfile::Builder::new()
+                    .prefix("personas-sqlite-")
+                    .tempdir()
+                    .map_err(|e| format!("Could not create SQLite staging directory: {e}"))?;
+                let staged = dir.path().join("snapshot.sqlite");
+                std::fs::write(&staged, &**buf)
+                    .map_err(|e| format!("Could not stage SQLite database bytes: {e}"))?;
+                Page::open_staged(staged, Some(dir), &cancel)?
+            } else {
+                return Err("No file path or byte buffer available for SQLite preview.".into());
+            };
+
+            let mut table = data_view::TableView::with_header(Some(true));
+            table.set_hosted_chrome(true);
+            Ok(Box::new(SqliteDocView {
+                page,
+                table,
+                filter_query: String::new(),
+                pending: None,
+                load_error: None,
+                hosted_chrome: true,
+            }))
+        }
+    }
+
+    struct PendingSqlitePage {
+        table: usize,
+        index: usize,
+        rx: mpsc::Receiver<Result<Page, String>>,
+    }
+
+    struct SqliteDocView {
+        page: Page,
+        table: data_view::TableView,
+        filter_query: String,
+        pending: Option<PendingSqlitePage>,
+        load_error: Option<String>,
+        hosted_chrome: bool,
+    }
+
+    impl SqliteDocView {
+        fn apply_page(&mut self, new_page: Page) {
+            let table_changed = new_page.table != self.page.table;
+            self.page = new_page;
+            if table_changed {
+                self.table = data_view::TableView::with_header(Some(true));
+                self.table.set_hosted_chrome(self.hosted_chrome);
+                if !self.filter_query.is_empty() {
+                    self.table.set_filter(self.filter_query.clone());
+                }
+            }
+            self.load_error = None;
+        }
+
+        fn copy_payload(&self) -> String {
+            if self.page.rows.len() > 1 {
+                self.page
+                    .rows
+                    .iter()
+                    .map(|row| row.join("\t"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else if let Some(obj) = self.page.db.objects.get(self.page.table) {
+                let trimmed = obj.ddl.trim();
+                if trimmed.is_empty() {
+                    obj.name.clone()
+                } else if trimmed.ends_with(';') {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed};")
+                }
+            } else {
+                "Empty SQLite database".to_owned()
+            }
+        }
+    }
+
+    impl RenderedView for SqliteDocView {
+        fn renderer_id(&self) -> &str {
+            "builtin.sqlite"
+        }
+
+        fn label(&self) -> &str {
+            "SQLite Database"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: true,
+                copyable: true,
+                zoomable: false,
+                wrappable: false,
+            }
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::Find(query) => {
+                    self.filter_query = query.clone();
+                    self.table.set_filter(query);
+                }
+                ViewCommand::Copy => {
+                    ctx.copy_text(self.copy_payload());
+                }
+                ViewCommand::ResetZoom | ViewCommand::ToggleWrap => {}
+            }
+        }
+
+        fn find_next(&mut self) {
+            self.table.find_next(&self.page.rows);
+        }
+
+        fn find_prev(&mut self) {
+            self.table.find_prev(&self.page.rows);
+        }
+
+        fn find_status(&self) -> Option<(usize, usize)> {
+            self.table.filter_match_count(&self.page.rows)
+        }
+
+        fn set_hosted_chrome(&mut self, hosted: bool) {
+            self.hosted_chrome = hosted;
+            self.table.set_hosted_chrome(hosted);
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let mut chips = vec![MetadataChip::tinted("SQLite 3", theme::BLUE)];
+            let table_count = self
+                .page
+                .db
+                .objects
+                .iter()
+                .filter(|o| o.kind == ObjectKind::Table)
+                .count();
+            let view_count = self.page.db.objects.len().saturating_sub(table_count);
+            if table_count == 0 && view_count == 0 {
+                chips.push(MetadataChip::plain("Empty"));
+            } else {
+                if table_count > 0 {
+                    chips.push(MetadataChip::plain(format!(
+                        "{table_count} {}",
+                        if table_count == 1 { "table" } else { "tables" }
+                    )));
+                }
+                if view_count > 0 {
+                    chips.push(MetadataChip::plain(format!(
+                        "{view_count} {}",
+                        if view_count == 1 { "view" } else { "views" }
+                    )));
+                }
+            }
+            if let Some(obj) = self.page.db.objects.get(self.page.table) {
+                let summary = match obj.row_count {
+                    Some(n) => format!(
+                        "{} · {} {}",
+                        obj.name,
+                        format_count_u64(n),
+                        if n == 1 { "row" } else { "rows" }
+                    ),
+                    None => obj.name.clone(),
+                };
+                chips.push(MetadataChip::plain(summary));
+            }
+            chips.push(MetadataChip::plain("Read-only"));
+            chips
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            let poll = self.pending.as_ref().map(|job| job.rx.try_recv());
+            if let Some(res) = poll {
+                match res {
+                    Ok(Ok(new_page)) => {
+                        self.pending = None;
+                        self.apply_page(new_page);
+                    }
+                    Ok(Err(err)) => {
+                        self.pending = None;
+                        self.load_error = Some(err);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.pending = None;
+                        self.load_error =
+                            Some("SQLite page reader exited unexpectedly.".into());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ui.ctx()
+                            .request_repaint_after(design::calm_animation_interval(40));
+                    }
+                }
+            }
+
+            let p = theme::palette(ui);
+            if let Some(err) = &self.load_error {
+                ui.label(
+                    RichText::new(err)
+                        .size(theme::SMALL_TEXT)
+                        .color(p.ink(theme::ACCENT)),
+                );
+                ui.add_space(4.0_f32);
+            }
+            if self.pending.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Loading SQLite page…")
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                    );
+                });
+                ui.add_space(4.0_f32);
+            }
+
+            if let Some((next_table, next_index)) = self.page.ui(ui, &mut self.table) {
+                let already_pending = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|job| job.table == next_table && job.index == next_index);
+                if !already_pending {
+                    let db = Arc::clone(&self.page.db);
+                    let (tx, rx) = mpsc::channel();
+                    let spawned = std::thread::Builder::new()
+                        .name("sqlite-page-load".into())
+                        .spawn(move || {
+                            let _ = tx.send(Page::read(db, next_table, next_index));
+                        });
+                    match spawned {
+                        Ok(_) => {
+                            self.pending = Some(PendingSqlitePage {
+                                table: next_table,
+                                index: next_index,
+                                rx,
+                            });
+                            self.load_error = None;
+                            ui.ctx().request_repaint();
+                        }
+                        Err(_) => {
+                            match Page::read(Arc::clone(&self.page.db), next_table, next_index) {
+                                Ok(new_page) => self.apply_page(new_page),
+                                Err(err) => self.load_error = Some(err),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

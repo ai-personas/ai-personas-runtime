@@ -1,4 +1,5 @@
-use super::{native_preview::Cancellation, theme, Body};
+use super::{design, native_preview::Cancellation, theme, Body};
+use crate::desktop::renderers::canvas_kit::{glass_hud_btn, glass_hud_divider, paint_checkerboard};
 use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
 use image::{AnimationDecoder, ImageDecoder};
 use std::{
@@ -14,6 +15,9 @@ static NEXT_SEQUENCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_ANIM_DIM: u32 = 16_384;
 const MAX_ANIM_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+const GPU_TEXTURE_WINDOW_RADIUS: usize = 4;
+const PIXEL_ART_MAX_DIM: usize = 512;
+const PIXEL_ART_ZOOM_THRESHOLD: f32 = 2.0;
 const SPEED_OPTIONS: &[(f32, &str)] = &[
     (0.25, "0.25×"),
     (0.5, "0.5×"),
@@ -44,6 +48,31 @@ fn check_frame0_dimensions(w: u32, h: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnimBackdrop {
+    Dark,
+    Checker,
+    Paper,
+}
+
+impl AnimBackdrop {
+    fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Checker,
+            Self::Checker => Self::Paper,
+            Self::Paper => Self::Dark,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Checker => "Checker",
+            Self::Paper => "Paper",
+        }
+    }
+}
+
 pub(super) struct Sequence {
     id: u64,
     frames: Vec<(Arc<egui::ColorImage>, Duration)>,
@@ -57,7 +86,8 @@ pub(super) struct Player {
     speed: f32,
     next: Option<Instant>,
     cached_for: u64,
-    cache: Vec<Option<egui::TextureHandle>>,
+    cache: Vec<Option<(egui::TextureHandle, bool)>>,
+    backdrop: Option<AnimBackdrop>,
     prev_hud_rect: Option<Rect>,
 }
 
@@ -71,16 +101,39 @@ impl Default for Player {
             next: None,
             cached_for: 0,
             cache: Vec::new(),
+            backdrop: None,
             prev_hud_rect: None,
         }
     }
 }
 
-pub(super) fn animated(
+impl Player {
+    /// Keep GPU `TextureHandle`s only for a sliding window around `self.index`
+    /// (`±4` frames, at most 9 live GPU textures) so long animations never pin
+    /// dozens of megabytes of GPU VRAM.
+    fn evict_distant_textures(&mut self, total: usize) {
+        if total <= GPU_TEXTURE_WINDOW_RADIUS * 2 + 1 {
+            return;
+        }
+        let active = self.index;
+        let looping = self.looping;
+        for (i, slot) in self.cache.iter_mut().enumerate() {
+            if slot.is_some() {
+                let diff = i.abs_diff(active);
+                let dist = if looping { diff.min(total - diff) } else { diff };
+                if dist > GPU_TEXTURE_WINDOW_RADIUS {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+fn decode_frames(
     bytes: &[u8],
     ext: &str,
     cancel: &Cancellation,
-) -> Result<Option<Body>, String> {
+) -> Result<Option<(Vec<(egui::ColorImage, Duration)>, String, bool)>, String> {
     let read = Cursor::new(bytes);
     let limits = animation_limits();
     let frames = match ext {
@@ -103,7 +156,7 @@ pub(super) fn animated(
             decoder.set_limits(limits).map_err(|e| e.to_string())?;
             decoder.into_frames()
         }
-        "png" => {
+        "png" | "apng" => {
             let decoder = image::codecs::png::PngDecoder::with_limits(read, limits)
                 .map_err(|e| e.to_string())?;
             if !decoder.is_apng().map_err(|e| e.to_string())? {
@@ -146,6 +199,17 @@ pub(super) fn animated(
         return Err("This image contains no frames.".into());
     };
     let dimensions = format!("{} × {} px", first.size[0], first.size[1]);
+    Ok(Some((images, dimensions, limited)))
+}
+
+pub(super) fn animated(
+    bytes: &[u8],
+    ext: &str,
+    cancel: &Cancellation,
+) -> Result<Option<Body>, String> {
+    let Some((mut images, dimensions, limited)) = decode_frames(bytes, ext, cancel)? else {
+        return Ok(None);
+    };
     if limited || images.len() == 1 {
         let text = if limited {
             format!("{dimensions} · First frame (animation exceeds the frame cache)")
@@ -263,19 +327,6 @@ impl Sequence {
             }
         }
 
-        // Lazily upload current frame texture once (zero ColorImage deep clone via Arc<ColorImage>).
-        let slot = &mut player.cache[player.index];
-        let handle = slot
-            .get_or_insert_with(|| {
-                ui.ctx().load_texture(
-                    format!("animated-preview-{}-{}", self.id, player.index),
-                    Arc::clone(&self.frames[player.index].0),
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-            .clone();
-        *texture = Some(handle.clone());
-
         // Full-bleed edge-to-edge canvas (0px top toolbar chrome).
         let (rect, mut response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::new(64.0_f32, 64.0_f32)),
@@ -291,9 +342,21 @@ impl Sequence {
         let press_in_hud =
             popup_open || press_origin.is_some_and(in_hud) || interact_pos.is_some_and(in_hud);
 
-        let tex_size = handle.size_vec2().max(Vec2::splat(1.0_f32));
+        let frame_dims = self.frames[player.index].0.size;
+        let frame_w = frame_dims[0].max(1);
+        let frame_h = frame_dims[1].max(1);
+        let tex_size = Vec2::new(frame_w as f32, frame_h as f32);
+        let show_hud = rect.width() >= 160.0_f32 && rect.height() >= 64.0_f32;
         let pad = (rect.width().min(rect.height()) * 0.04_f32).clamp(12.0_f32, 24.0_f32);
-        let stage = rect.shrink(pad);
+        let bottom_hud_pad = if show_hud { 42.0_f32 } else { 0.0_f32 };
+        let bottom_pad = (pad + bottom_hud_pad).min((rect.height() - pad - 16.0_f32).max(pad));
+        let stage = Rect::from_min_max(
+            Pos2::new(rect.left() + pad, rect.top() + pad),
+            Pos2::new(
+                (rect.right() - pad).max(rect.left() + pad + 1.0_f32),
+                (rect.bottom() - bottom_pad).max(rect.top() + pad + 1.0_f32),
+            ),
+        );
         let fit_scale = (stage.width() / tex_size.x)
             .min(stage.height() / tex_size.y)
             .max(0.01_f32);
@@ -319,7 +382,7 @@ impl Sequence {
                 let prev_zoom = *zoom;
                 let next_zoom = (prev_zoom * factor).clamp(0.15_f32, 16.0_f32);
                 if let Some(cursor) = response.hover_pos() {
-                    let anchor = cursor - rect.center();
+                    let anchor = cursor - stage.center();
                     let ratio = next_zoom / prev_zoom.max(1e-4_f32);
                     *pan = anchor * (1.0_f32 - ratio) + *pan * ratio;
                 }
@@ -345,21 +408,75 @@ impl Sequence {
         pan.x = pan.x.clamp(-max_x, max_x);
         pan.y = pan.y.clamp(-max_y, max_y);
 
-        let light_stage = *white || !dark;
-        let surface = if *white {
-            Color32::from_rgb(237, 234, 226)
-        } else if dark {
-            Color32::from_rgb(24, 26, 29)
+        // Evict GPU textures outside the sliding ±4 frame window before uploading.
+        // Switch automatically to `NEAREST` when zooming >= 2.0× on small rasters (<= 512px)
+        // so pixel-art animations remain razor-sharp.
+        player.evict_distant_textures(total);
+        let want_nearest =
+            frame_w.max(frame_h) <= PIXEL_ART_MAX_DIM && factor >= PIXEL_ART_ZOOM_THRESHOLD;
+        let tex_opts = if want_nearest {
+            egui::TextureOptions::NEAREST
         } else {
-            p.plinth
+            egui::TextureOptions::LINEAR
+        };
+        let slot = &mut player.cache[player.index];
+        let handle = match slot {
+            Some((existing, is_nearest)) => {
+                if *is_nearest != want_nearest {
+                    existing.set(Arc::clone(&self.frames[player.index].0), tex_opts);
+                    *is_nearest = want_nearest;
+                }
+                existing.clone()
+            }
+            None => {
+                let h = ui.ctx().load_texture(
+                    format!("animated-preview-{}-{}", self.id, player.index),
+                    Arc::clone(&self.frames[player.index].0),
+                    tex_opts,
+                );
+                *slot = Some((h.clone(), want_nearest));
+                h
+            }
+        };
+        *texture = Some(handle.clone());
+
+        let active_backdrop = player.backdrop.unwrap_or(if *white {
+            AnimBackdrop::Paper
+        } else {
+            AnimBackdrop::Dark
+        });
+        let light_stage = match active_backdrop {
+            AnimBackdrop::Paper => true,
+            AnimBackdrop::Dark => false,
+            AnimBackdrop::Checker => !dark,
+        };
+        let surface = match active_backdrop {
+            AnimBackdrop::Paper => Color32::from_rgb(237, 234, 226),
+            AnimBackdrop::Dark => {
+                if dark {
+                    Color32::from_rgb(24, 26, 29)
+                } else {
+                    p.plinth
+                }
+            }
+            AnimBackdrop::Checker => p.plinth,
         };
 
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, CornerRadius::ZERO, surface);
 
-        let target = Rect::from_center_size(rect.center() + *pan, tex_size * factor);
-        if *white {
-            painter.rect_filled(target, CornerRadius::ZERO, Color32::WHITE);
+        let target = Rect::from_center_size(stage.center() + *pan, tex_size * factor);
+        let visible_target = target.intersect(rect);
+        if visible_target.width() > 0.0_f32 && visible_target.height() > 0.0_f32 {
+            match active_backdrop {
+                AnimBackdrop::Checker => {
+                    paint_checkerboard(ui.ctx(), &painter, visible_target, target.min);
+                }
+                AnimBackdrop::Paper => {
+                    painter.rect_filled(visible_target, CornerRadius::ZERO, Color32::WHITE);
+                }
+                AnimBackdrop::Dark => {}
+            }
         }
         painter.image(
             handle.id(),
@@ -382,8 +499,8 @@ impl Sequence {
         );
 
         // Floating bottom-center translucent glass transport pill:
-        // `◀ ▶ 12fps · 4/24 · Fit` (+ inline scrubber when wide + loop & mat toggle)
-        if rect.width() >= 160.0_f32 && rect.height() >= 64.0_f32 {
+        // `« ▶ » 12fps · 4/24 · Fit` (+ inline scrubber when wide + loop & mat toggle)
+        if show_hud {
             let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
             let inset = 10.0_f32;
             let capsule_h = 28.0_f32;
@@ -394,44 +511,64 @@ impl Sequence {
             };
             let show_scrubber = rect.width() >= 420.0_f32;
             let est_w = if show_scrubber { 336.0_f32 } else { 236.0_f32 };
-            let max_avail_w = (rect.width() - inset * 2.0_f32).max(100.0_f32);
+            let left_bound = rect.left() + inset;
+            let full_right = rect.right() - inset;
+            let max_avail_w = (full_right - left_bound).max(100.0_f32);
             let prev_w = player.prev_hud_rect.map(|r| r.width());
             let desired_w = prev_w.unwrap_or(est_w).min(max_avail_w);
-            let right_limit =
-                (rect.right() - inset - right_reserve).max(rect.left() + inset + 60.0_f32);
+            let bottom_row_right = rect.right() - inset - right_reserve;
             let ideal_left = rect.center().x - desired_w * 0.5_f32;
-            let left = if ideal_left + desired_w <= right_limit {
-                ideal_left.max(rect.left() + inset)
+            let fits_same_row = left_bound + desired_w <= bottom_row_right + 1.0_f32;
+            let (hud_left, hud_bottom, hud_right) = if fits_same_row {
+                let right_limit = bottom_row_right.max(left_bound + 60.0_f32);
+                let l = ideal_left
+                    .max(left_bound)
+                    .min((right_limit - desired_w).max(left_bound));
+                (l, rect.bottom() - inset, right_limit.max(l + 60.0_f32))
             } else {
-                (right_limit - desired_w).max(rect.left() + inset)
+                // Narrow pane: float cleanly onto row 2 above ViewerShell's bottom-right Info pill
+                let l = ideal_left.clamp(left_bound, (full_right - desired_w).max(left_bound));
+                let lifted = if safe.bottom_right_height > 0.0_f32 {
+                    rect.bottom() - inset - safe.bottom_right_height - 6.0_f32
+                } else {
+                    rect.bottom() - inset
+                };
+                (
+                    l,
+                    lifted.max(rect.top() + inset + capsule_h),
+                    full_right.max(l + 60.0_f32),
+                )
             };
             let hud_max = Rect::from_min_max(
-                Pos2::new(left, rect.bottom() - inset - capsule_h),
-                Pos2::new(right_limit.max(left + 60.0_f32), rect.bottom() - inset),
+                Pos2::new(hud_left, hud_bottom - capsule_h),
+                Pos2::new(hud_right, hud_bottom),
             );
 
-            let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
-                if light_stage {
-                    (
-                        Color32::from_rgba_unmultiplied(248, 246, 240, 232),
-                        Color32::from_rgba_unmultiplied(166, 162, 152, 195),
-                        Color32::from_rgb(34, 35, 32),
-                        Color32::from_rgb(92, 93, 86),
-                        Color32::from_rgb(144, 63, 41),
-                        Color32::from_rgba_unmultiplied(144, 63, 41, 28),
-                        Color32::from_rgba_unmultiplied(34, 32, 28, 18),
-                    )
-                } else {
-                    (
-                        Color32::from_rgba_unmultiplied(22, 24, 28, 218),
-                        Color32::from_rgba_unmultiplied(92, 96, 106, 180),
-                        Color32::from_rgb(236, 234, 228),
-                        Color32::from_rgb(168, 170, 176),
-                        Color32::from_rgb(244, 174, 139),
-                        Color32::from_rgba_unmultiplied(244, 174, 139, 36),
-                        Color32::from_rgba_unmultiplied(255, 252, 246, 24),
-                    )
-                };
+            let stage_p = theme::Palette::new(!light_stage);
+            let (hud_bg, hud_border, hud_text, hud_muted, hud_hover_bg) = if light_stage {
+                (
+                    Color32::from_rgba_unmultiplied(248, 246, 240, 232),
+                    Color32::from_rgba_unmultiplied(166, 162, 152, 195),
+                    Color32::from_rgb(34, 35, 32),
+                    Color32::from_rgb(92, 93, 86),
+                    Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(22, 24, 28, 218),
+                    Color32::from_rgba_unmultiplied(92, 96, 106, 180),
+                    Color32::from_rgb(236, 234, 228),
+                    Color32::from_rgb(168, 170, 176),
+                    Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+                )
+            };
+            let hud_accent = stage_p.ink_on(p.accent, hud_bg);
+            let hud_active_bg = Color32::from_rgba_unmultiplied(
+                hud_accent.r(),
+                hud_accent.g(),
+                hud_accent.b(),
+                if light_stage { 28 } else { 36 },
+            );
 
             let speed = if player.speed.is_finite() && player.speed > 0.0_f32 {
                 f64::from(player.speed)
@@ -471,8 +608,8 @@ impl Sequence {
                             ui.spacing_mut().button_padding = Vec2::new(4.5_f32, 1.0_f32);
                             ui.spacing_mut().interact_size = Vec2::new(18.0_f32, 20.0_f32);
 
-                            // Previous frame (`◀`)
-                            if anim_hud_btn(ui, "◀", hud_text, false, hud_active_bg, false)
+                            // Previous frame (`«`)
+                            if glass_hud_btn(ui, "«", hud_text, false, hud_active_bg, false)
                                 .on_hover_text("Previous frame (←)")
                                 .clicked()
                             {
@@ -488,7 +625,7 @@ impl Sequence {
 
                             // Play / Pause (`⏸` / `▶`)
                             let play_glyph = if player.playing { "⏸" } else { "▶" };
-                            if anim_hud_btn(
+                            if glass_hud_btn(
                                 ui,
                                 play_glyph,
                                 if player.playing { hud_accent } else { hud_text },
@@ -511,8 +648,8 @@ impl Sequence {
                                 hud_changed = true;
                             }
 
-                            // Next frame (`▶` / `⏭` step)
-                            if anim_hud_btn(ui, "▸", hud_text, false, hud_active_bg, false)
+                            // Next frame (`»`)
+                            if glass_hud_btn(ui, "»", hud_text, false, hud_active_bg, false)
                                 .on_hover_text("Next frame (→)")
                                 .clicked()
                             {
@@ -526,7 +663,7 @@ impl Sequence {
                                 hud_changed = true;
                             }
 
-                            anim_hud_sep(ui, hud_border);
+                            glass_hud_divider(ui, hud_border);
 
                             // Effective FPS readout (click cycles speed 0.25× → 0.5× → 1× → 2×)
                             let speed_label = SPEED_OPTIONS
@@ -534,7 +671,7 @@ impl Sequence {
                                 .find(|&&(v, _)| (v - player.speed).abs() < 0.01_f32)
                                 .map_or("1×", |&(_, l)| l);
                             let fps_label = format!("{effective_fps}fps");
-                            if anim_hud_btn(
+                            if glass_hud_btn(
                                 ui,
                                 &fps_label,
                                 if (player.speed - 1.0_f32).abs() > 0.01_f32 {
@@ -564,16 +701,13 @@ impl Sequence {
                             ui.label(
                                 RichText::new("·")
                                     .size(11.0_f32)
-                                    .color(hud_muted.gamma_multiply(0.7_f32)),
+                                    .color(hud_muted),
                             );
 
                             // Frame counter `4/24` + optional compact inline scrubber
                             let counter_lbl = format!("{}/{}", player.index + 1, total);
                             ui.label(
-                                RichText::new(counter_lbl)
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(hud_text),
+                                design::mono_bold(counter_lbl, 11.0_f32).color(hud_text),
                             )
                             .on_hover_text(format!("{} · Frame {} of {total}", self.info, player.index + 1));
 
@@ -594,10 +728,10 @@ impl Sequence {
                                 }
                             }
 
-                            anim_hud_sep(ui, hud_border);
+                            glass_hud_divider(ui, hud_border);
 
                             // Loop toggle (`↻`)
-                            if anim_hud_btn(
+                            if glass_hud_btn(
                                 ui,
                                 "↻",
                                 if player.looping { hud_accent } else { hud_muted },
@@ -617,7 +751,7 @@ impl Sequence {
                             }
 
                             // Fit button
-                            if anim_hud_btn(
+                            if glass_hud_btn(
                                 ui,
                                 "Fit",
                                 if is_fit { hud_accent } else { hud_text },
@@ -633,20 +767,25 @@ impl Sequence {
                                 hud_changed = true;
                             }
 
-                            // Subtle Paper / Dark backdrop toggle
-                            let mat_label = if *white { "Paper" } else { "Dark" };
-                            if anim_hud_btn(
+                            // 3-way Dark / Checker / Paper backdrop toggle
+                            let is_checker = active_backdrop == AnimBackdrop::Checker;
+                            if glass_hud_btn(
                                 ui,
-                                mat_label,
-                                hud_muted,
-                                false,
+                                active_backdrop.label(),
+                                if is_checker { hud_accent } else { hud_muted },
+                                is_checker,
                                 hud_active_bg,
                                 false,
                             )
-                            .on_hover_text("Switch canvas backdrop between Dark and Paper mat")
+                            .on_hover_text(format!(
+                                "Backdrop: {} — click to cycle Dark / Checker / Paper",
+                                active_backdrop.label()
+                            ))
                             .clicked()
                             {
-                                *white = !*white;
+                                let next = active_backdrop.next();
+                                player.backdrop = Some(next);
+                                *white = next == AnimBackdrop::Paper;
                                 hud_changed = true;
                             }
                         })
@@ -667,42 +806,243 @@ impl Sequence {
     }
 }
 
-fn anim_hud_btn(
-    ui: &mut Ui,
-    label: &str,
-    color: Color32,
-    active: bool,
-    active_bg: Color32,
-    mono: bool,
-) -> egui::Response {
-    let mut rt = RichText::new(label).size(11.0_f32).color(color);
-    if mono {
-        rt = rt.monospace();
-    }
-    ui.add(
-        egui::Button::new(rt)
-            .fill(if active {
-                active_bg
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(18.0_f32, 20.0_f32)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+// ---------------------------------------------------------------------------
+// First-class `RendererRegistry` wrapper for animated images (`builtin.animation`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn animation_renderer() -> Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::animation_renderer()
 }
 
-fn anim_hud_sep(ui: &mut Ui, border: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0_f32, 16.0_f32), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let x = rect.center().x;
-        ui.painter().line_segment(
-            [
-                Pos2::new(x, rect.top() + 2.5_f32),
-                Pos2::new(x, rect.bottom() - 2.5_f32),
-            ],
-            Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
-        );
+mod renderer_adapter {
+    use super::{decode_frames, Cancellation, Player, Sequence, NEXT_SEQUENCE_ID};
+    use crate::desktop::{
+        renderers::{
+            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+        },
+        theme,
+    };
+    use eframe::egui::{self, Ui, Vec2};
+    use std::{
+        borrow::Cow,
+        sync::{atomic::Ordering, Arc},
+        time::Duration,
+    };
+
+    const MAX_ANIMATION_BYTES: u64 = 64 * 1024 * 1024;
+
+    pub(super) fn animation_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(AnimationRenderer::new())
+    }
+
+    fn detect_anim_kind(bytes: &[u8], probe: &FileProbe) -> Option<(&'static str, &'static str)> {
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            return Some(("gif", "GIF"));
+        }
+        if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            return Some(("webp", "WebP"));
+        }
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(("png", "APNG"));
+        }
+        for raw in [probe.format_id.as_str(), probe.ext.as_str()] {
+            match raw.to_ascii_lowercase().as_str() {
+                "gif" => return Some(("gif", "GIF")),
+                "webp" => return Some(("webp", "WebP")),
+                "apng" | "png" => return Some(("png", "APNG")),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    struct AnimationRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl AnimationRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.animation",
+                    "Animation",
+                    RendererGroup::Visual,
+                    94,
+                    Some(MAX_ANIMATION_BYTES),
+                    true,
+                    "Animated GIF, APNG, and WebP player with frame stepping, speed control, loop toggle, and zoom/pan",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for AnimationRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            let fmt = probe.format_id.to_ascii_lowercase();
+            let ext = probe.ext.to_ascii_lowercase();
+            let mime = probe
+                .declared_mime
+                .split(';')
+                .next()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Score above `builtin.image` (92) for GIF/APNG and probed animated PNG/WebP
+            // sequences; skip static single-frame PNG/WebP files so they don't advertise
+            // a redundant Animation view tab.
+            if fmt == "gif" || ext == "gif" || mime == "image/gif" {
+                Some(94)
+            } else if fmt == "apng" || ext == "apng" || mime == "image/apng" {
+                Some(94)
+            } else if probe.is_animated
+                && (fmt == "webp"
+                    || ext == "webp"
+                    || mime == "image/webp"
+                    || fmt == "png"
+                    || ext == "png"
+                    || mime == "image/png")
+            {
+                Some(94)
+            } else {
+                None
+            }
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let data: Cow<'_, [u8]> = if let Some(buf) = &input.bytes {
+                if (buf.len() as u64) > MAX_ANIMATION_BYTES {
+                    return Err("Animated image exceeds the 64 MiB preview limit.".into());
+                }
+                Cow::Borrowed(&**buf)
+            } else {
+                let (bytes, truncated) = input.read_bytes_capped(MAX_ANIMATION_BYTES)?;
+                if truncated {
+                    return Err("Animated image exceeds the 64 MiB preview limit.".into());
+                }
+                Cow::Owned(bytes)
+            };
+            let slice = data.as_ref();
+            let (ext, format_tag) = detect_anim_kind(slice, &input.probe)
+                .ok_or_else(|| "Unsupported animation format.".to_owned())?;
+            let cancel = Cancellation::default();
+            let Some((images, dimensions, limited)) = decode_frames(slice, ext, &cancel)? else {
+                return Err("Image does not contain an animation sequence.".into());
+            };
+            if images.len() <= 1 {
+                return Err("Image contains only a single frame.".into());
+            }
+            let total_duration: Duration = images.iter().map(|(_, dur)| *dur).sum();
+            let arc_frames = images
+                .into_iter()
+                .map(|(img, dur)| (Arc::new(img), dur))
+                .collect();
+            let sequence = Sequence {
+                id: NEXT_SEQUENCE_ID.fetch_add(1, Ordering::Relaxed),
+                frames: arc_frames,
+                info: dimensions,
+            };
+            Ok(Box::new(AnimationRenderedView {
+                sequence,
+                player: Player::default(),
+                texture: None,
+                zoom: 1.0_f32,
+                pan: Vec2::ZERO,
+                white: None,
+                format_tag,
+                truncated_frames: limited,
+                total_duration,
+                display_name: input.display_name.clone(),
+            }))
+        }
+    }
+
+    struct AnimationRenderedView {
+        sequence: Sequence,
+        player: Player,
+        texture: Option<egui::TextureHandle>,
+        zoom: f32,
+        pan: Vec2,
+        white: Option<bool>,
+        format_tag: &'static str,
+        truncated_frames: bool,
+        total_duration: Duration,
+        display_name: String,
+    }
+
+    impl RenderedView for AnimationRenderedView {
+        fn renderer_id(&self) -> &str {
+            "builtin.animation"
+        }
+
+        fn label(&self) -> &str {
+            "Animation"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: false,
+                copyable: true,
+                zoomable: true,
+                wrappable: false,
+            }
+        }
+
+        fn has_own_hud(&self) -> bool {
+            true
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::ResetZoom => {
+                    self.zoom = 1.0_f32;
+                    self.pan = Vec2::ZERO;
+                }
+                ViewCommand::Copy => {
+                    ctx.copy_text(format!(
+                        "{} · {} · {} · {} frames · {:.2}s loop",
+                        self.display_name,
+                        self.format_tag,
+                        self.sequence.info,
+                        self.sequence.frames.len(),
+                        self.total_duration.as_secs_f64(),
+                    ));
+                }
+                ViewCommand::Find(_) | ViewCommand::ToggleWrap => {}
+            }
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let mut chips = vec![
+                MetadataChip::tinted(self.format_tag, theme::ACCENT),
+                MetadataChip::plain(self.sequence.info.clone()),
+                MetadataChip::plain(format!("{} frames", self.sequence.frames.len())),
+                MetadataChip::plain(format!("{:.2}s loop", self.total_duration.as_secs_f64())),
+            ];
+            if self.truncated_frames {
+                chips.push(MetadataChip::tinted("Frame cap", theme::ACCENT));
+            }
+            chips
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            let default_white = !ui.visuals().dark_mode;
+            let mut white = self.white.unwrap_or(default_white);
+            self.sequence.ui(
+                ui,
+                &mut self.player,
+                &mut self.texture,
+                &mut self.zoom,
+                &mut self.pan,
+                &mut white,
+            );
+            if white != self.white.unwrap_or(default_white) {
+                self.white = Some(white);
+            }
+        }
     }
 }

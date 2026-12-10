@@ -1165,9 +1165,7 @@ impl TrustedHost<'_> {
         owner: &ExecutionOwner,
         expected_launch: Option<&ObjectRef>,
     ) -> Result<BatchReceipt> {
-        if owner.acquiring_pid != std::process::id() || owner.database != self.store.path {
-            return Err(StoreError::InvalidState("wrong execution owner for local recovery".into()));
-        }
+        self.store.verify_owner(owner)?;
         self.store.transaction(|work| {
             work.admission()?;
             work.require_quiescent_invocations()?;
@@ -2011,14 +2009,25 @@ impl ExecutionOwner {
             .parent()
             .ok_or_else(|| StoreError::InsecurePath(database.into()))?;
         let path = parent.join("execution.lock");
-        let file = OpenOptions::new()
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&path)?;
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.raw_os_error() == Some(libc::ELOOP)
+                    || fs::symlink_metadata(&path)
+                        .is_ok_and(|meta| crate::platform::is_reparse_or_symlink(&meta)) =>
+            {
+                return Err(StoreError::InsecurePath(path));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(StoreError::InsecurePath(path));
@@ -2051,8 +2060,10 @@ impl ExecutionOwner {
             acquiring_pid: unsafe { libc::getpid() } as u32,
             database: database.to_path_buf(),
         };
-        let linked = fs::metadata(&path)?;
-        if linked.dev() != metadata.dev()
+        let linked = fs::symlink_metadata(&path)?;
+        if !linked.is_file()
+            || crate::platform::is_reparse_or_symlink(&linked)
+            || linked.dev() != metadata.dev()
             || linked.ino() != metadata.ino()
         {
             return Err(StoreError::InsecurePath(path));
@@ -2240,7 +2251,12 @@ impl Store {
             "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864;",
         )?;
         let journal: String =
-            connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let journal = if journal.eq_ignore_ascii_case("wal") {
+            journal
+        } else {
+            connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?
+        };
         if !journal.eq_ignore_ascii_case("wal") {
             return Err(StoreError::Unsupported("SQLite WAL mode"));
         }
@@ -2254,7 +2270,59 @@ impl Store {
                 "required SQLite durability configuration",
             ));
         }
-        {
+        let initialized = {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let schema_objects: i64 = tx.query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE (type='table' AND name IN (
+                     'store_meta',
+                     'store_cells',
+                     'store_revision_chunks'
+                 ))
+                 OR (type='index' AND name IN (
+                     'store_cells_lane_slots',
+                     'store_runtime_control_request_id',
+                     'idx_store_cells_intent_invocation',
+                     'idx_store_cells_object_kind'
+                 ))
+                 OR (type='trigger' AND name IN (
+                     'immutable_store_cells',
+                     'immutable_terminal_evidence',
+                     'immutable_capacity_extension',
+                     'immutable_head_compaction',
+                     'immutable_runtime_control',
+                     'immutable_launch_session_terminal',
+                     'immutable_runtime_control_noop',
+                     'no_store_cell_deletion',
+                     'immutable_revision_chunks',
+                     'permanent_revision_chunks'
+                 ))",
+                [],
+                |row| row.get(0),
+            )?;
+            let ready = if schema_objects == 17 {
+                let existing: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT data FROM store_meta WHERE singleton=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let count: i64 =
+                    tx.query_row("SELECT count(*) FROM store_meta", [], |row| row.get(0))?;
+                if count == 0 {
+                    false
+                } else {
+                    verify_existing_meta(existing, &limits)?;
+                    true
+                }
+            } else {
+                false
+            };
+            tx.commit()?;
+            ready
+        };
+        if !initialized {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS store_meta (
@@ -2272,6 +2340,12 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS store_runtime_control_request_id
                  ON store_cells(json_extract(data,'$.commit.request.id'))
                  WHERE ns='runtime_control';
+                 CREATE INDEX IF NOT EXISTS idx_store_cells_intent_invocation
+                 ON store_cells(json_extract(data, '$.invocation_id'))
+                 WHERE ns = 'intent';
+                 CREATE INDEX IF NOT EXISTS idx_store_cells_object_kind
+                 ON store_cells(json_extract(data, '$.kind'))
+                 WHERE ns = 'object';
                  CREATE TRIGGER IF NOT EXISTS immutable_store_cells
                  BEFORE UPDATE ON store_cells
                  WHEN OLD.ns IN ('revision','decision','runtime_control_plan')
@@ -2292,15 +2366,26 @@ impl Store {
                  WHEN OLD.ns='runtime_control'
                       AND json_type(OLD.data,'$.commit') IS NOT 'null'
                  BEGIN SELECT RAISE(ABORT,'immutable runtime control'); END;
+                 CREATE TRIGGER IF NOT EXISTS immutable_launch_session_terminal
+                 BEFORE UPDATE ON store_cells
+                 WHEN OLD.ns='launch_session_terminal'
+                      AND json_type(OLD.data,'$.object') IS NOT 'null'
+                 BEGIN SELECT RAISE(ABORT,'immutable launch session terminal'); END;
+                 CREATE TRIGGER IF NOT EXISTS immutable_runtime_control_noop
+                 BEFORE UPDATE ON store_cells WHEN OLD.ns='runtime_control_noop'
+                 BEGIN SELECT RAISE(ABORT,'immutable runtime control noop'); END;
                  CREATE TRIGGER IF NOT EXISTS no_store_cell_deletion
                  BEFORE DELETE ON store_cells
                  BEGIN SELECT RAISE(ABORT,'permanent identity'); END;",
             )?;
             revision_storage::initialize(&tx)?;
-            let existing: Option<Vec<u8>> = tx.query_row(
-                "SELECT data FROM store_meta WHERE singleton=1",
-                [], |row| row.get(0),
-            ).optional()?;
+            let existing: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT data FROM store_meta WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
             let count: i64 =
                 tx.query_row("SELECT count(*) FROM store_meta", [], |row| row.get(0))?;
             if count == 0 {
@@ -2317,16 +2402,7 @@ impl Store {
                     [encode(&meta, META_CAPACITY)?],
                 )?;
             } else {
-                let bytes = existing.ok_or_else(|| StoreError::Corrupt(
-                    "controlling metadata row is missing".into(),
-                ))?;
-                let meta: Meta = decode_json(&bytes)?;
-                if !supported_schema(meta.schema_version) {
-                    return Err(StoreError::Unsupported("database schema version"));
-                }
-                if meta.limits != limits {
-                    return Err(StoreError::LimitsMismatch);
-                }
+                verify_existing_meta(existing, &limits)?;
             }
             tx.commit()?;
         }
@@ -2370,6 +2446,15 @@ impl Store {
     /// This guard grants no dispatch; all normal admission checks still apply.
     pub(crate) fn try_execution_owner_without_recovery(&self) -> Result<Option<ExecutionOwner>> {
         ExecutionOwner::try_acquire(&self.path)
+    }
+
+    pub(crate) fn verify_owner(&self, owner: &ExecutionOwner) -> Result<()> {
+        if owner.acquiring_pid != std::process::id() || owner.database != self.path {
+            return Err(StoreError::InvalidState(
+                "wrong execution owner for this database".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn transaction<T>(&mut self, operation: impl FnOnce(&mut Work<'_>) -> Result<T>) -> Result<T> {
@@ -2553,7 +2638,7 @@ impl Store {
     ) -> Result<BatchReceipt> {
         let tx = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut work = Work::load(&tx, &self.limits, &self.invocation_checks)?;
         let result = work.intake_delegation_batch(&changes, minimum_available)?;
         drop(work);
@@ -2579,7 +2664,7 @@ impl Store {
     ) -> Result<BatchReceipt> {
         let tx = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut work = Work::load(&tx, &self.limits, &self.invocation_checks)?;
         let result = work.need_admission_batch(&changes, minimum_available, guard)?;
         drop(work);
@@ -3900,7 +3985,12 @@ impl<'a> Work<'a> {
     ) -> Result<()> {
         if matches!(
             ns,
-            "revision" | "decision" | "runtime_control_plan" | "capacity_extension" | "head_compaction"
+            "revision"
+                | "decision"
+                | "runtime_control_plan"
+                | "runtime_control_noop"
+                | "capacity_extension"
+                | "head_compaction"
         ) {
             return Err(StoreError::Conflict(key.into()));
         }
@@ -5058,6 +5148,20 @@ fn load_meta(connection: &Connection) -> Result<Meta> {
     Ok(meta)
 }
 
+fn verify_existing_meta(existing: Option<Vec<u8>>, limits: &Limits) -> Result<()> {
+    let bytes = existing.ok_or_else(|| {
+        StoreError::Corrupt("controlling metadata row is missing".into())
+    })?;
+    let meta: Meta = decode_json(&bytes)?;
+    if !supported_schema(meta.schema_version) {
+        return Err(StoreError::Unsupported("database schema version"));
+    }
+    if meta.limits != *limits {
+        return Err(StoreError::LimitsMismatch);
+    }
+    Ok(())
+}
+
 fn receipt_with_status(history: &[Receipt], status: ReceiptStatus) -> Result<Receipt> {
     history
         .iter()
@@ -5146,7 +5250,6 @@ fn fingerprint<T: Serialize>(value: &T, limit: u64) -> Result<String> {
 
 fn decode_json<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> serde_json::Result<T> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
     let value = T::deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)

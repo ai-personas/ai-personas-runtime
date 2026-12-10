@@ -45,72 +45,6 @@ fn inspectable(state: &State, opportunity: &a::Opportunity, operator: &str, now:
         })
 }
 
-pub fn optional_activity_snapshot(app: &mut Runtime, operator: &str, now: i64) -> Result<Value> {
-    let (head, state, launch, saved) = authorized(app, operator)?;
-    let mut opportunities = Vec::new();
-    for opportunity in state.optional_activities.values() {
-        if !inspectable(&state, opportunity, operator, now) {
-            opportunities.push(json!({"status":"withheld_unavailable"}));
-            continue;
-        }
-        let mut episodes = Vec::new();
-        for episode in opportunity.episodes.values() {
-            let admissions: Vec<_> = episode.admissions.iter().map(|record| {
-                let permitted = record.exposure.as_ref().is_some_and(|exposure| {
-                    state.personas.get(&record.actor).is_some_and(|persona| {
-                        let mut view = admission(persona, now);
-                        view.audience = BTreeSet::from([operator.into()]);
-                        exposure_permitted(&state, exposure, &view)
-                    })
-                });
-                if permitted {
-                    json!({"invocation":record.invocation,"actor":record.actor,"at_unix":record.at_unix})
-                } else {
-                    json!({"status":"withheld_unavailable"})
-                }
-            }).collect();
-            let ending = episode.ended.as_ref().filter(|ending| {
-                opportunity.request.participants.iter().any(|id| {
-                    let Some(persona) = state.personas.get(id) else {
-                        return false;
-                    };
-                    let mut view = admission(persona, now);
-                    view.audience = BTreeSet::from([operator.into()]);
-                    exposure_permitted(&state, &ending.exposure, &view)
-                })
-            });
-            episodes.push(json!({"trigger":episode.trigger,"work":episode.work,
-                "started_at_unix":episode.started_at_unix,"expires_at_unix":episode.expires_at_unix,
-                "current_participants":state.board.work(&w::WorkId(episode.work.clone()))?
-                    .participants.keys().map(|actor| &actor.0).collect::<Vec<_>>(),
-                "allocation":episode.allocation,
-                "admissions":admissions,
-                "recorded_ending":ending.map(|e| json!({"invocation":e.invocation,"at_unix":e.at_unix,"reason":e.reason})),
-                "ending_unavailable_is_not_absence":true}));
-        }
-        opportunities.push(
-            json!({"reference":opportunity.reference,"request":opportunity.request,
-            "native_open":opportunity.native_open,
-            "remaining":opportunity.remaining,"revoked_at_unix":opportunity.revoked_at_unix,
-            "environment_currently_enabled":opportunity.revoked_at_unix.is_none()
-                && opportunity.request.not_before_unix <= now,
-            "start_eligibility_requires_fresh_admission":true,
-            "episodes":episodes,"blocked_starts":opportunity.blocked_starts}),
-        );
-    }
-    Ok(
-        json!({"runtime":head.exact_ref()?,"launch":launch.exact_ref()?,"operator":operator,
-        "steps":saved.steps,"max_total_steps":saved.setup.max_total_steps,
-        "work_count":saved.works.len(),"max_works":saved.setup.max_works,
-        "navigation_per_call":state.config.navigation_per_call,
-        "historical_per_episode_allocation":WorkAllocation::configured(&state.config),
-        "resource_quotas_enforced":false,"automatic_expiry_enforced":false,
-        "participant_allowlist_enforced":false,"registration_inference_binding_enforced_on_future_calls":false,
-        "opportunities":opportunities,"inference_performed":false,
-        "funding":"Saved allocations and remaining values are historical metadata. Execution is recorded without application quotas. This inspection reserves nothing and makes no claim about provider capacity."}),
-    )
-}
-
 pub fn grant_optional_activity(
     app: &mut Runtime,
     request: &OptionalActivityRequest,
@@ -236,7 +170,69 @@ fn grant_owned(
 
 pub fn optional_activity_snapshot_at(root: &Path, operator: &str, now: i64) -> Result<Value> {
     let mut app = Runtime::open_for_launch_inspection(root)?;
-    optional_activity_snapshot(&mut app, operator, now)
+    let (head, state, launch, saved) = authorized(&mut app, operator)?;
+    let mut opportunities = Vec::new();
+    for opportunity in state.optional_activities.values() {
+        if !inspectable(&state, opportunity, operator, now) {
+            opportunities.push(json!({"status":"withheld_unavailable"}));
+            continue;
+        }
+        let mut episodes = Vec::new();
+        for episode in opportunity.episodes.values() {
+            let admissions: Vec<_> = episode.admissions.iter().map(|record| {
+                let permitted = record.exposure.as_ref().is_some_and(|exposure| {
+                    state.personas.get(&record.actor).is_some_and(|persona| {
+                        let mut view = admission(persona, now);
+                        view.audience = BTreeSet::from([operator.into()]);
+                        exposure_permitted(&state, exposure, &view)
+                    })
+                });
+                if permitted {
+                    json!({"invocation":record.invocation,"actor":record.actor,"at_unix":record.at_unix})
+                } else {
+                    json!({"status":"withheld_unavailable"})
+                }
+            }).collect();
+            let ending = episode.ended.as_ref().filter(|ending| {
+                opportunity.request.participants.iter().any(|id| {
+                    let Some(persona) = state.personas.get(id) else {
+                        return false;
+                    };
+                    let mut view = admission(persona, now);
+                    view.audience = BTreeSet::from([operator.into()]);
+                    exposure_permitted(&state, &ending.exposure, &view)
+                })
+            });
+            episodes.push(json!({"trigger":episode.trigger,"work":episode.work,
+                "started_at_unix":episode.started_at_unix,"expires_at_unix":episode.expires_at_unix,
+                "current_participants":state.board.work(&w::WorkId(episode.work.clone()))?
+                    .participants.keys().map(|actor| &actor.0).collect::<Vec<_>>(),
+                "allocation":episode.allocation,
+                "admissions":admissions,
+                "recorded_ending":ending.map(|e| json!({"invocation":e.invocation,"at_unix":e.at_unix,"reason":e.reason})),
+                "ending_unavailable_is_not_absence":true}));
+        }
+        opportunities.push(
+            json!({"reference":opportunity.reference,"request":opportunity.request,
+            "native_open":opportunity.native_open,
+            "remaining":opportunity.remaining,"revoked_at_unix":opportunity.revoked_at_unix,
+            "environment_currently_enabled":opportunity.revoked_at_unix.is_none()
+                && opportunity.request.not_before_unix <= now,
+            "start_eligibility_requires_fresh_admission":true,
+            "episodes":episodes,"blocked_starts":opportunity.blocked_starts}),
+        );
+    }
+    Ok(
+        json!({"runtime":head.exact_ref()?,"launch":launch.exact_ref()?,"operator":operator,
+        "steps":saved.steps,"max_total_steps":saved.setup.max_total_steps,
+        "work_count":saved.works.len(),"max_works":saved.setup.max_works,
+        "navigation_per_call":state.config.navigation_per_call,
+        "historical_per_episode_allocation":WorkAllocation::configured(&state.config),
+        "resource_quotas_enforced":false,"automatic_expiry_enforced":false,
+        "participant_allowlist_enforced":false,"registration_inference_binding_enforced_on_future_calls":false,
+        "opportunities":opportunities,"inference_performed":false,
+        "funding":"Saved allocations and remaining values are historical metadata. Execution is recorded without application quotas. This inspection reserves nothing and makes no claim about provider capacity."}),
+    )
 }
 
 /// One keyed native action, without a hand-written grant, allocation or start

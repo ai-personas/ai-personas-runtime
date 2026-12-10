@@ -42,10 +42,7 @@ impl Explorer {
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Single-axis appraisal");
-                    design::pill_tag(ui, "Local preview · not recorded", PURPLE, false, true);
-                });
+                ui.label(design::semibold("Single-axis appraisal", 14.5_f32).color(p.text));
                 ui.add_space(2.0_f32);
                 ui.add(
                     egui::Label::new(

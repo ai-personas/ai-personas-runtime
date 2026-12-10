@@ -609,35 +609,6 @@ fn merge_max(slot: &mut Option<u64>, value: u64) {
     *slot = Some(slot.map_or(value, |prev| prev.max(value)));
 }
 
-const LOCAL_ERROR_TYPES: &[&str] = &[
-    "invalid_request_error",
-    "authentication_error",
-    "permission_error",
-    "not_found_error",
-    "request_too_large",
-    "billing_error",
-    "rate_limit_error",
-    "insufficient_quota",
-    "server_error",
-    "service_unavailable_error",
-    "overloaded_error",
-    "api_error",
-];
-
-const LOCAL_ERROR_CODES: &[&str] = &[
-    "context_length_exceeded",
-    "invalid_value",
-    "invalid_api_key",
-    "model_not_found",
-    "rate_limit_exceeded",
-    "insufficient_quota",
-    "server_error",
-    "server_is_overloaded",
-    "slow_down",
-    "unsupported_parameter",
-    "unknown_parameter",
-];
-
 fn reasoning_text(obj: &Value) -> Option<&str> {
     obj["reasoning_content"]
         .as_str()
@@ -645,18 +616,9 @@ fn reasoning_text(obj: &Value) -> Option<&str> {
         .or_else(|| obj["reasoning"].as_str().filter(|s| !s.is_empty()))
 }
 
-fn classify_local_error(
-    err: &Value,
-    is_colab: bool,
-) -> (
-    Option<&'static str>,
-    Option<&'static str>,
-    Option<String>,
-    Option<String>,
-) {
+fn classify_chat_error(err: &Value, is_colab: bool) -> error_classify::RemoteErrorLabels {
     let raw_type = err.get("type").and_then(Value::as_str);
     let raw_code = err.get("code").and_then(Value::as_str);
-    let http_code = err.get("code").and_then(Value::as_u64);
     let raw_msg = err
         .get("message")
         .and_then(Value::as_str)
@@ -667,12 +629,12 @@ fn classify_local_error(
         || raw_code == Some("exceed_context_size_error")
         || raw_msg.is_some_and(http_error::is_context_length_exceeded_message);
     if is_context_overflow {
-        return (
-            Some("invalid_request_error"),
-            Some("context_length_exceeded"),
-            None,
-            None,
-        );
+        return error_classify::RemoteErrorLabels {
+            error_type: Some("invalid_request_error"),
+            error_code: Some("context_length_exceeded"),
+            error_type_sha256: None,
+            error_code_sha256: None,
+        };
     }
 
     if is_colab {
@@ -680,72 +642,66 @@ fn classify_local_error(
             || raw_code == Some("compute_units_exhausted")
             || raw_msg.is_some_and(http_error::is_colab_quota_exhausted_message);
         if is_colab_quota_exhausted {
-            return (
-                Some("insufficient_quota"),
-                Some("insufficient_quota"),
-                None,
-                None,
-            );
+            return error_classify::RemoteErrorLabels {
+                error_type: Some("insufficient_quota"),
+                error_code: Some("insufficient_quota"),
+                error_type_sha256: None,
+                error_code_sha256: None,
+            };
         }
     }
 
-    let (mut error_type, mut error_type_sha256) = match raw_type {
-        Some("unavailable_error" | "ServiceUnavailableError" | "EngineDeadError") => {
-            (Some("service_unavailable_error"), None)
+    let mut classified =
+        error_classify::classify_remote_error(err.get("type"), err.get("code"), raw_msg);
+    match raw_type {
+        Some("ServiceUnavailableError" | "EngineDeadError") => {
+            classified.error_type = Some("service_unavailable_error");
+            classified.error_type_sha256 = None;
         }
         Some("runtime_disconnected" | "colab_runtime_disconnected" | "proxy_error")
             if is_colab =>
         {
-            (Some("service_unavailable_error"), None)
+            classified.error_type = Some("service_unavailable_error");
+            classified.error_type_sha256 = None;
         }
-        Some("BadRequestError" | "bad_request_error") => (Some("invalid_request_error"), None),
-        Some("NotFoundError") => (Some("not_found_error"), None),
-        Some("InternalServerError") => (Some("server_error"), None),
-        Some(t) => match LOCAL_ERROR_TYPES.iter().copied().find(|l| *l == t) {
-            Some(label) => (Some(label), None),
-            None => (Some("unrecognized"), Some(digest(t.as_bytes()))),
-        },
-        None => match http_code {
-            Some(400 | 422) => (Some("invalid_request_error"), None),
-            Some(401) => (Some("authentication_error"), None),
-            Some(403) => (Some("permission_error"), None),
-            Some(404) => (Some("not_found_error"), None),
-            Some(413) => (Some("request_too_large"), None),
-            Some(429) => (Some("rate_limit_error"), None),
-            Some(502 | 503) => (Some("service_unavailable_error"), None),
-            Some(500..=599) => (Some("server_error"), None),
-            _ => (Some("unrecognized"), None),
-        },
-    };
-
-    let (error_code, error_code_sha256) = match raw_code {
-        Some(c) => match LOCAL_ERROR_CODES.iter().copied().find(|l| *l == c) {
-            Some(label) => (Some(label), None),
-            None => (Some("unrecognized"), Some(digest(c.as_bytes()))),
-        },
-        None => (None, None),
-    };
+        Some("BadRequestError" | "bad_request_error") => {
+            classified.error_type = Some("invalid_request_error");
+            classified.error_type_sha256 = None;
+        }
+        Some("NotFoundError") => {
+            classified.error_type = Some("not_found_error");
+            classified.error_type_sha256 = None;
+        }
+        Some("InternalServerError") => {
+            classified.error_type = Some("server_error");
+            classified.error_type_sha256 = None;
+        }
+        _ => {}
+    }
+    if classified.error_type.is_none() {
+        classified.error_type = Some("unrecognized");
+    }
 
     if is_colab
-        && error_code != Some("insufficient_quota")
-        && error_type != Some("insufficient_quota")
+        && classified.error_code != Some("insufficient_quota")
+        && classified.error_type != Some("insufficient_quota")
     {
         if raw_msg.is_some_and(http_error::is_colab_auth_error_message) {
-            error_type = Some("authentication_error");
-            error_type_sha256 = None;
+            classified.error_type = Some("authentication_error");
+            classified.error_type_sha256 = None;
         } else if raw_msg.is_some_and(http_error::is_colab_permission_error_message) {
-            error_type = Some("permission_error");
-            error_type_sha256 = None;
-        } else if error_type != Some("authentication_error")
-            && error_type != Some("permission_error")
+            classified.error_type = Some("permission_error");
+            classified.error_type_sha256 = None;
+        } else if classified.error_type != Some("authentication_error")
+            && classified.error_type != Some("permission_error")
             && raw_msg.is_some_and(http_error::is_colab_runtime_disconnected_message)
         {
-            error_type = Some("service_unavailable_error");
-            error_type_sha256 = None;
+            classified.error_type = Some("service_unavailable_error");
+            classified.error_type_sha256 = None;
         }
     }
 
-    (error_type, error_code, error_type_sha256, error_code_sha256)
+    classified
 }
 
 pub(super) struct ChatCompletions {
@@ -753,11 +709,7 @@ pub(super) struct ChatCompletions {
     model: String,
     reported_model: Option<String>,
     id: Option<String>,
-    line: Vec<u8>,
-    data: Vec<u8>,
-    saw_data: bool,
-    frame_bytes: usize,
-    observed: u64,
+    frame: sse_frame::SseFrameParser,
     events: u64,
     substantive_events: u64,
     content: String,
@@ -787,11 +739,7 @@ impl ChatCompletions {
             model: model.into(),
             reported_model: None,
             id: None,
-            line: Vec::new(),
-            data: Vec::new(),
-            saw_data: false,
-            frame_bytes: 0,
-            observed: 0,
+            frame: sse_frame::SseFrameParser::new(),
             events: 0,
             substantive_events: 0,
             content: String::new(),
@@ -823,95 +771,64 @@ impl ChatCompletions {
     }
 
     fn limit(&mut self, stage: &'static str, field: &'static str) -> Failure {
-        self.diagnostic = Some(StreamDiagnostic {
-            stage,
-            event_index: Some(self.events.saturating_add(1)),
-            event_type: None,
-            event_type_sha256: None,
-            remote_error_type: None,
-            remote_error_code: None,
-            remote_error_type_sha256: None,
-            remote_error_code_sha256: None,
-            incomplete_reason: None,
-            incomplete_reason_sha256: None,
-            item_status: None,
-            rule: "resource_limit",
-            field: Some(field),
-        });
+        self.diagnostic = Some(
+            StreamDiagnostic::new(stage, Some(self.events.saturating_add(1)), "resource_limit")
+                .with_field(field),
+        );
         Failure::Limit
     }
 
     fn protocol(&mut self, stage: &'static str, rule: &'static str) -> Failure {
-        self.diagnostic = Some(StreamDiagnostic {
-            stage,
-            event_index: Some(self.events),
-            event_type: None,
-            event_type_sha256: None,
-            remote_error_type: None,
-            remote_error_code: None,
-            remote_error_type_sha256: None,
-            remote_error_code_sha256: None,
-            incomplete_reason: None,
-            incomplete_reason_sha256: None,
-            item_status: None,
-            rule,
-            field: None,
-        });
+        self.diagnostic = Some(StreamDiagnostic::new(stage, Some(self.events), rule));
         Failure::Protocol
     }
 
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
-        self.observed = self
-            .observed
-            .checked_add(bytes.len() as u64)
-            .ok_or(Failure::Unrepresentable)?;
-        if self.observed > sse::MAX_STREAM_BYTES as u64 {
-            return Err(self.limit("sse_frame", "stream_bytes"));
+    fn refusal(&mut self) -> Failure {
+        self.diagnostic = Some(
+            StreamDiagnostic::new("event", Some(self.events), "remote_refusal")
+                .with_field("refusal"),
+        );
+        Failure::RemoteFailure
+    }
+
+    fn map_frame_error(&mut self, err: sse_frame::SseFrameError) -> Failure {
+        match err {
+            sse_frame::SseFrameError::StreamByteCountOverflow => Failure::Unrepresentable,
+            sse_frame::SseFrameError::StreamLimitExceeded => {
+                self.limit("sse_frame", "stream_bytes")
+            }
+            sse_frame::SseFrameError::FrameLimitExceeded => {
+                self.limit("sse_frame", "frame_bytes")
+            }
+            sse_frame::SseFrameError::InvalidUtf8 => {
+                self.protocol("sse_frame", "frame_invalid_utf8")
+            }
+            sse_frame::SseFrameError::UnsupportedField => {
+                self.protocol("sse_frame", "invalid_sse_line")
+            }
+            sse_frame::SseFrameError::EventWithoutData => {
+                self.protocol("sse_frame", "frame_event_without_data")
+            }
         }
-        for &byte in bytes {
-            self.frame_bytes += 1;
-            if self.frame_bytes > sse::MAX_FRAME_BYTES {
-                return Err(self.limit("sse_frame", "frame_bytes"));
-            }
-            if byte != b'\n' {
-                self.line.push(byte);
-                continue;
-            }
-            let mut line = std::mem::take(&mut self.line);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                if self.saw_data {
-                    let data = std::mem::take(&mut self.data);
-                    self.saw_data = false;
-                    self.consume_frame(data)?;
-                }
-                self.frame_bytes = 0;
-            } else if let Some(rest) = line.strip_prefix(b"data:") {
-                if !self.data.is_empty() {
-                    self.data.push(b'\n');
-                }
-                self.data
-                    .extend_from_slice(rest.strip_prefix(b" ").unwrap_or(rest));
-                self.saw_data = true;
-            } else if line.starts_with(b":")
-                || line.starts_with(b"event:")
-                || line.starts_with(b"id:")
-                || line.starts_with(b"retry:")
-            {
-                // SSE comments/metadata lines are harmless in Chat Completions streams.
-            } else {
-                return Err(self.protocol("sse_frame", "invalid_sse_line"));
-            }
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        self.frame
+            .observe_chunk(bytes.len())
+            .map_err(|err| self.map_frame_error(err))?;
+        let mut remaining = bytes;
+        while let Some(event) = self
+            .frame
+            .next_event(&mut remaining)
+            .map_err(|err| self.map_frame_error(err))?
+        {
+            self.consume_frame(event)?;
         }
         Ok(())
     }
 
-    fn consume_frame(&mut self, raw: Vec<u8>) -> Result<(), Failure> {
-        let trimmed = std::str::from_utf8(&raw)
-            .map_err(|_| self.protocol("sse_frame", "frame_invalid_utf8"))?
-            .trim();
+    fn consume_frame(&mut self, event: sse_frame::SseEvent) -> Result<(), Failure> {
+        let trimmed = event.data.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
@@ -923,31 +840,27 @@ impl ChatCompletions {
             return Ok(());
         }
         self.events = self.events.checked_add(1).ok_or(Failure::Unrepresentable)?;
-        let v: Value = serde_json::from_str(trimmed)
-            .map_err(|_| self.protocol("event", "invalid_json_chunk"))?;
+        let v: Value = crate::files::parse_json_unique(trimmed.as_bytes()).map_err(|err| {
+            self.protocol(
+                "event",
+                match err {
+                    crate::files::JsonProfileError::InvalidJson => "invalid_json_chunk",
+                    crate::files::JsonProfileError::DuplicateKey => "event_json_duplicate_key",
+                },
+            )
+        })?;
         if !v.is_object() {
             return Err(self.protocol("event", "invalid_json_chunk"));
         }
 
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-            self.remote_error_event = Some(raw);
-            let (remote_error_type, remote_error_code, remote_error_type_sha256, remote_error_code_sha256) =
-                classify_local_error(err, self.is_colab());
-            self.diagnostic = Some(StreamDiagnostic {
-                stage: "event",
-                event_index: Some(self.events),
-                event_type: Some("error"),
-                event_type_sha256: None,
-                remote_error_type,
-                remote_error_code,
-                remote_error_type_sha256,
-                remote_error_code_sha256,
-                incomplete_reason: None,
-                incomplete_reason_sha256: None,
-                item_status: None,
-                rule: "provider_error",
-                field: None,
-            });
+            self.remote_error_event = Some(event.data.into_bytes());
+            let classified = classify_chat_error(err, self.is_colab());
+            self.diagnostic = Some(
+                StreamDiagnostic::new("event", Some(self.events), "provider_error")
+                    .with_event_type(Some("error"))
+                    .with_remote_error(classified),
+            );
             return Err(Failure::RemoteFailure);
         }
 
@@ -970,22 +883,7 @@ impl ChatCompletions {
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty())
                     {
-                        self.diagnostic = Some(StreamDiagnostic {
-                            stage: "event",
-                            event_index: Some(self.events),
-                            event_type: None,
-                            event_type_sha256: None,
-                            remote_error_type: None,
-                            remote_error_code: None,
-                            remote_error_type_sha256: None,
-                            remote_error_code_sha256: None,
-                            incomplete_reason: None,
-                            incomplete_reason_sha256: None,
-                            item_status: None,
-                            rule: "remote_refusal",
-                            field: Some("refusal"),
-                        });
-                        return Err(Failure::RemoteFailure);
+                        return Err(self.refusal());
                     }
                     if let Some(piece) = reasoning_text(delta) {
                         made_progress = true;
@@ -1018,22 +916,7 @@ impl ChatCompletions {
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty())
                     {
-                        self.diagnostic = Some(StreamDiagnostic {
-                            stage: "event",
-                            event_index: Some(self.events),
-                            event_type: None,
-                            event_type_sha256: None,
-                            remote_error_type: None,
-                            remote_error_code: None,
-                            remote_error_type_sha256: None,
-                            remote_error_code_sha256: None,
-                            incomplete_reason: None,
-                            incomplete_reason_sha256: None,
-                            item_status: None,
-                            rule: "remote_refusal",
-                            field: Some("refusal"),
-                        });
-                        return Err(Failure::RemoteFailure);
+                        return Err(self.refusal());
                     }
                     if let Some(piece) = reasoning_text(msg) {
                         made_progress = true;
@@ -1118,33 +1001,12 @@ impl ChatCompletions {
 
     pub(super) fn finish(&mut self) -> Result<String, Failure> {
         // Flush trailing frame if server closed without a final blank line; reject garbage.
-        if !self.line.is_empty() {
-            let mut line = std::mem::take(&mut self.line);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if let Some(rest) = line.strip_prefix(b"data:") {
-                if !self.data.is_empty() {
-                    self.data.push(b'\n');
-                }
-                self.data
-                    .extend_from_slice(rest.strip_prefix(b" ").unwrap_or(rest));
-                self.saw_data = true;
-            } else if line.is_empty()
-                || line.starts_with(b":")
-                || line.starts_with(b"event:")
-                || line.starts_with(b"id:")
-                || line.starts_with(b"retry:")
-            {
-                // Harmless trailing SSE comment/metadata line before EOF.
-            } else {
-                return Err(self.protocol("sse_frame", "invalid_sse_line"));
-            }
-        }
-        if self.saw_data {
-            let data = std::mem::take(&mut self.data);
-            self.saw_data = false;
-            self.consume_frame(data)?;
+        if let Some(event) = self
+            .frame
+            .finish()
+            .map_err(|err| self.map_frame_error(err))?
+        {
+            self.consume_frame(event)?;
         }
 
         match self.finish_reason.as_deref() {
@@ -1154,57 +1016,34 @@ impl ChatCompletions {
                 return Err(self.protocol("stream_eof", "eof_unfinished_or_uncompleted"));
             }
             Some("length") => {
-                self.diagnostic = Some(StreamDiagnostic {
-                    stage: "stream_eof",
-                    event_index: Some(self.events),
-                    event_type: None,
-                    event_type_sha256: None,
-                    remote_error_type: None,
-                    remote_error_code: None,
-                    remote_error_type_sha256: None,
-                    remote_error_code_sha256: None,
-                    incomplete_reason: Some("max_output_tokens"),
-                    incomplete_reason_sha256: None,
-                    item_status: None,
-                    rule: "finish_reason_length",
-                    field: Some("finish_reason"),
-                });
+                self.diagnostic = Some(
+                    StreamDiagnostic::new("stream_eof", Some(self.events), "finish_reason_length")
+                        .with_field("finish_reason")
+                        .with_incomplete_reason("max_output_tokens"),
+                );
                 return Err(Failure::RemoteFailure);
             }
             Some("content_filter") => {
-                self.diagnostic = Some(StreamDiagnostic {
-                    stage: "stream_eof",
-                    event_index: Some(self.events),
-                    event_type: None,
-                    event_type_sha256: None,
-                    remote_error_type: None,
-                    remote_error_code: None,
-                    remote_error_type_sha256: None,
-                    remote_error_code_sha256: None,
-                    incomplete_reason: Some("content_filter"),
-                    incomplete_reason_sha256: None,
-                    item_status: None,
-                    rule: "finish_reason_content_filter",
-                    field: Some("finish_reason"),
-                });
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "stream_eof",
+                        Some(self.events),
+                        "finish_reason_content_filter",
+                    )
+                    .with_field("finish_reason")
+                    .with_incomplete_reason("content_filter"),
+                );
                 return Err(Failure::RemoteFailure);
             }
             Some(_) => {
-                self.diagnostic = Some(StreamDiagnostic {
-                    stage: "stream_eof",
-                    event_index: Some(self.events),
-                    event_type: None,
-                    event_type_sha256: None,
-                    remote_error_type: None,
-                    remote_error_code: None,
-                    remote_error_type_sha256: None,
-                    remote_error_code_sha256: None,
-                    incomplete_reason: None,
-                    incomplete_reason_sha256: None,
-                    item_status: None,
-                    rule: "finish_reason_unsupported",
-                    field: Some("finish_reason"),
-                });
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "stream_eof",
+                        Some(self.events),
+                        "finish_reason_unsupported",
+                    )
+                    .with_field("finish_reason"),
+                );
                 return Err(Failure::RemoteFailure);
             }
         }
@@ -1221,7 +1060,7 @@ impl ChatCompletions {
     }
 
     pub(super) fn receipt(&self, r: &mut AttemptReceipt, failed: bool) {
-        r.stream_bytes_observed = self.observed;
+        r.stream_bytes_observed = self.frame.observed_bytes() as u64;
         r.event_count = self.events;
         let completed = !failed
             && !self.content.is_empty()

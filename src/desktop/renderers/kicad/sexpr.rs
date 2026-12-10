@@ -6,19 +6,44 @@ use super::geom::tessellate_arc_3pt;
 
 const MAX_NESTING_DEPTH: usize = 512;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum Sexpr<'a> {
     Atom(Cow<'a, str>),
     List(Vec<Sexpr<'a>>),
 }
 
+impl Drop for Sexpr<'_> {
+    fn drop(&mut self) {
+        if let Self::List(items) = self {
+            if items.is_empty() {
+                return;
+            }
+            let mut stack = std::mem::take(items);
+            while let Some(mut node) = stack.pop() {
+                if let Self::List(children) = &mut node {
+                    stack.append(children);
+                }
+            }
+        }
+    }
+}
+
 /// Parse the first root S-expression from `src` without recursion.
 ///
 /// Supports `#` line comments, UTF-8-safe backslash escapes inside quoted
 /// strings, and gracefully closes partial lists when input is truncated.
-#[allow(dead_code)]
 pub fn parse_root<'a>(src: &'a str) -> Option<Sexpr<'a>> {
+    parse_root_inner(src, false).ok()
+}
+
+/// Parse the first root S-expression from `src` without recursion, returning a
+/// descriptive error on empty input, unmatched `)`, or nesting beyond
+/// `MAX_NESTING_DEPTH`. Truncated open lists are closed gracefully.
+pub(crate) fn parse_root_checked<'a>(src: &'a str) -> Result<Sexpr<'a>, String> {
+    parse_root_inner(src, true)
+}
+
+fn parse_root_inner<'a>(src: &'a str, strict: bool) -> Result<Sexpr<'a>, String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -46,10 +71,15 @@ pub fn parse_root<'a>(src: &'a str) -> Option<Sexpr<'a>> {
 
         match bytes[i] {
             b'(' => {
-                i += 1;
                 if stack.len() >= MAX_NESTING_DEPTH {
+                    if strict {
+                        return Err(format!(
+                            "KiCad S-expression nesting depth exceeds limit ({MAX_NESTING_DEPTH})."
+                        ));
+                    }
                     break;
                 }
+                i += 1;
                 stack.push(Vec::new());
             }
             b')' => {
@@ -62,6 +92,8 @@ pub fn parse_root<'a>(src: &'a str) -> Option<Sexpr<'a>> {
                         root = Some(node);
                         break;
                     }
+                } else if strict {
+                    return Err("Unexpected closing `)` in KiCad S-expression.".to_owned());
                 }
             }
             b'"' => {
@@ -104,7 +136,7 @@ pub fn parse_root<'a>(src: &'a str) -> Option<Sexpr<'a>> {
         }
     }
 
-    root
+    root.ok_or_else(|| "File does not contain a valid KiCad S-expression.".to_owned())
 }
 
 fn parse_quoted<'a>(src: &'a str, i: &mut usize) -> Cow<'a, str> {
@@ -169,7 +201,6 @@ fn parse_quoted<'a>(src: &'a str, i: &mut usize) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
-#[allow(dead_code)]
 impl<'a> Sexpr<'a> {
     pub fn as_atom(&self) -> Option<&str> {
         match self {
@@ -183,6 +214,25 @@ impl<'a> Sexpr<'a> {
             Self::List(items) => Some(items.as_slice()),
             Self::Atom(_) => None,
         }
+    }
+
+    /// Return the argument elements of a list node (everything after the leading tag).
+    pub(crate) fn args(&self) -> &[Sexpr<'a>] {
+        self.as_list().and_then(|l| l.get(1..)).unwrap_or(&[])
+    }
+
+    /// Join all atom arguments after the leading tag using `sep`.
+    pub(crate) fn join_arg_atoms(&self, sep: &str) -> String {
+        let mut out = String::new();
+        let mut first = true;
+        for atom in self.args().iter().filter_map(Self::as_atom) {
+            if !first {
+                out.push_str(sep);
+            }
+            first = false;
+            out.push_str(atom);
+        }
+        out
     }
 
     pub fn tag(&self) -> Option<&str> {
@@ -219,6 +269,20 @@ impl<'a> Sexpr<'a> {
         self.as_list()?
             .iter()
             .find(|child| child.tag() == Some(tag))
+    }
+
+    /// Return the full slice of the first child list whose tag equals `tag`.
+    pub(crate) fn child_list_by_tag(&self, tag: &str) -> Option<&[Sexpr<'a>]> {
+        self.as_list()?.iter().skip(1).find_map(|item| {
+            let list = item.as_list()?;
+            (list.first().and_then(Self::as_atom) == Some(tag)).then_some(list)
+        })
+    }
+
+    /// Return the argument slice (elements after the tag) of the first child list matching `tag`.
+    pub(crate) fn child_args_by_tag(&self, tag: &str) -> Option<&[Sexpr<'a>]> {
+        self.child_list_by_tag(tag)
+            .map(|l| l.get(1..).unwrap_or(&[]))
     }
 
     pub fn child_atom(&self, tag: &str) -> Option<&str> {

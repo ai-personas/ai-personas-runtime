@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -351,8 +352,8 @@ impl BenchmarkStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let file_lock = super::state_dir().and_then(|dir| {
-            let _ = crate::platform::create_private_dir_all(&dir);
+        let Some(lock_file) = super::state_dir().and_then(|dir| {
+            crate::platform::create_private_dir_all(&dir).ok()?;
             let lock_path = dir.join("benchmarks.lock");
             let mut opts = OpenOptions::new();
             opts.create(true).read(true).write(true);
@@ -372,14 +373,14 @@ impl BenchmarkStore {
                     _ => return None,
                 }
             }
-        });
+        }) else {
+            return;
+        };
 
         let mut store = Self::load();
         store.record(model_id, tok_per_sec);
 
-        if let Some(lock_file) = file_lock {
-            crate::platform::unlock_file(&lock_file);
-        }
+        crate::platform::unlock_file(&lock_file);
     }
 
     pub fn record(&mut self, model_id: &str, tok_s: f64) {
@@ -404,19 +405,42 @@ impl BenchmarkStore {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let tmp = p.with_file_name(format!("benchmarks.{pid}.{nanos}.tmp"));
-                if fs::write(&tmp, bytes).is_ok() {
-                    if fs::rename(&tmp, &p).is_err() {
-                        #[cfg(windows)]
-                        {
-                            let _ = fs::remove_file(&p);
-                            if fs::rename(&tmp, &p).is_err() {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                if let Ok(mut file) = opts.open(&tmp) {
+                    let write_ok = file
+                        .write_all(&bytes)
+                        .and_then(|()| file.flush())
+                        .and_then(|()| file.sync_all());
+                    drop(file);
+                    if write_ok.is_ok() {
+                        if fs::rename(&tmp, &p).is_err() {
+                            #[cfg(windows)]
+                            {
+                                let _ = fs::remove_file(&p);
+                                if fs::rename(&tmp, &p).is_err() {
+                                    let _ = fs::remove_file(&tmp);
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
                                 let _ = fs::remove_file(&tmp);
                             }
+                        } else {
+                            #[cfg(unix)]
+                            if let Some(parent) = p.parent() {
+                                if let Ok(dir) = fs::File::open(parent) {
+                                    let _ = dir.sync_all();
+                                }
+                            }
                         }
-                        #[cfg(not(windows))]
-                        {
-                            let _ = fs::remove_file(&tmp);
-                        }
+                    } else {
+                        let _ = fs::remove_file(&tmp);
                     }
                 }
             }

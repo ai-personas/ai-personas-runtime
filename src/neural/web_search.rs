@@ -8,7 +8,7 @@ use std::{
     ffi::OsString,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -189,19 +189,44 @@ pub(super) fn run_python_worker(
     crate::platform::configure_no_window(&mut cmd);
     crate::platform::configure_process_group(&mut cmd);
 
+    struct ChildGuard {
+        child: Child,
+        reaped: bool,
+    }
+    impl ChildGuard {
+        fn new(child: Child) -> Self {
+            Self {
+                child,
+                reaped: false,
+            }
+        }
+        fn kill_and_wait(&mut self) {
+            if !self.reaped {
+                crate::platform::kill_process_tree(&mut self.child);
+                let _ = self.child.wait();
+                self.reaped = true;
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => ChildGuard::new(c),
         Err(err) => return Ok(Err(format!("Could not launch python worker: {err}"))),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = child.child.stdin.take() {
         let payload = stdin_payload.to_vec();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&payload);
         });
     }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.child.stdout.take();
+    let stderr_pipe = child.child.stderr.take();
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
@@ -224,17 +249,16 @@ pub(super) fn run_python_worker(
 
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.child.try_wait()? {
+            child.reaped = true;
             break Ok(status);
         }
         if stopped() {
-            crate::platform::kill_process_tree(&mut child);
-            let _ = child.wait();
+            child.kill_and_wait();
             break Err("cancelled".to_owned());
         }
         if started.elapsed() >= timeout {
-            crate::platform::kill_process_tree(&mut child);
-            let _ = child.wait();
+            child.kill_and_wait();
             break Err(format!("timed out after {}s", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(80));

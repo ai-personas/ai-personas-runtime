@@ -33,7 +33,6 @@ struct CachedOverviewMember {
     my_outcomes: usize,
     my_deliveries: usize,
     has_eval: bool,
-    basis_code: &'static str,
     basis_label: &'static str,
     drives: Vec<(String, f64, Option<f64>)>,
     drives_full_tip: String,
@@ -44,7 +43,7 @@ struct CachedOverviewMember {
 struct OverviewWorkCache {
     work: String,
     generation: u64,
-    events_len: usize,
+    amendments_len: usize,
     brief: String,
     brief_excerpt: String,
     brief_truncated: bool,
@@ -235,15 +234,12 @@ fn paint_overview_spectrum(ui: &mut Ui, segments: &[(usize, Color32, &str)], hei
             cursor_x = x1 + gap;
         }
     }
-    let tip = segments
-        .iter()
-        .map(|(n, _, label)| {
-            let pct = ((*n as f64) * 100.0_f64 / (total as f64)).round() as u64;
-            format!("{label}: {n} ({pct}%)")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    resp.on_hover_text(tip);
+    resp.on_hover_ui(|ui| {
+        for &(n, _, label) in segments {
+            let pct = ((n as f64) * 100.0_f64 / (total as f64)).round() as u64;
+            ui.label(format!("{label}: {n} ({pct}%)"));
+        }
+    });
 }
 
 pub(super) fn repeated_file_names(files: &[Value]) -> BTreeSet<&str> {
@@ -271,21 +267,20 @@ pub(super) fn source_file_link(
 ) -> Option<(String, String)> {
     let name = file["name"].as_str()?;
     let reference = file["reference"].as_str()?;
-    let p = theme::palette(ui);
     let (tag, tag_color) = widgets::format_pill(name);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0_f32;
-        theme::glyph(ui, Icon::Files, p.ink(tag_color));
         theme::badge(ui, tag, tag_color);
         let prev_wrap = ui.style().wrap_mode;
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        let link = ui
-            .link(name)
-            .on_hover_text(format!("{name}\n{reference}\n{source}"));
+        let link = ui.link(name).on_hover_ui(|ui| {
+            ui.label(format!("{name}\n{reference}\n{source}"));
+        });
         ui.style_mut().wrap_mode = prev_wrap;
         if let Some(bytes) = file["bytes"].as_u64() {
-            ui.small(size(bytes))
-                .on_hover_text(counted(bytes, "byte", "bytes"));
+            ui.small(size(bytes)).on_hover_ui(|ui| {
+                ui.label(counted(bytes, "byte", "bytes"));
+            });
         }
         if repeated.contains(name) {
             if let Some(digest) = reference.strip_prefix("object:").and_then(|s| s.get(..10)) {
@@ -326,11 +321,16 @@ impl App {
         &self,
         ctx: &egui::Context,
     ) -> Arc<HashMap<String, (&'static str, Color32)>> {
-        let cache_id = egui::Id::new(("overview-asset-format-cache", &self.root));
+        let cache_id = egui::Id::new("overview-asset-format-cache");
         let version = self.snapshot.assets_version;
         let len = self.snapshot.assets.len();
-        if let Some(cached) = ctx.data(|d| d.get_temp::<AssetFormatCache>(cache_id)) {
-            if cached.assets_version == version && cached.assets_len == len {
+        if let Some((cached_root, cached)) =
+            ctx.data(|d| d.get_temp::<(PathBuf, AssetFormatCache)>(cache_id))
+        {
+            if cached_root == self.root
+                && cached.assets_version == version
+                && cached.assets_len == len
+            {
                 return cached.by_ref;
             }
         }
@@ -348,36 +348,44 @@ impl App {
         ctx.data_mut(|d| {
             d.insert_temp(
                 cache_id,
-                AssetFormatCache {
-                    assets_version: version,
-                    assets_len: len,
-                    by_ref: Arc::clone(&by_ref),
-                },
+                (
+                    self.root.clone(),
+                    AssetFormatCache {
+                        assets_version: version,
+                        assets_len: len,
+                        by_ref: Arc::clone(&by_ref),
+                    },
+                ),
             );
         });
         by_ref
     }
 
     fn overview_work_cache(&self, ctx: &egui::Context) -> Arc<OverviewWorkCache> {
-        let cache_id = egui::Id::new(("activity-overview-cache", &self.root));
+        let cache_id = egui::Id::new("activity-overview-cache");
         let generation = self.home_index.generation;
-        let events_len = self.events.len();
-        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<OverviewWorkCache>>(cache_id)) {
-            if cached.work == self.work
+        let record_ref = self
+            .records("work")
+            .iter()
+            .find(|r| r["body"]["id"] == self.work);
+        let amendments_len = record_ref
+            .and_then(|r| r["body"]["amendments"].as_array())
+            .map_or(0, Vec::len);
+        if let Some((cached_root, cached)) =
+            ctx.data(|d| d.get_temp::<(PathBuf, Arc<OverviewWorkCache>)>(cache_id))
+        {
+            if cached_root == self.root
+                && cached.work == self.work
                 && cached.generation == generation
-                && cached.events_len == events_len
+                && cached.amendments_len == amendments_len
             {
                 return cached;
             }
         }
 
         let brief = self.task_title().to_owned();
-        let brief_excerpt = excerpt(&brief, 180);
+        let brief_excerpt = document::excerpt(&brief, 180);
         let brief_truncated = brief.chars().count() > 180;
-        let record_ref = self
-            .records("work")
-            .iter()
-            .find(|r| r["body"]["id"] == self.work);
         let ended = record_ref.is_some_and(|r| r["body"]["phase"] == "dissolved");
         let social = record_ref.is_some_and(|r| r["body"]["kind"] == "social");
         let original_files = record_ref.is_some_and(|r| {
@@ -627,7 +635,7 @@ impl App {
             let (reason_1col, reason_2col) = if reason.is_empty() {
                 (String::new(), String::new())
             } else {
-                (excerpt(reason, 220), excerpt(reason, 112))
+                (document::excerpt(reason, 220), document::excerpt(reason, 112))
             };
             let idle_state =
                 (!live_state_actors.contains(person)).then(|| self.persona_state(person));
@@ -640,7 +648,6 @@ impl App {
                 my_outcomes,
                 my_deliveries,
                 has_eval: live_eval.is_some(),
-                basis_code,
                 basis_label,
                 drives,
                 drives_full_tip,
@@ -669,7 +676,7 @@ impl App {
         let built = Arc::new(OverviewWorkCache {
             work: self.work.clone(),
             generation,
-            events_len,
+            amendments_len,
             brief,
             brief_excerpt,
             brief_truncated,
@@ -693,7 +700,7 @@ impl App {
             requester_sigils,
             deliveries,
         });
-        ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&built)));
+        ctx.data_mut(|d| d.insert_temp(cache_id, (self.root.clone(), Arc::clone(&built))));
         built
     }
 
@@ -810,20 +817,14 @@ impl App {
                         theme::badge(ui, "Open", theme::GREEN);
                     }
                     // Human vs Autonomous clarity readout matching W1/W2/W5 scoped urgent contract
-                    let (crest_r, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(17.0_f32), egui::Sense::hover());
                     if urgent_human > 0 {
-                        paint_human_crest(ui, crest_r, theme::ACCENT, true);
                         let req_fill = widgets::dual_wash(p, dark, theme::ACCENT);
                         let req_ink = p.ink_on(theme::ACCENT, req_fill);
                         let req_btn = egui::Button::new(
-                            RichText::new(counted(
-                                urgent_human as u64,
-                                "needs you",
-                                "need you",
-                            ))
-                            .size(11.5_f32)
-                            .strong()
+                            design::semibold(
+                                counted(urgent_human as u64, "needs you", "need you"),
+                                11.5_f32,
+                            )
                             .color(req_ink),
                         )
                         .small()
@@ -833,15 +834,20 @@ impl App {
                             widgets::dual_border(p, dark, theme::ACCENT),
                         ))
                         .corner_radius(5);
-                        let tip = format!(
-                            "{} · {}",
-                            counted(open_requests_count as u64, "open request", "open requests"),
-                            counted(paused_count as u64, "paused hold", "paused holds"),
-                        );
                         if ui
                             .add(req_btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(tip)
+                            .on_hover_ui(|ui| {
+                                ui.label(format!(
+                                    "{} · {}",
+                                    counted(
+                                        open_requests_count as u64,
+                                        "open request",
+                                        "open requests"
+                                    ),
+                                    counted(paused_count as u64, "paused hold", "paused holds"),
+                                ));
+                            })
                             .clicked()
                         {
                             if open_requests_count > 0 {
@@ -851,16 +857,16 @@ impl App {
                             }
                         }
                     } else if unreviewed_deliveries > 0 {
-                        paint_human_crest(ui, crest_r, theme::BLUE, true);
                         let rev_fill = widgets::dual_wash(p, dark, theme::BLUE);
                         let rev_ink = p.ink_on(theme::BLUE, rev_fill);
                         let rev_btn = egui::Button::new(
-                            RichText::new(format!(
-                                "{} awaiting review",
-                                counted(unreviewed_deliveries as u64, "delivery", "deliveries")
-                            ))
-                            .size(11.5_f32)
-                            .strong()
+                            design::semibold(
+                                format!(
+                                    "{} awaiting review",
+                                    counted(unreviewed_deliveries as u64, "delivery", "deliveries")
+                                ),
+                                11.5_f32,
+                            )
                             .color(rev_ink),
                         )
                         .small()
@@ -879,7 +885,6 @@ impl App {
                             open_first_unreviewed = true;
                         }
                     } else if active_human_roles > 0 {
-                        paint_human_crest(ui, crest_r, theme::BLUE, true);
                         compact_pill(
                             ui,
                             &format!(
@@ -891,7 +896,6 @@ impl App {
                             "Active human operator roles declared on this activity",
                         );
                     } else {
-                        paint_human_crest(ui, crest_r, TEAL, false);
                         compact_pill(
                             ui,
                             "Autonomous run · no human blockers",
@@ -913,7 +917,7 @@ impl App {
                 );
                 if cache.brief_truncated {
                     ui.collapsing("Read full brief", |ui| {
-                        ui.add(egui::Label::new(&cache.brief).wrap());
+                        document::markdown(ui, &cache.brief);
                     });
                 }
 
@@ -922,24 +926,71 @@ impl App {
                     if focus_files {
                         ui.scroll_to_cursor(Some(egui::Align::Min));
                     }
-                    ui.strong("Files in the original brief");
+                    ui.label(design::semibold("Files in the original brief", 15.0_f32).color(p.text));
                     ui.add_space(2.0_f32);
                     self.source_file_links(ui, &cache.brief_materials, &cache.brief_source);
                 }
 
                 if outcomes_total > 0 {
                     ui.add_space(6.0_f32);
-                    paint_overview_spectrum(
-                        ui,
-                        &[
-                            (cache.outcomes_gap, theme::ACCENT, "Needs follow-through"),
-                            (cache.outcomes_active, TEAL, "Active with participant"),
-                            (cache.outcomes_complete, PURPLE, "Complete"),
-                        ],
-                        5.0_f32,
-                    );
-                }
-                if cache.outcomes_withdrawn > 0 {
+                    egui::Sides::new()
+                        .height(16.0_f32)
+                        .shrink_left()
+                        .spacing(10.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                paint_overview_spectrum(
+                                    ui,
+                                    &[
+                                        (cache.outcomes_gap, theme::ACCENT, "Needs follow-through"),
+                                        (cache.outcomes_active, TEAL, "Active with participant"),
+                                        (cache.outcomes_complete, PURPLE, "Complete"),
+                                    ],
+                                    6.0_f32,
+                                );
+                            },
+                            |ui| {
+                                let mut job = egui::text::LayoutJob::default();
+                                let mut sep = false;
+                                let mut push_count = |n: usize, lbl: &str, col: Color32| {
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    if sep {
+                                        job.append(
+                                            " · ",
+                                            0.0_f32,
+                                            egui::TextFormat {
+                                                font_id: egui::FontId::monospace(10.5_f32),
+                                                color: p.muted,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                    sep = true;
+                                    job.append(
+                                        &format!("{n} {lbl}"),
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::monospace(10.5_f32),
+                                            color: col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                };
+                                push_count(cache.outcomes_gap, "gap", p.ink(theme::ACCENT));
+                                push_count(cache.outcomes_active, "active", p.ink(TEAL));
+                                push_count(cache.outcomes_complete, "complete", p.ink(PURPLE));
+                                push_count(cache.outcomes_withdrawn, "withdrawn", p.muted);
+                                ui.add(
+                                    egui::Label::new(job)
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                );
+                            },
+                        );
+                } else if cache.outcomes_withdrawn > 0 {
                     ui.add_space(3.0_f32);
                     ui.label(
                         RichText::new(format!(
@@ -1024,10 +1075,12 @@ impl App {
         ui.add_space(10.0_f32);
         self.brief_amendments(ui, &cache, focus_files);
 
-        if !cache.open_requests.is_empty() {
-            let mut open_request = None;
-            {
-                let active_in_work = collect_active_in_work(self, &self.work);
+        let mut open_request = None;
+        let mut open_person_id = None;
+        let mut open_lab_id = None;
+        {
+            let active_in_work = collect_active_in_work(self, &self.work);
+            if !cache.open_requests.is_empty() {
                 let needs_card = egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(
@@ -1047,9 +1100,7 @@ impl App {
                             );
                             paint_human_crest(ui, crest_r, theme::ACCENT, true);
                             ui.label(
-                                RichText::new("Needs from you")
-                                    .size(15.0_f32)
-                                    .strong()
+                                design::semibold("Needs from you", 15.0_f32)
                                     .color(p.ink(theme::ACCENT)),
                             );
                             compact_pill(
@@ -1092,8 +1143,7 @@ impl App {
                                     }
                                 }
                                 ui.label(
-                                    RichText::new(self.label(requester))
-                                        .strong()
+                                    design::semibold(self.label(requester), 15.0_f32)
                                         .color(p.ink(self.color(requester))),
                                 );
                                 let prev_wrap = ui.style().wrap_mode;
@@ -1107,18 +1157,8 @@ impl App {
                                 }
                                 ui.label(RichText::new("→").color(p.muted));
                                 if let Some(who) = r.claimed_by.as_deref() {
-                                    let (hc, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(16.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    paint_human_crest(ui, hc, TEAL, true);
                                     ui.weak(format!("Taken by {who}"));
                                 } else {
-                                    let (hc, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(16.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    paint_human_crest(ui, hc, theme::ACCENT, true);
                                     compact_pill(
                                         ui,
                                         "Awaiting human",
@@ -1138,17 +1178,9 @@ impl App {
                     p,
                     dark,
                 );
+                ui.add_space(10.0_f32);
             }
-            if let Some(id) = open_request {
-                self.show_human_request(&id);
-            }
-            ui.add_space(10.0_f32);
-        }
 
-        let mut open_person_id = None;
-        let mut open_lab_id = None;
-        {
-            let active_in_work = collect_active_in_work(self, &self.work);
             section(
                 ui,
                 "People on this activity",
@@ -1164,11 +1196,7 @@ impl App {
             };
             let columns = columns.min(cache.members.len().max(1));
             let base_spacing_x = ui.spacing().item_spacing.x;
-            let drive_limit = if columns >= 2 && ui.available_width() < 740.0_f32 {
-                2
-            } else {
-                3
-            };
+            let drive_limit = 2usize;
             for row in cache.members.chunks(columns) {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0_f32;
@@ -1191,7 +1219,6 @@ impl App {
                             let my_outcomes = member.my_outcomes;
                             let my_deliveries = member.my_deliveries;
                             let has_eval = member.has_eval;
-                            let basis_code = member.basis_code;
                             let basis_label = member.basis_label;
                             let drives = &member.drives;
                             let person_card = egui::Frame::new()
@@ -1220,7 +1247,9 @@ impl App {
                                         }
                                         if av_resp
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(format!("Open {name} profile"))
+                                            .on_hover_ui(|ui| {
+                                                ui.label(format!("Open {name} profile"));
+                                            })
                                             .clicked()
                                         {
                                             open_person_id = Some(person.to_owned());
@@ -1248,63 +1277,49 @@ impl App {
                                             ui.style_mut().wrap_mode = prev_wrap;
                                         });
                                     });
-                                    if epoch > 0 || has_eval || my_outcomes > 0 || my_deliveries > 0 {
+                                    let show_meta_row = epoch > 0
+                                        || has_eval
+                                        || my_outcomes > 0
+                                        || my_deliveries > 0;
+                                    if show_meta_row {
                                         ui.add_space(5.0_f32);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing =
-                                                egui::vec2(5.0_f32, 3.0_f32);
-                                            if epoch > 0 {
+                                                egui::vec2(6.0_f32, 3.0_f32);
+                                            if epoch > 1 {
                                                 compact_pill(
                                                     ui,
                                                     &format!("E{epoch}"),
                                                     color,
                                                     true,
-                                                    &format!("Active character epoch {epoch}"),
+                                                    "Active character epoch",
                                                 );
                                             }
-                                            if has_eval {
-                                                let basis_short = if basis_code == "contextual" {
-                                                    "Contextual"
-                                                } else {
-                                                    basis_label
-                                                };
-                                                let basis_color = if basis_code == "contextual" {
-                                                    TEAL
-                                                } else {
-                                                    p.muted
-                                                };
-                                                compact_pill(
-                                                    ui,
-                                                    basis_short,
-                                                    basis_color,
-                                                    false,
-                                                    basis_label,
-                                                );
-                                            }
-                                            if my_outcomes > 0 {
-                                                compact_pill(
-                                                    ui,
-                                                    &counted(
-                                                        my_outcomes as u64,
-                                                        "outcome",
-                                                        "outcomes",
-                                                    ),
-                                                    theme::BLUE,
-                                                    false,
-                                                    "Outcomes owned by this persona",
-                                                );
-                                            }
-                                            if my_deliveries > 0 {
-                                                compact_pill(
-                                                    ui,
-                                                    &counted(
+                                            let stats_text = match (my_outcomes > 0, my_deliveries > 0) {
+                                                (true, true) => Some(format!(
+                                                    "{} · {}",
+                                                    counted(my_outcomes as u64, "outcome", "outcomes"),
+                                                    counted(
                                                         my_deliveries as u64,
                                                         "delivery",
-                                                        "deliveries",
+                                                        "deliveries"
                                                     ),
-                                                    theme::GREEN,
-                                                    false,
-                                                    "Packages delivered by this persona",
+                                                )),
+                                                (true, false) => Some(counted(
+                                                    my_outcomes as u64,
+                                                    "outcome",
+                                                    "outcomes",
+                                                )),
+                                                (false, true) => Some(counted(
+                                                    my_deliveries as u64,
+                                                    "delivery",
+                                                    "deliveries",
+                                                )),
+                                                (false, false) => None,
+                                            };
+                                            if let Some(st) = stats_text {
+                                                ui.label(
+                                                    RichText::new(st).size(11.0_f32).color(p.muted),
                                                 );
                                             }
                                             if epoch > 0 || has_eval {
@@ -1313,9 +1328,11 @@ impl App {
                                                     Some(egui::TextWrapMode::Extend);
                                                 if ui
                                                     .link(RichText::new("Mind →").size(11.5_f32))
-                                                    .on_hover_text(
-                                                        "Inspect live character network in Character Lab",
-                                                    )
+                                                    .on_hover_ui(|ui| {
+                                                        ui.label(format!(
+                                                            "Inspect character network in Character Lab ({basis_label})"
+                                                        ));
+                                                    })
                                                     .clicked()
                                                 {
                                                     open_lab_id = Some(person.to_owned());
@@ -1383,7 +1400,9 @@ impl App {
                 ui.add_space(6.0_f32);
             }
         }
-        if let Some(person) = open_person_id {
+        if let Some(id) = open_request {
+            self.show_human_request(&id);
+        } else if let Some(person) = open_person_id {
             self.show_person(&person);
         } else if let Some(person) = open_lab_id {
             self.persona = person;
@@ -1395,7 +1414,7 @@ impl App {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
         ui.horizontal(|ui| {
-            ui.strong("Delivered work");
+            ui.label(design::semibold("Delivered work", 16.0_f32).color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !cache.deliveries.is_empty()
                     && ui
@@ -1465,12 +1484,7 @@ impl App {
                     }
                     let revision = amendment.revision.as_deref();
                     ui.horizontal_wrapped(|ui| {
-                        let (crest_r, _) = ui.allocate_exact_size(
-                            egui::Vec2::splat(16.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        paint_human_crest(ui, crest_r, theme::ACCENT, false);
-                        ui.strong(amendment.author.as_str());
+                        ui.label(design::semibold(amendment.author.as_str(), 15.0_f32).color(p.text));
                         compact_pill(ui, "Operator", theme::ACCENT, false, "Human brief amendment");
                         if let Some(when) = amendment.when.as_deref() {
                             ui.small(when);
@@ -1487,7 +1501,10 @@ impl App {
                             }
                         }
                     });
-                    ui.add(egui::Label::new(amendment.text.as_str()).wrap());
+                    if !amendment.text.trim().is_empty() {
+                        ui.add_space(2.0_f32);
+                        document::message_markdown(ui, amendment.text.as_str());
+                    }
                     let source = revision.unwrap_or(cache.amendments_current_handle.as_str());
                     if let Some((reference, name)) =
                         source_file_links(ui, &amendment.attachments, source)
@@ -1612,24 +1629,6 @@ impl App {
                         if !hover.is_empty() {
                             med_resp.on_hover_text(hover);
                         }
-                    } else {
-                        let (icon_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(16.0_f32, 22.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        theme::paint_icon(
-                            ui.painter(),
-                            egui::Rect::from_center_size(
-                                icon_rect.center(),
-                                egui::vec2(16.0_f32, 16.0_f32),
-                            ),
-                            Icon::Files,
-                            p.ink(if accepted_without_checks {
-                                theme::BLUE
-                            } else {
-                                TEAL
-                            }),
-                        );
                     }
                     ui.add(
                         egui::Label::new(design::safe_display(s(b, "title"), 19.5_f32, p.text))
@@ -1706,9 +1705,7 @@ impl App {
                             (!deliv_work.is_empty()).then_some(deliv_work),
                         );
                         ui.label(
-                            RichText::new(self.label(owner))
-                                .small()
-                                .strong()
+                            design::semibold(self.label(owner), theme::SMALL_TEXT)
                                 .color(p.ink(self.color(owner))),
                         );
                     } else {
@@ -1739,7 +1736,7 @@ impl App {
                     let activity = self.work_name(s(b, "work"));
                     ui.add(
                         egui::Label::new(
-                            RichText::new(excerpt(&activity, 100))
+                            RichText::new(document::excerpt(&activity, 100))
                                 .small()
                                 .color(p.muted),
                         )
@@ -1750,15 +1747,18 @@ impl App {
                 let supported_use = s(b, "supported_use").trim();
                 if !supported_use.is_empty() {
                     ui.add_space(4.0_f32);
-                    ui.add(egui::Label::new(supported_use).wrap());
+                    document::message_markdown(ui, supported_use);
                 }
                 if let Some(first) = gaps.first().and_then(Value::as_str) {
                     ui.add_space(2.0_f32);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("Open at issue · {}", excerpt(first, 190)))
-                                .small()
-                                .color(p.muted),
+                            RichText::new(format!(
+                                "Open at issue · {}",
+                                document::excerpt(first, 190)
+                            ))
+                            .small()
+                            .color(p.muted),
                         )
                         .wrap(),
                     )
@@ -1825,10 +1825,11 @@ fn compact_pill(ui: &mut Ui, text: &str, color: Color32, monospace: bool, hint: 
         .corner_radius(5)
         .show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            let mut rt = RichText::new(text).size(11.0_f32).color(ink);
-            if monospace {
-                rt = rt.monospace().strong();
-            }
+            let rt = if monospace {
+                design::mono_bold(text, 11.0_f32).color(ink)
+            } else {
+                design::medium(text, 11.0_f32).color(ink)
+            };
             ui.add(egui::Label::new(rt).selectable(false));
         })
         .response
@@ -2011,11 +2012,18 @@ fn bipolar_stance_chip(ui: &mut Ui, axis: &str, value: f64, delta: Option<f64>) 
         );
     }
 
-    let hover = match delta {
-        Some(d) if d.is_finite() => format!(
-            "{axis}: {clamped:+.2} ({d:+.2} vs baseline)\nBipolar inclination scale: -1.00 to +1.00"
-        ),
-        _ => format!("{axis}: {clamped:+.2}\nBipolar inclination scale: -1.00 to +1.00"),
-    };
-    resp.on_hover_text(hover);
+    resp.on_hover_ui(|ui| {
+        match delta {
+            Some(d) if d.is_finite() => {
+                ui.label(format!(
+                    "{axis}: {clamped:+.2} ({d:+.2} vs baseline)\nBipolar inclination scale: -1.00 to +1.00"
+                ));
+            }
+            _ => {
+                ui.label(format!(
+                    "{axis}: {clamped:+.2}\nBipolar inclination scale: -1.00 to +1.00"
+                ));
+            }
+        }
+    });
 }

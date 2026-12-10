@@ -23,7 +23,6 @@ struct TargetLabels {
     return_label: String,
     subtitle: String,
     loading_label: String,
-    event_tag: String,
     received_notice_label: String,
     no_full_notice_label: String,
 }
@@ -32,9 +31,8 @@ impl TargetLabels {
     fn for_seq(seq: i64) -> Self {
         Self {
             return_label: format!("← Response at #{seq}"),
-            subtitle: format!("Activity record · Event #{seq}"),
+            subtitle: format!("Event #{seq}"),
             loading_label: format!("Loading response record for event #{seq}…"),
-            event_tag: format!("EVENT #{seq}"),
             received_notice_label: format!("Received notice #{seq}"),
             no_full_notice_label: format!("No full notice #{seq} in its inbox"),
         }
@@ -86,7 +84,7 @@ struct CachedFollowingRow {
 
 struct LoadedReport {
     raw: Value,
-    hue: Color32,
+    response_json: Option<String>,
     proposed_header: Option<CachedChoiceHeader>,
     cited_rows: Option<Vec<CachedCitedRow>>,
     inbox_heading: String,
@@ -97,8 +95,7 @@ struct LoadedReport {
 }
 
 impl LoadedReport {
-    fn from_value(raw: Value) -> Self {
-        let hue = persona_color(s(&raw, "persona"));
+    fn from_value(raw: Value, response_json: Option<String>) -> Self {
         let proposed_header = raw["proposed"]
             .is_object()
             .then(|| CachedChoiceHeader::from_row(&raw["proposed"]));
@@ -210,7 +207,7 @@ impl LoadedReport {
             .unwrap_or_default();
         Self {
             raw,
-            hue,
+            response_json,
             proposed_header,
             cited_rows,
             inbox_heading,
@@ -284,13 +281,33 @@ impl Reader {
         let (ctx, root, t) = (ctx.clone(), root.to_owned(), self.target.clone());
         std::thread::spawn(move || {
             let result = data::open(&root)
-                .and_then(|db| ai_personas::neural::live::rejected_decision(&db, t.seq))
+                .and_then(|db| {
+                    let r = ai_personas::neural::live::rejected_decision(&db, t.seq)?;
+                    let response_json = r["records"]["response"]
+                        .as_str()
+                        .and_then(|h| h.strip_prefix("object:"))
+                        .and_then(|digest| ai_personas::neural::store::bytes(&db, digest).ok())
+                        .and_then(|bytes| {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                                serde_json::to_string_pretty(&parsed).ok()
+                            } else {
+                                String::from_utf8(bytes).ok()
+                            }
+                        })
+                        .or_else(|| {
+                            r["proposed"]
+                                .is_object()
+                                .then(|| serde_json::to_string_pretty(&r["proposed"]).ok())
+                                .flatten()
+                        });
+                    Ok((r, response_json))
+                })
                 .map_err(|e| e.to_string())
-                .and_then(|r| {
+                .and_then(|(r, response_json)| {
                     if r["source"] != t.source || r["invocation"] != t.call || r["work"] != t.work {
                         Err("The recorded notice changed. Reopen it from the timeline.".into())
                     } else {
-                        Ok(LoadedReport::from_value(r))
+                        Ok(LoadedReport::from_value(r, response_json))
                     }
                 });
             let _ = tx.send(result);
@@ -320,7 +337,7 @@ impl Reader {
             None
         }
     }
-    fn draw(&mut self, ui: &mut Ui, app: &App) -> Option<Action> {
+    fn draw(&self, ui: &mut Ui, app: &App, page: &mut Page) -> Option<Action> {
         let seq = self.target.seq;
         let p = theme::palette(ui);
         let mut action = None;
@@ -329,13 +346,6 @@ impl Reader {
                 return Some(Action::Back);
             }
             ui.add_space(4.0_f32);
-        }
-        if let Some(Ok(loaded)) = &self.report {
-            if self.heading_gen != Some(app.home_index.generation) {
-                let person = app.label(s(&loaded.raw, "persona"));
-                self.heading = format!("{person}’s rejected response");
-                self.heading_gen = Some(app.home_index.generation);
-            }
         }
         let Some(result) = &self.report else {
             ui.add_space(6.0_f32);
@@ -369,40 +379,11 @@ impl Reader {
             }
         };
         let r = &loaded.raw;
-        let persona_id = s(r, "persona");
-        let hue = loaded.hue;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0_f32;
-            let (sig_rect, _) =
-                ui.allocate_exact_size(egui::Vec2::splat(28.0_f32), egui::Sense::hover());
-            app.paint_persona_sigil(ui, sig_rect, persona_id, Some(self.target.work.as_str()));
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    ui.label(
-                        RichText::new(&self.heading)
-                            .size(15.5_f32)
-                            .strong()
-                            .color(p.ink(hue)),
-                    );
-                    design::pill_tag(ui, &self.labels.event_tag, theme::CORAL, true, false);
-                });
-                ui.label(
-                    RichText::new(
-                        "The provider returned a response. The runtime did not adopt it.",
-                    )
-                    .size(theme::SMALL_TEXT)
-                    .color(p.muted),
-                );
-            });
-        });
-        ui.add_space(8.0_f32);
         let following_count = loaded.following_count;
         design::segmented_tabs(
             ui,
             ("refusal-tabs", seq),
-            &mut self.page,
+            page,
             &[
                 (Page::Response, "Proposal", None),
                 (Page::Input, "Input & citations", None),
@@ -412,16 +393,15 @@ impl Reader {
         );
         ui.add_space(8.0_f32);
         egui::ScrollArea::vertical()
-            .id_salt(("refusal-page", seq, self.page as u8))
+            .id_salt(("refusal-page", seq, *page as u8))
             .auto_shrink([false, false])
-            .show(ui, |ui| match self.page {
+            .show(ui, |ui| match *page {
                 Page::Response => {
                     let p = theme::palette(ui);
                     let dark = ui.visuals().dark_mode;
                     let wash = p.wash(theme::CORAL);
                     let border = p.border_for(theme::CORAL);
                     let label_ink = p.ink_on(theme::CORAL, wash);
-                    let body_ink = p.ink_on(p.text, wash);
                     let reason_resp = egui::Frame::new()
                         .fill(wash)
                         .stroke(Stroke::new(1.0_f32, border))
@@ -431,10 +411,10 @@ impl Reader {
                             ui.set_width(ui.available_width());
                             ui.label(design::caption("Runtime’s reason", label_ink));
                             ui.add_space(3.0_f32);
-                            ui.add(
-                                egui::Label::new(RichText::new(s(r, "reason")).color(body_ink))
-                                    .wrap(),
-                            );
+                            let reason = s(r, "reason");
+                            if !reason.trim().is_empty() {
+                                document::message_markdown(ui, reason);
+                            }
                         })
                         .response;
                     design::specimen_card_chrome(
@@ -460,6 +440,14 @@ impl Reader {
                             }
                         } else {
                             ui.label("No unambiguous response object. Inspect the original bytes below.");
+                        }
+                        if let Some(pretty) = &loaded.response_json {
+                            ui.add_space(6.0_f32);
+                            egui::CollapsingHeader::new("Formatted JSON")
+                                .id_salt(("refusal-response-json", seq, s(r, "invocation")))
+                                .show(ui, |ui| {
+                                    document::code(ui, pretty, "json");
+                                });
                         }
                         ui.add_space(6.0_f32);
                         design::divider_h(ui);
@@ -500,7 +488,7 @@ impl Reader {
                     });
                     ui.add_space(8.0_f32);
                     panel_card(ui, None, |ui| {
-                        ui.strong(&loaded.inbox_heading);
+                        ui.label(design::semibold(&loaded.inbox_heading, 14.0_f32).color(p.text));
                         ui.add_space(3.0_f32);
                         if let (Some(heading), Some(rows)) =
                             (&loaded.selected_heading, &loaded.selected_rows)
@@ -509,7 +497,12 @@ impl Reader {
                             for row in rows {
                                 ui.horizontal_wrapped(|ui| {
                                     if let Some(path) = &row.path {
-                                        hover_str(ui.strong(path), &row.reference);
+                                        hover_str(
+                                            ui.label(
+                                                design::mono_bold(path, 13.0_f32).color(p.text),
+                                            ),
+                                            &row.reference,
+                                        );
                                     } else {
                                         let brief = row.brief.as_deref().unwrap_or(&row.reference);
                                         hover_str(ui.code(brief), &row.reference);
@@ -572,7 +565,10 @@ impl Reader {
                         ui.add_space(8.0_f32);
                         if let Some(gap) = row["unavailable"].as_str() {
                             panel_card(ui, None, |ui| {
-                                ui.strong("Later response unavailable");
+                                ui.label(
+                                    design::semibold("Later response unavailable", 14.0_f32)
+                                        .color(p.text),
+                                );
                                 muted_note(ui, gap);
                             });
                             continue;
@@ -663,8 +659,9 @@ fn choices(
     detail: bool,
     invocation: &str,
 ) {
+    let p = theme::palette(ui);
     ui.horizontal_wrapped(|ui| {
-        ui.strong(&header.status_title);
+        ui.label(design::semibold(&header.status_title, 14.0_f32).color(p.text));
         ui.label(&header.next_label);
     });
     if let Some(ops) = row["operations"].as_array() {
@@ -685,9 +682,9 @@ fn choices(
     }
     resources::show(ui, row, invocation);
     if detail {
-        if let Some(text) = row["next_step"].as_str() {
+        if let Some(text) = row["next_step"].as_str().filter(|t| !t.trim().is_empty()) {
             ui.add_space(4.);
-            ui.label(text);
+            document::message_markdown(ui, text);
         }
     }
 }
@@ -787,61 +784,32 @@ impl App {
         let mut r = self.rejection.take().unwrap();
         let checked = r.poll();
         let mut open = true;
-        let mut action = None;
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let scrim_id = egui::Id::new("refused-response-scrim");
-        let win_id = egui::Id::new("refused-response");
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        if scrim_resp.clicked() && !popup_open_before && !egui::Popup::is_any_open(ctx) {
-            open = false;
+        if let Some(Ok(loaded)) = &r.report {
+            if r.heading_gen != Some(self.home_index.generation) {
+                let person = self.label(s(&loaded.raw, "persona"));
+                r.heading = format!("{person}’s rejected response");
+                r.heading_gen = Some(self.home_index.generation);
+            }
         }
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let viewport = ctx.content_rect().shrink(14.0_f32);
-        let bounds = viewport.size().max(egui::vec2(1.0_f32, 1.0_f32));
-        let default_size = egui::vec2(600.0_f32, 500.0_f32).min(bounds);
-        let min_size = egui::vec2(300.0_f32, 220.0_f32).min(bounds);
-        let window_frame = egui::Frame::new()
-            .fill(p.canvas)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(16, 14))
-            .shadow(p.elevated_shadow());
-        egui::Window::new("Response record")
-            .id(win_id)
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(true)
-            .constrain_to(viewport)
-            .frame(window_frame)
-            .default_size(default_size)
-            .default_pos(viewport.center() - default_size * 0.5_f32)
-            .min_size(min_size)
-            .max_size(bounds)
-            .show(ctx, |ui| {
-                if design::sheet_header_bar(
-                    ui,
-                    "Response record",
-                    Some(r.labels.subtitle.as_str()),
-                    true,
-                ) {
-                    open = false;
-                }
-                action = r.draw(ui, self);
-            });
-        if !self.workspace_find.open
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && !ctx.wants_keyboard_input()
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            open = false;
-        }
+        let header_title = if r.heading.is_empty() {
+            "Rejected response"
+        } else {
+            r.heading.as_str()
+        };
+        let allow_dismiss = !self.workspace_find.open;
+        let spec = design::ModalSheetSpec::new("refused-response", "Rejected response")
+            .header_title(header_title)
+            .subtitle(&r.labels.subtitle)
+            .chrome(design::ModalChrome::None)
+            .default_size(egui::vec2(600.0_f32, 500.0_f32))
+            .min_size(egui::vec2(300.0_f32, 220.0_f32))
+            .close_on_scrim(allow_dismiss)
+            .close_on_escape(allow_dismiss)
+            .show_esc_hint(true);
+        let mut page = r.page;
+        let action =
+            design::modal_sheet(ctx, &mut open, spec, |ui| r.draw(ui, self, &mut page)).flatten();
+        r.page = page;
         if !open {
             return;
         }

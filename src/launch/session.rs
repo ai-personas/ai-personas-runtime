@@ -863,7 +863,7 @@ fn build_codex_provider(
 
     let transport: std::sync::Arc<dyn provider::HttpTransport> = match transport_override {
         Some(transport) => transport,
-        None => std::sync::Arc::new(provider::ReqwestTransport::new()?),
+        None => provider::ReqwestTransport::shared()?,
     };
     Ok(provider::DirectProvider::new(
         settings.clone(),

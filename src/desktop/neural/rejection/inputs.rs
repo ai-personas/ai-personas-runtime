@@ -1,7 +1,8 @@
 use super::*;
 
 fn inbox(ui: &mut Ui, summary: &Value) {
-    ui.strong("Inbox entries");
+    let p = theme::palette(ui);
+    ui.label(design::semibold("Inbox entries", 14.0_f32).color(p.text));
     if let Some(gap) = summary["unavailable"].as_str() {
         ui.weak(gap);
         return;
@@ -37,7 +38,8 @@ fn inbox(ui: &mut Ui, summary: &Value) {
 }
 
 fn working_note(ui: &mut Ui, comparison: &Value) {
-    ui.strong("Working note in the later input");
+    let p = theme::palette(ui);
+    ui.label(design::semibold("Working note in the later input", 14.0_f32).color(p.text));
     muted_note(
         ui,
         match s(comparison, "working_note_comparison") {
@@ -50,18 +52,19 @@ fn working_note(ui: &mut Ui, comparison: &Value) {
         },
     );
     if let Some(text) = comparison["later_working_note"].as_str() {
-        if text.is_empty() {
+        if text.trim().is_empty() {
             ui.weak("Empty working note");
         } else {
-            ui.add(egui::Label::new(text).wrap().selectable(true));
+            document::message_markdown(ui, text);
         }
     }
 }
 
 pub(super) fn roster(ui: &mut Ui, app: &App, report: &Value) {
     let Some(rows) = report["proposed_roster_selections"].as_array() else { return };
+    let p = theme::palette(ui);
     ui.add_space(6.);
-    ui.strong("Desk updates proposed for the next input");
+    ui.label(design::semibold("Desk updates proposed for the next input", 14.0_f32).color(p.text));
     muted_note(ui, "The response named these updates. Its selections were not adopted.");
     for (i, row) in rows.iter().enumerate() {
         let source = &row["shown_on_work_roster"];
@@ -72,7 +75,10 @@ pub(super) fn roster(ui: &mut Ui, app: &App, report: &Value) {
                 ui,
                 &format!("Shown on {}’s team roster, not in their inbox.", app.label(s(source, "shown_to"))),
             );
-            ui.add(egui::Label::new(s(row, "text")).wrap().selectable(true));
+            let text = s(row, "text");
+            if !text.trim().is_empty() {
+                document::message_markdown(ui, text);
+            }
             let selected = &row["selection"];
             if let Some(reference) = selected.as_str().or_else(|| selected["reference"].as_str()) {
                 ui.horizontal_wrapped(|ui| {
@@ -107,12 +113,16 @@ fn selection(ui: &mut Ui, label: &str, choices: &Value) {
         egui::CollapsingHeader::new(heading)
             .id_salt(label)
             .show(ui, |ui| {
-                for item in items {
-                    let text = item
-                        .as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| item.to_string());
-                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                for (idx, item) in items.iter().enumerate() {
+                    if let Some(text) = item.as_str() {
+                        ui.add(egui::Label::new(text).wrap().selectable(true));
+                    } else if let Ok(pretty) = serde_json::to_string_pretty(item) {
+                        ui.push_id(idx, |ui| {
+                            document::code(ui, &pretty, "json");
+                        });
+                    } else {
+                        ui.add(egui::Label::new(item.to_string()).wrap().selectable(true));
+                    }
                 }
             });
     }

@@ -112,6 +112,10 @@ pub struct ManagedColabState {
     pub ctx_size: u32,
     pub parallel_slots: u32,
     pub started_unix: u64,
+    /// When the underlying Colab VM was first assigned. Unlike `started_unix` (which
+    /// resets on every local bridge relaunch), this survives restarts on the same endpoint.
+    #[serde(default)]
+    pub vm_started_unix: Option<u64>,
     #[serde(default)]
     pub auth_enabled: bool,
     #[serde(default)]
@@ -713,7 +717,8 @@ pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
         .cu_rate_hourly
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or_else(|| state.accelerator.ref_cu_per_hour(state.high_mem));
-    let uptime_secs = now_unix().saturating_sub(state.started_unix);
+    let uptime_secs =
+        now_unix().saturating_sub(state.vm_started_unix.unwrap_or(state.started_unix));
 
     Some(json!({
         "session_name": state.colab_session_name,
@@ -1321,7 +1326,7 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
 
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
         .build()
     else {
         return ColabServerStatus {
@@ -1338,7 +1343,9 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
         };
     };
 
+    let mut health_ok = false;
     if let Ok(resp) = client.get(&health_url).send().await {
+        health_ok = resp.status().is_success();
         if resp.status().as_u16() == 503 {
             return ColabServerStatus {
                 endpoint_base: base,
@@ -1361,6 +1368,7 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
     if let Some(token) = bearer_token {
         models_req = models_req.bearer_auth(token);
     }
+    let mut models_timed_out = false;
     let models_ok = match models_req.send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(bytes) = resp.bytes().await {
@@ -1386,8 +1394,29 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
             models_unauthorized = true;
             false
         }
+        Err(e) if e.is_timeout() => {
+            models_timed_out = true;
+            false
+        }
         _ => false,
     };
+
+    // While both kernel slots stream long completions, `/v1/models` can queue behind
+    // them and time out even though the bridge is healthy. A live managed bridge that
+    // answers `/health` is still serving: never report it unhealthy (which would make
+    // callers tear down and relaunch the remote server mid-inference).
+    let busy_but_alive = models_timed_out
+        && health_ok
+        && managed
+        && saved
+            .as_ref()
+            .is_some_and(|s| bridge_process_alive(s.bridge_pid, s.bridge_kind));
+    if busy_but_alive {
+        if let Some(s) = saved.as_ref() {
+            served_models.push(s.model_id.clone());
+        }
+    }
+    let models_ok = models_ok || busy_but_alive;
 
     let healthy = !models_unauthorized
         && !managed_key_missing
@@ -1409,7 +1438,9 @@ pub async fn probe_colab_server(endpoint_base: &str) -> ColabServerStatus {
     } else if invalid_env_key {
         "PERSONAS_COLAB_CLI_API_KEY contains invalid characters.".into()
     } else if healthy {
-        if let Some(state) = saved.as_ref().filter(|_| managed) {
+        if busy_but_alive {
+            "Running · inference slots busy (model list deferred)".to_owned()
+        } else if let Some(state) = saved.as_ref().filter(|_| managed) {
             format!(
                 "Running · {} on {} ({}, {})",
                 state.model_id,
@@ -2837,10 +2868,17 @@ fn read_log_tail_scrubbed(path: &Path, max_lines: usize, secret: &str) -> String
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     let tail = lines[start..].join("\n");
-    if secret.is_empty() {
+    let tail = if secret.is_empty() {
         tail
     } else {
         tail.replace(secret, "[REDACTED]")
+    };
+    // Strip Python Rich traceback frames / box-drawing so user-facing errors stay readable.
+    let clean = super::cli_bridge::sanitize_colab_error_text(&tail);
+    if clean.trim().is_empty() {
+        "(no readable bridge log output)".into()
+    } else {
+        clean
     }
 }
 
@@ -3430,6 +3468,9 @@ where
     let cu_rate_is_live = live_cu_rate.is_some();
     let cu_rate_hourly =
         live_cu_rate.or_else(|| Some(req.accelerator.ref_cu_per_hour(high_mem)));
+    // Remember the prior managed bridge (if any) before teardown/re-provisioning so a
+    // restart on the same Colab VM keeps the VM's true start time.
+    let prior_state = load_colab_state();
 
     // 5. Resolve serving engine, model spec, context window, and parallel slots BEFORE
     //    stopping or provisioning any billable remote Colab VM.
@@ -3841,9 +3882,12 @@ where
     let log_path = bridge_log_path().ok_or("Could not resolve colab-cli bridge log path.")?;
     let health_url = format!("http://127.0.0.1:{port}/health");
     let models_url = format!("http://127.0.0.1:{port}/v1/models");
+    // Cold Jupyter WebSocket handshakes to distant Colab regions routinely take 4-10s;
+    // a shorter client timeout disconnects mid-handshake, which makes the kernel proxy
+    // tear its slot down and loop until the readiness deadline expires.
     let probe_client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Failed initializing Colab bridge health client: {e}"))?;
 
@@ -4043,6 +4087,37 @@ where
     };
 
     let started_unix = now_unix();
+    let vm_started_unix = prior_state
+        .filter(|p| p.colab_endpoint_id.is_some() && p.colab_endpoint_id == colab_endpoint_id)
+        .map(|p| p.vm_started_unix.unwrap_or(p.started_unix))
+        .filter(|t| *t > 0 && *t <= started_unix)
+        .unwrap_or(started_unix);
+
+    // The usage probe in step 4 ran before any VM was assigned, so its hourly rate is 0
+    // and we fell back to the reference preset. Re-probe now that the runtime exists to
+    // record the real live CU/hr burn and a fresh balance snapshot.
+    let (cu_rate_hourly, cu_rate_is_live, cu_balance_snapshot) = if cu_rate_is_live {
+        (cu_rate_hourly, cu_rate_is_live, cu_balance_snapshot)
+    } else {
+        let bin_for_usage = Some(colab_bin.to_string_lossy().into_owned());
+        let fresh = run_blocking_cancellable(&cancel, "checking live Colab usage", move || {
+            Ok(cli_bridge::probe_usage(bin_for_usage.as_deref(), auth_mode).ok())
+        })
+        .await?;
+        let fresh_rate = fresh
+            .as_ref()
+            .map(|u| u.consumption_rate_hourly)
+            .filter(|r| r.is_finite() && *r > 0.0);
+        (
+            fresh_rate.or(cu_rate_hourly),
+            fresh_rate.is_some(),
+            fresh
+                .as_ref()
+                .map(|u| u.balance_compute_units)
+                .or(cu_balance_snapshot),
+        )
+    };
+
     let mut state = ManagedColabState {
         bridge_pid: child_guard.pid(),
         bridge_kind,
@@ -4065,6 +4140,7 @@ where
         ctx_size: actual_ctx_size,
         parallel_slots: actual_parallel_slots,
         started_unix,
+        vm_started_unix: Some(vm_started_unix),
         auth_enabled: true,
         status: "starting".into(),
         owner_pid: Some(std::process::id()),

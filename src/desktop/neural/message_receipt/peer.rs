@@ -68,7 +68,7 @@ pub(super) fn sync_refs_cache(
 
 fn short_if_long(text: &str) -> Option<String> {
     let long = text.chars().nth(320).is_some() || text.lines().nth(4).is_some();
-    long.then(|| widgets::short_text(text, 240))
+    long.then(|| document::excerpt(text, 240))
 }
 
 fn format_i64(n: i64, buf: &mut [u8; 24]) -> &str {
@@ -127,7 +127,7 @@ fn person(ui: &mut Ui, app: &App, id: &str, name: &str, work: Option<&str>) {
     let p = theme::palette(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0_f32, 24.0_f32), egui::Sense::hover());
     app.paint_persona_sigil(ui, rect, id, work);
-    ui.label(RichText::new(name).strong().color(p.ink(persona_color(id))))
+    ui.label(design::semibold(name, 14.0_f32).color(p.ink(persona_color(id))))
         .on_hover_text(id);
 }
 
@@ -190,14 +190,14 @@ fn link(ui: &mut Ui, title: &str, reference: &Value, action: &mut Option<Action>
 
 fn words(ui: &mut Ui, text: &str, short: Option<&str>, id: &str) {
     if let Some(short) = short {
-        ui.label(short);
+        ui.add(egui::Label::new(short).wrap().selectable(true));
         egui::CollapsingHeader::new("Full message")
             .id_salt(id)
             .show(ui, |ui| {
-                ui.add(egui::Label::new(text).wrap().selectable(true));
+                document::message_markdown(ui, text);
             });
-    } else {
-        ui.add(egui::Label::new(text).wrap().selectable(true));
+    } else if !text.trim().is_empty() {
+        document::message_markdown(ui, text);
     }
 }
 
@@ -208,6 +208,7 @@ pub(super) fn show(
     report: &Value,
     cache: &Cache,
 ) -> Option<Action> {
+    let p = theme::palette(ui);
     let from = s(report, "sender");
     let to = s(report, "recipient");
     let from_label = app.label(from);
@@ -309,7 +310,7 @@ pub(super) fn show(
         ui.add_space(8.0_f32);
         card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong("Messages crossed");
+            ui.label(design::semibold("Messages crossed", 14.5_f32).color(p.text));
             ui.add(
                 egui::Label::new(format!(
                     "{to_label} wrote to {from_label} after {from_label}’s input was frozen, but before this message was posted. This send could not be a response to the following:"
@@ -334,7 +335,7 @@ pub(super) fn show(
     ui.add_space(8.0_f32);
     card(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.strong(format!("On {to_label}’s desk"));
+        ui.label(design::semibold(format!("On {to_label}’s desk"), 14.5_f32).color(p.text));
         let read = &report["received"];
         if read.is_object() {
             ui.horizontal_wrapped(|ui| {
@@ -364,7 +365,7 @@ pub(super) fn show(
                 (false, false) => {}
             }
         } else {
-            theme::badge(ui, "In the inbox", theme::palette(ui).muted);
+            theme::badge(ui, "In the inbox", p.muted);
             ui.label("No full message verified in an accepted recipient decision in this activity.");
         }
         if let Some(gaps) = report["unverified_inputs"]
@@ -392,7 +393,10 @@ pub(super) fn show(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        ui.strong(format!("Direct replies here · {}", replies.len()));
+        ui.label(
+            design::semibold(format!("Direct replies here · {}", replies.len()), 14.5_f32)
+                .color(p.text),
+        );
         if replies.is_empty() {
             ui.weak("No verified peer message explicitly replies to this one.");
         } else {
@@ -408,15 +412,16 @@ pub(super) fn show(
                 .and_then(|s| s.as_deref());
             ui.push_id(n, |ui| {
                 ui.add_space(5.0_f32);
-                let p = theme::palette(ui);
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.85_f32, p.border))
+                    .stroke(Stroke::new(0.75_f32, p.hairline))
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.strong(format!("{to_label} · #{n}"));
+                        ui.label(
+                            design::semibold(format!("{to_label} · #{n}"), 13.5_f32).color(p.text),
+                        );
                         words(ui, s(reply, "text"), reply_short, "peer-reply");
                         ui.small(match s(reply, "parent_via") {
                             "incoming_event" => {

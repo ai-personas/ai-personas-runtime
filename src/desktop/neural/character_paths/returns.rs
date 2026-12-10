@@ -42,10 +42,13 @@ pub(super) fn show(
                         };
                         ui.horizontal_wrapped(|ui| {
                             if let Some(id) = endpoint["id"].as_str() {
-                                ui.strong(title(&excerpt(id, 48)))
-                                    .on_hover_text(format!("{} · {id}", s(endpoint, "tool")));
+                                ui.label(
+                                    design::semibold(title(&excerpt(id, 48)), 14.0_f32)
+                                        .color(p.text),
+                                )
+                                .on_hover_text(format!("{} · {id}", s(endpoint, "tool")));
                             } else {
-                                ui.strong("Reply");
+                                ui.label(design::semibold("Reply", 14.0_f32).color(p.text));
                             }
                             ui.weak("→");
                             let from = s(row, "author_of_return");
@@ -86,7 +89,7 @@ pub(super) fn show(
                             }
                         });
                         ui.collapsing("Judgment before the action", |ui| {
-                            ui.add(egui::Label::new(s(row, "judgment_before")).wrap());
+                            document::message_markdown(ui, s(row, "judgment_before"));
                         });
                         for (paired, label) in [
                             (true, "Cited action and return"),

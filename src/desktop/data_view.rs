@@ -1,10 +1,10 @@
 //! Structure and numeric plots without assumptions about a task's domain or units.
 mod row_order;
 use super::{design, theme};
-use eframe::egui::{self, Align, Color32, FontId, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontId, RichText, Stroke, Ui};
 use row_order::RowOrder;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -453,6 +453,7 @@ fn highlighted_layout_job(
     font_id: FontId,
     color: Color32,
     hl_bg: Color32,
+    p: theme::Palette,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let base = egui::TextFormat {
@@ -464,6 +465,11 @@ fn highlighted_layout_job(
         job.append(text, 0.0_f32, base);
         return job;
     }
+    let hl_fmt = egui::TextFormat {
+        color: p.ink_on(color, hl_bg),
+        background: hl_bg,
+        ..base.clone()
+    };
     if text.is_ascii() && needle.is_ascii() {
         let hbytes = text.as_bytes();
         let nbytes = needle.as_bytes();
@@ -474,14 +480,7 @@ fn highlighted_layout_job(
             if start > cursor {
                 job.append(&text[cursor..start], 0.0_f32, base.clone());
             }
-            job.append(
-                &text[start..end],
-                0.0_f32,
-                egui::TextFormat {
-                    background: hl_bg,
-                    ..base.clone()
-                },
-            );
+            job.append(&text[start..end], 0.0_f32, hl_fmt.clone());
             cursor = end;
         }
         if cursor < text.len() {
@@ -493,14 +492,7 @@ fn highlighted_layout_job(
     if lower.len() != text.len() {
         // Non-ASCII case-folding length mismatch: fall back to tinting the whole token if matched.
         if lower.contains(needle) {
-            job.append(
-                text,
-                0.0_f32,
-                egui::TextFormat {
-                    background: hl_bg,
-                    ..base
-                },
-            );
+            job.append(text, 0.0_f32, hl_fmt);
         } else {
             job.append(text, 0.0_f32, base);
         }
@@ -516,14 +508,7 @@ fn highlighted_layout_job(
             }
         }
         if let Some(hit) = text.get(start..end) {
-            job.append(
-                hit,
-                0.0_f32,
-                egui::TextFormat {
-                    background: hl_bg,
-                    ..base.clone()
-                },
-            );
+            job.append(hit, 0.0_f32, hl_fmt.clone());
         }
         cursor = end;
     }
@@ -682,15 +667,16 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     *filter_changed = true;
                 }
                 if filtering {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}",
-                            DisplayCounted(total_hits, "match", "matches")
-                        ))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(if total_hits > 0 { p.accent } else { p.muted }),
-                    );
+                    let hits_text = format!("{}", DisplayCounted(total_hits, "match", "matches"));
+                    let hits_rt = if total_hits > 0 {
+                        design::mono_bold(hits_text, 11.5_f32).color(p.accent)
+                    } else {
+                        RichText::new(hits_text)
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted)
+                    };
+                    ui.label(hits_rt);
                 }
             };
 
@@ -708,7 +694,7 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Collapse").size(11.5_f32).color(p.muted),
+                                        design::medium("Collapse", 11.5_f32).color(p.muted),
                                     )
                                     .small()
                                     .frame_when_inactive(false),
@@ -721,7 +707,7 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Expand").size(11.5_f32).color(p.muted),
+                                        design::medium("Expand", 11.5_f32).color(p.muted),
                                     )
                                     .small()
                                     .frame_when_inactive(false),
@@ -738,11 +724,9 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     draw_left(ui, &mut state.filter, &mut filter_changed, filtering, total_hits);
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Expand").size(11.5_f32).color(p.muted),
-                            )
-                            .small()
-                            .frame_when_inactive(false),
+                            egui::Button::new(design::medium("Expand", 11.5_f32).color(p.muted))
+                                .small()
+                                .frame_when_inactive(false),
                         )
                         .on_hover_text("Expand all nested objects and arrays")
                         .clicked()
@@ -751,11 +735,9 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     }
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Collapse").size(11.5_f32).color(p.muted),
-                            )
-                            .small()
-                            .frame_when_inactive(false),
+                            egui::Button::new(design::medium("Collapse", 11.5_f32).color(p.muted))
+                                .small()
+                                .frame_when_inactive(false),
                         )
                         .on_hover_text("Collapse all nested objects and arrays")
                         .clicked()
@@ -831,15 +813,16 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                             let key_job = highlighted_layout_job(
                                 key,
                                 needle,
-                                FontId::proportional(theme::SMALL_TEXT),
+                                FontId::new(theme::SMALL_TEXT, theme::font_medium()),
                                 p.muted,
                                 p.selection,
+                                p,
                             );
                             ui.add(egui::Label::new(key_job).wrap());
                         } else {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(key).size(theme::SMALL_TEXT).color(p.muted),
+                                    design::medium(key, theme::SMALL_TEXT).color(p.muted),
                                 )
                                 .wrap(),
                             );
@@ -852,27 +835,29 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                         .size(theme::SMALL_TEXT)
                         .color(colon_color),
                 );
-                if italic {
+                if filtering {
+                    let val_font = if italic {
+                        FontId::new(theme::SMALL_TEXT, theme::font_italic())
+                    } else {
+                        FontId::monospace(theme::SMALL_TEXT)
+                    };
+                    let val_job = highlighted_layout_job(
+                        val_text,
+                        needle,
+                        val_font,
+                        val_color,
+                        p.selection,
+                        p,
+                    );
+                    ui.add(egui::Label::new(val_job).selectable(true).wrap());
+                } else if italic {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(val_text)
-                                .monospace()
-                                .italics()
-                                .size(theme::SMALL_TEXT)
-                                .color(val_color),
+                            design::italic(val_text, theme::SMALL_TEXT).color(val_color),
                         )
                         .selectable(true)
                         .wrap(),
                     );
-                } else if filtering {
-                    let val_job = highlighted_layout_job(
-                        val_text,
-                        needle,
-                        FontId::monospace(theme::SMALL_TEXT),
-                        val_color,
-                        p.selection,
-                    );
-                    ui.add(egui::Label::new(val_job).selectable(true).wrap());
                 } else {
                     ui.add(
                         egui::Label::new(
@@ -894,12 +879,14 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     render_aligned_leaf(ui, "{}", p.muted, false);
                 } else {
                     let mut hdr = egui::CollapsingHeader::new(
-                        RichText::new(format!(
-                            "{key}  ·  {}",
-                            DisplayCounted(map.len(), "field", "fields")
-                        ))
-                        .size(theme::SMALL_TEXT)
-                        .strong(),
+                        design::semibold(
+                            format!(
+                                "{key}  ·  {}",
+                                DisplayCounted(map.len(), "field", "fields")
+                            ),
+                            theme::SMALL_TEXT,
+                        )
+                        .color(p.text),
                     )
                     .id_salt(("param-obj", depth, key))
                     .default_open(depth < 2);
@@ -935,12 +922,14 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     render_aligned_leaf(ui, "[]", p.muted, false);
                 } else {
                     let mut hdr = egui::CollapsingHeader::new(
-                        RichText::new(format!(
-                            "{key}  ·  {}",
-                            DisplayCounted(items.len(), "item", "items")
-                        ))
-                        .size(theme::SMALL_TEXT)
-                        .strong(),
+                        design::semibold(
+                            format!(
+                                "{key}  ·  {}",
+                                DisplayCounted(items.len(), "item", "items")
+                            ),
+                            theme::SMALL_TEXT,
+                        )
+                        .color(p.text),
                     )
                     .id_salt(("param-arr", depth, key))
                     .default_open(depth < 1);
@@ -1104,9 +1093,26 @@ fn finalize_plot_bounds(mut min: [f64; 2], mut max: [f64; 2], log_y: bool) -> Op
     for axis in 0..2 {
         min[axis] /= scale[axis];
         max[axis] /= scale[axis];
-        if (max[axis] - min[axis]).abs() < 1e-12_f64 {
+        let span = max[axis] - min[axis];
+        if span.abs() < 1e-12_f64 {
             min[axis] -= 0.5_f64;
             max[axis] += 0.5_f64;
+        } else {
+            // Add ~5% range padding around data extrema so points sit cleanly inside the frame.
+            let pad = span * 0.05_f64;
+            let lo = min[axis] - pad;
+            let hi = max[axis] + pad;
+            if log_y && axis == 1 {
+                let lo_clamped = lo.max(-307.0_f64).min(min[axis]);
+                let hi_clamped = hi.min(307.0_f64).max(max[axis]);
+                if lo_clamped.is_finite() && hi_clamped.is_finite() {
+                    min[axis] = lo_clamped;
+                    max[axis] = hi_clamped;
+                }
+            } else if (lo * scale[axis]).is_finite() && (hi * scale[axis]).is_finite() {
+                min[axis] = lo;
+                max[axis] = hi;
+            }
         }
     }
     Some(PlotAxisBounds { min, max, scale })
@@ -1237,6 +1243,72 @@ impl PlotState {
     }
 }
 
+const CELL_GALLEY_CACHE_CAP: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CellGalleyKey {
+    row_i: usize,
+    col: usize,
+    width_bucket: u16,
+    dark: bool,
+    filter_rev: u64,
+}
+
+enum CellGalleyEntry {
+    Single {
+        galley: Arc<egui::Galley>,
+        long_or_multi: bool,
+    },
+    Designator {
+        pills: Vec<Arc<egui::Galley>>,
+        overflow: Option<Arc<egui::Galley>>,
+    },
+}
+
+#[derive(Default)]
+struct CellGalleyCache {
+    context: Option<(RowsMetaKey, bool, u32, u32, u64)>,
+    tick: u64,
+    entries: HashMap<CellGalleyKey, (u64, CellGalleyEntry)>,
+}
+
+impl CellGalleyCache {
+    fn sync_context(&mut self, ctx: (RowsMetaKey, bool, u32, u32, u64), kinds_changed: bool) {
+        if self.context != Some(ctx) || kinds_changed {
+            self.entries.clear();
+            self.tick = 0;
+            self.context = Some(ctx);
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: CellGalleyKey,
+        build: impl FnOnce() -> CellGalleyEntry,
+    ) -> &CellGalleyEntry {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if self.entries.contains_key(&key) {
+            let slot = self.entries.get_mut(&key).expect("key checked");
+            slot.0 = tick;
+            return &slot.1;
+        }
+        if self.entries.len() >= CELL_GALLEY_CACHE_CAP {
+            let mut ticks: Vec<u64> = self.entries.values().map(|(t, _)| *t).collect();
+            let evict_n = CELL_GALLEY_CACHE_CAP / 4;
+            let (_, nth, _) = ticks.select_nth_unstable(evict_n);
+            let cutoff = *nth;
+            self.entries.retain(|_, (t, _)| *t > cutoff);
+            if self.entries.len() >= CELL_GALLEY_CACHE_CAP {
+                self.entries.clear();
+            }
+        }
+        let entry = build();
+        self.entries.insert(key, (tick, entry));
+        &self.entries.get(&key).expect("just inserted").1
+    }
+}
+
 pub struct TableView {
     series: Series,
     series_stats: PlotSeriesStats,
@@ -1248,6 +1320,8 @@ pub struct TableView {
     selected_row: Option<usize>, // original index in `rows` (invariant across sort/filter/header)
     selected_col: Option<usize>, // focused column index (0..columns) for `record_sheet`
     scroll_to_selected: bool,
+    active_match: usize,
+    scroll_to_active: bool,
     header: bool,
     page: usize,
     x: Option<usize>,
@@ -1255,11 +1329,15 @@ pub struct TableView {
     initialized: bool,
     header_hint: Option<bool>,
     filter: String,
+    filter_rev: u64,
     filter_header: Option<bool>,
+    hosted_chrome: bool,
     order: RowOrder,
     unranked: usize,
     matches: Vec<usize>,
     col_cache: ColLayoutCache,
+    cell_galley_cache: CellGalleyCache,
+    declared_types: Vec<String>,
     plot_state: PlotState,
     expanded_blob: Option<(usize, usize)>,
     blob_hex_cache: BlobHexCache,
@@ -1277,6 +1355,8 @@ impl Default for TableView {
             selected_row: None,
             selected_col: None,
             scroll_to_selected: false,
+            active_match: 0,
+            scroll_to_active: false,
             header: true,
             page: 0,
             x: None,
@@ -1284,11 +1364,15 @@ impl Default for TableView {
             initialized: false,
             header_hint: None,
             filter: String::new(),
+            filter_rev: 0,
             filter_header: None,
+            hosted_chrome: false,
             order: RowOrder::default(),
             unranked: 0,
             matches: Vec::new(),
             col_cache: ColLayoutCache::default(),
+            cell_galley_cache: CellGalleyCache::default(),
+            declared_types: Vec::new(),
             plot_state: PlotState::default(),
             expanded_blob: None,
             blob_hex_cache: BlobHexCache::default(),
@@ -1511,23 +1595,166 @@ fn classify_column(
     }
 }
 
+fn infer_empty_col_type(name: &str) -> &'static str {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "text";
+    }
+    if matches!(
+        lower.as_str(),
+        "id" | "uid"
+            | "gid"
+            | "pid"
+            | "pk"
+            | "row_id"
+            | "rowid"
+            | "count"
+            | "qty"
+            | "quantity"
+            | "index"
+            | "idx"
+            | "rank"
+            | "age"
+            | "year"
+            | "month"
+            | "day"
+            | "port"
+            | "step"
+            | "epoch"
+    ) || lower.ends_with("_id")
+        || lower.ends_with("_count")
+        || lower.ends_with("_qty")
+        || lower.ends_with("_idx")
+        || lower.starts_with("num_")
+    {
+        return "int";
+    }
+    if matches!(
+        lower.as_str(),
+        "price"
+            | "amount"
+            | "total"
+            | "cost"
+            | "rate"
+            | "ratio"
+            | "score"
+            | "weight"
+            | "mass"
+            | "temp"
+            | "temperature"
+            | "voltage"
+            | "current"
+            | "power"
+            | "freq"
+            | "frequency"
+            | "lat"
+            | "lon"
+            | "lng"
+            | "x"
+            | "y"
+            | "z"
+            | "min"
+            | "max"
+            | "avg"
+            | "mean"
+            | "std"
+            | "sum"
+            | "width"
+            | "height"
+            | "length"
+            | "size"
+            | "bytes"
+            | "duration"
+            | "latency"
+            | "percent"
+            | "pct"
+            | "value"
+            | "val"
+    ) || lower.ends_with("_v")
+        || lower.ends_with("_mv")
+        || lower.ends_with("_a")
+        || lower.ends_with("_ma")
+        || lower.ends_with("_w")
+        || lower.ends_with("_hz")
+        || lower.ends_with("_mm")
+        || lower.ends_with("_kg")
+        || lower.ends_with("_ms")
+        || lower.ends_with("_sec")
+        || lower.ends_with("_pct")
+        || lower.ends_with("_usd")
+        || lower.ends_with("_bytes")
+    {
+        return "num";
+    }
+    if lower.starts_with("is_")
+        || lower.starts_with("has_")
+        || matches!(
+            lower.as_str(),
+            "enabled"
+                | "active"
+                | "flag"
+                | "valid"
+                | "ok"
+                | "checked"
+                | "deleted"
+                | "archived"
+        )
+    {
+        return "bool";
+    }
+    if matches!(
+        lower.as_str(),
+        "date" | "time" | "timestamp" | "datetime" | "created" | "updated" | "expires"
+    ) || lower.ends_with("_at")
+        || lower.ends_with("_date")
+        || lower.ends_with("_time")
+        || lower.ends_with("_ts")
+    {
+        return "time";
+    }
+    if matches!(
+        lower.as_str(),
+        "ref" | "refdes" | "designator" | "mpn" | "sku" | "code" | "uuid" | "guid" | "hash"
+    ) || lower.ends_with("_code")
+        || lower.ends_with("_key")
+        || lower.ends_with("_uuid")
+    {
+        return "code";
+    }
+    "text"
+}
+
+fn schema_type_tone(ty: &str, p: theme::Palette) -> Color32 {
+    let u = ty.trim().to_ascii_uppercase();
+    if u.contains("INT")
+        || u.contains("REAL")
+        || u.contains("FLOAT")
+        || u.contains("DOUBLE")
+        || u.contains("DEC")
+        || u.contains("NUM")
+    {
+        p.blue
+    } else if u.contains("BOOL") {
+        p.purple
+    } else if u.contains("TIME") || u.contains("DATE") || u.contains("CODE") || u.contains("BLOB")
+    {
+        p.amber
+    } else {
+        p.muted
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_inline_pill_at(
+fn paint_pill_with_galley(
     painter: &egui::Painter,
     left_x: f32,
     center_y: f32,
-    text: &str,
-    font: FontId,
+    galley: Arc<egui::Galley>,
     fill: Color32,
     stroke: Color32,
     fg: Color32,
     max_w: f32,
 ) -> f32 {
-    let inner_max = (max_w - 12.0_f32).max(18.0_f32);
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, fg);
-    job.wrap.max_width = inner_max;
-    job.wrap.max_rows = 1;
-    let galley = painter.layout_job(job);
     let size = egui::vec2(
         (galley.size().x + 11.0_f32).min(max_w.max(24.0_f32)),
         (galley.size().y + 4.0_f32).clamp(17.0_f32, 20.0_f32),
@@ -1551,6 +1778,31 @@ fn paint_inline_pill_at(
     size.x
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_inline_pill_at(
+    painter: &egui::Painter,
+    left_x: f32,
+    center_y: f32,
+    text: &str,
+    font: FontId,
+    fill: Color32,
+    stroke: Color32,
+    fg: Color32,
+    max_w: f32,
+    highlight: Option<(&str, Color32, theme::Palette)>,
+) -> f32 {
+    let inner_max = (max_w - 12.0_f32).max(18.0_f32);
+    let mut job = if let Some((needle, hl_bg, p)) = highlight.filter(|(n, _, _)| !n.is_empty()) {
+        highlighted_layout_job(text, needle, font, fg, hl_bg, p)
+    } else {
+        egui::text::LayoutJob::simple_singleline(text.to_owned(), font, fg)
+    };
+    job.wrap.max_width = inner_max;
+    job.wrap.max_rows = 1;
+    let galley = painter.layout_job(job);
+    paint_pill_with_galley(painter, left_x, center_y, galley, fill, stroke, fg, max_w)
+}
+
 fn telemetry_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
     egui::Frame::new()
         .fill(p.plinth)
@@ -1559,14 +1811,9 @@ fn telemetry_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(color),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false),
+                egui::Label::new(design::mono_bold(text, 11.5_f32).color(color))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             );
         });
 }
@@ -1577,9 +1824,8 @@ fn paint_sql_null_badge(ui: &mut Ui, p: theme::Palette, max_w: f32) {
         "NULL",
         0.0_f32,
         egui::TextFormat {
-            font_id: FontId::monospace(11.0_f32),
+            font_id: FontId::new(11.0_f32, theme::font_italic()),
             color: p.muted,
-            italics: true,
             ..Default::default()
         },
     );
@@ -1663,12 +1909,7 @@ fn render_blob_hex_preview(
         .show(ui, |ui| {
             ui.set_width(ui.available_width().max(1.0_f32));
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(title)
-                        .size(theme::SMALL_TEXT)
-                        .strong()
-                        .color(p.ink(p.accent)),
-                );
+                ui.label(design::semibold(title, theme::SMALL_TEXT).color(p.ink(p.accent)));
                 let mut pill_buf = StackStr::<32>::new();
                 let _ = write!(pill_buf, "BLOB · {}", DisplayByteSize(total_bytes));
                 telemetry_pill(ui, pill_buf.as_str(), p.ink(theme::BLUE), p);
@@ -1781,10 +2022,11 @@ fn compact_mode_tab(ui: &mut Ui, active: bool, label: &str, p: theme::Palette) -
     } else {
         p.muted
     };
-    let mut rt = RichText::new(label).size(12.0_f32).color(fg);
-    if active {
-        rt = rt.strong();
-    }
+    let rt = if active {
+        design::semibold(label, 12.0_f32).color(fg)
+    } else {
+        design::medium(label, 12.0_f32).color(fg)
+    };
     let btn = egui::Button::new(rt)
         .small()
         .fill(fill)
@@ -1806,7 +2048,11 @@ fn series_legend_toggle(
     full: &str,
     p: theme::Palette,
 ) -> bool {
-    let font = FontId::proportional(12.0_f32);
+    let font = if enabled {
+        FontId::new(12.0_f32, theme::font_medium())
+    } else {
+        FontId::proportional(12.0_f32)
+    };
     let chip_fill = if enabled {
         dot_color.gamma_multiply(if p.dark { 0.14_f32 } else { 0.10_f32 })
     } else {
@@ -1897,7 +2143,106 @@ impl TableView {
     pub(crate) fn set_filter(&mut self, query: String) {
         if self.filter != query {
             self.filter = query;
+            self.filter_rev = self.filter_rev.wrapping_add(1);
             self.filter_header = None;
+            self.active_match = 0;
+            self.scroll_to_active = !self.filter.trim().is_empty();
+        }
+    }
+
+    pub(crate) fn sync_declared_types<'a>(
+        &mut self,
+        types: impl ExactSizeIterator<Item = &'a str> + Clone,
+    ) {
+        let same = self.declared_types.len() == types.len()
+            && self
+                .declared_types
+                .iter()
+                .zip(types.clone())
+                .all(|(a, b)| a == b);
+        if !same {
+            self.declared_types.clear();
+            self.declared_types.extend(types.map(str::to_owned));
+        }
+    }
+
+    pub(crate) fn find_next(&mut self, rows: &[Vec<String>]) {
+        self.step_match(rows, true);
+    }
+
+    pub(crate) fn find_prev(&mut self, rows: &[Vec<String>]) {
+        self.step_match(rows, false);
+    }
+
+    fn resolved_has_header(&self, rows: &[Vec<String>]) -> bool {
+        if self.initialized {
+            self.header
+        } else {
+            self.header_hint.unwrap_or_else(|| {
+                rows.first()
+                    .is_some_and(|r| r.iter().any(|v| number(v).is_none()))
+            })
+        }
+    }
+
+    fn step_match(&mut self, rows: &[Vec<String>], forward: bool) {
+        if self.filter.trim().is_empty() {
+            return;
+        }
+        let has_header = self.resolved_has_header(rows);
+        let header_offset = usize::from(has_header).min(rows.len());
+        let data = &rows[header_offset..];
+        if self.filter_header != Some(has_header) {
+            self.sync_index(data, has_header, header_offset);
+        }
+        let total = self.matches.len().min(data.len());
+        if total == 0 {
+            self.active_match = 0;
+            self.scroll_to_active = false;
+            return;
+        }
+        let cur = self.active_match.min(total - 1);
+        self.active_match = if forward {
+            (cur + 1) % total
+        } else if cur == 0 {
+            total - 1
+        } else {
+            cur - 1
+        };
+        self.record = self.active_match;
+        self.page = self.active_match / TABLE_PAGE;
+        self.scroll_to_active = true;
+    }
+
+    pub fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.hosted_chrome = hosted;
+    }
+
+    pub fn has_header(&self) -> bool {
+        self.header
+    }
+
+    pub fn filter_match_count(&self, rows: &[Vec<String>]) -> Option<(usize, usize)> {
+        let needle = self.filter.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let has_header = self.resolved_has_header(rows);
+        let header_offset = usize::from(has_header).min(rows.len());
+        let data = &rows[header_offset..];
+        let matched = if self.filter_header == Some(has_header) {
+            self.matches.len().min(data.len())
+        } else {
+            let needle_lower = needle.to_lowercase();
+            data.iter()
+                .filter(|row| row.iter().any(|cell| contains_ignore_case(cell, &needle_lower)))
+                .count()
+        };
+        if matched == 0 {
+            Some((0, 0))
+        } else {
+            let cur = self.active_match.min(matched - 1) + 1;
+            Some((cur, matched))
         }
     }
 
@@ -1929,12 +2274,24 @@ impl TableView {
         self.unranked = self.order.apply(&mut self.matches, data);
         self.filter_header = Some(has_header);
 
+        if filtered {
+            if self.matches.is_empty() || self.active_match >= self.matches.len() {
+                self.active_match = 0;
+            }
+        } else {
+            self.active_match = 0;
+            self.scroll_to_active = false;
+        }
+
         // Preserve selected row identity across sort, filter, and header toggles.
         let preserved_pos = self
             .selected_row
             .and_then(|raw| raw.checked_sub(header_offset))
             .and_then(|data_idx| self.result_position(data_idx, indexed, data.len()));
-        if let Some(pos) = preserved_pos {
+        if filtered && self.scroll_to_active && !self.matches.is_empty() {
+            self.record = self.active_match;
+            self.page = self.active_match / TABLE_PAGE;
+        } else if let Some(pos) = preserved_pos {
             self.record = pos;
             self.page = pos / TABLE_PAGE;
             self.scroll_to_selected = true;
@@ -1945,6 +2302,9 @@ impl TableView {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, rows: &[Vec<String>]) {
+        if !self.declared_types.is_empty() {
+            self.declared_types.clear();
+        }
         self.ui_inner(ui, rows, None, true);
     }
 
@@ -2050,6 +2410,7 @@ impl TableView {
         let mut filter_changed = false;
         let mut reordered = false;
         let avail_bar_w = ui.available_width().max(1.0_f32);
+        let show_inline_filter = !self.hosted_chrome || avail_bar_w >= 460.0_f32;
         let bar_resp = ui.scope(|ui| {
             ui.set_width(avail_bar_w);
             ui.spacing_mut().interact_size.y = 22.0_f32;
@@ -2092,9 +2453,15 @@ impl TableView {
                         Color32::TRANSPARENT
                     };
                     let fg = if hdr_active { p.text } else { p.muted };
+                    let hdr_label = if avail_bar_w < 460.0_f32 { "Hdr" } else { "Headers" };
+                    let hdr_rt = if hdr_active {
+                        design::semibold(hdr_label, 11.5_f32).color(fg)
+                    } else {
+                        design::medium(hdr_label, 11.5_f32).color(fg)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Hdr").size(11.5_f32).color(fg))
+                            egui::Button::new(hdr_rt)
                                 .small()
                                 .fill(fill)
                                 .stroke(if hdr_active {
@@ -2120,7 +2487,7 @@ impl TableView {
 
             let render_right_plot_ltr =
                 |ui: &mut Ui, x: &mut Option<usize>, y: &mut BTreeSet<usize>, picker_open: &mut bool| {
-                    ui.label(RichText::new("X").size(11.5_f32).color(p.muted));
+                    ui.label(design::semibold("X", 11.5_f32).color(p.muted));
                     let combo_w = ui.available_width().clamp(84.0_f32, 155.0_f32);
                     let selected_x_text = x
                         .map(|c| column_label(rows, bar_has_header, c))
@@ -2161,14 +2528,14 @@ impl TableView {
             let single_row_min_w = if self.layout == Layout::Plot {
                 if columns > 8 { 580.0_f32 } else { 440.0_f32 }
             } else {
-                let mut w = 440.0_f32;
+                let mut w = if show_inline_filter { 396.0_f32 } else { 260.0_f32 };
                 if show_header_toggle {
-                    w += 42.0_f32;
+                    w += 64.0_f32;
                 }
                 if self.order.column.is_some() {
                     w += 108.0_f32;
                 }
-                if bar_filtered {
+                if show_inline_filter && bar_filtered {
                     w += 68.0_f32;
                 }
                 if (self.layout == Layout::Table && bar_pages > 1)
@@ -2251,7 +2618,7 @@ impl TableView {
                                             }
                                         }
                                     });
-                                ui.label(RichText::new("X").size(11.5_f32).color(p.muted))
+                                ui.label(design::semibold("X", 11.5_f32).color(p.muted))
                                     .on_hover_text(if bar_indexed {
                                         "Horizontal axis (plot uses all loaded rows in file order)"
                                     } else {
@@ -2281,14 +2648,15 @@ impl TableView {
                                         }
                                     }
                                     let page_lbl_resp = ui.label(
-                                        RichText::new(format!(
-                                            "{}/{}",
-                                            DisplayCount(self.page + 1),
-                                            DisplayCount(bar_pages)
-                                        ))
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(p.muted),
+                                        design::mono_bold(
+                                            format!(
+                                                "{}/{}",
+                                                DisplayCount(self.page + 1),
+                                                DisplayCount(bar_pages)
+                                            ),
+                                            11.5_f32,
+                                        )
+                                        .color(p.text),
                                     );
                                     on_hover_text_lazy(page_lbl_resp, || {
                                         format!(
@@ -2312,8 +2680,11 @@ impl TableView {
                                             self.record = self.page.saturating_mul(TABLE_PAGE);
                                         }
                                     }
-                                    ui.separator();
+                                    if show_inline_filter {
+                                        ui.separator();
+                                    }
                                 } else if active_layout == Layout::Record && bar_count > 0 {
+                                    let prev_record = self.record;
                                     if ui
                                         .add_enabled(
                                             self.record + 1 < bar_count,
@@ -2326,10 +2697,11 @@ impl TableView {
                                         self.record = self.record.saturating_add(1);
                                     }
                                     ui.label(
-                                        RichText::new(format!("/{}", DisplayCount(bar_count)))
-                                            .monospace()
-                                            .size(11.5_f32)
-                                            .color(p.muted),
+                                        design::mono_bold(
+                                            format!("/{}", DisplayCount(bar_count)),
+                                            11.5_f32,
+                                        )
+                                        .color(p.muted),
                                     );
                                     let mut position = self.record.saturating_add(1);
                                     ui.add(
@@ -2349,49 +2721,63 @@ impl TableView {
                                     {
                                         self.record = self.record.saturating_sub(1);
                                     }
-                                    ui.separator();
-                                }
-                                if bar_filtered {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("×").size(12.0_f32).color(p.muted),
-                                            )
-                                            .small()
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Clear filter")
-                                        .clicked()
-                                    {
-                                        self.filter.clear();
-                                        filter_changed = true;
+                                    if bar_filtered && self.record != prev_record {
+                                        self.active_match = self.record;
                                     }
-                                    let filter_lbl_resp = ui.label(
-                                        RichText::new(format!(
-                                            "{}/{}",
-                                            DisplayCount(bar_count),
-                                            DisplayCount(initial_data.len())
-                                        ))
-                                        .monospace()
-                                        .size(11.0_f32)
-                                        .color(p.accent),
-                                    );
-                                    on_hover_text_lazy(filter_lbl_resp, || {
-                                        format!(
-                                            "Matched {} of {} rows",
-                                            DisplayCount(bar_count),
-                                            DisplayCount(initial_data.len())
-                                        )
-                                    });
+                                    if show_inline_filter {
+                                        ui.separator();
+                                    }
                                 }
-                                filter_changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.filter)
-                                            .hint_text("Filter…")
-                                            .font(FontId::proportional(12.0_f32))
-                                            .desired_width(140.0_f32),
-                                    )
-                                    .changed();
+                                if show_inline_filter {
+                                    if bar_filtered {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×").size(12.0_f32).color(p.muted),
+                                                )
+                                                .small()
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Clear filter")
+                                            .clicked()
+                                        {
+                                            self.filter.clear();
+                                            filter_changed = true;
+                                        }
+                                        let filter_lbl_resp = ui.label(
+                                            design::mono_bold(
+                                                format!(
+                                                    "{}/{}",
+                                                    DisplayCount(bar_count),
+                                                    DisplayCount(initial_data.len())
+                                                ),
+                                                11.0_f32,
+                                            )
+                                            .color(p.accent),
+                                        );
+                                        on_hover_text_lazy(filter_lbl_resp, || {
+                                            format!(
+                                                "Matched {} of {} rows",
+                                                DisplayCount(bar_count),
+                                                DisplayCount(initial_data.len())
+                                            )
+                                        });
+                                    }
+                                    let filter_w = if avail_bar_w < 540.0_f32 {
+                                        118.0_f32
+                                    } else {
+                                        140.0_f32
+                                    };
+                                    filter_changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.filter)
+                                                .id(ui.make_persistent_id("data-view-inline-filter"))
+                                                .hint_text("Filter…")
+                                                .font(FontId::proportional(12.0_f32))
+                                                .desired_width(filter_w),
+                                        )
+                                        .changed();
+                                }
                             }
                         },
                     );
@@ -2417,40 +2803,44 @@ impl TableView {
                             &mut self.plot_state.series_picker_open,
                         );
                     } else {
-                        ui.separator();
-                        let fw = ui.available_width().clamp(96.0_f32, 140.0_f32);
-                        filter_changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.filter)
-                                    .hint_text("Filter…")
-                                    .font(FontId::proportional(12.0_f32))
-                                    .desired_width(fw),
-                            )
-                            .changed();
-                        if bar_filtered {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}/{}",
-                                    DisplayCount(bar_count),
-                                    DisplayCount(initial_data.len())
-                                ))
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(p.accent),
-                            );
-                            if ui
+                        if show_inline_filter {
+                            ui.separator();
+                            let fw = ui.available_width().clamp(96.0_f32, 140.0_f32);
+                            filter_changed |= ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new("×").size(12.0_f32).color(p.muted),
-                                    )
-                                    .small()
-                                    .frame(false),
+                                    egui::TextEdit::singleline(&mut self.filter)
+                                        .id(ui.make_persistent_id("data-view-inline-filter"))
+                                        .hint_text("Filter…")
+                                        .font(FontId::proportional(12.0_f32))
+                                        .desired_width(fw),
                                 )
-                                .on_hover_text("Clear filter")
-                                .clicked()
-                            {
-                                self.filter.clear();
-                                filter_changed = true;
+                                .changed();
+                            if bar_filtered {
+                                ui.label(
+                                    design::mono_bold(
+                                        format!(
+                                            "{}/{}",
+                                            DisplayCount(bar_count),
+                                            DisplayCount(initial_data.len())
+                                        ),
+                                        11.0_f32,
+                                    )
+                                    .color(p.accent),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(12.0_f32).color(p.muted),
+                                        )
+                                        .small()
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Clear filter")
+                                    .clicked()
+                                {
+                                    self.filter.clear();
+                                    filter_changed = true;
+                                }
                             }
                         }
                         if self.layout == Layout::Table && bar_pages > 1 {
@@ -2468,14 +2858,15 @@ impl TableView {
                                 }
                             }
                             ui.label(
-                                RichText::new(format!(
-                                    "{}/{}",
-                                    DisplayCount(self.page + 1),
-                                    DisplayCount(bar_pages)
-                                ))
-                                .monospace()
-                                .size(11.5_f32)
-                                .color(p.muted),
+                                design::mono_bold(
+                                    format!(
+                                        "{}/{}",
+                                        DisplayCount(self.page + 1),
+                                        DisplayCount(bar_pages)
+                                    ),
+                                    11.5_f32,
+                                )
+                                .color(p.text),
                             );
                             if ui
                                 .add_enabled(
@@ -2490,6 +2881,7 @@ impl TableView {
                                 }
                             }
                         } else if self.layout == Layout::Record && bar_count > 0 {
+                            let prev_record = self.record;
                             ui.separator();
                             if ui
                                 .add_enabled(
@@ -2504,10 +2896,11 @@ impl TableView {
                             ui.add(egui::DragValue::new(&mut position).range(1..=bar_count));
                             self.record = position.saturating_sub(1);
                             ui.label(
-                                RichText::new(format!("/{}", DisplayCount(bar_count)))
-                                    .monospace()
-                                    .size(11.5_f32)
-                                    .color(p.muted),
+                                design::mono_bold(
+                                    format!("/{}", DisplayCount(bar_count)),
+                                    11.5_f32,
+                                )
+                                .color(p.muted),
                             );
                             if ui
                                 .add_enabled(
@@ -2517,6 +2910,9 @@ impl TableView {
                                 .clicked()
                             {
                                 self.record = self.record.saturating_add(1);
+                            }
+                            if bar_filtered && self.record != prev_record {
+                                self.active_match = self.record;
                             }
                         }
                     }
@@ -2539,24 +2935,28 @@ impl TableView {
             let plot_colors = plot_series_colors(p);
             if columns <= 8 {
                 let mut toggle: Option<(usize, bool)> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                    let mut y_iter = self.y.iter().copied().peekable();
-                    let mut rank = 0_usize;
-                    for c in 0..columns {
-                        while y_iter.peek().is_some_and(|&yc| yc < c) {
-                            y_iter.next();
-                            rank += 1;
-                        }
-                        let enabled = y_iter.peek() == Some(&c);
-                        let full = column_label(rows, has_header, c);
-                        let short = truncate_inline_cow(&full, 28);
-                        let dot_col = plot_colors[rank % plot_colors.len()];
-                        if series_legend_toggle(ui, enabled, dot_col, &short, &full, p) {
-                            toggle = Some((c, enabled));
-                        }
-                    }
-                });
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                            let mut y_iter = self.y.iter().copied().peekable();
+                            let mut rank = 0_usize;
+                            for c in 0..columns {
+                                while y_iter.peek().is_some_and(|&yc| yc < c) {
+                                    y_iter.next();
+                                    rank += 1;
+                                }
+                                let enabled = y_iter.peek() == Some(&c);
+                                let full = column_label(rows, has_header, c);
+                                let short = truncate_inline_cow(&full, 28);
+                                let dot_col = plot_colors[rank % plot_colors.len()];
+                                if series_legend_toggle(ui, enabled, dot_col, &short, &full, p) {
+                                    toggle = Some((c, enabled));
+                                }
+                            }
+                        });
+                    });
                 if let Some((c, was_enabled)) = toggle {
                     if was_enabled {
                         self.y.remove(&c);
@@ -2641,27 +3041,31 @@ impl TableView {
                 let max_chips = 10_usize;
                 let total_active = self.y.len();
                 let mut remove_col: Option<usize> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                    for (rank, &c) in self.y.iter().take(max_chips).enumerate() {
-                        let full = column_label(rows, has_header, c);
-                        let short = truncate_inline_cow(&full, 24);
-                        let dot_col = plot_colors[rank % plot_colors.len()];
-                        if series_legend_toggle(ui, true, dot_col, &short, &full, p) {
-                            remove_col = Some(c);
-                        }
-                    }
-                    if total_active > max_chips {
-                        let extra = total_active.saturating_sub(max_chips);
-                        if ui
-                            .small_button(format!("+{extra} more"))
-                            .on_hover_text("Open series picker")
-                            .clicked()
-                        {
-                            self.plot_state.series_picker_open = true;
-                        }
-                    }
-                });
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                            for (rank, &c) in self.y.iter().take(max_chips).enumerate() {
+                                let full = column_label(rows, has_header, c);
+                                let short = truncate_inline_cow(&full, 24);
+                                let dot_col = plot_colors[rank % plot_colors.len()];
+                                if series_legend_toggle(ui, true, dot_col, &short, &full, p) {
+                                    remove_col = Some(c);
+                                }
+                            }
+                            if total_active > max_chips {
+                                let extra = total_active.saturating_sub(max_chips);
+                                if ui
+                                    .small_button(format!("+{extra} more"))
+                                    .on_hover_text("Open series picker")
+                                    .clicked()
+                                {
+                                    self.plot_state.series_picker_open = true;
+                                }
+                            }
+                        });
+                    });
                 if let Some(c) = remove_col {
                     self.y.remove(&c);
                 }
@@ -2730,6 +3134,11 @@ impl TableView {
         } else {
             let filtered = !self.filter.trim().is_empty();
             let indexed = filtered || self.order.column.is_some();
+            if filter_changed {
+                self.filter_rev = self.filter_rev.wrapping_add(1);
+                self.active_match = 0;
+                self.scroll_to_active = filtered;
+            }
             if filter_changed || reordered || self.filter_header != Some(has_header) {
                 self.sync_index(data, has_header, header_offset);
                 if filter_changed || reordered {
@@ -2738,6 +3147,7 @@ impl TableView {
             }
             let count = if indexed { self.matches.len() } else { data.len() };
             if count == 0 {
+                self.scroll_to_active = false;
                 ui.add_space(6.0_f32);
                 let empty_card = egui::Frame::new()
                     .fill(p.panel)
@@ -2747,24 +3157,19 @@ impl TableView {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width().max(1.0_f32));
                         ui.vertical_centered(|ui| {
-                            theme::glyph(
-                                ui,
-                                if filtered {
-                                    theme::Icon::Search
-                                } else {
-                                    theme::Icon::Files
-                                },
-                                p.muted,
-                            );
-                            ui.add_space(4.0_f32);
+                            if filtered {
+                                theme::glyph(ui, theme::Icon::Search, p.muted);
+                                ui.add_space(4.0_f32);
+                            }
                             ui.label(
-                                RichText::new(if filtered {
-                                    "No rows match the current filter"
-                                } else {
-                                    "No data rows"
-                                })
-                                .size(theme::BODY_TEXT)
-                                .strong()
+                                design::semibold(
+                                    if filtered {
+                                        "No rows match the current filter"
+                                    } else {
+                                        "No data rows"
+                                    },
+                                    theme::BODY_TEXT,
+                                )
                                 .color(p.text),
                             );
                             ui.add_space(2.0_f32);
@@ -2795,14 +3200,102 @@ impl TableView {
                                 )
                                 .wrap(),
                             );
-                            if filtered {
+                            if !filtered && columns > 0 {
+                                ui.add_space(10.0_f32);
+                                let schema_max_w = ui.available_width().min(720.0_f32).max(120.0_f32);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(schema_max_w, 0.0_f32),
+                                    egui::Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_max_width(schema_max_w);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing =
+                                                egui::vec2(6.0_f32, 6.0_f32);
+                                            let max_chips = 48_usize;
+                                            let name_font =
+                                                FontId::new(11.5_f32, theme::font_mono_bold());
+                                            let sep_font = FontId::monospace(11.5_f32);
+                                            let type_font = FontId::monospace(11.0_f32);
+                                            let sep_col = p.muted.gamma_multiply(0.75_f32);
+                                            for c in 0..columns.min(max_chips) {
+                                                let col_name = column_label(rows, has_header, c);
+                                                let short_name =
+                                                    truncate_inline_cow(&col_name, 28);
+                                                let inferred_type: &str = self
+                                                    .declared_types
+                                                    .get(c)
+                                                    .map(String::as_str)
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        infer_empty_col_type(col_name.as_ref())
+                                                    });
+                                                let tone = schema_type_tone(inferred_type, p);
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.append(
+                                                    short_name.as_ref(),
+                                                    0.0_f32,
+                                                    egui::TextFormat::simple(
+                                                        name_font.clone(),
+                                                        p.ink_on(p.text, p.plinth),
+                                                    ),
+                                                );
+                                                job.append(
+                                                    " : ",
+                                                    0.0_f32,
+                                                    egui::TextFormat::simple(
+                                                        sep_font.clone(),
+                                                        sep_col,
+                                                    ),
+                                                );
+                                                job.append(
+                                                    inferred_type,
+                                                    0.0_f32,
+                                                    egui::TextFormat::simple(
+                                                        type_font.clone(),
+                                                        p.ink_on(tone, p.plinth),
+                                                    ),
+                                                );
+                                                let chip = egui::Frame::new()
+                                                    .fill(p.plinth)
+                                                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                                                    .corner_radius(4)
+                                                    .inner_margin(egui::Margin::symmetric(7, 3))
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(job)
+                                                                .wrap_mode(
+                                                                    egui::TextWrapMode::Extend,
+                                                                )
+                                                                .selectable(false),
+                                                        );
+                                                    });
+                                                if short_name.as_ref() != col_name.as_ref() {
+                                                    on_hover_text_lazy(chip.response, || {
+                                                        format!("{col_name} : {inferred_type}")
+                                                    });
+                                                }
+                                            }
+                                            if columns > max_chips {
+                                                let extra = columns - max_chips;
+                                                let mut extra_buf = StackStr::<32>::new();
+                                                let _ = write!(extra_buf, "+{extra} more");
+                                                telemetry_pill(ui, extra_buf.as_str(), p.muted, p);
+                                            }
+                                        });
+                                    },
+                                );
+                            }
+                            if filtered && show_inline_filter {
                                 ui.add_space(8.0_f32);
                                 if ui.button("Clear filter").clicked() {
                                     self.filter.clear();
+                                    self.filter_rev = self.filter_rev.wrapping_add(1);
                                     self.filter_header = None;
+                                    self.active_match = 0;
+                                    self.scroll_to_active = false;
                                     ui.ctx().request_repaint();
                                 }
-                            } else if rows.len() == 1 && has_header && show_header_toggle {
+                            } else if !filtered && rows.len() == 1 && has_header && show_header_toggle {
                                 ui.add_space(8.0_f32);
                                 if ui.button("Treat first row as data").clicked() {
                                     self.header = false;
@@ -2823,6 +3316,10 @@ impl TableView {
                 return;
             }
             if self.layout == Layout::Record {
+                if self.scroll_to_active && filtered && count > 0 {
+                    self.record = self.active_match.min(count.saturating_sub(1));
+                    self.scroll_to_active = false;
+                }
                 self.record = self.record.min(count.saturating_sub(1));
                 let mut back_to_table = false;
                 if !ui.ctx().wants_keyboard_input() {
@@ -2837,8 +3334,14 @@ impl TableView {
                         back_to_table = true;
                     } else if up && self.record > 0 {
                         self.record = self.record.saturating_sub(1);
+                        if filtered {
+                            self.active_match = self.record;
+                        }
                     } else if down && self.record + 1 < count {
                         self.record = self.record.saturating_add(1);
+                        if filtered {
+                            self.active_match = self.record;
+                        }
                     }
                 }
                 self.page = self.record / TABLE_PAGE;
@@ -2852,6 +3355,7 @@ impl TableView {
                 }
                 let focus_col = self.selected_col.or(self.order.column);
                 let rich_row = rich_data.and_then(|rd| rd.get(index)).map(Vec::as_slice);
+                let needle_lower = self.filter.trim().to_lowercase();
                 let clear_focus = record_sheet(
                     ui,
                     index,
@@ -2865,6 +3369,7 @@ impl TableView {
                     &mut self.expanded_blob,
                     &mut self.blob_hex_cache,
                     header_offset + index,
+                    &needle_lower,
                 );
                 if clear_focus {
                     self.selected_col = None;
@@ -2897,6 +3402,9 @@ impl TableView {
                     self.selected_row = Some(header_offset + data_idx);
                     self.record = next_pos;
                     self.page = next_pos / TABLE_PAGE;
+                    if filtered {
+                        self.active_match = next_pos;
+                    }
                     self.scroll_to_selected = true;
                 } else if nav.1 {
                     let prev_pos = current_sel_pos
@@ -2906,6 +3414,9 @@ impl TableView {
                     self.selected_row = Some(header_offset + data_idx);
                     self.record = prev_pos;
                     self.page = prev_pos / TABLE_PAGE;
+                    if filtered {
+                        self.active_match = prev_pos;
+                    }
                     self.scroll_to_selected = true;
                 } else if nav.2 {
                     if let Some(pos) = current_sel_pos {
@@ -2924,6 +3435,16 @@ impl TableView {
                     }
                 }
             }
+            let active_match_pos = if filtered && count > 0 {
+                Some(self.active_match.min(count.saturating_sub(1)))
+            } else {
+                None
+            };
+            if self.scroll_to_active {
+                if let Some(pos) = active_match_pos {
+                    self.page = pos / TABLE_PAGE;
+                }
+            }
             self.page = self.page.min(pages.saturating_sub(1));
             let page_start = self.page.saturating_mul(TABLE_PAGE);
             let page_end = self
@@ -2935,6 +3456,14 @@ impl TableView {
             let sorted_col = self.order.column.filter(|&c| c < columns);
 
             // Cache column classification, labels, and measured base widths per dataset/page/font-size.
+            let font_scale_bits = ui.ctx().zoom_factor().to_bits()
+                ^ ui.ctx().pixels_per_point().to_bits().rotate_left(7);
+            let text_size_bits = theme::SMALL_TEXT.to_bits()
+                ^ ui.style()
+                    .text_styles
+                    .get(&egui::TextStyle::Body)
+                    .map_or(0, |f| f.size.to_bits())
+                    .rotate_left(13);
             let cache_key = ColCacheKey {
                 rows_ptr: rows.as_ptr() as usize,
                 rows_len: rows.len(),
@@ -2949,17 +3478,13 @@ impl TableView {
                 } else {
                     0
                 },
-                font_scale_bits: ui.ctx().zoom_factor().to_bits()
-                    ^ ui.ctx().pixels_per_point().to_bits().rotate_left(7),
-                text_size_bits: theme::SMALL_TEXT.to_bits()
-                    ^ ui.style()
-                        .text_styles
-                        .get(&egui::TextStyle::Body)
-                        .map_or(0, |f| f.size.to_bits())
-                        .rotate_left(13),
+                font_scale_bits,
+                text_size_bits,
             };
+            let mut kinds_changed = false;
             if self.col_cache.key.as_ref() != Some(&cache_key) {
-                let header_font = FontId::proportional(theme::SMALL_TEXT);
+                let prev_kinds = self.col_cache.kinds.clone();
+                let header_font = FontId::new(theme::SMALL_TEXT, theme::font_semibold());
                 let mono_font = FontId::monospace(12.5_f32);
                 let text_font = FontId::proportional(theme::SMALL_TEXT);
                 self.col_cache.kinds.clear();
@@ -3035,9 +3560,20 @@ impl TableView {
                         .base_widths
                         .push(hdr_w.max(sample_w).clamp(min_w, max_w));
                 }
+                kinds_changed = prev_kinds != self.col_cache.kinds;
                 self.col_cache.key = Some(cache_key);
                 self.col_cache.layout_key = None;
             }
+            self.cell_galley_cache.sync_context(
+                (
+                    meta_key,
+                    has_header,
+                    font_scale_bits,
+                    text_size_bits,
+                    theme::galley_epoch(ui.ctx()),
+                ),
+                kinds_changed,
+            );
             let gutter_w = ((formatted_count_len(data.len()) as f32) * 8.0_f32 + 22.0_f32)
                 .clamp(44.0_f32, 72.0_f32);
             let avail_w = (ui.available_width() - 2.0_f32).max(160.0_f32);
@@ -3109,6 +3645,9 @@ impl TableView {
             let col_kinds = &self.col_cache.kinds;
             let col_labels = &self.col_cache.labels;
             let row_w = self.col_cache.row_w;
+            let matches = &self.matches;
+            let order = &self.order;
+            let filter_rev = self.filter_rev;
             let needs_hscroll = row_w > avail_w + 1.0_f32;
             let header_h = 30.0_f32;
             let row_h = 26.0_f32;
@@ -3119,15 +3658,26 @@ impl TableView {
             } else {
                 0.0_f32
             };
-            let max_body_h = (ui.available_height() - header_h - hscroll_reserve - blob_reserve - 6.0_f32)
+            let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+            let hud_bottom_reserve = safe.bottom_right_height;
+            let max_body_h = (ui.available_height()
+                - header_h
+                - hscroll_reserve
+                - blob_reserve
+                - hud_bottom_reserve
+                - 6.0_f32)
                 .max(120.0_f32);
             let body_h = content_h.min(max_body_h).max(row_h);
-            let blob_fill = theme::BLUE.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 });
-            let blob_stroke = theme::BLUE.gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
+            let blob_fill = p.blue.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 });
+            let blob_stroke = p.blue.gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
             let blob_active_fill = p.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 });
             let blob_active_stroke = p.accent.gamma_multiply(0.62_f32);
-            let blob_fg = p.ink_on(theme::BLUE, blob_fill);
+            let blob_fg = p.ink_on(p.blue, blob_fill);
             let blob_active_fg = p.ink(p.accent);
+            let filter_needle = self.filter.trim().to_lowercase();
+            let filter_hl_bg = p.amber.gamma_multiply(if dark { 0.36_f32 } else { 0.30_f32 });
+            let active_filter_hl_bg =
+                p.accent.gamma_multiply(if dark { 0.44_f32 } else { 0.32_f32 });
             let expanded_blob_now = self.expanded_blob;
             let mut blob_toggle: Option<(usize, usize)> = None;
             let zebra_fill = if dark {
@@ -3138,6 +3688,13 @@ impl TableView {
             let hover_fill = p.hover.gamma_multiply(if dark { 0.55_f32 } else { 0.50_f32 });
             let selected_fill = p.panel.lerp_to_gamma(p.selection, 0.52_f32);
             let selected_hover_fill = p.panel.lerp_to_gamma(p.selection, 0.72_f32);
+            let active_match_fill =
+                p.panel.lerp_to_gamma(p.accent, if dark { 0.16_f32 } else { 0.12_f32 });
+            let active_match_hover_fill =
+                p.panel.lerp_to_gamma(p.accent, if dark { 0.22_f32 } else { 0.18_f32 });
+            let cell_active_match_fill =
+                p.accent.gamma_multiply(if dark { 0.12_f32 } else { 0.10_f32 });
+            let cell_active_match_stroke = Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55_f32));
             let cell_hover_stroke = Stroke::new(1.0_f32, p.accent.gamma_multiply(0.35_f32));
             let cell_selected_stroke = Stroke::new(1.0_f32, p.accent.gamma_multiply(0.68_f32));
             let desig_fill = p.accent.gamma_multiply(if dark { 0.14_f32 } else { 0.11_f32 });
@@ -3153,18 +3710,32 @@ impl TableView {
             let row_bottom_stroke = Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.70_f32));
             let gutter_div_stroke = Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.65_f32));
             let col_div_stroke = Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.55_f32));
-            let header_font = FontId::proportional(theme::SMALL_TEXT);
+            let header_font = FontId::new(theme::SMALL_TEXT, theme::font_semibold());
+            let header_sort_font = FontId::new(theme::SMALL_TEXT, theme::font_mono_bold());
             let gutter_font = FontId::monospace(12.0_f32);
+            let gutter_bold_font = FontId::new(12.0_f32, theme::font_mono_bold());
             let num_font = FontId::monospace(12.5_f32);
             let cell_text_font = FontId::proportional(theme::SMALL_TEXT);
             let pill_font = FontId::monospace(11.5_f32);
-            let null_font = FontId::monospace(11.0_f32);
+            let pill_bold_font = FontId::new(11.5_f32, theme::font_mono_bold());
+            let null_font = FontId::new(11.0_f32, theme::font_italic());
             let selected_data_row = self
                 .selected_row
                 .and_then(|raw| raw.checked_sub(header_offset))
                 .filter(|&i| i < data.len());
             let selected_col = self.selected_col;
-            let scroll_offset_y = if self.scroll_to_selected {
+            let scroll_offset_y = if self.scroll_to_active {
+                self.scroll_to_active = false;
+                self.scroll_to_selected = false;
+                active_match_pos
+                    .filter(|&pos| pos >= page_start && pos < page_end)
+                    .map(|pos| {
+                        let offset_in_page = pos - page_start;
+                        let max_scroll = (content_h - body_h).max(0.0_f32);
+                        ((offset_in_page as f32) * row_h - (body_h - row_h) * 0.5_f32)
+                            .clamp(0.0_f32, max_scroll)
+                    })
+            } else if self.scroll_to_selected {
                 self.scroll_to_selected = false;
                 selected_data_row
                     .and_then(|data_idx| self.result_position(data_idx, indexed, data.len()))
@@ -3178,6 +3749,7 @@ impl TableView {
             } else {
                 None
             };
+            let cell_cache = &mut self.cell_galley_cache;
             let mut open_record: Option<(usize, usize, Option<usize>)> = None;
             let mut select_change: Option<Option<(usize, Option<usize>)>> = None;
             let mut sort_toggle: Option<(usize, bool)> = None;
@@ -3197,7 +3769,7 @@ impl TableView {
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(6)
-                .inner_margin(0)
+                .inner_margin(1)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     egui::ScrollArea::horizontal()
@@ -3216,7 +3788,16 @@ impl TableView {
                                 egui::vec2(row_w, header_h),
                                 egui::Sense::hover(),
                             );
-                            ui.painter().rect_filled(hdr_rect, 0, p.header);
+                            ui.painter().rect_filled(
+                                hdr_rect,
+                                CornerRadius {
+                                    nw: 5,
+                                    ne: 5,
+                                    sw: 0,
+                                    se: 0,
+                                },
+                                p.header,
+                            );
                             let mut x = hdr_rect.left();
                             let num_hdr_rect = egui::Rect::from_min_size(
                                 egui::pos2(x, hdr_rect.top()),
@@ -3236,7 +3817,7 @@ impl TableView {
                                     ),
                                     egui::Align2::RIGHT_CENTER,
                                     "#",
-                                    gutter_font.clone(),
+                                    gutter_bold_font.clone(),
                                     p.muted,
                                 );
                                 num_hdr_resp.on_hover_text(
@@ -3276,11 +3857,21 @@ impl TableView {
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if resp.hovered() {
-                                    ui.painter().rect_filled(cell_rect, 0, p.hover);
+                                    let hdr_cr = CornerRadius {
+                                        nw: 0,
+                                        ne: if idx + 1 == fields.len() { 5 } else { 0 },
+                                        sw: 0,
+                                        se: 0,
+                                    };
+                                    ui.painter().rect_filled(cell_rect, hdr_cr, p.hover);
                                 }
                                 let active = Some(c) == sorted_col;
-                                let sort_arrow = self.order.indicator(c);
-                                let title_color = if active { p.accent } else { p.text };
+                                let sort_arrow = order.indicator(c);
+                                let title_color = if active {
+                                    p.ink_on(p.accent, p.header)
+                                } else {
+                                    p.text
+                                };
                                 let inner_w = (w - 18.0_f32).max(16.0_f32);
                                 let mut job = egui::text::LayoutJob::default();
                                 let tf = egui::TextFormat {
@@ -3290,8 +3881,16 @@ impl TableView {
                                 };
                                 if let Some(arrow) = sort_arrow {
                                     job.append(col_label, 0.0_f32, tf.clone());
-                                    job.append(" ", 0.0_f32, tf.clone());
-                                    job.append(arrow, 0.0_f32, tf);
+                                    job.append(" ", 0.0_f32, tf);
+                                    job.append(
+                                        arrow,
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            font_id: header_sort_font.clone(),
+                                            color: title_color,
+                                            ..Default::default()
+                                        },
+                                    );
                                 } else {
                                     job.append(col_label, 0.0_f32, tf);
                                 }
@@ -3377,21 +3976,62 @@ impl TableView {
                                 for offset in row_range {
                                     let position = page_start + offset;
                                     let row_i = if indexed {
-                                        self.matches[position]
+                                        matches[position]
                                     } else {
                                         position
                                     };
                                     let row = &data[row_i];
                                     let is_selected_row = selected_data_row == Some(row_i);
+                                    let is_active_match_row = active_match_pos == Some(position);
+                                    let row_hl_bg = if is_active_match_row {
+                                        active_filter_hl_bg
+                                    } else {
+                                        filter_hl_bg
+                                    };
                                     let (row_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(row_w, row_h),
                                         egui::Sense::hover(),
                                     );
                                     let hovered = ui.rect_contains_pointer(row_rect);
-                                    if is_selected_row {
+                                    let round_bottom = offset + 1 == page_len
+                                        || row_rect.bottom() >= body_clip.bottom() - 2.0_f32;
+                                    let row_cr = if round_bottom {
+                                        CornerRadius {
+                                            nw: 0,
+                                            ne: 0,
+                                            sw: 5,
+                                            se: 5,
+                                        }
+                                    } else {
+                                        CornerRadius::ZERO
+                                    };
+                                    if is_active_match_row {
                                         ui.painter().rect_filled(
                                             row_rect,
-                                            0,
+                                            row_cr,
+                                            if hovered {
+                                                active_match_hover_fill
+                                            } else {
+                                                active_match_fill
+                                            },
+                                        );
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                row_rect.left_top(),
+                                                egui::vec2(2.5_f32, row_h),
+                                            ),
+                                            CornerRadius {
+                                                nw: 0,
+                                                ne: 0,
+                                                sw: if round_bottom { 4 } else { 0 },
+                                                se: 0,
+                                            },
+                                            p.accent,
+                                        );
+                                    } else if is_selected_row {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            row_cr,
                                             if hovered {
                                                 selected_hover_fill
                                             } else {
@@ -3403,13 +4043,18 @@ impl TableView {
                                                 row_rect.left_top(),
                                                 egui::vec2(2.5_f32, row_h),
                                             ),
-                                            0,
+                                            CornerRadius {
+                                                nw: 0,
+                                                ne: 0,
+                                                sw: if round_bottom { 4 } else { 0 },
+                                                se: 0,
+                                            },
                                             p.accent,
                                         );
                                     } else if hovered {
-                                        ui.painter().rect_filled(row_rect, 0, hover_fill);
+                                        ui.painter().rect_filled(row_rect, row_cr, hover_fill);
                                     } else if offset % 2 == 1 {
-                                        ui.painter().rect_filled(row_rect, 0, zebra_fill);
+                                        ui.painter().rect_filled(row_rect, row_cr, zebra_fill);
                                     }
                                     ui.painter().line_segment(
                                         [
@@ -3452,8 +4097,15 @@ impl TableView {
                                             ),
                                             egui::Align2::RIGHT_CENTER,
                                             row_num,
-                                            gutter_font.clone(),
-                                            if idx_resp.hovered() || is_selected_row {
+                                            if is_selected_row || is_active_match_row {
+                                                gutter_bold_font.clone()
+                                            } else {
+                                                gutter_font.clone()
+                                            },
+                                            if idx_resp.hovered()
+                                                || is_selected_row
+                                                || is_active_match_row
+                                            {
                                                 desig_fg
                                             } else {
                                                 p.muted
@@ -3502,11 +4154,39 @@ impl TableView {
                                         let cell_clip = cell_rect.intersect(body_clip);
                                         let is_selected_cell =
                                             is_selected_row && selected_col == Some(c);
+                                        let is_active_match_cell = is_active_match_row
+                                            && !filter_needle.is_empty()
+                                            && contains_ignore_case(raw, &filter_needle);
                                         let inner_left = cell_rect.left() + 8.0_f32;
                                         let inner_right =
                                             (cell_rect.right() - 8.0_f32).max(inner_left);
                                         let inner_w = inner_right - inner_left;
+                                        let width_bucket = (inner_w.max(1.0_f32) / 4.0_f32)
+                                            .floor()
+                                            .clamp(1.0_f32, u16::MAX as f32)
+                                            as u16;
+                                        let cached_wrap_w = ((width_bucket as f32) * 4.0_f32)
+                                            .min(inner_w.max(1.0_f32))
+                                            .max(1.0_f32);
+                                        let cell_filter_rev = (filter_rev << 1)
+                                            | u64::from(
+                                                is_active_match_row && !filter_needle.is_empty(),
+                                            );
+                                        let cell_key = CellGalleyKey {
+                                            row_i,
+                                            col: c,
+                                            width_bucket,
+                                            dark,
+                                            filter_rev: cell_filter_rev,
+                                        };
                                         let cell_painter = ui.painter().with_clip_rect(cell_clip);
+                                        if is_active_match_cell {
+                                            cell_painter.rect_filled(
+                                                cell_rect,
+                                                CornerRadius::ZERO,
+                                                cell_active_match_fill,
+                                            );
+                                        }
 
                                         let tooltip_kind = if matches!(
                                             rich_cell,
@@ -3520,7 +4200,6 @@ impl TableView {
                                                     egui::TextFormat {
                                                         font_id: null_font.clone(),
                                                         color: p.muted,
-                                                        italics: true,
                                                         ..Default::default()
                                                     },
                                                 );
@@ -3537,7 +4216,6 @@ impl TableView {
                                                     egui::TextFormat {
                                                         font_id: null_font.clone(),
                                                         color: p.muted,
-                                                        italics: true,
                                                         ..Default::default()
                                                     },
                                                 );
@@ -3586,7 +4264,11 @@ impl TableView {
                                                 inner_left,
                                                 center_y,
                                                 pill_buf.as_str(),
-                                                pill_font.clone(),
+                                                if is_open {
+                                                    pill_bold_font.clone()
+                                                } else {
+                                                    pill_font.clone()
+                                                },
                                                 if is_open { blob_active_fill } else { blob_fill },
                                                 if is_open {
                                                     blob_active_stroke
@@ -3595,6 +4277,7 @@ impl TableView {
                                                 },
                                                 if is_open { blob_active_fg } else { blob_fg },
                                                 inner_w,
+                                                None,
                                             );
                                             CellTooltipKind::SqlBlob {
                                                 total_bytes: *total_bytes,
@@ -3625,82 +4308,164 @@ impl TableView {
                                             } else {
                                                 p.text
                                             };
-                                            let mut job = egui::text::LayoutJob::single_section(
-                                                trimmed.to_owned(),
-                                                egui::TextFormat {
-                                                    font_id: num_font.clone(),
-                                                    color: fg,
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            job.wrap = egui::text::TextWrapping::truncate_at_width(
-                                                inner_w.max(1.0_f32),
-                                            );
-                                            let galley = cell_painter.layout_job(job);
-                                            let tx = (inner_right - galley.size().x).max(inner_left);
-                                            cell_painter.galley(
-                                                egui::pos2(
-                                                    tx,
-                                                    center_y - galley.size().y * 0.5_f32,
-                                                ),
-                                                galley,
-                                                fg,
-                                            );
+                                            let entry = cell_cache.get_or_insert_with(cell_key, || {
+                                                let mut job = if !filter_needle.is_empty() {
+                                                    highlighted_layout_job(
+                                                        trimmed,
+                                                        &filter_needle,
+                                                        num_font.clone(),
+                                                        fg,
+                                                        row_hl_bg,
+                                                        p,
+                                                    )
+                                                } else {
+                                                    egui::text::LayoutJob::single_section(
+                                                        trimmed.to_owned(),
+                                                        egui::TextFormat {
+                                                            font_id: num_font.clone(),
+                                                            color: fg,
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                };
+                                                job.wrap =
+                                                    egui::text::TextWrapping::truncate_at_width(
+                                                        cached_wrap_w,
+                                                    );
+                                                CellGalleyEntry::Single {
+                                                    galley: cell_painter.layout_job(job),
+                                                    long_or_multi: false,
+                                                }
+                                            });
+                                            if let CellGalleyEntry::Single { galley, .. } = entry {
+                                                let tx = (inner_right - galley.size().x)
+                                                    .max(inner_left);
+                                                cell_painter.galley(
+                                                    egui::pos2(
+                                                        tx,
+                                                        center_y - galley.size().y * 0.5_f32,
+                                                    ),
+                                                    Arc::clone(galley),
+                                                    fg,
+                                                );
+                                            }
                                             CellTooltipKind::Numeric
                                         } else if kind == ColKind::Designator
                                             && is_designator_cell(trimmed)
                                         {
-                                            let mut pill_x = inner_left;
-                                            let mut total_tokens = 0_usize;
-                                            let mut fit = true;
-                                            for tok in trimmed
-                                                .split(|ch: char| {
-                                                    ch == ',' || ch.is_ascii_whitespace()
-                                                })
-                                                .map(str::trim)
-                                                .filter(|t| !t.is_empty())
-                                            {
-                                                total_tokens += 1;
-                                                if fit && total_tokens <= 3 {
-                                                    let avail = inner_right - pill_x;
-                                                    if avail < 26.0_f32 {
-                                                        fit = false;
-                                                    } else {
-                                                        let drawn_w = paint_inline_pill_at(
-                                                            &cell_painter,
-                                                            pill_x,
-                                                            center_y,
-                                                            tok,
-                                                            pill_font.clone(),
-                                                            desig_fill,
-                                                            desig_stroke,
-                                                            desig_fg,
-                                                            avail,
-                                                        );
-                                                        pill_x += drawn_w + 4.0_f32;
+                                            let entry = cell_cache.get_or_insert_with(cell_key, || {
+                                                let pill_hl = (!filter_needle.is_empty()).then_some(
+                                                    (filter_needle.as_str(), row_hl_bg, p),
+                                                );
+                                                let mut pills = Vec::with_capacity(3);
+                                                let mut overflow = None;
+                                                let mut sim_x = 0.0_f32;
+                                                let mut total_tokens = 0_usize;
+                                                let mut fit = true;
+                                                for tok in trimmed
+                                                    .split(|ch: char| {
+                                                        ch == ',' || ch.is_ascii_whitespace()
+                                                    })
+                                                    .map(str::trim)
+                                                    .filter(|t| !t.is_empty())
+                                                {
+                                                    total_tokens += 1;
+                                                    if fit && total_tokens <= 3 {
+                                                        let avail = cached_wrap_w - sim_x;
+                                                        if avail < 26.0_f32 {
+                                                            fit = false;
+                                                        } else {
+                                                            let inner_max =
+                                                                (avail - 12.0_f32).max(18.0_f32);
+                                                            let mut job = if let Some((
+                                                                needle,
+                                                                hl_bg,
+                                                                pal,
+                                                            )) = pill_hl
+                                                            {
+                                                                highlighted_layout_job(
+                                                                    tok,
+                                                                    needle,
+                                                                    pill_font.clone(),
+                                                                    desig_fg,
+                                                                    hl_bg,
+                                                                    pal,
+                                                                )
+                                                            } else {
+                                                                egui::text::LayoutJob::simple_singleline(
+                                                                    tok.to_owned(),
+                                                                    pill_font.clone(),
+                                                                    desig_fg,
+                                                                )
+                                                            };
+                                                            job.wrap.max_width = inner_max;
+                                                            job.wrap.max_rows = 1;
+                                                            let g = cell_painter.layout_job(job);
+                                                            let drawn_w = (g.size().x + 11.0_f32)
+                                                                .min(avail.max(24.0_f32));
+                                                            pills.push(g);
+                                                            sim_x += drawn_w + 4.0_f32;
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            if total_tokens > 3 {
-                                                let avail = inner_right - pill_x;
-                                                if avail >= 24.0_f32 {
-                                                    pill_buf.clear();
-                                                    let _ = write!(
-                                                        pill_buf,
-                                                        "+{}",
-                                                        total_tokens - 3
-                                                    );
-                                                    paint_inline_pill_at(
+                                                if total_tokens > 3 {
+                                                    let avail = cached_wrap_w - sim_x;
+                                                    if avail >= 24.0_f32 {
+                                                        pill_buf.clear();
+                                                        let _ = write!(
+                                                            pill_buf,
+                                                            "+{}",
+                                                            total_tokens - 3
+                                                        );
+                                                        let mut job =
+                                                            egui::text::LayoutJob::simple_singleline(
+                                                                pill_buf.as_str().to_owned(),
+                                                                pill_font.clone(),
+                                                                p.muted,
+                                                            );
+                                                        job.wrap.max_width =
+                                                            (avail - 12.0_f32).max(18.0_f32);
+                                                        job.wrap.max_rows = 1;
+                                                        overflow = Some(cell_painter.layout_job(job));
+                                                    }
+                                                }
+                                                CellGalleyEntry::Designator { pills, overflow }
+                                            });
+                                            if let CellGalleyEntry::Designator { pills, overflow } =
+                                                entry
+                                            {
+                                                let mut pill_x = inner_left;
+                                                for g in pills {
+                                                    let avail = inner_right - pill_x;
+                                                    if avail < 24.0_f32 {
+                                                        break;
+                                                    }
+                                                    let drawn_w = paint_pill_with_galley(
                                                         &cell_painter,
                                                         pill_x,
                                                         center_y,
-                                                        pill_buf.as_str(),
-                                                        pill_font.clone(),
-                                                        token_fill,
-                                                        token_stroke,
-                                                        p.muted,
+                                                        Arc::clone(g),
+                                                        desig_fill,
+                                                        desig_stroke,
+                                                        desig_fg,
                                                         avail,
                                                     );
+                                                    pill_x += drawn_w + 4.0_f32;
+                                                }
+                                                if let Some(ov) = overflow {
+                                                    let avail = inner_right - pill_x;
+                                                    if avail >= 24.0_f32 {
+                                                        paint_pill_with_galley(
+                                                            &cell_painter,
+                                                            pill_x,
+                                                            center_y,
+                                                            Arc::clone(ov),
+                                                            token_fill,
+                                                            token_stroke,
+                                                            p.muted,
+                                                            avail,
+                                                        );
+                                                    }
                                                 }
                                             }
                                             CellTooltipKind::Designator
@@ -3708,46 +4473,99 @@ impl TableView {
                                             && !raw.contains(['\n', '\r'])
                                             && trimmed.chars().nth(40).is_none()
                                         {
-                                            paint_inline_pill_at(
-                                                &cell_painter,
-                                                inner_left,
-                                                center_y,
-                                                trimmed,
-                                                pill_font.clone(),
-                                                token_fill,
-                                                token_stroke,
-                                                p.text,
-                                                inner_w,
-                                            );
+                                            let entry = cell_cache.get_or_insert_with(cell_key, || {
+                                                let inner_max =
+                                                    (cached_wrap_w - 12.0_f32).max(18.0_f32);
+                                                let mut job = if !filter_needle.is_empty() {
+                                                    highlighted_layout_job(
+                                                        trimmed,
+                                                        &filter_needle,
+                                                        pill_font.clone(),
+                                                        p.text,
+                                                        row_hl_bg,
+                                                        p,
+                                                    )
+                                                } else {
+                                                    egui::text::LayoutJob::simple_singleline(
+                                                        trimmed.to_owned(),
+                                                        pill_font.clone(),
+                                                        p.text,
+                                                    )
+                                                };
+                                                job.wrap.max_width = inner_max;
+                                                job.wrap.max_rows = 1;
+                                                CellGalleyEntry::Single {
+                                                    galley: cell_painter.layout_job(job),
+                                                    long_or_multi: false,
+                                                }
+                                            });
+                                            if let CellGalleyEntry::Single { galley, .. } = entry {
+                                                paint_pill_with_galley(
+                                                    &cell_painter,
+                                                    inner_left,
+                                                    center_y,
+                                                    Arc::clone(galley),
+                                                    token_fill,
+                                                    token_stroke,
+                                                    p.text,
+                                                    inner_w,
+                                                );
+                                            }
                                             CellTooltipKind::CodeToken
                                         } else {
-                                            let long_or_multi = raw.contains(['\n', '\r'])
-                                                || raw.chars().nth(48).is_some();
-                                            let display_str = if long_or_multi {
-                                                cell_excerpt(raw, 64)
-                                            } else {
-                                                raw.to_owned()
-                                            };
-                                            let mut job = egui::text::LayoutJob::single_section(
-                                                display_str,
-                                                egui::TextFormat {
-                                                    font_id: cell_text_font.clone(),
-                                                    color: p.text,
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            job.wrap = egui::text::TextWrapping::truncate_at_width(
-                                                inner_w.max(1.0_f32),
-                                            );
-                                            let galley = cell_painter.layout_job(job);
-                                            cell_painter.galley(
-                                                egui::pos2(
-                                                    inner_left,
-                                                    center_y - galley.size().y * 0.5_f32,
-                                                ),
+                                            let entry = cell_cache.get_or_insert_with(cell_key, || {
+                                                let long_or_multi = raw.contains(['\n', '\r'])
+                                                    || raw.chars().nth(48).is_some();
+                                                let display_str = if long_or_multi {
+                                                    cell_excerpt(raw, 64)
+                                                } else {
+                                                    raw.to_owned()
+                                                };
+                                                let mut job = if !filter_needle.is_empty() {
+                                                    highlighted_layout_job(
+                                                        &display_str,
+                                                        &filter_needle,
+                                                        cell_text_font.clone(),
+                                                        p.text,
+                                                        row_hl_bg,
+                                                        p,
+                                                    )
+                                                } else {
+                                                    egui::text::LayoutJob::single_section(
+                                                        display_str,
+                                                        egui::TextFormat {
+                                                            font_id: cell_text_font.clone(),
+                                                            color: p.text,
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                };
+                                                job.wrap =
+                                                    egui::text::TextWrapping::truncate_at_width(
+                                                        cached_wrap_w,
+                                                    );
+                                                CellGalleyEntry::Single {
+                                                    galley: cell_painter.layout_job(job),
+                                                    long_or_multi,
+                                                }
+                                            });
+                                            let long_or_multi = if let CellGalleyEntry::Single {
                                                 galley,
-                                                p.text,
-                                            );
+                                                long_or_multi,
+                                            } = entry
+                                            {
+                                                cell_painter.galley(
+                                                    egui::pos2(
+                                                        inner_left,
+                                                        center_y - galley.size().y * 0.5_f32,
+                                                    ),
+                                                    Arc::clone(galley),
+                                                    p.text,
+                                                );
+                                                *long_or_multi
+                                            } else {
+                                                false
+                                            };
                                             CellTooltipKind::Text { long_or_multi }
                                         };
 
@@ -3802,6 +4620,13 @@ impl TableView {
                                                 cell_rect,
                                                 0,
                                                 cell_selected_stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else if is_active_match_cell {
+                                            ui.painter().rect_stroke(
+                                                cell_rect,
+                                                0,
+                                                cell_active_match_stroke,
                                                 egui::StrokeKind::Inside,
                                             );
                                         } else if cell_resp.hovered() {
@@ -3941,6 +4766,9 @@ impl TableView {
                         {
                             self.record = pos;
                             self.page = pos / TABLE_PAGE;
+                            if filtered {
+                                self.active_match = pos;
+                            }
                         }
                     }
                     None => {
@@ -3954,6 +4782,9 @@ impl TableView {
                 self.selected_col = col;
                 self.record = pos;
                 self.page = pos / TABLE_PAGE;
+                if filtered {
+                    self.active_match = pos;
+                }
                 self.layout = Layout::Record;
                 ui.ctx().request_repaint();
             }
@@ -3973,6 +4804,7 @@ fn render_record_value(
     blob_hex_cache: &mut BlobHexCache,
     palette: theme::Palette,
     dark: bool,
+    needle: &str,
 ) {
     if matches!(rich, Some(RichCell::SqlNull)) {
         paint_sql_null_badge(ui, palette, ui.available_width().max(64.0_f32));
@@ -3994,23 +4826,18 @@ fn render_record_value(
         let fill = if is_open {
             palette.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
         } else {
-            theme::BLUE.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 })
+            palette.blue.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 })
         };
         let fg = if is_open {
             palette.ink(palette.accent)
         } else {
-            palette.ink_on(theme::BLUE, fill)
+            palette.ink_on(palette.blue, fill)
         };
         if ui
             .add(
-                egui::Button::new(
-                    RichText::new(label_buf.as_str())
-                        .monospace()
-                        .size(12.0_f32)
-                        .color(fg),
-                )
-                .fill(fill)
-                .small(),
+                egui::Button::new(design::mono_bold(label_buf.as_str(), 12.0_f32).color(fg))
+                    .fill(fill)
+                    .small(),
             )
             .on_hover_text("Toggle inline hex dump preview")
             .clicked()
@@ -4064,17 +4891,37 @@ fn render_record_value(
             let mono = is_numeric_cell(trimmed)
                 || is_designator_cell(trimmed)
                 || is_code_token_cell(trimmed);
-            let text = if mono {
-                RichText::new(v.as_str())
-                    .monospace()
-                    .size(theme::MONO_TEXT)
-                    .color(palette.text)
+            if !needle.is_empty() {
+                let font_id = if mono {
+                    FontId::monospace(theme::MONO_TEXT)
+                } else {
+                    FontId::proportional(theme::BODY_TEXT)
+                };
+                let hl_bg = palette
+                    .amber
+                    .gamma_multiply(if dark { 0.36_f32 } else { 0.30_f32 });
+                let job = highlighted_layout_job(
+                    v.as_str(),
+                    needle,
+                    font_id,
+                    palette.text,
+                    hl_bg,
+                    palette,
+                );
+                ui.add(egui::Label::new(job).selectable(true).wrap());
             } else {
-                RichText::new(v.as_str())
-                    .size(theme::BODY_TEXT)
-                    .color(palette.text)
-            };
-            ui.add(egui::Label::new(text).selectable(true).wrap());
+                let text = if mono {
+                    RichText::new(v.as_str())
+                        .monospace()
+                        .size(theme::MONO_TEXT)
+                        .color(palette.text)
+                } else {
+                    RichText::new(v.as_str())
+                        .size(theme::BODY_TEXT)
+                        .color(palette.text)
+                };
+                ui.add(egui::Label::new(text).selectable(true).wrap());
+            }
         }
     }
 }
@@ -4095,6 +4942,7 @@ fn record_sheet(
     expanded_blob: &mut Option<(usize, usize)>,
     blob_hex_cache: &mut BlobHexCache,
     raw_row: usize,
+    needle: &str,
 ) -> bool {
     let dark = ui.visuals().dark_mode;
     let palette = theme::palette(ui);
@@ -4125,9 +4973,11 @@ fn record_sheet(
                     ui.set_width(ui.available_width().max(1.0_f32));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("Row {}", DisplayCount(index + 1)))
-                                .size(theme::BODY_TEXT)
-                                .strong(),
+                            design::semibold(
+                                format!("Row {}", DisplayCount(index + 1)),
+                                theme::BODY_TEXT,
+                            )
+                            .color(palette.text),
                         );
                         let mut pop_buf = StackStr::<80>::new();
                         let _ = write!(
@@ -4162,9 +5012,7 @@ fn record_sheet(
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(name.as_ref())
-                                                    .size(theme::SMALL_TEXT)
-                                                    .strong()
+                                                design::semibold(name.as_ref(), theme::SMALL_TEXT)
                                                     .color(palette.ink(palette.accent)),
                                             )
                                             .wrap(),
@@ -4208,6 +5056,7 @@ fn record_sheet(
                                         blob_hex_cache,
                                         palette,
                                         dark,
+                                        needle,
                                     );
                                 });
                             let rail = egui::Rect::from_min_max(
@@ -4226,19 +5075,14 @@ fn record_sheet(
                         } else {
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(name.as_ref())
-                                            .size(theme::SMALL_TEXT)
-                                            .strong()
-                                            .color(if is_first {
-                                                palette.ink(palette.accent)
-                                            } else {
-                                                palette.muted
-                                            }),
-                                    )
-                                    .wrap(),
-                                );
+                                let field_label_rt = if is_first {
+                                    design::semibold(name.as_ref(), theme::SMALL_TEXT)
+                                        .color(palette.ink(palette.accent))
+                                } else {
+                                    design::medium(name.as_ref(), theme::SMALL_TEXT)
+                                        .color(palette.muted)
+                                };
+                                ui.add(egui::Label::new(field_label_rt).wrap());
                                 if is_first {
                                     telemetry_pill(ui, "Sorted", palette.muted, palette);
                                 }
@@ -4266,6 +5110,7 @@ fn record_sheet(
                                 blob_hex_cache,
                                 palette,
                                 dark,
+                                needle,
                             );
                         }
                     }
@@ -4278,6 +5123,10 @@ fn record_sheet(
                 palette,
                 dark,
             );
+            let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+            if safe.bottom_right_height > 0.0_f32 {
+                ui.add_space(safe.bottom_right_height);
+            }
         });
     clear_focus
 }
@@ -4375,7 +5224,7 @@ fn plot(
 
     // Precompute the floating 24px translucent top-right HUD pill bounds so canvas gestures
     // never fight clicks or hovers over `[Fit | Log Y]`.
-    let hud_font = FontId::proportional(11.5_f32);
+    let hud_font = FontId::new(11.5_f32, theme::font_semibold());
     let transformed = state.is_transformed();
     let fit_label: Cow<'static, str> = if transformed {
         Cow::Owned(format!(
@@ -4397,11 +5246,14 @@ fn plot(
         .size()
         .x
         + 12.0_f32;
+    let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
     let hud_h = 24.0_f32;
     let hud_w = fit_w + log_w + 20.0_f32;
-    let show_hud = rect.width() >= hud_w + 16.0_f32 && rect.height() >= hud_h + 16.0_f32;
+    let hud_top = rect.top() + 6.0_f32 + safe.top_right_inset;
+    let show_hud = rect.width() >= hud_w + 16.0_f32
+        && rect.height() >= hud_h + 16.0_f32 + safe.top_right_inset;
     let hud_rect = egui::Rect::from_min_size(
-        egui::pos2((rect.right() - hud_w - 6.0_f32).max(rect.left() + 4.0_f32), rect.top() + 6.0_f32),
+        egui::pos2((rect.right() - hud_w - 6.0_f32).max(rect.left() + 4.0_f32), hud_top),
         egui::vec2(hud_w, hud_h),
     );
     let pointer_in_hud = show_hud
@@ -4553,9 +5405,7 @@ fn plot(
         Cow::Borrowed(x_label)
     };
     let x_galley = egui::WidgetText::from(
-        RichText::new(x_caption.as_ref())
-            .size(theme::SMALL_TEXT)
-            .color(p.muted),
+        design::medium(x_caption.as_ref(), theme::SMALL_TEXT).color(p.muted),
     )
     .into_galley(
         ui,
@@ -4792,16 +5642,17 @@ fn plot(
         hud_ui.spacing_mut().item_spacing.x = 3.0_f32;
 
         let fit_fg = if transformed { p.ink(p.accent) } else { p.muted };
+        let fit_rt = if transformed {
+            design::semibold(fit_label.as_ref(), 11.5_f32).color(fit_fg)
+        } else {
+            design::medium(fit_label.as_ref(), 11.5_f32).color(fit_fg)
+        };
         if hud_ui
             .add(
-                egui::Button::new(
-                    RichText::new(fit_label.as_ref())
-                        .size(11.5_f32)
-                        .color(fit_fg),
-                )
-                .small()
-                .frame_when_inactive(false)
-                .corner_radius(4),
+                egui::Button::new(fit_rt)
+                    .small()
+                    .frame_when_inactive(false)
+                    .corner_radius(4),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Reset pan and zoom to fit all data (or double-click plot)")
@@ -4830,9 +5681,14 @@ fn plot(
         } else {
             p.muted
         };
+        let log_rt = if log_active {
+            design::semibold("Log Y", 11.5_f32).color(log_fg)
+        } else {
+            design::medium("Log Y", 11.5_f32).color(log_fg)
+        };
         if hud_ui
             .add(
-                egui::Button::new(RichText::new("Log Y").size(11.5_f32).color(log_fg))
+                egui::Button::new(log_rt)
                     .small()
                     .fill(log_fill)
                     .frame_when_inactive(log_active)

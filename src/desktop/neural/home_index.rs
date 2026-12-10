@@ -108,12 +108,10 @@ pub(super) struct Index {
 /// Off-thread builder that maintains an incremental, order-independent `Index`
 /// on the monitor thread and publishes `Arc<Index>` snapshots to the UI.
 #[derive(Default)]
-#[allow(dead_code)]
 pub(super) struct Builder {
     inner: Index,
 }
 
-#[allow(dead_code)]
 impl Builder {
     pub(super) fn build(
         &mut self,

@@ -1,0 +1,674 @@
+//! `Focus::Delivery` delivery inspection, inline review controls, and artifact
+//! rows for the right Focus drawer.
+use super::{
+    compact_action_button, count_label, delivery_verdict, drawer_message_markdown, editorial_card,
+    hairline_divider, heading, humanize_token, mono_badge, non_empty, persona_chip,
+    quick_peek::paint_quick_peek_card, secondary_link, section, section_with_meta, status_pill,
+    timeline_section_if_any, work_chip, State, CORAL, TEAL,
+};
+use super::super::{
+    canvas::StageDeltaView,
+    clock,
+    model::{DeliveryArtifact, Node},
+    Action, Actions, Focus, Tool, View,
+};
+use super::super::super::widgets::{dual_border, dual_wash, palette_is_dark};
+use crate::desktop::{
+    delta::{service::DeltaService, FileRevisionLedger},
+    design, document,
+    fmt::format_bytes,
+    theme,
+};
+use eframe::egui::{self, pos2, vec2, Color32, FontId, RichText, Sense, Stroke, Ui};
+
+// ---------------------------------------------------------------------------
+// 5. Focus::Delivery(ref) — Delivery Inspection & Direct Review
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn delivery(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
+    reference: &str,
+    focus: &mut Focus,
+    actions: &mut Actions,
+) {
+    let model = view.model;
+    let Some(d) = model.delivery(reference) else {
+        heading(ui, "Delivery", None, None, reference, focus, actions, true);
+        ui.weak("Delivery not found.");
+        return;
+    };
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+
+    // Reset transient inline return & quick-peek state when switching deliveries
+    if state.return_delivery != reference {
+        state.return_delivery = reference.to_owned();
+        state.return_open = false;
+        state.return_note.clear();
+        state.peek_ref = None;
+    }
+
+    let (verdict_label, verdict_tone) = delivery_verdict(d, p);
+    let ts_crumb = d
+        .issued_created
+        .filter(|&ts| ts > 0)
+        .map(|ts| format!("{} UTC", clock(ts)));
+
+    let scope_label = humanize_token(&d.scope);
+    let eyebrow = if scope_label.is_empty() {
+        "Delivery".to_owned()
+    } else {
+        format!("Delivery · {scope_label}")
+    };
+    heading(
+        ui,
+        &eyebrow,
+        None,
+        ts_crumb.as_deref(),
+        &d.title,
+        focus,
+        actions,
+        true,
+    );
+
+    // Owner + Work chips
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+        if !d.owner.is_empty() {
+            ui.label(RichText::new("by").size(11.5_f32).color(p.muted));
+            persona_chip(ui, view, &d.owner, focus);
+        }
+        if !d.work.is_empty() {
+            ui.label(RichText::new("for").size(11.5_f32).color(p.muted));
+            work_chip(ui, model, &d.work, focus);
+        }
+    });
+
+    // Checks & Review Card
+    section(ui, "Checks & review");
+    let current_brief = model
+        .work(&d.work)
+        .map(|w| w.brief.trim())
+        .unwrap_or("");
+    let mandate = d.mandate.trim();
+    let brief = if !mandate.is_empty() {
+        mandate
+    } else {
+        current_brief
+    };
+    let brief_amended =
+        !mandate.is_empty() && !current_brief.is_empty() && mandate != current_brief;
+    let inline_guard = if brief_amended {
+        Some("The work brief was amended after this edition was issued. Open Delivery desk to confirm brief terms before recording your review.")
+    } else if brief.is_empty() {
+        Some("Brief reference unavailable for inline review.")
+    } else {
+        None
+    };
+    let inline_review_allowed = inline_guard.is_none();
+    if !inline_review_allowed {
+        state.return_open = false;
+    }
+
+    let card_tone = if (d.checks_failed > 0 || d.peer_concern > 0) && d.accepted != Some(true) {
+        CORAL
+    } else {
+        verdict_tone
+    };
+    editorial_card(ui, Some(card_tone), |ui| {
+        // Status stamp + checks summary
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+            status_pill(ui, verdict_label, verdict_tone, false);
+            if d.checks > 0 {
+                if d.checks_passed > 0 {
+                    status_pill(ui, &format!("✓ {} passed", d.checks_passed), theme::GREEN, false);
+                }
+                if d.checks_failed > 0 {
+                    status_pill(ui, &format!("! {} failed", d.checks_failed), CORAL, false);
+                }
+                if d.checks_passed == 0 && d.checks_failed == 0 {
+                    status_pill(ui, &count_label(d.checks, "check", "checks"), p.muted, false);
+                }
+            } else {
+                ui.label(
+                    RichText::new("No automated checks recorded")
+                        .size(11.5_f32)
+                        .color(p.muted),
+                );
+            }
+        });
+
+        // Peer review summary strip (visible inline without opening Delivery Desk)
+        if d.peer_supported > 0 || d.peer_concern > 0 || d.peer_inconclusive > 0 {
+            ui.add_space(6.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+                ui.label(design::caption("Peer reviews", p.muted));
+                if d.peer_supported > 0 {
+                    status_pill(
+                        ui,
+                        &format!("✓ {} supported", d.peer_supported),
+                        theme::GREEN,
+                        false,
+                    );
+                }
+                if d.peer_concern > 0 {
+                    status_pill(
+                        ui,
+                        &format!("! {}", count_label(d.peer_concern, "concern", "concerns")),
+                        CORAL,
+                        false,
+                    );
+                }
+                if d.peer_inconclusive > 0 {
+                    status_pill(
+                        ui,
+                        &format!("? {} inconclusive", d.peer_inconclusive),
+                        p.amber,
+                        false,
+                    );
+                }
+            });
+        }
+
+        // Expandable individual checks_list
+        if !d.checks_list.is_empty() {
+            ui.add_space(6.0_f32);
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Recorded checks ({})", d.checks_list.len()))
+                    .size(11.5_f32)
+                    .color(p.muted),
+            )
+            .id_salt(("delivery-checks", reference))
+            .default_open(d.checks_failed > 0)
+            .show(ui, |ui| {
+                for (idx, chk) in d.checks_list.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(3.0_f32);
+                    }
+                    let (mark, mark_col) = if chk.passed {
+                        ("✓", p.ink(theme::GREEN))
+                    } else {
+                        ("!", p.ink(CORAL))
+                    };
+                    let inner = ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+                        ui.label(design::mono_bold(mark, 12.0_f32).color(mark_col));
+                        if let Some(purpose) = non_empty(&chk.purpose) {
+                            let purpose_text = document::excerpt(purpose, 180);
+                            if !purpose_text.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(purpose_text).size(12.0_f32).color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        if let Some(prog) = non_empty(&chk.program) {
+                            mono_badge(ui, prog, if chk.passed { TEAL } else { CORAL });
+                        }
+                    });
+                    if chk.seq > 0 {
+                        let rect = inner.response.rect.expand2(vec2(2.0_f32, 1.0_f32));
+                        let chk_seq = chk.seq;
+                        let resp = ui
+                            .interact(
+                                rect,
+                                ui.make_persistent_id(("delivery-chk", reference, idx)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_ui(|ui| {
+                                ui.label(format!("Inspect check event #{chk_seq}"));
+                            });
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                4,
+                                Stroke::new(0.75_f32, p.border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if resp.clicked() {
+                            *focus = Focus::Event(chk.seq);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Direct Inline Accept / Return Controls
+        ui.add_space(8.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+            let accept_label = if d.accepted == Some(true) {
+                "Accepted ✓"
+            } else {
+                "Accept"
+            };
+            let can_accept = !view.busy && inline_review_allowed && d.accepted != Some(true);
+            let accept_resp = ui
+                .add_enabled_ui(can_accept, |ui| theme::primary_btn(ui, accept_label))
+                .inner;
+            let accept_resp = if let Some(msg) = inline_guard.filter(|_| d.accepted != Some(true)) {
+                accept_resp.on_disabled_hover_text(msg)
+            } else {
+                accept_resp
+            };
+            if accept_resp.clicked() {
+                actions.push(Action::ReviewDelivery {
+                    delivery: reference.to_owned(),
+                    brief: brief.to_owned(),
+                    reject: false,
+                    reason: "Accepted from Stage".to_owned(),
+                });
+                state.return_open = false;
+                state.return_note.clear();
+            }
+
+            let action_h = accept_resp.rect.height().max(26.0_f32);
+            let can_return_toggle = !view.busy && inline_review_allowed;
+            let return_label = if state.return_open && inline_review_allowed {
+                "Return ▾"
+            } else {
+                "Return…"
+            };
+            let is_return_enabled = can_return_toggle && ui.is_enabled();
+            let (ret_fill, ret_border, ret_ink) = if !is_return_enabled {
+                (
+                    if dark { p.field } else { p.header },
+                    p.border,
+                    p.muted_subtle(),
+                )
+            } else {
+                let f = dual_wash(p, dark, CORAL);
+                (f, dual_border(p, dark, CORAL), p.ink_on(CORAL, f))
+            };
+            let return_btn = egui::Button::new(design::semibold(return_label, 12.5_f32).color(ret_ink))
+                .fill(ret_fill)
+                .stroke(Stroke::new(0.85_f32, ret_border))
+                .corner_radius(6)
+                .min_size(vec2(0.0_f32, action_h))
+                .wrap_mode(egui::TextWrapMode::Extend);
+            let return_resp = if !is_return_enabled {
+                ui.add_enabled_ui(false, |ui| {
+                    if ui.is_visible() {
+                        ui.set_opacity(1.0_f32);
+                    }
+                    ui.add(return_btn)
+                })
+                .inner
+            } else {
+                ui.add(return_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            let return_resp = if let Some(msg) = inline_guard {
+                return_resp.on_disabled_hover_text(msg)
+            } else {
+                return_resp
+            };
+            if return_resp.clicked() {
+                state.return_open = !state.return_open;
+            }
+        });
+
+        if let Some(msg) = inline_guard {
+            ui.add_space(5.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(msg)
+                        .size(11.0_f32)
+                        .color(if brief_amended { p.ink(p.amber) } else { p.muted }),
+                )
+                .wrap(),
+            );
+        }
+
+        if state.return_open && inline_review_allowed {
+            ui.add_space(6.0_f32);
+            let edit_id = ui.make_persistent_id(("delivery-return-note", reference));
+            let has_focus = ui.memory(|m| m.has_focus(edit_id));
+            let shortcut =
+                egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
+            let shortcut_send =
+                has_focus && ui.input_mut(|i| i.consume_shortcut(&shortcut));
+            ui.add(
+                egui::TextEdit::multiline(&mut state.return_note)
+                    .id(edit_id)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .hint_text("Note what should change before accepting…"),
+            );
+            ui.add_space(5.0_f32);
+            let can_return =
+                !view.busy && inline_review_allowed && !state.return_note.trim().is_empty();
+            let mut do_return = shortcut_send && can_return;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                if compact_action_button(ui, "Send return", CORAL, can_return).clicked() {
+                    do_return = true;
+                }
+                if secondary_link(ui, "Cancel").clicked() {
+                    state.return_open = false;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} to send",
+                            ui.ctx().format_shortcut(&shortcut)
+                        ))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted),
+                    );
+                });
+            });
+            if do_return {
+                actions.push(Action::ReviewDelivery {
+                    delivery: reference.to_owned(),
+                    brief: brief.to_owned(),
+                    reject: true,
+                    reason: state.return_note.trim().to_owned(),
+                });
+                state.return_note.clear();
+                state.return_open = false;
+            }
+        }
+
+        hairline_divider(ui);
+        if secondary_link(ui, "Delivery desk & previews ↗").clicked() {
+            actions.push(Action::OpenTool(Tool::Delivery));
+        }
+    });
+
+    // Files & Artifacts ({count}) with inline quick-peek preview
+    section_with_meta(ui, &format!("Files & artifacts ({})", d.artifacts.len()), None);
+    if d.artifacts.is_empty() {
+        ui.label(RichText::new("No artifacts attached.").size(12.0_f32).color(p.muted));
+    } else {
+        editorial_card(ui, None, |ui| {
+            for (idx, artifact) in d.artifacts.iter().enumerate() {
+                if idx > 0 {
+                    hairline_divider(ui);
+                }
+                let badge = non_empty(artifact.badge).unwrap_or("FILE");
+                let badge_col =
+                    Color32::from_rgb(artifact.color[0], artifact.color[1], artifact.color[2]);
+                let name = non_empty(&artifact.name)
+                    .or_else(|| non_empty(&artifact.path))
+                    .unwrap_or(&artifact.reference);
+                let hover_path = non_empty(&artifact.path).unwrap_or(&artifact.reference);
+                let meta = artifact_meta_label(artifact);
+                let expanded = state.peek_ref.as_deref() == Some(artifact.reference.as_str());
+
+                match artifact_row(
+                    ui,
+                    &artifact.reference,
+                    badge,
+                    badge_col,
+                    name,
+                    meta.as_deref(),
+                    hover_path,
+                    expanded,
+                ) {
+                    ArtifactRowAction::OpenFull => {
+                        actions.push(Action::OpenResource(artifact.reference.clone()));
+                    }
+                    ArtifactRowAction::TogglePeek => {
+                        if expanded {
+                            state.peek_ref = None;
+                        } else {
+                            state.peek_ref = Some(artifact.reference.clone());
+                        }
+                    }
+                    ArtifactRowAction::None => {}
+                }
+
+                if state.peek_ref.as_deref() == Some(artifact.reference.as_str()) {
+                    ui.add_space(4.0_f32);
+                    paint_quick_peek_card(
+                        ui,
+                        view,
+                        state,
+                        ledger,
+                        delta_service,
+                        delta_view,
+                        artifact,
+                    );
+                    ui.add_space(2.0_f32);
+                }
+            }
+        });
+    }
+
+    // Supported Use (rendered markdown)
+    if let Some(su) = non_empty(&d.supported_use) {
+        section(ui, "Supported use");
+        editorial_card(ui, None, |ui| {
+            drawer_message_markdown(ui, su, 12.5_f32);
+        });
+    }
+
+    // Remaining Items (rendered markdown bullet list)
+    if !d.remaining.is_empty() {
+        section_with_meta(ui, "Remaining", Some(&format!("{}", d.remaining.len())));
+        editorial_card(ui, None, |ui| {
+            let list = d
+                .remaining
+                .iter()
+                .map(|item| format!("- {}", item.trim()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            drawer_message_markdown(ui, &list, 12.2_f32);
+        });
+    }
+
+    // Delivery Timeline (omitted when no events are recorded)
+    timeline_section_if_any(
+        ui,
+        view,
+        state,
+        "Timeline",
+        &Node::Delivery(reference.to_owned()),
+        focus,
+        25,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtifactRowAction {
+    None,
+    TogglePeek,
+    OpenFull,
+}
+
+fn artifact_meta_label(artifact: &DeliveryArtifact) -> Option<String> {
+    match (artifact.revision, artifact.size) {
+        (Some(v), Some(sz)) => Some(format!("v{v} · {}", format_bytes(sz))),
+        (Some(v), None) => Some(format!("v{v}")),
+        (None, Some(sz)) => Some(format_bytes(sz)),
+        (None, None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn artifact_row(
+    ui: &mut Ui,
+    reference: &str,
+    badge: &str,
+    badge_color: Color32,
+    name: &str,
+    meta: Option<&str>,
+    hover_path: &str,
+    expanded: bool,
+) -> ArtifactRowAction {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let row_w = ui.available_width().max(80.0_f32);
+    let row_h = 28.0_f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+
+    let open_size = 22.0_f32;
+    let open_rect = egui::Rect::from_min_size(
+        pos2(rect.right() - open_size - 2.0_f32, rect.center().y - open_size * 0.5_f32),
+        vec2(open_size, open_size),
+    );
+    let toggle_rect = egui::Rect::from_min_max(
+        rect.min,
+        pos2((open_rect.left() - 3.0_f32).max(rect.left() + 12.0_f32), rect.bottom()),
+    );
+
+    let toggle_resp = ui
+        .interact(
+            toggle_rect,
+            ui.make_persistent_id(("drawer-artifact-peek", reference)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            if expanded {
+                ui.label(format!("{hover_path}\nClick to hide quick preview"));
+            } else {
+                ui.label(format!("{hover_path}\nClick to quick-peek preview"));
+            }
+        });
+    let open_resp = ui
+        .interact(
+            open_rect,
+            ui.make_persistent_id(("drawer-artifact-open", reference)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Open in full file viewer");
+
+    let row_hovered = toggle_resp.hovered() || toggle_resp.has_focus();
+    let open_hovered = open_resp.hovered() || open_resp.has_focus();
+    let painter = ui.painter();
+
+    if expanded {
+        let tint = p.canvas.lerp_to_gamma(badge_color, if dark { 0.10_f32 } else { 0.06_f32 });
+        painter.rect_filled(rect, 5, tint);
+    } else if row_hovered {
+        painter.rect_filled(rect, 5, p.hover);
+    }
+
+    // Subtle expand chevron
+    painter.text(
+        pos2(rect.left() + 7.0_f32, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        if expanded { "▾" } else { "▸" },
+        FontId::monospace(9.5_f32),
+        if expanded || row_hovered { p.text } else { p.muted },
+    );
+
+    // Auto-sized colored format badge pill (WCAG AA ink_on; handles GERBER/IPYNB cleanly)
+    let fill = dual_wash(p, dark, badge_color);
+    let ink = p.ink_on(badge_color, fill);
+    let badge_galley = egui::WidgetText::from(design::mono_bold(badge, 9.5_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+    let badge_w = (badge_galley.size().x + 10.0_f32).max(40.0_f32);
+    let badge_h = 18.0_f32;
+    let badge_rect = egui::Rect::from_min_size(
+        pos2(rect.left() + 14.0_f32, rect.center().y - badge_h * 0.5_f32),
+        vec2(badge_w, badge_h),
+    );
+    painter.rect(
+        badge_rect,
+        4,
+        fill,
+        Stroke::new(0.75_f32, dual_border(p, dark, badge_color)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            badge_rect.center().x - badge_galley.size().x * 0.5_f32,
+            badge_rect.center().y - badge_galley.size().y * 0.5_f32,
+        ),
+        badge_galley,
+        ink,
+    );
+
+    // Optional right-aligned muted vN · size metadata
+    let name_x = badge_rect.right() + 7.0_f32;
+    let avail_mid = (open_rect.left() - name_x - 6.0_f32).max(24.0_f32);
+    let meta_galley = meta.and_then(|m| {
+        let g = egui::WidgetText::from(
+            RichText::new(m).monospace().size(10.0_f32).color(p.muted),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        (avail_mid - g.size().x - 8.0_f32 >= 64.0_f32).then_some(g)
+    });
+    let meta_w = meta_galley.as_ref().map_or(0.0_f32, |g| g.size().x + 8.0_f32);
+    let max_name_w = (avail_mid - meta_w).max(24.0_f32);
+
+    // Truncated file name
+    let name_rt = if expanded {
+        design::semibold(name, 12.5_f32).color(p.text)
+    } else {
+        RichText::new(name).size(12.5_f32).color(p.text)
+    };
+    let galley = egui::WidgetText::from(name_rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_name_w,
+        egui::FontSelection::Default,
+    );
+    painter.galley(
+        pos2(name_x, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        p.text,
+    );
+
+    if let Some(mg) = meta_galley {
+        painter.galley(
+            pos2(open_rect.left() - 6.0_f32 - mg.size().x, rect.center().y - mg.size().y * 0.5_f32),
+            mg,
+            p.muted,
+        );
+    }
+
+    // Dedicated direct-open `↗` icon button on right
+    if open_hovered {
+        painter.rect(
+            open_rect,
+            4,
+            p.panel,
+            Stroke::new(0.8_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        open_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "↗",
+        FontId::proportional(11.5_f32),
+        if open_hovered { p.ink(TEAL) } else { p.muted },
+    );
+
+    if open_resp.clicked() {
+        ArtifactRowAction::OpenFull
+    } else if toggle_resp.clicked() {
+        ArtifactRowAction::TogglePeek
+    } else {
+        ArtifactRowAction::None
+    }
+}

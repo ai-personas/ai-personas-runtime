@@ -36,7 +36,6 @@ impl Store {
         {
             return Err(StoreError::Invalid("invalid head compaction request".into()));
         }
-        encode(request, RECEIPT_BYTES)?;
         hash_valid(&request.expected_runtime.sha256)?;
         hash_valid(&request.expected_launch.sha256)?;
         Ok(())

@@ -49,10 +49,18 @@ MIN_IDLE_TIMEOUT_SECS = 30.0
 MAX_IDLE_TIMEOUT_SECS = 3600.0
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
 MAX_STREAM_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB defensive stdout line buffer cap
+MAX_CACHED_MODELS_BYTES = 512 * 1024  # 512 KiB cap for cached /v1/models JSON
 SUBPROCESS_STDERR_CAP_BYTES = 64 * 1024
 TOKEN_REFRESH_MARGIN_SECS = 300.0
 HEALTH_BUSY_WAIT_SECS = 1.5
+MODELS_BUSY_WAIT_SECS = 8.0
 REQUEST_READ_TIMEOUT_SECS = 120.0
+DEFAULT_WS_REQUEST_TIMEOUT_SECS = "45"
+
+# Ensure jupyter_kernel_client reads a 45s connect/handshake timeout instead of
+# its 10s default before importing colab_cli / jupyter_kernel_client.
+if not os.environ.get("REQUEST_TIMEOUT", "").strip():
+    os.environ["REQUEST_TIMEOUT"] = DEFAULT_WS_REQUEST_TIMEOUT_SECS
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -218,14 +226,48 @@ def _sanitize_idle_timeout(
     return max(MIN_IDLE_TIMEOUT_SECS, min(MAX_IDLE_TIMEOUT_SECS, num))
 
 
+def _is_benign_teardown_attr_error(exc: Optional[BaseException]) -> bool:
+    """Detect benign jupyter_kernel_client teardown AttributeErrors caused by
+    half-initialized KernelClient (`_manager`) or already-closed sockets (`sock`)."""
+    if not isinstance(exc, AttributeError):
+        return False
+    msg = str(exc)
+    return (
+        "'_manager'" in msg
+        or "has no attribute '_manager'" in msg
+        or "has no attribute 'sock'" in msg
+        or "'sock'" in msg
+    )
+
+
 class _RedactingLogFilter(logging.Filter):
-    """Redacts secrets from LogRecord messages, args, tracebacks, and stacks."""
+    """Redacts secrets from LogRecord messages, args, tracebacks, and stacks,
+    and suppresses noisy benign KernelClient teardown AttributeErrors."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            record.exc_info
+            and isinstance(record.exc_info, tuple)
+            and len(record.exc_info) >= 2
+            and _is_benign_teardown_attr_error(record.exc_info[1])
+        ):
+            return False
         try:
             msg = record.getMessage()
         except Exception:
             msg = str(record.msg)
+        if (
+            "Error stopping kernel client" in msg
+            or "Failed to stop the kernel client" in msg
+        ):
+            exc_blob = record.exc_text or ""
+            if not exc_blob and record.exc_info:
+                try:
+                    exc_blob = logging.Formatter().formatException(record.exc_info)
+                except Exception:
+                    exc_blob = ""
+            if "'_manager'" in exc_blob or "has no attribute 'sock'" in exc_blob:
+                return False
         record.msg = _redact_secrets(msg)
         record.args = None
         if record.exc_info and not record.exc_text:
@@ -254,6 +296,110 @@ class _RedactingLogFormatter(logging.Formatter):
 
 
 _LOGGING_REDACTION_INSTALLED = False
+_SAFE_TEARDOWN_INSTALLED = False
+
+
+def _install_safe_kernel_teardown() -> None:
+    """Guard jupyter_kernel_client stop/interrupt/stop_channels against
+    AttributeError('_manager') and NoneType.sock during teardown."""
+    global _SAFE_TEARDOWN_INSTALLED
+    if _SAFE_TEARDOWN_INSTALLED:
+        return
+    _SAFE_TEARDOWN_INSTALLED = True
+
+    try:
+        import jupyter_kernel_client  # type: ignore[import-not-found]
+    except Exception:
+        return
+
+    client_classes: List[type] = []
+    for cls_name in ("ColabKernelClient", "KernelClient", "JupyterKernelClient"):
+        cls = getattr(jupyter_kernel_client, cls_name, None)
+        if isinstance(cls, type) and cls not in client_classes:
+            client_classes.append(cls)
+    try:
+        from jupyter_kernel_client import client as _jkc_client  # type: ignore[import-not-found]
+
+        for cls_name in ("ColabKernelClient", "KernelClient", "JupyterKernelClient"):
+            cls = getattr(_jkc_client, cls_name, None)
+            if isinstance(cls, type) and cls not in client_classes:
+                client_classes.append(cls)
+    except Exception:
+        pass
+
+    for cls in client_classes:
+        orig_stop = getattr(cls, "stop", None)
+        if callable(orig_stop) and not getattr(orig_stop, "_ap_guarded", False):
+            def _make_safe_stop(fn: Any) -> Any:
+                def _safe_stop(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    if getattr(self, "_manager", None) is None:
+                        return None
+                    try:
+                        return fn(self, *args, **kwargs)
+                    except AttributeError as exc:
+                        if _is_benign_teardown_attr_error(exc):
+                            return None
+                        raise
+
+                _safe_stop._ap_guarded = True  # type: ignore[attr-defined]
+                return _safe_stop
+
+            try:
+                cls.stop = _make_safe_stop(orig_stop)  # type: ignore[method-assign]
+            except Exception:
+                pass
+
+        orig_interrupt = getattr(cls, "interrupt", None)
+        if callable(orig_interrupt) and not getattr(orig_interrupt, "_ap_guarded", False):
+            def _make_safe_interrupt(fn: Any) -> Any:
+                def _safe_interrupt(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    if getattr(self, "_manager", None) is None:
+                        return None
+                    try:
+                        return fn(self, *args, **kwargs)
+                    except AttributeError as exc:
+                        if _is_benign_teardown_attr_error(exc):
+                            return None
+                        raise
+
+                _safe_interrupt._ap_guarded = True  # type: ignore[attr-defined]
+                return _safe_interrupt
+
+            try:
+                cls.interrupt = _make_safe_interrupt(orig_interrupt)  # type: ignore[method-assign]
+            except Exception:
+                pass
+
+    try:
+        from jupyter_kernel_client import wsclient as _jkc_ws  # type: ignore[import-not-found]
+
+        ws_cls = getattr(_jkc_ws, "KernelWebSocketClient", None)
+        orig_stop_ch = (
+            getattr(ws_cls, "stop_channels", None) if isinstance(ws_cls, type) else None
+        )
+        if callable(orig_stop_ch) and not getattr(orig_stop_ch, "_ap_guarded", False):
+            def _safe_stop_channels(self: Any, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    ks = getattr(self, "kernel_socket", None)
+                    if ks is not None and getattr(ks, "sock", None) is None:
+                        self.kernel_socket = None
+                except Exception:
+                    pass
+                try:
+                    return orig_stop_ch(self, *args, **kwargs)
+                except AttributeError as exc:
+                    if _is_benign_teardown_attr_error(exc):
+                        try:
+                            self.kernel_socket = None
+                        except Exception:
+                            pass
+                        return None
+                    raise
+
+            _safe_stop_channels._ap_guarded = True  # type: ignore[attr-defined]
+            ws_cls.stop_channels = _safe_stop_channels  # type: ignore[method-assign]
+    except Exception:
+        pass
 
 
 def _wrap_handler_for_redaction(handler: logging.Handler) -> None:
@@ -694,6 +840,24 @@ class _KernelSlot:
     def _stop_runtime(rt: Any) -> None:
         if rt is None:
             return
+        kc = getattr(rt, "_kernel_client", None)
+        if kc is None:
+            return
+        mgr = getattr(kc, "_manager", None)
+        if mgr is None:
+            try:
+                rt._kernel_client = None
+            except Exception:
+                pass
+            return
+        ws_client = getattr(mgr, "client", None)
+        if ws_client is not None:
+            try:
+                ks = getattr(ws_client, "kernel_socket", None)
+                if ks is not None and getattr(ks, "sock", None) is None:
+                    ws_client.kernel_socket = None
+            except Exception:
+                pass
         try:
             rt.stop(shutdown_kernel=False)
         except TypeError:
@@ -703,6 +867,11 @@ class _KernelSlot:
                 pass
         except Exception:
             pass
+        finally:
+            try:
+                rt._kernel_client = None
+            except Exception:
+                pass
 
     def ensure_runtime(self, url: str, token: str) -> Any:
         with self._lock:
@@ -827,6 +996,7 @@ class _ColabKernelPool:
         return None
 
     def _init_sdk_state(self) -> None:
+        _install_safe_kernel_teardown()
         if _ColabStateCls is None or _ColabRuntimeCls is None:
             raise RuntimeError("Colab SDK classes unavailable")
         if not callable(getattr(_ColabRuntimeCls, "execute_code", None)) or not callable(
@@ -1110,7 +1280,7 @@ class _ColabKernelPool:
             slot_url = slot.url
             slot_token = slot.token
         kc = getattr(rt, "_kernel_client", None) if rt is not None else None
-        if kc is not None:
+        if kc is not None and getattr(kc, "_manager", None) is not None:
             interrupt_fn = getattr(kc, "interrupt", None)
             if callable(interrupt_fn):
                 try:
@@ -1153,7 +1323,11 @@ class _ColabKernelPool:
             else:
                 self._active_healthy_streams = max(0, self._active_healthy_streams - 1)
 
-    def _acquire_slot(self, is_health_probe: bool) -> Optional[_KernelSlot]:
+    def _acquire_slot(
+        self,
+        is_health_probe: bool,
+        is_models_probe: bool = False,
+    ) -> Optional[_KernelSlot]:
         if self._closed:
             return None
         try:
@@ -1165,9 +1339,17 @@ class _ColabKernelPool:
         except queue.Empty:
             pass
 
+        is_lightweight_probe = is_health_probe or is_models_probe
+
+        # If all kernel slots are currently busy executing a healthy inference stream,
+        # immediately let lightweight /health and /v1/models probes fast-path instead
+        # of blocking behind 60-150s streams or spawning extra kernels.
+        if is_lightweight_probe and self.has_active_healthy_stream():
+            return None
+
         # All current slots busy: lazily open a secondary kernel if allowed
-        # (never spawn secondary kernels during lightweight health probes).
-        if not is_health_probe and not self._closed:
+        # (never spawn secondary kernels during lightweight health/models probes).
+        if not is_lightweight_probe and not self._closed:
             spawned = self._try_spawn_secondary_slot()
             if spawned is not None:
                 if self._closed:
@@ -1178,9 +1360,31 @@ class _ColabKernelPool:
         if self._closed:
             return None
 
-        wait_timeout = HEALTH_BUSY_WAIT_SECS if is_health_probe else self.idle_timeout
+        if is_lightweight_probe:
+            wait_budget = (
+                HEALTH_BUSY_WAIT_SECS
+                if is_health_probe
+                else min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
+            )
+            deadline = time.monotonic() + wait_budget
+            while not self._closed:
+                if self.has_active_healthy_stream():
+                    return None
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                try:
+                    slot = self._available.get(timeout=min(0.25, rem))
+                    if self._closed:
+                        self._available.put(slot)
+                        return None
+                    return slot
+                except queue.Empty:
+                    continue
+            return None
+
         try:
-            slot = self._available.get(timeout=wait_timeout)
+            slot = self._available.get(timeout=self.idle_timeout)
             if self._closed:
                 self._available.put(slot)
                 return None
@@ -1188,28 +1392,47 @@ class _ColabKernelPool:
         except queue.Empty:
             return None
 
-    def _emit_fast_health_ok(
+    def _emit_fast_json_ok(
         self,
+        body: bytes,
+        content_type: str,
         on_meta: Callable[[Dict[str, Any]], None],
         on_chunk: Callable[[bytes], None],
+        extra_headers: Optional[List[List[str]]] = None,
     ) -> Tuple[bool, Optional[str]]:
-        body = b'{"status":"ok"}'
+        ctype = content_type or "application/json"
+        headers: List[List[str]] = [
+            ["Content-Type", ctype],
+            ["Content-Length", str(len(body))],
+        ]
+        if extra_headers:
+            headers.extend(extra_headers)
         try:
             on_meta(
                 {
                     "status": 200,
                     "reason": "OK",
-                    "content_type": "application/json",
-                    "headers": [
-                        ["Content-Type", "application/json"],
-                        ["Content-Length", str(len(body))],
-                    ],
+                    "content_type": ctype,
+                    "headers": headers,
                 }
             )
-            on_chunk(body)
+            if body:
+                on_chunk(body)
         except _ClientDisconnected:
             return True, "Client disconnected"
         return True, None
+
+    def _emit_fast_health_ok(
+        self,
+        on_meta: Callable[[Dict[str, Any]], None],
+        on_chunk: Callable[[bytes], None],
+    ) -> Tuple[bool, Optional[str]]:
+        return self._emit_fast_json_ok(
+            b'{"status":"ok"}',
+            "application/json",
+            on_meta,
+            on_chunk,
+        )
 
     def execute_forward(
         self,
@@ -1218,6 +1441,8 @@ class _ColabKernelPool:
         on_chunk: Callable[[bytes], None],
         on_error: Callable[[str], None],
         is_health_probe: bool = False,
+        is_models_probe: bool = False,
+        get_cached_models: Optional[Callable[[], Optional[Tuple[bytes, str]]]] = None,
     ) -> Tuple[bool, Optional[str]]:
         """Execute forwarder snippet in a pooled Colab kernel (or `colab exec`
         fallback). Returns (meta_was_sent, error_message_if_any)."""
@@ -1231,32 +1456,64 @@ class _ColabKernelPool:
                 on_chunk,
                 on_error,
                 is_health_probe=is_health_probe,
+                is_models_probe=is_models_probe,
+                get_cached_models=get_cached_models,
             )
 
-        slot = self._acquire_slot(is_health_probe=is_health_probe)
+        slot = self._acquire_slot(
+            is_health_probe=is_health_probe,
+            is_models_probe=is_models_probe,
+        )
         if slot is None:
             if self._closed:
                 return False, "Colab kernel proxy is shutting down"
             if is_health_probe and self.has_active_healthy_stream():
                 # Remote server is actively streaming tokens right now on the busy kernel.
                 return self._emit_fast_health_ok(on_meta, on_chunk)
+            if is_models_probe and self.has_active_healthy_stream() and get_cached_models is not None:
+                cached = get_cached_models()
+                if cached is not None:
+                    return self._emit_fast_json_ok(
+                        cached[0],
+                        cached[1],
+                        on_meta,
+                        on_chunk,
+                        extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
+                    )
             return False, "Timed out waiting for an available Colab kernel slot"
 
         meta_sent_flag = [False]
         marked_healthy = [False]
+        current_attempt = [0]
 
         def wrapped_on_meta(meta: Dict[str, Any]) -> None:
             if meta_sent_flag[0]:
                 return
             status = int(meta.get("status", 0) or 0)
-            on_meta(meta)
+            out_meta = meta
+            if current_attempt[0] > 0:
+                out_meta = dict(meta)
+                hdrs = list(meta.get("headers") or [])
+                hdrs.append(["X-Colab-Proxy-Retry", str(current_attempt[0])])
+                out_meta["headers"] = hdrs
+                _log(
+                    f"Kernel slot #{slot.slot_index} silent retry succeeded "
+                    f"(attempt {current_attempt[0] + 1}, HTTP {status})."
+                )
+            on_meta(out_meta)
             meta_sent_flag[0] = True
-            if 200 <= status < 300 and not is_health_probe and not marked_healthy[0]:
+            if (
+                200 <= status < 300
+                and not is_health_probe
+                and not is_models_probe
+                and not marked_healthy[0]
+            ):
                 marked_healthy[0] = True
                 self._mark_stream_healthy(slot, True)
 
         try:
             for attempt in range(2):
+                current_attempt[0] = attempt
                 if self._closed:
                     return meta_sent_flag[0], "Colab kernel proxy is shutting down"
                 force_refresh = attempt > 0
@@ -1382,6 +1639,8 @@ class _ColabKernelPool:
         on_chunk: Callable[[bytes], None],
         on_error: Callable[[str], None],
         is_health_probe: bool = False,
+        is_models_probe: bool = False,
+        get_cached_models: Optional[Callable[[], Optional[Tuple[bytes, str]]]] = None,
     ) -> Tuple[bool, Optional[str]]:
         if not self.colab_bin:
             return False, "Neither colab_cli Python SDK nor 'colab' binary is available"
@@ -1395,6 +1654,45 @@ class _ColabKernelPool:
                 if not acquired:
                     if self.has_active_healthy_stream():
                         return self._emit_fast_health_ok(on_meta, on_chunk)
+                    return False, "Timed out waiting for Colab subprocess slot"
+            elif is_models_probe:
+                if self.has_active_healthy_stream() and get_cached_models is not None:
+                    cached = get_cached_models()
+                    if cached is not None:
+                        return self._emit_fast_json_ok(
+                            cached[0],
+                            cached[1],
+                            on_meta,
+                            on_chunk,
+                            extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
+                        )
+                deadline = time.monotonic() + min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
+                while not acquired and not self._closed:
+                    if self.has_active_healthy_stream() and get_cached_models is not None:
+                        cached = get_cached_models()
+                        if cached is not None:
+                            return self._emit_fast_json_ok(
+                                cached[0],
+                                cached[1],
+                                on_meta,
+                                on_chunk,
+                                extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
+                            )
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    acquired = self._subprocess_lock.acquire(timeout=min(0.25, rem))
+                if not acquired:
+                    if self.has_active_healthy_stream() and get_cached_models is not None:
+                        cached = get_cached_models()
+                        if cached is not None:
+                            return self._emit_fast_json_ok(
+                                cached[0],
+                                cached[1],
+                                on_meta,
+                                on_chunk,
+                                extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
+                            )
                     return False, "Timed out waiting for Colab subprocess slot"
             else:
                 acquired = self._subprocess_lock.acquire(timeout=self.idle_timeout)
@@ -1431,7 +1729,12 @@ class _ColabKernelPool:
             status = int(meta.get("status", 0) or 0)
             on_meta(meta)
             meta_sent[0] = True
-            if 200 <= status < 300 and not is_health_probe and not marked_healthy[0]:
+            if (
+                200 <= status < 300
+                and not is_health_probe
+                and not is_models_probe
+                and not marked_healthy[0]
+            ):
                 marked_healthy[0] = True
                 self._mark_stream_healthy(None, True)
 
@@ -1441,11 +1744,15 @@ class _ColabKernelPool:
                     return False, "Colab kernel proxy is shutting down"
 
             decoder = _StreamLineDecoder(wrapped_on_meta, on_chunk, on_error)
+            sub_env = os.environ.copy()
+            if not sub_env.get("REQUEST_TIMEOUT", "").strip():
+                sub_env["REQUEST_TIMEOUT"] = DEFAULT_WS_REQUEST_TIMEOUT_SECS
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=sub_env,
             )
             with self._lock:
                 if self._closed:
@@ -1623,6 +1930,7 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         local_key: str,
         remote_port: int,
         remote_key_file: str,
+        default_model: Optional[str] = None,
     ) -> None:
         host, port = server_address
         try:
@@ -1647,6 +1955,56 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         self.local_key = local_key
         self.remote_port = remote_port
         self.remote_key_file = remote_key_file
+        self._models_cache_lock = threading.Lock()
+        self.cached_models_body: Optional[bytes] = None
+        self.cached_models_content_type: str = "application/json"
+        self.default_model: Optional[str] = (
+            default_model.strip()
+            if isinstance(default_model, str) and default_model.strip()
+            else None
+        )
+
+    def set_cached_models(self, body: bytes, content_type: Optional[str]) -> None:
+        if not body or len(body) > MAX_CACHED_MODELS_BYTES:
+            return
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+            if (
+                not isinstance(parsed, dict)
+                or not isinstance(parsed.get("data"), list)
+                or not parsed["data"]
+            ):
+                return
+        except Exception:
+            return
+        ctype = (
+            content_type.strip()
+            if isinstance(content_type, str) and content_type.strip()
+            else "application/json"
+        )
+        with self._models_cache_lock:
+            self.cached_models_body = body
+            self.cached_models_content_type = ctype
+
+    def get_cached_models(self) -> Optional[Tuple[bytes, str]]:
+        with self._models_cache_lock:
+            if self.cached_models_body is not None:
+                return self.cached_models_body, self.cached_models_content_type
+            model_id = self.default_model or "default"
+        payload = json.dumps(
+            {
+                "object": "list",
+                "data": [
+                    {
+                        "id": model_id,
+                        "object": "model",
+                        "owned_by": "colab",
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return payload, "application/json"
 
 
 class _ProxyRequestHandler(BaseHTTPRequestHandler):
@@ -1684,6 +2042,25 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
     def _is_health_path(self) -> bool:
         path_only = self.path.split("?", 1)[0]
         return path_only == "/health"
+
+    def _is_models_path(self) -> bool:
+        path_only = self.path.split("?", 1)[0].rstrip("/")
+        return path_only in ("/v1/models", "/models")
+
+    def _send_cached_models(self, body: bytes, content_type: str) -> None:
+        try:
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", content_type or "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Colab-Proxy-Cache", "hit")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+                self.wfile.flush()
+        except Exception:
+            pass
+        self.close_connection = True
 
     def _check_local_auth(self) -> bool:
         # Allow unauthenticated GET/HEAD /health matching llama-server semantics.
@@ -1839,6 +2216,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         is_health = self._is_health_path()
         is_unauth_health = is_health and self.command in ("GET", "HEAD")
+        is_models_get = self._is_models_path() and self.command in ("GET", "HEAD")
 
         if not self._check_local_auth():
             self._send_json_error(
@@ -1848,7 +2226,13 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if is_unauth_health:
+        if is_models_get and self.server.pool.has_active_healthy_stream():
+            cached = self.server.get_cached_models()
+            if cached is not None:
+                self._send_cached_models(cached[0], cached[1])
+                return
+
+        if is_unauth_health or is_models_get:
             body: Optional[bytes] = b""
         else:
             body = self._read_request_body()
@@ -1886,6 +2270,12 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         response_started = [False]
         use_chunked = [False]
         client_broken = [False]
+        models_resp_status = [0]
+        models_resp_ctype = ["application/json"]
+        models_was_cache_hit = [False]
+        models_capture_chunks: List[bytes] = []
+        models_capture_bytes = [0]
+        models_capture_overflow = [False]
 
         def on_meta(meta: Dict[str, Any]) -> None:
             if response_started[0] or client_broken[0]:
@@ -1897,6 +2287,11 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             is_head = self.command == "HEAD"
             has_body = (not is_head) and (not no_body_status)
             use_chunked[0] = has_body
+            if is_models_get and self.command == "GET":
+                models_resp_status[0] = status
+                ctype_meta = str(meta.get("content_type") or "").strip()
+                if ctype_meta:
+                    models_resp_ctype[0] = ctype_meta
             try:
                 self.send_response(status, reason if reason else None)
                 saw_content_type = False
@@ -1913,6 +2308,10 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                         continue
                     if hkl == "content-type":
                         saw_content_type = True
+                        if is_models_get and self.command == "GET" and hv.strip():
+                            models_resp_ctype[0] = hv.strip()
+                    if hkl == "x-colab-proxy-cache":
+                        models_was_cache_hit[0] = True
                     self.send_header(hk, hv)
                 if not saw_content_type and not no_body_status:
                     ctype = str(meta.get("content_type") or "")
@@ -1936,6 +2335,18 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         def on_chunk(data: bytes) -> None:
             if not data or not response_started[0] or not use_chunked[0] or client_broken[0]:
                 return
+            if (
+                is_models_get
+                and self.command == "GET"
+                and 200 <= models_resp_status[0] < 300
+                and not models_capture_overflow[0]
+            ):
+                if models_capture_bytes[0] + len(data) <= MAX_CACHED_MODELS_BYTES:
+                    models_capture_chunks.append(data)
+                    models_capture_bytes[0] += len(data)
+                else:
+                    models_capture_chunks.clear()
+                    models_capture_overflow[0] = True
             try:
                 header = f"{len(data):x}\r\n".encode("ascii")
                 self.wfile.write(header)
@@ -1962,7 +2373,23 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             on_chunk=on_chunk,
             on_error=on_error,
             is_health_probe=is_unauth_health,
+            is_models_probe=is_models_get,
+            get_cached_models=self.server.get_cached_models if is_models_get else None,
         )
+
+        if (
+            is_models_get
+            and self.command == "GET"
+            and err is None
+            and not models_was_cache_hit[0]
+            and not models_capture_overflow[0]
+            and 200 <= models_resp_status[0] < 300
+            and models_capture_chunks
+        ):
+            self.server.set_cached_models(
+                b"".join(models_capture_chunks),
+                models_resp_ctype[0],
+            )
 
         if not response_started[0] and not meta_sent and not client_broken[0]:
             err_msg = err or "Colab kernel proxy failed to reach remote inference server"
@@ -2015,11 +2442,13 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-kernels", type=int, default=2)
     parser.add_argument("--colab-bin", default=None)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SECS)
+    parser.add_argument("--default-model", default=None)
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     _configure_redacting_logging()
+    _install_safe_kernel_teardown()
     args = _parse_args(argv)
 
     listen_host = args.listen_host.strip()
@@ -2063,6 +2492,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             local_key=local_key,
             remote_port=args.remote_port,
             remote_key_file=args.remote_key_file,
+            default_model=args.default_model,
         )
     except (OSError, ValueError) as exc:
         _log(f"Failed binding http://{listen_host}:{args.listen_port}: {exc}")

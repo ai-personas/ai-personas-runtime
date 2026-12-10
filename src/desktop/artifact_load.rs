@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
 
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARCHIVE_LIST_ENTRIES: usize = 100_000;
 
 pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
@@ -164,7 +165,7 @@ impl Source {
 impl ArchiveFormat {
     pub(super) fn for_name(name: &str) -> Option<Self> {
         let name = name.to_ascii_lowercase();
-        if [".zip", ".whl", ".jar", ".epub"]
+        if [".zip", ".whl", ".jar"]
             .iter()
             .any(|suffix| name.ends_with(suffix))
         {
@@ -203,8 +204,14 @@ impl ArchiveFormat {
             Self::Zip => {
                 let mut zip = ai_personas::neural::issued_zip::file_directory(file)
                     .map_err(|e| e.to_string())?;
+                let entry_count = zip.len();
+                if entry_count > MAX_ARCHIVE_LIST_ENTRIES {
+                    return Err(format!(
+                        "Archive has {entry_count} entries, exceeding the {MAX_ARCHIVE_LIST_ENTRIES} preview entry limit."
+                    ));
+                }
                 let mut entries = Vec::new();
-                for index in 0..zip.len() {
+                for index in 0..entry_count {
                     if cancel.is_cancelled() {
                         return Err("Preview request cancelled.".into());
                     }
@@ -426,8 +433,8 @@ fn build_meta(
     len: u64,
     format_id: &str,
 ) -> FileMeta {
-    let (encoding, line_ending) = formats::detect_encoding(prefix);
-    let is_text = formats::looks_text(prefix);
+    let (mut encoding, mut line_ending) = formats::detect_encoding(prefix);
+    let mut is_text = formats::looks_text(prefix);
     let mut probe = match source {
         Source::File(path) | Source::Snapshot { path, .. } => {
             renderers::probe_file(path, name, None).unwrap_or_else(|_| {
@@ -443,16 +450,33 @@ fn build_meta(
         }
     };
     probe.size = len;
-    probe.is_text = is_text;
-    probe.encoding = encoding;
-    if !line_ending.is_empty() {
-        probe.line_ending = line_ending;
+    if is_text {
+        probe.is_text = true;
+        probe.encoding = encoding;
+        if !line_ending.is_empty() {
+            probe.line_ending = line_ending;
+        }
+    } else if probe.is_text {
+        // Preserve probe's Latin-1 / Windows-1252 text classification instead of clobbering it.
+        is_text = true;
+        encoding = probe.encoding;
+        if probe.line_ending != "—" {
+            line_ending = probe.line_ending;
+        }
+    } else {
+        probe.encoding = encoding;
+        if !line_ending.is_empty() {
+            probe.line_ending = line_ending;
+        }
     }
     let probe_is_fallback = matches!(
         probe.confidence,
         ProbeConfidence::TextFallback | ProbeConfidence::BinaryFallback
     ) || probe.format_id.is_empty()
         || matches!(probe.format_id.as_str(), "text" | "binary" | "unknown");
+    let is_generic_binary_pres = |pres: renderers::FormatPresentation| {
+        pres.tag == "BIN" && pres.display_name == "Binary Data"
+    };
     if !format_id.is_empty()
         && probe.format_id != format_id
         && (probe_is_fallback
@@ -467,11 +491,23 @@ fn build_meta(
             "gv" => "dot",
             "patch" => "diff",
             "xlam" => "xlsx",
-            "cir" | "sp" => "spice",
+            "cir" | "sp" | "ckt" => "spice",
             other => other,
         };
         probe.format_id = canonical.to_owned();
-        probe.presentation = renderers::probe::presentation_for_format(&probe.format_id);
+        let refined = renderers::probe::presentation_for_format(&probe.format_id);
+        if is_generic_binary_pres(refined) && probe.is_text {
+            // Keep a clean text presentation instead of mislabeling custom text
+            // formats (e.g. `.typ`, `.adoc`, `.org`) as `BIN / Binary Data`.
+            if is_generic_binary_pres(probe.presentation) {
+                probe.presentation = renderers::probe::presentation_for_format("txt");
+            }
+        } else {
+            probe.presentation = refined;
+        }
+    }
+    if probe_is_fallback && probe.is_text && is_generic_binary_pres(probe.presentation) {
+        probe.presentation = renderers::probe::presentation_for_format("txt");
     }
     let offers = RendererRegistry::standard().match_all(&probe, RenderProfile::FullDesk);
     let provenance = match source {
@@ -672,7 +708,7 @@ pub(super) fn source_text(
     if cancel.is_cancelled() {
         return Err("Preview cancelled.".into());
     }
-    match formats::text(&bytes) {
+    match formats::text(&bytes).or_else(|| renderers::decode_text_bytes(&bytes)) {
         Some(text) => Ok(Decoded {
             body: Body::Text(text, false),
             note: String::new(),
@@ -746,6 +782,78 @@ fn is_kicad_canvas_format(ext: &str, format_id: &str) -> bool {
         )
 }
 
+fn is_gerber_canvas_format(ext: &str, format_id: &str) -> bool {
+    matches!(
+        format_id,
+        "gerber"
+            | "excellon"
+            | "gbr"
+            | "ger"
+            | "gtl"
+            | "gbl"
+            | "gts"
+            | "gbs"
+            | "gto"
+            | "gbo"
+            | "gtp"
+            | "gbp"
+            | "gko"
+            | "gml"
+            | "gm1"
+            | "gm2"
+            | "gm3"
+            | "drl"
+            | "xln"
+            | "exc"
+    ) || matches!(
+        ext,
+        "gerber"
+            | "excellon"
+            | "gbr"
+            | "ger"
+            | "gtl"
+            | "gbl"
+            | "gts"
+            | "gbs"
+            | "gto"
+            | "gbo"
+            | "gtp"
+            | "gbp"
+            | "gko"
+            | "gml"
+            | "gm1"
+            | "gm2"
+            | "gm3"
+            | "drl"
+            | "xln"
+            | "exc"
+    ) || renderers::probe::is_numbered_gerber_ext(ext)
+}
+
+fn is_html_registry_format(ext: &str, format_id: &str) -> bool {
+    matches!(ext, "html" | "htm" | "xhtml") || matches!(format_id, "html" | "htm" | "xhtml")
+}
+
+fn is_pdf_registry_format(ext: &str, format_id: &str) -> bool {
+    ext.eq_ignore_ascii_case("pdf") || format_id.eq_ignore_ascii_case("pdf")
+}
+
+fn is_native_derived_hdf5_json(source: &Source, ext: &str) -> bool {
+    if ext != "json" {
+        return false;
+    }
+    let Source::File(path) = source else {
+        return false;
+    };
+    let file_ok = path.file_name().and_then(|n| n.to_str()) == Some("datasets.json");
+    let parent_ok = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|dir| dir.starts_with("personas-render-"));
+    file_ok && parent_ok
+}
+
 fn select_rich_offers(meta: &FileMeta) -> Vec<(String, String)> {
     meta.offers
         .iter()
@@ -787,7 +895,7 @@ fn try_render_rich_offers(
         if cancel.is_cancelled() {
             return Err("Preview cancelled.".into());
         }
-        match registry.render_by_id(id, input) {
+        match registry.render_by_id_hosted(id, input, true) {
             Ok(view) => {
                 let fallback_note = (!errors.is_empty()).then(|| errors.join(" · "));
                 return Ok(Some((view, fallback_note)));
@@ -986,8 +1094,13 @@ fn decode_with_depth(
         }
     }
     let rich_offers = select_rich_offers(&meta);
-    let prefer_registry_over_native =
-        !rich_offers.is_empty() && is_kicad_canvas_format(ext, meta.probe.format_id.as_str());
+    let has_builtin_html = rich_offers.iter().any(|(id, _)| id == "builtin.html");
+    let has_builtin_pdf = rich_offers.iter().any(|(id, _)| id == "builtin.pdf");
+    let prefer_registry_over_native = !rich_offers.is_empty()
+        && (is_kicad_canvas_format(ext, meta.probe.format_id.as_str())
+            || is_gerber_canvas_format(ext, meta.probe.format_id.as_str())
+            || (has_builtin_html && is_html_registry_format(ext, meta.probe.format_id.as_str()))
+            || (has_builtin_pdf && is_pdf_registry_format(ext, meta.probe.format_id.as_str())));
 
     if !prefer_registry_over_native {
         if let Some(route) = native_preview::route(ext) {
@@ -1020,6 +1133,7 @@ fn decode_with_depth(
             }
         }
     }
+    let mut rich_offers_tried = false;
     let archive = if matches!(ext, "zip" | "whl" | "jar" | "epub") {
         Some(ArchiveFormat::Zip)
     } else if ext == "tar" {
@@ -1030,15 +1144,62 @@ fn decode_with_depth(
         ArchiveFormat::for_name(&name).or_else(|| ArchiveFormat::for_name(&format!("file.{ext}")))
     };
     if let Some(archive) = archive {
+        // Before hijacking `.epub` or any ZIP/archive-wrapped container into `Body::Archive`,
+        // give matching Primary/Visual/Structured registry renderers (e.g. `builtin.office`
+        // for `.epub` or custom ZIP-based plugin renderers) first refusal.
+        if !rich_offers.is_empty() {
+            let member_bytes: Option<Arc<[u8]>> = if matches!(source, Source::Member { .. }) {
+                if len <= MAX_DECODE_BYTES {
+                    file.rewind().map_err(|e| e.to_string())?;
+                    match read_capped(&mut file, MAX_DECODE_BYTES) {
+                        Ok(bytes) => Some(Arc::from(bytes)),
+                        Err(err) => {
+                            reason = append_reason(reason, err);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !matches!(source, Source::Member { .. }) || member_bytes.is_some() {
+                rich_offers_tried = true;
+                let render_input =
+                    build_render_input(source, &name, meta.probe.clone(), member_bytes);
+                let registry = RendererRegistry::standard();
+                match try_render_rich_offers(&registry, &render_input, &rich_offers, cancel) {
+                    Ok(Some((view, fallback_note))) => {
+                        if cancel.is_cancelled() {
+                            return Err("Preview cancelled.".into());
+                        }
+                        let note = combine_notes(reason, fallback_note);
+                        return Ok(Decoded {
+                            body: Body::Registry(view),
+                            note,
+                            meta: Some(meta),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err("Preview cancelled.".into());
+                        }
+                        reason = append_reason(reason, err);
+                    }
+                }
+            }
+        }
         match archive.entries(&mut file, cancel) {
             Ok(entries) => {
                 return Ok(Decoded {
                     body: Body::Archive(archive, entries, None),
-                    note: String::new(),
+                    note: reason,
                     meta: Some(meta),
                 })
             }
-            Err(error) => reason = error,
+            Err(error) => reason = append_reason(reason, error),
         }
     }
     if cancel.is_cancelled() {
@@ -1046,7 +1207,7 @@ fn decode_with_depth(
     }
     let textual = meta.is_text;
     let known = formats::structured(ext);
-    let allow_rich_registry = !matches!(ext, "md" | "markdown" | "mdown") && !rich_offers.is_empty();
+    let allow_rich_registry = !rich_offers.is_empty() && !rich_offers_tried;
     // Enforce the explicit 128 MiB cap BEFORE reading ANY file into memory,
     // including structured binary formats (PNG, JSON, STL, CSV, DOCX, 3MF).
     if len > MAX_DECODE_BYTES {
@@ -1087,7 +1248,7 @@ fn decode_with_depth(
         }
         return Ok(decoded);
     }
-    if !known && !textual && rich_offers.is_empty() {
+    if !known && !textual && !allow_rich_registry {
         let mut decoded = raw_input(file, reason, Some(meta))?;
         if let Body::Bytes(page) = &mut decoded.body {
             page.prefer_text = textual;
@@ -1130,7 +1291,38 @@ fn decode_with_depth(
             return Ok(decoded);
         }
     };
-    match structured(source, &bytes, ext, cancel) {
+    let shared_bytes: Arc<[u8]> = Arc::from(bytes);
+    let prefer_registry_over_structured = allow_rich_registry
+        && !is_native_derived_hdf5_json(source, ext)
+        && matches!(ext, "csv" | "tsv" | "json" | "html" | "htm" | "xhtml");
+    let mut registry_attempted = false;
+    if prefer_registry_over_structured {
+        registry_attempted = true;
+        let render_input =
+            build_render_input(source, &name, meta.probe.clone(), Some(shared_bytes.clone()));
+        let registry = RendererRegistry::standard();
+        match try_render_rich_offers(&registry, &render_input, &rich_offers, cancel) {
+            Ok(Some((view, fallback_note))) => {
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
+                let note = combine_notes(reason, fallback_note);
+                return Ok(Decoded {
+                    body: Body::Registry(view),
+                    note,
+                    meta: Some(meta),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
+                reason = append_reason(reason, err);
+            }
+        }
+    }
+    match structured(source, shared_bytes.as_ref(), ext, cancel) {
         Ok(Some(body)) => {
             return Ok(Decoded {
                 body,
@@ -1144,8 +1336,7 @@ fn decode_with_depth(
     if cancel.is_cancelled() {
         return Err("Preview cancelled.".into());
     }
-    let shared_bytes: Arc<[u8]> = Arc::from(bytes);
-    if allow_rich_registry {
+    if allow_rich_registry && !registry_attempted {
         let render_input =
             build_render_input(source, &name, meta.probe.clone(), Some(shared_bytes.clone()));
         let registry = RendererRegistry::standard();
@@ -1182,7 +1373,11 @@ fn decode_with_depth(
             }
         }
     }
-    if let Some(text) = formats::text(shared_bytes.as_ref()) {
+    if let Some(text) = formats::text(shared_bytes.as_ref()).or_else(|| {
+        textual
+            .then(|| renderers::decode_text_bytes(shared_bytes.as_ref()))
+            .flatten()
+    }) {
         return Ok(Decoded {
             body: Body::Text(text, matches!(ext, "md" | "markdown" | "mdown")),
             note: reason,

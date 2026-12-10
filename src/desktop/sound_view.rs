@@ -7,13 +7,20 @@ use eframe::egui::{
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Read,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 static NEXT_SOUND_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_DISPLAY_CHANNELS: usize = 4;
 const WAVE_BUCKETS: usize = 2400;
+const FFT_SIZE: usize = 4096;
+const MAX_SPEC_WINDOWS: usize = 8;
+const SPECTRUM_BINS: usize = 64;
+const SPEC_FLOOR_DB: f32 = -80.0;
 
 fn next_sound_id() -> u64 {
     NEXT_SOUND_ID.fetch_add(1, Ordering::Relaxed)
@@ -69,13 +76,40 @@ impl TimeViewportState {
 }
 
 // ---------------------------------------------------------------------------
-// Wave (Multi-channel PCM WAV Audio)
+// Wave (Multi-channel PCM WAV Audio + FFT Spectrum Analyzer)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct SpectrumBin {
+    freq_lo: f32,
+    freq_hi: f32,
+    db: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WaveMeshKey {
+    u0_bits: u32,
+    u1_bits: u32,
+    plot_bits: [u32; 4],
+    dark: bool,
+    accent_rgba: [u8; 4],
+}
+
+struct CachedWaveMeshes {
+    key: WaveMeshKey,
+    peak_mesh: Arc<egui::Mesh>,
+    rms_mesh: Arc<egui::Mesh>,
+}
 
 pub(super) struct Wave {
     id: u64,
     channel_peaks: Vec<Vec<(f32, f32)>>,
+    channel_rms: Vec<Vec<f32>>,
     channel_peak_abs: Vec<f32>,
+    spectrum: Vec<SpectrumBin>,
+    spec_f_min: f32,
+    spec_f_max: f32,
+    spec_peak: Option<(f32, f32)>,
     duration: f64,
     total_frames: u64,
     channels: u16,
@@ -84,6 +118,7 @@ pub(super) struct Wave {
     is_float: bool,
     peak_abs: f32,
     rms: f32,
+    mesh_cache: Mutex<Option<CachedWaveMeshes>>,
 }
 
 impl Wave {
@@ -100,11 +135,39 @@ impl Wave {
 
         let mut channel_peaks: Vec<Vec<(f32, f32)>> =
             vec![vec![(0.0_f32, 0.0_f32); buckets]; stored_channels];
+        let mut channel_sum_sq: Vec<Vec<f64>> = vec![vec![0.0_f64; buckets]; stored_channels];
+        let mut channel_counts: Vec<Vec<u32>> = vec![vec![0_u32; buckets]; stored_channels];
         let mut channel_peak_abs: Vec<f32> = vec![0.0_f32; stored_channels];
         let mut global_peak = 0.0_f32;
         let mut sum_sq = 0.0_f64;
         let mut sample_count = 0u64;
         let mut observed_frames = 0u64;
+
+        // Plan up to 8 evenly-spaced disjoint FFT windows across the track so spectrum
+        // reflects the full recording in a single streaming pass without holding raw PCM.
+        let win_starts: Vec<u64> = if spec.sample_rate >= 40 {
+            if total_frames <= FFT_SIZE as u64 {
+                vec![0]
+            } else {
+                let n_win = ((total_frames / FFT_SIZE as u64) as usize).clamp(1, MAX_SPEC_WINDOWS);
+                let span = total_frames.saturating_sub(FFT_SIZE as u64);
+                (0..n_win)
+                    .map(|w| {
+                        if n_win == 1 {
+                            0
+                        } else {
+                            (w as u64).saturating_mul(span) / (n_win as u64 - 1)
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut spec_windows: Vec<Vec<f32>> = vec![vec![0.0_f32; FFT_SIZE]; win_starts.len()];
+        let mut spec_win_lens: Vec<usize> = vec![0usize; win_starts.len()];
+        let mut cur_win = 0usize;
+        let inv_channels = 1.0_f32 / channels as f32;
 
         let mut record = |i: usize, raw_v: f32| -> Result<(), String> {
             if i % 16384 == 0 && cancel.is_cancelled() {
@@ -131,9 +194,31 @@ impl Wave {
                 }
                 let denom = total_frames.max(1);
                 let idx = ((frame_idx.saturating_mul(buckets as u64)) / denom) as usize;
-                let slot = &mut channel_peaks[ch][idx.min(buckets - 1)];
+                let b = idx.min(buckets - 1);
+                let slot = &mut channel_peaks[ch][b];
                 slot.0 = slot.0.min(v);
                 slot.1 = slot.1.max(v);
+                channel_sum_sq[ch][b] += f64::from(v) * f64::from(v);
+                channel_counts[ch][b] = channel_counts[ch][b].saturating_add(1);
+            }
+
+            // Capture mono downmix into the active disjoint FFT window (if any).
+            while cur_win < win_starts.len()
+                && frame_idx >= win_starts[cur_win].saturating_add(FFT_SIZE as u64)
+            {
+                cur_win += 1;
+            }
+            if cur_win < win_starts.len() {
+                let start = win_starts[cur_win];
+                if frame_idx >= start {
+                    let off = (frame_idx - start) as usize;
+                    if off < FFT_SIZE {
+                        spec_windows[cur_win][off] += v * inv_channels;
+                        if ch == 0 {
+                            spec_win_lens[cur_win] = spec_win_lens[cur_win].max(off + 1);
+                        }
+                    }
+                }
             }
             Ok(())
         };
@@ -167,10 +252,35 @@ impl Wave {
             0.0_f32
         };
 
+        let channel_rms: Vec<Vec<f32>> = channel_sum_sq
+            .into_iter()
+            .zip(channel_counts)
+            .map(|(sq, cnt)| {
+                sq.into_iter()
+                    .zip(cnt)
+                    .map(|(s, c)| {
+                        if c > 0 {
+                            (s / f64::from(c)).sqrt().min(1.0) as f32
+                        } else {
+                            0.0_f32
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let (spectrum, spec_f_min, spec_f_max, spec_peak) =
+            compute_log_spectrum(&spec_windows, &spec_win_lens, spec.sample_rate, cancel)?;
+
         Ok(Self {
             id: next_sound_id(),
             channel_peaks,
+            channel_rms,
             channel_peak_abs,
+            spectrum,
+            spec_f_min,
+            spec_f_max,
+            spec_peak,
             duration,
             total_frames: frames,
             channels: spec.channels,
@@ -179,6 +289,7 @@ impl Wave {
             is_float,
             peak_abs: global_peak,
             rms,
+            mesh_cache: Mutex::new(None),
         })
     }
 
@@ -206,7 +317,14 @@ impl Wave {
             format!("Frames: {}", format_u64(self.total_frames)),
             format!("Peak: {}", format_dbfs(self.peak_abs)),
             format!("RMS: {}", format_dbfs(self.rms)),
+            format!("Crest: {}", format_crest_db(self.peak_abs, self.rms)),
         ];
+        if let Some((freq, db)) = self.spec_peak {
+            lines.push(format!(
+                "Spectral peak: {} ({db:.1} dBFS)",
+                format_freq_hz(freq)
+            ));
+        }
         if self.channel_peak_abs.len() > 1 {
             let per_ch: Vec<String> = self
                 .channel_peak_abs
@@ -217,6 +335,501 @@ impl Wave {
             lines.push(format!("Channel peaks: {}", per_ch.join(", ")));
         }
         lines.join("\n")
+    }
+
+    fn cached_waveform_meshes(
+        &self,
+        u0: f32,
+        u1: f32,
+        plot: Rect,
+        lane_h: f32,
+        channel_hues: &[Color32],
+        p: theme::Palette,
+        dark: bool,
+    ) -> (Arc<egui::Mesh>, Arc<egui::Mesh>) {
+        let key = WaveMeshKey {
+            u0_bits: u0.to_bits(),
+            u1_bits: u1.to_bits(),
+            plot_bits: [
+                plot.left().to_bits(),
+                plot.top().to_bits(),
+                plot.right().to_bits(),
+                plot.bottom().to_bits(),
+            ],
+            dark,
+            accent_rgba: p.accent.to_array(),
+        };
+        {
+            let guard = self.mesh_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.key == key {
+                    return (Arc::clone(&cached.peak_mesh), Arc::clone(&cached.rms_mesh));
+                }
+            }
+        }
+
+        let cols = (plot.width().ceil() as usize).clamp(1, 2000);
+        let num_lanes = self.channel_peaks.len();
+        let mut peak_mesh = egui::Mesh::default();
+        let mut rms_mesh = egui::Mesh::default();
+        peak_mesh.reserve_vertices(num_lanes.saturating_mul(cols.saturating_mul(2).max(4)));
+        peak_mesh.reserve_triangles(num_lanes.saturating_mul(cols.saturating_mul(2)));
+        rms_mesh.reserve_vertices(num_lanes.saturating_mul(cols.saturating_mul(2).max(4)));
+        rms_mesh.reserve_triangles(num_lanes.saturating_mul(cols.saturating_mul(2)));
+
+        for (ch, peaks) in self.channel_peaks.iter().enumerate() {
+            let n_buckets = peaks.len();
+            if n_buckets == 0 {
+                continue;
+            }
+            let rms_buckets = self.channel_rms.get(ch).map(Vec::as_slice).unwrap_or(&[]);
+            let lane_top = plot.top() + ch as f32 * lane_h;
+            let lane = Rect::from_min_max(
+                egui::pos2(plot.left(), lane_top),
+                egui::pos2(plot.right(), (lane_top + lane_h).min(plot.bottom())),
+            );
+            let center_y = lane.center().y;
+            let half_h = (lane.height() * 0.44_f32).max(4.0_f32);
+            let hue = channel_hues[ch % channel_hues.len()];
+            let wave_col = p.ink_on(hue, p.plinth);
+            let peak_col = wave_col.gamma_multiply(if dark { 0.62_f32 } else { 0.46_f32 });
+            let rms_col = if dark {
+                wave_col
+                    .lerp_to_gamma(Color32::WHITE, 0.24_f32)
+                    .gamma_multiply(0.92_f32)
+            } else {
+                wave_col.gamma_multiply(0.90_f32)
+            };
+
+            let col_w = lane.width() / cols as f32;
+            let peak_base_v = peak_mesh.vertices.len() as u32;
+            let rms_base_v = rms_mesh.vertices.len() as u32;
+
+            if cols == 1 {
+                let mut lo = 0.0_f32;
+                let mut hi = 0.0_f32;
+                let mut r_sq = 0.0_f32;
+                for (b, &(p_lo, p_hi)) in peaks.iter().enumerate() {
+                    lo = lo.min(p_lo);
+                    hi = hi.max(p_hi);
+                    if let Some(&rv) = rms_buckets.get(b) {
+                        r_sq += rv * rv;
+                    }
+                }
+                let r_val = (r_sq / n_buckets as f32).sqrt().min(hi.abs().max(lo.abs()));
+                let (py0, py1) = envelope_y_pair(center_y, lo, hi, half_h);
+                peak_mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        egui::pos2(lane.left(), py0),
+                        egui::pos2(lane.right(), py1),
+                    ),
+                    peak_col,
+                );
+                if r_val > 1e-4_f32 {
+                    let (ry0, ry1) = envelope_y_pair(center_y, -r_val, r_val, half_h);
+                    rms_mesh.add_colored_rect(
+                        Rect::from_min_max(
+                            egui::pos2(lane.left(), ry0),
+                            egui::pos2(lane.right(), ry1),
+                        ),
+                        rms_col,
+                    );
+                }
+                continue;
+            }
+
+            for c in 0..cols {
+                let f0 = u0 + (u1 - u0) * (c as f32 / cols as f32);
+                let f1 = u0 + (u1 - u0) * ((c + 1) as f32 / cols as f32);
+                let b0 = ((f0 * n_buckets as f32).floor() as usize).min(n_buckets - 1);
+                let b1 = ((f1 * n_buckets as f32).ceil() as usize).clamp(b0 + 1, n_buckets);
+                let mut lo = 0.0_f32;
+                let mut hi = 0.0_f32;
+                let mut r_sq = 0.0_f32;
+                for b in b0..b1 {
+                    let (p_lo, p_hi) = peaks[b];
+                    lo = lo.min(p_lo);
+                    hi = hi.max(p_hi);
+                    if let Some(&rv) = rms_buckets.get(b) {
+                        r_sq += rv * rv;
+                    }
+                }
+                let count = (b1 - b0).max(1) as f32;
+                let r_val = (r_sq / count).sqrt().min(hi.abs().max(lo.abs()));
+                let x = if c == 0 {
+                    lane.left()
+                } else if c + 1 == cols {
+                    lane.right()
+                } else {
+                    lane.left() + (c as f32 + 0.5_f32) * col_w
+                };
+
+                let (py0, py1) = envelope_y_pair(center_y, lo, hi, half_h);
+                peak_mesh.colored_vertex(egui::pos2(x, py0), peak_col);
+                peak_mesh.colored_vertex(egui::pos2(x, py1), peak_col);
+
+                let (ry0, ry1) = if r_val > 1e-4_f32 {
+                    envelope_y_pair(center_y, -r_val, r_val, half_h)
+                } else {
+                    (center_y, center_y)
+                };
+                rms_mesh.colored_vertex(egui::pos2(x, ry0), rms_col);
+                rms_mesh.colored_vertex(egui::pos2(x, ry1), rms_col);
+            }
+
+            for c in 0..(cols - 1) {
+                let i = peak_base_v + (c as u32) * 2;
+                peak_mesh.add_triangle(i, i + 1, i + 2);
+                peak_mesh.add_triangle(i + 1, i + 3, i + 2);
+
+                let j = rms_base_v + (c as u32) * 2;
+                rms_mesh.add_triangle(j, j + 1, j + 2);
+                rms_mesh.add_triangle(j + 1, j + 3, j + 2);
+            }
+        }
+
+        let peak_arc = Arc::new(peak_mesh);
+        let rms_arc = Arc::new(rms_mesh);
+        let mut guard = self.mesh_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedWaveMeshes {
+            key,
+            peak_mesh: Arc::clone(&peak_arc),
+            rms_mesh: Arc::clone(&rms_arc),
+        });
+        (peak_arc, rms_arc)
+    }
+
+    fn paint_spectrum_deck(&self, ui: &mut Ui, height: f32, p: theme::Palette, dark: bool) {
+        let (canvas, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(120.0_f32), height),
+            Sense::hover(),
+        );
+        let response = if response.hovered() {
+            response.on_hover_cursor(CursorIcon::Crosshair)
+        } else {
+            response
+        };
+
+        let gutter_w = 42.0_f32;
+        let axis_h = 20.0_f32;
+        let top_pad = 10.0_f32;
+        let plot = Rect::from_min_max(
+            egui::pos2(canvas.left() + gutter_w, canvas.top() + top_pad),
+            egui::pos2(
+                (canvas.right() - 8.0_f32).max(canvas.left() + gutter_w + 8.0_f32),
+                (canvas.bottom() - axis_h).max(canvas.top() + top_pad + 16.0_f32),
+            ),
+        );
+
+        let painter = ui.painter().with_clip_rect(canvas);
+        painter.rect_filled(canvas, 7, p.plinth);
+
+        // Bottom frequency axis strip background
+        let axis_rect = Rect::from_min_max(
+            egui::pos2(canvas.left(), plot.bottom()),
+            egui::pos2(canvas.right(), canvas.bottom()),
+        );
+        painter.rect_filled(
+            axis_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 7,
+                se: 7,
+            },
+            p.header.gamma_multiply(0.85_f32),
+        );
+        painter.hline(
+            canvas.x_range(),
+            axis_rect.top(),
+            Stroke::new(0.85_f32, p.border),
+        );
+
+        // Left gutter badge (`SPEC`) & dB scale ticks
+        let spec_hue = if dark {
+            Color32::from_rgb(112, 184, 176)
+        } else {
+            Color32::from_rgb(44, 126, 118)
+        };
+        let badge_rect = Rect::from_center_size(
+            egui::pos2(canvas.left() + gutter_w * 0.5_f32, axis_rect.center().y),
+            egui::vec2(32.0_f32, 14.0_f32),
+        );
+        let badge_bg = p
+            .panel
+            .lerp_to_gamma(spec_hue, if dark { 0.22_f32 } else { 0.14_f32 });
+        painter.rect_filled(badge_rect, 3, badge_bg);
+        painter.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            "SPEC",
+            FontId::new(9.0_f32, theme::font_mono_bold()),
+            p.ink_on(spec_hue, badge_bg),
+        );
+
+        // Horizontal dB reference lines (0, -20, -40, -60 dB)
+        for &db_mark in &[0.0_f32, -20.0_f32, -40.0_f32, -60.0_f32] {
+            let norm = ((db_mark - SPEC_FLOOR_DB) / -SPEC_FLOOR_DB).clamp(0.0_f32, 1.0_f32);
+            let y = plot.bottom() - norm * plot.height();
+            if db_mark < 0.0_f32 {
+                painter.hline(
+                    plot.x_range(),
+                    y,
+                    Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.65_f32)),
+                );
+            }
+            if plot.height() >= 76.0_f32 || (db_mark == 0.0_f32 || db_mark == -40.0_f32) {
+                let lbl = if db_mark == 0.0_f32 {
+                    "0dB".to_owned()
+                } else {
+                    format!("{db_mark:.0}")
+                };
+                painter.text(
+                    egui::pos2(canvas.left() + gutter_w - 5.0_f32, y),
+                    Align2::RIGHT_CENTER,
+                    lbl,
+                    FontId::monospace(9.5_f32),
+                    p.muted,
+                );
+            }
+        }
+
+        // Log-frequency gridlines and labeled axis ticks (100Hz / 1kHz / 10kHz prioritized)
+        let f_min = self.spec_f_min.max(1.0_f32);
+        let f_max = self.spec_f_max.max(f_min * 1.1_f32);
+        let log_span = (f_max / f_min).ln().max(1e-4_f32);
+        let x_for_freq = |hz: f32| -> f32 {
+            let u = ((hz.max(f_min) / f_min).ln() / log_span).clamp(0.0_f32, 1.0_f32);
+            plot.left() + u * plot.width()
+        };
+
+        const PRIMARY_TICKS: &[(f32, &str)] = &[
+            (100.0, "100Hz"),
+            (1000.0, "1kHz"),
+            (10000.0, "10kHz"),
+        ];
+        const SECONDARY_TICKS: &[(f32, &str)] = &[
+            (20.0, "20Hz"),
+            (50.0, "50Hz"),
+            (200.0, "200Hz"),
+            (500.0, "500Hz"),
+            (2000.0, "2kHz"),
+            (5000.0, "5kHz"),
+            (20000.0, "20kHz"),
+        ];
+
+        let mut placed_label_xs: Vec<f32> = Vec::with_capacity(10);
+        for &(hz, label) in PRIMARY_TICKS {
+            if hz < f_min * 0.99_f32 || hz > f_max * 1.01_f32 {
+                continue;
+            }
+            let x = x_for_freq(hz);
+            painter.vline(
+                x,
+                plot.top()..=plot.bottom(),
+                Stroke::new(0.85_f32, p.border.gamma_multiply(0.75_f32)),
+            );
+            painter.line_segment(
+                [egui::pos2(x, axis_rect.top()), egui::pos2(x, axis_rect.top() + 4.0_f32)],
+                Stroke::new(1.0_f32, p.muted),
+            );
+            let align = if x < plot.left() + 24.0_f32 {
+                Align2::LEFT_CENTER
+            } else if x > plot.right() - 24.0_f32 {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::CENTER_CENTER
+            };
+            painter.text(
+                egui::pos2(x, axis_rect.center().y + 1.0_f32),
+                align,
+                label,
+                FontId::new(9.5_f32, theme::font_mono_bold()),
+                p.text.gamma_multiply(0.85_f32),
+            );
+            placed_label_xs.push(x);
+        }
+        for &(hz, label) in SECONDARY_TICKS {
+            if hz < f_min * 0.99_f32 || hz > f_max * 1.01_f32 {
+                continue;
+            }
+            let x = x_for_freq(hz);
+            painter.vline(
+                x,
+                plot.top()..=plot.bottom(),
+                Stroke::new(0.6_f32, p.hairline.gamma_multiply(0.55_f32)),
+            );
+            if placed_label_xs
+                .iter()
+                .all(|&px| (px - x).abs() >= 44.0_f32)
+                && x >= plot.left() + 18.0_f32
+                && x <= plot.right() - 18.0_f32
+            {
+                painter.line_segment(
+                    [egui::pos2(x, axis_rect.top()), egui::pos2(x, axis_rect.top() + 3.0_f32)],
+                    Stroke::new(0.85_f32, p.muted.gamma_multiply(0.8_f32)),
+                );
+                painter.text(
+                    egui::pos2(x, axis_rect.center().y + 1.0_f32),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::monospace(9.5_f32),
+                    p.muted,
+                );
+                placed_label_xs.push(x);
+            }
+        }
+
+        // Determine hovered bin (if pointer is inside spectrum plot)
+        let hovered_info = response.hover_pos().and_then(|pos| {
+            if plot.contains(pos) && plot.width() > 1.0_f32 && !self.spectrum.is_empty() {
+                let frac = ((pos.x - plot.left()) / plot.width()).clamp(0.0_f32, 0.9999_f32);
+                let idx = ((frac * self.spectrum.len() as f32).floor() as usize)
+                    .min(self.spectrum.len() - 1);
+                let exact_hz = f_min * (f_max / f_min).powf(frac);
+                Some((pos, idx, exact_hz, frac))
+            } else {
+                None
+            }
+        });
+        let hovered_idx = hovered_info.map(|(_, idx, _, _)| idx);
+
+        // Batch all 64 spectrum bars + peak caps into a single `egui::Mesh`
+        let n_bins = self.spectrum.len();
+        if n_bins > 0 && plot.width() > 2.0_f32 && plot.height() > 2.0_f32 {
+            let mut mesh = egui::Mesh::default();
+            mesh.reserve_vertices(n_bins * 8);
+            mesh.reserve_triangles(n_bins * 4);
+
+            let bar_step = plot.width() / n_bins as f32;
+            let gap = if bar_step >= 4.0_f32 { 0.6_f32 } else { 0.0_f32 };
+            let low_col = p.ink_on(spec_hue, p.plinth);
+            let mid_col = p.ink_on(p.accent, p.plinth);
+            let hot_col = p.ink_on(p.amber, p.plinth);
+
+            for (i, bin) in self.spectrum.iter().enumerate() {
+                let norm = ((bin.db - SPEC_FLOOR_DB) / -SPEC_FLOOR_DB).clamp(0.0_f32, 1.0_f32);
+                let x0 = plot.left() + i as f32 * bar_step + gap;
+                let x1 = (plot.left() + (i + 1) as f32 * bar_step - gap).max(x0 + 1.0_f32);
+                let y_bot = plot.bottom();
+                let bar_h = (norm * plot.height()).max(if norm > 0.005_f32 { 1.5_f32 } else { 0.0_f32 });
+                if bar_h <= 0.0_f32 {
+                    continue;
+                }
+                let y_top = (y_bot - bar_h).max(plot.top());
+                let is_hovered = hovered_idx == Some(i);
+
+                let crest = if norm > 0.80_f32 {
+                    mid_col.lerp_to_gamma(hot_col, ((norm - 0.80_f32) / 0.20_f32).clamp(0.0, 1.0))
+                } else {
+                    low_col.lerp_to_gamma(mid_col, (norm / 0.80_f32).clamp(0.0, 1.0))
+                };
+                let top_col = if is_hovered {
+                    if dark {
+                        crest.lerp_to_gamma(Color32::WHITE, 0.35_f32)
+                    } else {
+                        crest
+                    }
+                } else {
+                    crest.gamma_multiply(if dark { 0.88_f32 } else { 0.78_f32 })
+                };
+                let bot_col = low_col.gamma_multiply(if is_hovered {
+                    0.50_f32
+                } else if dark {
+                    0.26_f32
+                } else {
+                    0.22_f32
+                });
+
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(egui::pos2(x0, y_top), top_col);
+                mesh.colored_vertex(egui::pos2(x1, y_top), top_col);
+                mesh.colored_vertex(egui::pos2(x1, y_bot), bot_col);
+                mesh.colored_vertex(egui::pos2(x0, y_bot), bot_col);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+
+                // Crisp 1.5px peak cap bar on top
+                let cap_col = if is_hovered && dark {
+                    Color32::WHITE
+                } else {
+                    crest
+                };
+                mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        egui::pos2(x0, y_top),
+                        egui::pos2(x1, (y_top + 1.5_f32).min(y_bot)),
+                    ),
+                    cap_col,
+                );
+            }
+
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+
+        // Left gutter separator aligned with waveform deck
+        painter.vline(
+            plot.left(),
+            canvas.top()..=canvas.bottom(),
+            Stroke::new(0.85_f32, p.border),
+        );
+
+        // Hover frequency/dB crosshair + HUD pill (or subtle spectral peak tag when idle)
+        if let Some((pos, idx, exact_hz, frac)) = hovered_info {
+            let bin = self.spectrum[idx];
+            let norm = ((bin.db - SPEC_FLOOR_DB) / -SPEC_FLOOR_DB).clamp(0.0_f32, 1.0_f32);
+            let bar_step = plot.width() / self.spectrum.len() as f32;
+            let bar_cx = plot.left() + (idx as f32 + 0.5_f32) * bar_step;
+            let bar_y = (plot.bottom() - norm * plot.height()).clamp(plot.top(), plot.bottom());
+
+            painter.vline(
+                pos.x,
+                plot.top()..=plot.bottom(),
+                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.85_f32)),
+            );
+            painter.circle_filled(
+                egui::pos2(bar_cx, bar_y),
+                3.0_f32,
+                if dark { Color32::WHITE } else { p.accent },
+            );
+
+            let hud_text = format!(
+                "{} ({}–{}) · {:.1} dBFS",
+                format_freq_hz(exact_hz),
+                format_freq_hz(bin.freq_lo),
+                format_freq_hz(bin.freq_hi),
+                bin.db,
+            );
+            let (anchor, align) = if frac > 0.55_f32 {
+                (
+                    egui::pos2(plot.left() + 8.0_f32, plot.top() + 4.0_f32),
+                    Align2::LEFT_TOP,
+                )
+            } else {
+                (
+                    egui::pos2(plot.right() - 8.0_f32, plot.top() + 4.0_f32),
+                    Align2::RIGHT_TOP,
+                )
+            };
+            paint_overlay_hud(&painter, anchor, align, &hud_text, p, dark);
+        } else if let Some((peak_hz, peak_db)) = self.spec_peak {
+            let tag = format!(
+                "FFT {} · Peak {} ({peak_db:.1} dBFS)",
+                FFT_SIZE,
+                format_freq_hz(peak_hz),
+            );
+            painter.text(
+                egui::pos2(plot.right() - 6.0_f32, plot.top() + 2.0_f32),
+                Align2::RIGHT_TOP,
+                tag,
+                FontId::monospace(9.5_f32),
+                p.muted.gamma_multiply(0.9_f32),
+            );
+        }
+
+        painter.rect_stroke(canvas, 7, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
     }
 
     pub fn ui(&self, ui: &mut Ui) {
@@ -240,51 +853,96 @@ impl Wave {
             n => format!("{n} ch"),
         };
 
-        // Studio WAV Toolbar
-        let bar = egui::Frame::new()
+        // Studio WAV Toolbar (recessed header strip)
+        let sel_ink = p.ink_on(p.accent, p.selection);
+        egui::Frame::new()
             .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .stroke(Stroke::new(0.75_f32, p.hairline))
             .corner_radius(6)
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     sound_pill(ui, &format!("{} Hz", format_u64(u64::from(self.rate))), p.accent, p);
                     sound_pill(ui, &fmt_pill, p.muted, p);
                     sound_pill(ui, &ch_pill, p.muted, p);
                     sound_pill(ui, &format_duration_long(self.duration), p.text, p);
-                    sound_pill(ui, &format!("Peak {}", format_dbfs(self.peak_abs)), p.muted, p);
+                    sound_pill(
+                        ui,
+                        &format!(
+                            "Peak {} · RMS {} · Crest {}",
+                            format_dbfs(self.peak_abs),
+                            format_dbfs(self.rms),
+                            format_crest_db(self.peak_abs, self.rms),
+                        ),
+                        p.muted,
+                        p,
+                    );
 
                     ui.separator();
 
                     let is_fit = (view.zoom - 1.0_f32).abs() < 0.01_f32;
+                    let fit_rt = if is_fit {
+                        design::semibold("Fit", 11.5_f32).color(sel_ink)
+                    } else {
+                        design::medium("Fit", 11.5_f32).color(p.text)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Fit")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if is_fit { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(is_fit),
+                            egui::Button::new(fit_rt)
+                                .selected(is_fit)
+                                .corner_radius(5)
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32)),
                         )
+                        .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Reset timeline zoom to full duration")
                         .clicked()
                     {
                         view.reset();
                     }
-                    if ui.small_button("−").on_hover_text("Zoom out time axis").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(design::semibold("−", 12.0_f32).color(p.text))
+                                .corner_radius(5)
+                                .min_size(egui::vec2(22.0_f32, 22.0_f32)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Zoom out time axis")
+                        .clicked()
+                    {
                         view.zoom_around(1.0_f32 / 1.4_f32, 0.5_f32, 64.0_f32);
                     }
-                    if ui.small_button("+").on_hover_text("Zoom in time axis").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(design::semibold("+", 12.0_f32).color(p.text))
+                                .corner_radius(5)
+                                .min_size(egui::vec2(22.0_f32, 22.0_f32)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Zoom in time axis")
+                        .clicked()
+                    {
                         view.zoom_around(1.4_f32, 0.5_f32, 64.0_f32);
                     }
                     sound_pill(ui, &format!("{:.1}×", view.zoom), p.muted, p);
 
                     design::action_at_right(ui, |ui| {
+                        let copy_btn = egui::Button::new(
+                            design::medium("Copy stats", 11.5_f32)
+                                .color(p.ink_on(p.text, p.field)),
+                        )
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                        .corner_radius(5)
+                        .min_size(egui::vec2(0.0_f32, 22.0_f32));
                         if ui
-                            .small_button("Copy stats")
-                            .on_hover_text("Copy sample rate, bit depth, channels, duration, peak, and RMS dBFS")
+                            .add(copy_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(
+                                "Copy sample rate, bit depth, channels, duration, peak, and RMS dBFS",
+                            )
                             .clicked()
                         {
                             ui.ctx().copy_text(self.stats_summary());
@@ -292,7 +950,6 @@ impl Wave {
                     });
                 });
             });
-        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
         ui.add_space(6.0_f32);
 
         if self.total_frames == 0 || self.channel_peaks.is_empty() {
@@ -301,11 +958,19 @@ impl Wave {
             return;
         }
 
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let bottom_reserve = safe.bottom_right_height.max(0.0_f32);
         let num_lanes = self.channel_peaks.len();
         let ruler_h = 24.0_f32;
-        let ideal_h = ruler_h + (num_lanes as f32) * 108.0_f32;
-        let canvas_h = (ui.available_height() - 12.0_f32)
-            .clamp(120.0_f32, ideal_h.max(220.0_f32).min(520.0_f32));
+        let total_avail_h = (ui.available_height() - 6.0_f32 - bottom_reserve).max(160.0_f32);
+        let show_spectrum = !self.spectrum.is_empty() && total_avail_h >= 210.0_f32;
+        let deck_gap = if show_spectrum { 6.0_f32 } else { 0.0_f32 };
+        let spec_h = if show_spectrum {
+            ((total_avail_h - deck_gap) * 0.36_f32).clamp(112.0_f32, 260.0_f32)
+        } else {
+            0.0_f32
+        };
+        let canvas_h = (total_avail_h - deck_gap - spec_h).max(120.0_f32);
         let (canvas, mut response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(120.0_f32), canvas_h),
             Sense::click_and_drag(),
@@ -402,9 +1067,14 @@ impl Wave {
                         ],
                         Stroke::new(1.0_f32, p.muted),
                     );
+                    let (label_x, label_align) = if x > plot.right() - 48.0_f32 {
+                        (x - 3.0_f32, Align2::RIGHT_CENTER)
+                    } else {
+                        (x + 3.0_f32, Align2::LEFT_CENTER)
+                    };
                     painter.text(
-                        egui::pos2(x + 3.0_f32, ruler_rect.center().y),
-                        Align2::LEFT_CENTER,
+                        egui::pos2(label_x, ruler_rect.center().y),
+                        label_align,
                         format_ruler_time(t, tick_step),
                         FontId::monospace(10.0_f32),
                         p.muted,
@@ -435,9 +1105,8 @@ impl Wave {
         ];
 
         let lane_h = (plot.height() / num_lanes as f32).max(18.0_f32);
-        let cols = (plot.width().ceil() as usize).clamp(1, 2000);
 
-        for (ch, peaks) in self.channel_peaks.iter().enumerate() {
+        for ch in 0..num_lanes {
             let lane_top = plot.top() + ch as f32 * lane_h;
             let lane = Rect::from_min_max(
                 egui::pos2(plot.left(), lane_top),
@@ -474,11 +1143,11 @@ impl Wave {
                 badge_rect.center(),
                 Align2::CENTER_CENTER,
                 self.channel_label(ch),
-                FontId::monospace(10.0_f32),
+                FontId::new(10.0_f32, theme::font_mono_bold()),
                 p.ink_on(hue, badge_bg),
             );
 
-            // ±0.5 reference hairlines & 0 centerline
+            // ±0.5 (-6 dBFS) reference hairlines & 0 centerline
             let guide_stroke = Stroke::new(0.6_f32, p.hairline.gamma_multiply(0.55_f32));
             painter.hline(lane.x_range(), center_y - half_h * 0.5_f32, guide_stroke);
             painter.hline(lane.x_range(), center_y + half_h * 0.5_f32, guide_stroke);
@@ -487,36 +1156,16 @@ impl Wave {
                 center_y,
                 Stroke::new(0.85_f32, p.border.gamma_multiply(0.85_f32)),
             );
+        }
 
-            let n_buckets = peaks.len();
-            if n_buckets == 0 {
-                continue;
-            }
-            let wave_col = p.ink_on(hue, p.plinth);
-            let col_w = (lane.width() / cols as f32).max(1.0_f32);
-            let stroke = Stroke::new(col_w.max(1.0_f32), wave_col);
-
-            for c in 0..cols {
-                let f0 = u0 + (u1 - u0) * (c as f32 / cols as f32);
-                let f1 = u0 + (u1 - u0) * ((c + 1) as f32 / cols as f32);
-                let b0 = ((f0 * n_buckets as f32).floor() as usize).min(n_buckets - 1);
-                let b1 = ((f1 * n_buckets as f32).ceil() as usize).clamp(b0 + 1, n_buckets);
-                let mut lo = 0.0_f32;
-                let mut hi = 0.0_f32;
-                for &(p_lo, p_hi) in &peaks[b0..b1] {
-                    lo = lo.min(p_lo);
-                    hi = hi.max(p_hi);
-                }
-                let x = lane.left() + (c as f32 + 0.5_f32) * (lane.width() / cols as f32);
-                let y_hi = center_y - hi * half_h;
-                let y_lo = center_y - lo * half_h;
-                let (y0, y1) = if (y_lo - y_hi).abs() < 1.0_f32 {
-                    (center_y - 0.5_f32, center_y + 0.5_f32)
-                } else {
-                    (y_hi, y_lo)
-                };
-                painter.line_segment([egui::pos2(x, y0), egui::pos2(x, y1)], stroke);
-            }
+        // Paint cached batched peak silhouette + translucent RMS inner envelope (2 draw calls total)
+        let (peak_mesh, rms_mesh) =
+            self.cached_waveform_meshes(u0, u1, plot, lane_h, &channel_hues, p, dark);
+        if !peak_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(peak_mesh));
+        }
+        if !rms_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(rms_mesh));
         }
 
         // Left gutter separator
@@ -526,7 +1175,7 @@ impl Wave {
             Stroke::new(0.85_f32, p.border),
         );
 
-        // Hover crosshair + HUD (`time · sample · dBFS`)
+        // Hover crosshair + HUD (`ch · time · sample · peak dBFS · RMS dBFS`)
         if let Some(pos) = response.hover_pos() {
             if plot.contains(pos) && plot.width() > 1.0_f32 {
                 let frac = ((pos.x - plot.left()) / plot.width()).clamp(0.0_f32, 1.0_f32);
@@ -542,6 +1191,12 @@ impl Wave {
                 let (lo, hi) = peaks[bucket_idx];
                 let dom_sample = if hi.abs() >= lo.abs() { hi } else { lo };
                 let amp = dom_sample.abs();
+                let local_rms = self
+                    .channel_rms
+                    .get(hovered_ch)
+                    .and_then(|v| v.get(bucket_idx))
+                    .copied()
+                    .unwrap_or(0.0_f32);
 
                 painter.vline(
                     pos.x,
@@ -550,12 +1205,13 @@ impl Wave {
                 );
 
                 let hud_text = format!(
-                    "{} · {} · #{} · {:+.3} ({})",
+                    "{} · {} · #{} · {:+.3} ({}) · RMS {}",
                     self.channel_label(hovered_ch),
                     format_hover_time(hover_t),
                     format_u64(sample_idx),
                     dom_sample,
                     format_dbfs(amp),
+                    format_dbfs(local_rms),
                 );
                 let on_right_half = frac > 0.55_f32;
                 let (anchor, align) = if on_right_half {
@@ -573,9 +1229,18 @@ impl Wave {
             }
         }
 
-        // Bordered plinth chrome
+        // Crisp single-stroke plinth frame
         painter.rect_stroke(canvas, 7, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
-        design::specimen_card_chrome(&painter, canvas, 7.0_f32, None, p, dark);
+
+        // Log-frequency FFT spectrum analyzer deck underneath the waveform
+        if show_spectrum {
+            ui.add_space(deck_gap);
+            self.paint_spectrum_deck(ui, spec_h, p, dark);
+        }
+
+        if bottom_reserve > 0.0_f32 {
+            ui.add_space(bottom_reserve);
+        }
     }
 }
 
@@ -601,6 +1266,10 @@ struct ScoreViewState {
 pub(super) struct Score {
     id: u64,
     notes: Vec<Note>,
+    prefix_max_end: Vec<u64>,
+    max_note_len: u64,
+    pitch_low: u8,
+    pitch_high: u8,
     tracks: Vec<String>,
     track_note_counts: Vec<usize>,
     duration: u64,
@@ -639,6 +1308,10 @@ impl Score {
         let mut score = Self {
             id: next_sound_id(),
             notes: Vec::new(),
+            prefix_max_end: Vec::new(),
+            max_note_len: 0,
+            pitch_low: 46,
+            pitch_high: 74,
             tracks: Vec::new(),
             track_note_counts: Vec::new(),
             duration: 0,
@@ -724,6 +1397,27 @@ impl Score {
             score.track_note_counts.push(track_notes);
             score.duration = score.duration.max(tick);
         }
+
+        // Sort notes by `(start, end)` and precompute pitch bounds + interval search index
+        // once at load time so rendering does O(log N + visible) visibility queries per frame.
+        score.notes.sort_unstable_by_key(|n| (n.start, n.end));
+        if !score.notes.is_empty() {
+            let mut min_pitch = u8::MAX;
+            let mut max_pitch = 0u8;
+            let mut max_len = 0u64;
+            let mut running_end = 0u64;
+            score.prefix_max_end.reserve(score.notes.len());
+            for n in &score.notes {
+                min_pitch = min_pitch.min(n.pitch);
+                max_pitch = max_pitch.max(n.pitch);
+                max_len = max_len.max(n.end.saturating_sub(n.start));
+                running_end = running_end.max(n.end);
+                score.prefix_max_end.push(running_end);
+            }
+            score.pitch_low = min_pitch.saturating_sub(2);
+            score.pitch_high = max_pitch.saturating_add(2).min(127);
+            score.max_note_len = max_len;
+        }
         Ok(score)
     }
 
@@ -765,14 +1459,17 @@ impl Score {
             beats * (60.0 / self.initial_bpm.max(1.0))
         });
 
-        // Studio MIDI Toolbar
-        let bar = egui::Frame::new()
+        // Studio MIDI Toolbar (recessed header strip)
+        let sel_ink = p.ink_on(p.accent, p.selection);
+        egui::Frame::new()
             .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .stroke(Stroke::new(0.75_f32, p.hairline))
             .corner_radius(6)
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     sound_pill(
                         ui,
@@ -807,31 +1504,51 @@ impl Score {
                     ui.separator();
 
                     let is_fit = (state.vp.zoom - 1.0_f32).abs() < 0.01_f32;
+                    let fit_rt = if is_fit {
+                        design::semibold("Fit", 11.5_f32).color(sel_ink)
+                    } else {
+                        design::medium("Fit", 11.5_f32).color(p.text)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Fit")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if is_fit { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(is_fit),
+                            egui::Button::new(fit_rt)
+                                .selected(is_fit)
+                                .corner_radius(5)
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32)),
                         )
+                        .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Fit entire MIDI sequence inside piano roll")
                         .clicked()
                     {
                         state.vp.reset();
                     }
-                    if ui.small_button("−").on_hover_text("Zoom out beats").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(design::semibold("−", 12.0_f32).color(p.text))
+                                .corner_radius(5)
+                                .min_size(egui::vec2(22.0_f32, 22.0_f32)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Zoom out beats")
+                        .clicked()
+                    {
                         state.vp.zoom_around(1.0_f32 / 1.35_f32, 0.5_f32, 32.0_f32);
                     }
-                    if ui.small_button("+").on_hover_text("Zoom in beats").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(design::semibold("+", 12.0_f32).color(p.text))
+                                .corner_radius(5)
+                                .min_size(egui::vec2(22.0_f32, 22.0_f32)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Zoom in beats")
+                        .clicked()
+                    {
                         state.vp.zoom_around(1.35_f32, 0.5_f32, 32.0_f32);
                     }
                     sound_pill(ui, &format!("{:.1}×", state.vp.zoom), p.muted, p);
                 });
             });
-        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
 
         if self.notes.is_empty() {
             ui.add_space(6.0_f32);
@@ -849,27 +1566,16 @@ impl Score {
             }
         };
 
-        // Compute pitch bounds across all notes (stable even while soloing/muting tracks)
-        let low = self
-            .notes
-            .iter()
-            .map(|n| n.pitch)
-            .min()
-            .unwrap_or(48)
-            .saturating_sub(2);
-        let high = self
-            .notes
-            .iter()
-            .map(|n| n.pitch)
-            .max()
-            .unwrap_or(72)
-            .saturating_add(2)
-            .min(127);
+        // Precomputed pitch bounds across all notes (stable while soloing/muting tracks)
+        let low = self.pitch_low;
+        let high = self.pitch_high;
         let rows = (u16::from(high) - u16::from(low) + 1).max(1);
 
         ui.add_space(6.0_f32);
 
-        let canvas_h = (ui.available_height() - 62.0_f32).clamp(160.0_f32, 460.0_f32);
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let bottom_reserve = safe.bottom_right_height.max(0.0_f32);
+        let canvas_h = (ui.available_height() - 56.0_f32 - bottom_reserve).max(160.0_f32);
         let (canvas, mut response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(160.0_f32), canvas_h),
             Sense::click_and_drag(),
@@ -940,7 +1646,7 @@ impl Score {
             egui::pos2(canvas.left() + key_ruler_w * 0.5_f32, ruler_rect.center().y),
             Align2::CENTER_CENTER,
             "KEY",
-            FontId::monospace(9.5_f32),
+            FontId::new(9.5_f32, theme::font_mono_bold()),
             p.muted,
         );
 
@@ -1111,12 +1817,22 @@ impl Score {
             Stroke::new(1.0_f32, p.border),
         );
 
-        // Paint visible notes with velocity opacity shading
+        // Paint visible notes with O(log N + visible) binary-searched slice & velocity shading
         let plot_painter = ui.painter().with_clip_rect(plot);
         let pointer = response.hover_pos();
         let mut hovered_note: Option<(&Note, Rect)> = None;
 
-        for n in &self.notes {
+        let tick_start_u64 = tick_start.floor().max(0.0) as u64;
+        let tick_end_u64 = tick_end.ceil().max(0.0) as u64;
+        let hi_idx = self.notes.partition_point(|n| n.start <= tick_end_u64);
+        let lo_by_prefix = self
+            .prefix_max_end
+            .partition_point(|&max_end| max_end < tick_start_u64);
+        let earliest_start = tick_start_u64.saturating_sub(self.max_note_len);
+        let lo_by_len = self.notes.partition_point(|n| n.start < earliest_start);
+        let lo_idx = lo_by_prefix.max(lo_by_len).min(hi_idx);
+
+        for n in &self.notes[lo_idx..hi_idx] {
             if !is_track_visible(n.track, &state) {
                 continue;
             }
@@ -1177,9 +1893,8 @@ impl Score {
             );
         }
 
-        // Bordered plinth frame
+        // Crisp single-stroke plinth frame
         painter.rect_stroke(canvas, 7, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
-        design::specimen_card_chrome(&painter, canvas, 7.0_f32, None, p, dark);
 
         // Musical note name tooltip on hover
         if let Some((n, _)) = hovered_note {
@@ -1204,9 +1919,8 @@ impl Score {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Show all")
-                                .size(theme::SMALL_TEXT)
-                                .color(p.accent),
+                            design::medium("Show all", theme::SMALL_TEXT)
+                                .color(p.ink_on(p.accent, p.header)),
                         )
                         .small(),
                     )
@@ -1240,14 +1954,21 @@ impl Score {
                 let fg = if visible {
                     p.ink_on(hue, chip_bg)
                 } else {
-                    p.muted.gamma_multiply(0.65_f32)
+                    p.muted
                 };
                 let dot = if visible { "●" } else { "○" };
                 let label = format!("{dot} {track} ({note_count})");
 
+                let chip_rt = if is_solo {
+                    design::semibold(label, 12.0_f32).color(fg)
+                } else if visible {
+                    design::medium(label, 12.0_f32).color(fg)
+                } else {
+                    RichText::new(label).size(12.0_f32).color(fg)
+                };
                 let chip_resp = ui
                     .add(
-                        egui::Button::new(RichText::new(label).size(12.0_f32).color(fg))
+                        egui::Button::new(chip_rt)
                             .fill(chip_bg)
                             .stroke(Stroke::new(
                                 if is_solo { 1.25_f32 } else { 0.75_f32 },
@@ -1276,17 +1997,16 @@ impl Score {
                     state.solo = if is_solo { None } else { Some(index) };
                 }
 
+                let solo_rt = if is_solo {
+                    design::mono_bold("S", 10.5_f32).color(sel_ink)
+                } else {
+                    RichText::new("S")
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted)
+                };
                 let solo_btn = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("S")
-                                .monospace()
-                                .size(10.5_f32)
-                                .color(if is_solo { p.accent } else { p.muted }),
-                        )
-                        .small()
-                        .selected(is_solo),
-                    )
+                    .add(egui::Button::new(solo_rt).small().selected(is_solo))
                     .on_hover_text(if is_solo {
                         "Unsolo track"
                     } else {
@@ -1297,9 +2017,201 @@ impl Score {
                 }
             }
         });
+        if bottom_reserve > 0.0_f32 {
+            ui.add_space(bottom_reserve);
+        }
 
         ui.data_mut(|d| d.insert_temp(state_id, state));
     }
+}
+
+// ---------------------------------------------------------------------------
+// FFT & Spectral Analysis Helpers
+// ---------------------------------------------------------------------------
+
+fn envelope_y_pair(center_y: f32, lo: f32, hi: f32, half_h: f32) -> (f32, f32) {
+    let y_hi = center_y - hi * half_h;
+    let y_lo = center_y - lo * half_h;
+    if (y_lo - y_hi).abs() < 1.0_f32 {
+        (center_y - 0.5_f32, center_y + 0.5_f32)
+    } else {
+        (y_hi.min(y_lo), y_hi.max(y_lo))
+    }
+}
+
+fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = -std::f64::consts::TAU / (len as f64);
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0_f64;
+            let mut w_im = 0.0_f64;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_w_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_w_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+}
+
+fn compute_log_spectrum(
+    windows: &[Vec<f32>],
+    win_lens: &[usize],
+    sample_rate: u32,
+    cancel: &super::native_preview::Cancellation,
+) -> Result<(Vec<SpectrumBin>, f32, f32, Option<(f32, f32)>), String> {
+    if sample_rate < 40 || windows.is_empty() {
+        return Ok((Vec::new(), 20.0_f32, 20_000.0_f32, None));
+    }
+    let half_bins = FFT_SIZE / 2 + 1;
+    let mut power_acc = vec![0.0_f64; half_bins];
+    let mut active_windows = 0usize;
+    let mut re = vec![0.0_f64; FFT_SIZE];
+    let mut im = vec![0.0_f64; FFT_SIZE];
+
+    // Prefer windows containing non-trivial signal energy so clips with quiet intros/outros
+    // still reveal their true spectral distribution.
+    let mut has_audible_window = false;
+    for (win, &len) in windows.iter().zip(win_lens) {
+        let n = len.min(win.len());
+        if n > 0 && win[..n].iter().any(|&s| s.abs() > 1e-5_f32) {
+            has_audible_window = true;
+            break;
+        }
+    }
+
+    for (win, &len) in windows.iter().zip(win_lens) {
+        if cancel.is_cancelled() {
+            return Err("Preview cancelled.".to_owned());
+        }
+        let n = len.min(win.len()).min(FFT_SIZE);
+        if n == 0 {
+            continue;
+        }
+        if has_audible_window && !win[..n].iter().any(|&s| s.abs() > 1e-5_f32) {
+            continue;
+        }
+
+        re.fill(0.0_f64);
+        im.fill(0.0_f64);
+        let mut hann_sum = 0.0_f64;
+        if n == 1 {
+            re[0] = f64::from(win[0]);
+            hann_sum = 1.0_f64;
+        } else {
+            let denom = (n - 1) as f64;
+            for idx in 0..n {
+                let w = 0.5_f64 * (1.0_f64 - (std::f64::consts::TAU * idx as f64 / denom).cos());
+                re[idx] = f64::from(win[idx]) * w;
+                hann_sum += w;
+            }
+        }
+        let norm = hann_sum.max(1.0_f64);
+        fft_in_place(&mut re, &mut im);
+
+        for k in 0..half_bins {
+            let mag = re[k].hypot(im[k]) / norm;
+            let single_sided = if k == 0 || k == half_bins - 1 {
+                mag
+            } else {
+                2.0_f64 * mag
+            };
+            power_acc[k] += single_sided * single_sided;
+        }
+        active_windows += 1;
+    }
+
+    if active_windows == 0 {
+        return Ok((Vec::new(), 20.0_f32, sample_rate as f32 * 0.5_f32, None));
+    }
+
+    let inv_w = 1.0_f64 / active_windows as f64;
+    let linear_mag: Vec<f32> = power_acc
+        .into_iter()
+        .map(|p_sum| (p_sum * inv_w).sqrt() as f32)
+        .collect();
+
+    let nyquist = (sample_rate as f32 * 0.5_f32).max(20.0_f32);
+    let f_min = 20.0_f32.min(nyquist * 0.05_f32).max(1.0_f32);
+    let bin_hz = (sample_rate as f32) / (FFT_SIZE as f32);
+    let ratio = (nyquist / f_min).max(1.01_f32);
+
+    let mut bins = Vec::with_capacity(SPECTRUM_BINS);
+    let mut peak_pair: Option<(f32, f32)> = None;
+
+    for i in 0..SPECTRUM_BINS {
+        let f_lo = f_min * ratio.powf(i as f32 / SPECTRUM_BINS as f32);
+        let f_hi = f_min * ratio.powf((i + 1) as f32 / SPECTRUM_BINS as f32);
+        let f_center = (f_lo * f_hi).sqrt();
+
+        let k_lo_f = (f_lo / bin_hz).clamp(0.0_f32, (half_bins - 1) as f32);
+        let k_hi_f = (f_hi / bin_hz).clamp(k_lo_f, (half_bins - 1) as f32);
+        let k_lo = k_lo_f.ceil() as usize;
+        let k_hi = k_hi_f.floor() as usize;
+
+        let mag = if k_lo <= k_hi {
+            let mut m = 0.0_f32;
+            for k in k_lo..=k_hi {
+                m = m.max(linear_mag[k]);
+            }
+            m
+        } else {
+            // Narrow low-frequency log band: linearly interpolate at the band center frequency.
+            let kf = (f_center / bin_hz).clamp(0.0_f32, (half_bins - 1) as f32);
+            let k0 = (kf.floor() as usize).min(half_bins - 1);
+            let k1 = (k0 + 1).min(half_bins - 1);
+            let t = kf - k0 as f32;
+            linear_mag[k0] * (1.0_f32 - t) + linear_mag[k1] * t
+        };
+
+        let db = if mag < 1e-6_f32 {
+            SPEC_FLOOR_DB
+        } else {
+            (20.0_f32 * mag.log10()).clamp(SPEC_FLOOR_DB, 0.0_f32)
+        };
+        if db > SPEC_FLOOR_DB + 4.0_f32
+            && peak_pair.is_none_or(|(_, best_db)| db > best_db)
+        {
+            peak_pair = Some((f_center, db));
+        }
+        bins.push(SpectrumBin {
+            freq_lo: f_lo,
+            freq_hi: f_hi,
+            db,
+        });
+    }
+
+    Ok((bins, f_min, nyquist, peak_pair))
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,6 +2232,27 @@ fn format_dbfs(amp: f32) -> String {
     } else {
         let db = 20.0_f32 * amp.log10();
         format!("{db:.1} dBFS")
+    }
+}
+
+fn format_crest_db(peak: f32, rms: f32) -> String {
+    if peak < 1e-6_f32 || rms < 1e-6_f32 {
+        "— dB".to_owned()
+    } else {
+        let crest = (20.0_f32 * (peak / rms).log10()).max(0.0_f32);
+        format!("{crest:.1} dB")
+    }
+}
+
+fn format_freq_hz(hz: f32) -> String {
+    if hz >= 10_000.0_f32 {
+        format!("{:.1} kHz", hz / 1000.0_f32)
+    } else if hz >= 1000.0_f32 {
+        format!("{:.2} kHz", hz / 1000.0_f32)
+    } else if hz >= 100.0_f32 {
+        format!("{hz:.0} Hz")
+    } else {
+        format!("{hz:.1} Hz")
     }
 }
 
@@ -1403,15 +2336,18 @@ fn sound_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
         .corner_radius(5)
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
+            let rt = if color != p.muted {
+                design::mono_bold(text, 11.5_f32).color(ink)
+            } else {
+                RichText::new(text)
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(ink)
+            };
             ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(ink),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false),
+                egui::Label::new(rt)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             );
         });
 }
@@ -1430,7 +2366,11 @@ fn paint_overlay_hud(
         Color32::from_rgba_unmultiplied(250, 248, 242, 238)
     };
     let fg = p.ink_on(p.text, bg);
-    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(10.5_f32), fg);
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::new(10.5_f32, theme::font_mono_bold()),
+        fg,
+    );
     let size = galley.size() + egui::vec2(12.0_f32, 6.0_f32);
     let min = egui::pos2(
         match align.x() {
@@ -1452,4 +2392,359 @@ fn paint_overlay_hud(
         galley,
         fg,
     );
+}
+
+// ---------------------------------------------------------------------------
+// First-class `RendererRegistry` wrappers for WAV (`builtin.audio_wave`)
+// and Standard MIDI (`builtin.midi_score`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn wav_renderer() -> std::sync::Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::wav_renderer()
+}
+
+pub(crate) fn midi_renderer() -> std::sync::Arc<dyn crate::desktop::renderers::FileRenderer> {
+    renderer_adapter::midi_renderer()
+}
+
+mod renderer_adapter {
+    use super::{
+        format_crest_db, format_dbfs, format_duration_long, format_u64, Score, ScoreViewState,
+        TimeViewportState, Wave,
+    };
+    use crate::desktop::{
+        renderers::{
+            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+        },
+        theme,
+    };
+    use eframe::egui::{self, Ui};
+    use std::{
+        io::{BufReader, Cursor, Read},
+        sync::Arc,
+    };
+
+    const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_MIDI_BYTES: u64 = 16 * 1024 * 1024;
+
+    pub(super) fn wav_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(WavRenderer::new())
+    }
+
+    pub(super) fn midi_renderer() -> Arc<dyn FileRenderer> {
+        Arc::new(MidiRenderer::new())
+    }
+
+    struct WavRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl WavRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.audio_wave",
+                    "Audio Waveform",
+                    RendererGroup::Visual,
+                    92,
+                    Some(MAX_WAV_BYTES),
+                    true,
+                    "Multi-channel PCM WAV audio waveform inspector with timeline zoom, pan, and dBFS telemetry",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for WavRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            let mime = probe
+                .declared_mime
+                .split(';')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            let matched = probe.format_id.eq_ignore_ascii_case("wav")
+                || probe.ext.eq_ignore_ascii_case("wav")
+                || mime.eq_ignore_ascii_case("audio/wav")
+                || mime.eq_ignore_ascii_case("audio/x-wav")
+                || mime.eq_ignore_ascii_case("audio/wave")
+                || mime.eq_ignore_ascii_case("audio/vnd.wave");
+            matched.then_some(92)
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let cancel = super::super::native_preview::Cancellation::default();
+            let wave = if let Some(buf) = &input.bytes {
+                if (buf.len() as u64) > MAX_WAV_BYTES {
+                    return Err("WAV audio file exceeds the 64 MiB preview limit.".into());
+                }
+                Wave::read(Cursor::new(&**buf), &cancel)?
+            } else if let Some(path) = &input.path {
+                let file = ai_personas::platform::open_nonblocking_read(path)
+                    .map_err(|e| format!("Could not open WAV audio file: {e}"))?;
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("Could not read WAV metadata: {e}"))?;
+                if !meta.is_file() {
+                    return Err("Select a regular file.".into());
+                }
+                if meta.len() > MAX_WAV_BYTES {
+                    return Err("WAV audio file exceeds the 64 MiB preview limit.".into());
+                }
+                Wave::read(BufReader::new(file.take(MAX_WAV_BYTES)), &cancel)?
+            } else {
+                return Err("No file path or byte buffer available for WAV preview.".into());
+            };
+            Ok(Box::new(WaveRenderedView { wave }))
+        }
+    }
+
+    struct WaveRenderedView {
+        wave: Wave,
+    }
+
+    impl RenderedView for WaveRenderedView {
+        fn renderer_id(&self) -> &str {
+            "builtin.audio_wave"
+        }
+
+        fn label(&self) -> &str {
+            "Audio Waveform"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: false,
+                copyable: false,
+                zoomable: true,
+                wrappable: false,
+            }
+        }
+
+        fn has_own_hud(&self) -> bool {
+            true
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::Copy => {
+                    ctx.copy_text(self.wave.stats_summary());
+                }
+                ViewCommand::ResetZoom => {
+                    let state_id = egui::Id::new(("sound-wave-view", self.wave.id));
+                    ctx.data_mut(|d| {
+                        if let Some(mut vp) = d.get_temp::<TimeViewportState>(state_id) {
+                            vp.reset();
+                            d.insert_temp(state_id, vp);
+                        }
+                    });
+                }
+                ViewCommand::Find(_) | ViewCommand::ToggleWrap => {}
+            }
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let fmt = format!(
+                "{}-bit {}",
+                self.wave.bits_per_sample,
+                if self.wave.is_float { "Float" } else { "PCM" }
+            );
+            let ch = match self.wave.channels {
+                1 => "Mono".to_owned(),
+                2 => "Stereo".to_owned(),
+                n => format!("{n} ch"),
+            };
+            vec![
+                MetadataChip::tinted("WAV", theme::ACCENT),
+                MetadataChip::plain(format!("{} Hz", format_u64(u64::from(self.wave.rate)))),
+                MetadataChip::plain(fmt),
+                MetadataChip::plain(ch),
+                MetadataChip::plain(format_duration_long(self.wave.duration)),
+                MetadataChip::plain(format!("Peak {}", format_dbfs(self.wave.peak_abs))),
+                MetadataChip::plain(format!("RMS {}", format_dbfs(self.wave.rms))),
+                MetadataChip::plain(format!(
+                    "Crest {}",
+                    format_crest_db(self.wave.peak_abs, self.wave.rms)
+                )),
+            ]
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            self.wave.ui(ui);
+        }
+    }
+
+    struct MidiRenderer {
+        descriptor: RendererDescriptor,
+    }
+
+    impl MidiRenderer {
+        fn new() -> Self {
+            Self {
+                descriptor: RendererDescriptor::builtin(
+                    "builtin.midi_score",
+                    "MIDI Score",
+                    RendererGroup::Visual,
+                    92,
+                    Some(MAX_MIDI_BYTES),
+                    true,
+                    "Standard MIDI piano-roll score inspector with beat/bar ruler, velocity shading, and track solo/mute",
+                ),
+            }
+        }
+    }
+
+    impl FileRenderer for MidiRenderer {
+        fn descriptor(&self) -> &RendererDescriptor {
+            &self.descriptor
+        }
+
+        fn score(&self, probe: &FileProbe, _profile: RenderProfile) -> Option<i16> {
+            let mime = probe
+                .declared_mime
+                .split(';')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            let matched = matches!(
+                probe.format_id.to_ascii_lowercase().as_str(),
+                "mid" | "midi"
+            ) || matches!(probe.ext.to_ascii_lowercase().as_str(), "mid" | "midi")
+                || mime.eq_ignore_ascii_case("audio/midi")
+                || mime.eq_ignore_ascii_case("audio/x-midi")
+                || mime.eq_ignore_ascii_case("audio/mid");
+            matched.then_some(92)
+        }
+
+        fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+            let score = if let Some(buf) = &input.bytes {
+                if (buf.len() as u64) > MAX_MIDI_BYTES {
+                    return Err("MIDI file exceeds the 16 MiB preview limit.".into());
+                }
+                Score::read(buf)?
+            } else {
+                let (bytes, truncated) = input.read_bytes_capped(MAX_MIDI_BYTES)?;
+                if truncated {
+                    return Err("MIDI file exceeds the 16 MiB preview limit.".into());
+                }
+                Score::read(&bytes)?
+            };
+            Ok(Box::new(ScoreRenderedView { score }))
+        }
+    }
+
+    struct ScoreRenderedView {
+        score: Score,
+    }
+
+    impl ScoreRenderedView {
+        fn stats_summary(&self) -> String {
+            let mut lines = vec![
+                format!("Notes: {}", format_u64(self.score.notes.len() as u64)),
+                format!("Tracks: {}", self.score.tracks.len()),
+                format!(
+                    "Tempo: {:.1} BPM ({}/{}){}",
+                    self.score.initial_bpm,
+                    self.score.time_sig.0,
+                    self.score.time_sig.1,
+                    if self.score.tempo_changes > 1 {
+                        format!(" · {} tempo changes", self.score.tempo_changes)
+                    } else {
+                        String::new()
+                    }
+                ),
+                format!("Timing: {}", self.score.unit),
+            ];
+            if let Some(tpb) = self.score.ticks_per_beat {
+                let beats = self.score.duration as f64 / f64::from(tpb.max(1));
+                let secs = beats * (60.0 / self.score.initial_bpm.max(1.0));
+                lines.push(format!("Duration: {}", format_duration_long(secs)));
+            }
+            lines.join("\n")
+        }
+    }
+
+    impl RenderedView for ScoreRenderedView {
+        fn renderer_id(&self) -> &str {
+            "builtin.midi_score"
+        }
+
+        fn label(&self) -> &str {
+            "MIDI Score"
+        }
+
+        fn capabilities(&self) -> ViewCapabilities {
+            ViewCapabilities {
+                searchable: false,
+                copyable: true,
+                zoomable: true,
+                wrappable: false,
+            }
+        }
+
+        fn has_own_hud(&self) -> bool {
+            true
+        }
+
+        fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+            match cmd {
+                ViewCommand::Copy => {
+                    ctx.copy_text(self.stats_summary());
+                }
+                ViewCommand::ResetZoom => {
+                    let state_id = egui::Id::new(("sound-score-view", self.score.id));
+                    ctx.data_mut(|d| {
+                        if let Some(mut st) = d.get_temp::<ScoreViewState>(state_id) {
+                            st.vp.reset();
+                            d.insert_temp(state_id, st);
+                        }
+                    });
+                }
+                ViewCommand::Find(_) | ViewCommand::ToggleWrap => {}
+            }
+        }
+
+        fn metadata_chips(&self) -> Vec<MetadataChip> {
+            let mut chips = vec![
+                MetadataChip::tinted("MIDI", theme::BLUE),
+                MetadataChip::plain(format!(
+                    "{} {}",
+                    format_u64(self.score.notes.len() as u64),
+                    if self.score.notes.len() == 1 {
+                        "note"
+                    } else {
+                        "notes"
+                    }
+                )),
+                MetadataChip::plain(format!(
+                    "{} {}",
+                    self.score.tracks.len(),
+                    if self.score.tracks.len() == 1 {
+                        "track"
+                    } else {
+                        "tracks"
+                    }
+                )),
+                MetadataChip::plain(format!(
+                    "{:.1} BPM · {}/{}",
+                    self.score.initial_bpm, self.score.time_sig.0, self.score.time_sig.1
+                )),
+            ];
+            if let Some(tpb) = self.score.ticks_per_beat {
+                let beats = self.score.duration as f64 / f64::from(tpb.max(1));
+                let secs = beats * (60.0 / self.score.initial_bpm.max(1.0));
+                chips.push(MetadataChip::plain(format_duration_long(secs)));
+            }
+            chips
+        }
+
+        fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+            self.score.ui(ui);
+        }
+    }
 }

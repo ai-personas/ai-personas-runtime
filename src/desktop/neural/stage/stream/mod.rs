@@ -1,0 +1,1465 @@
+//! Always-Live Real-Time Streaming & Visual Delta Dock (`stage-live-dock`) plus
+//! real-time neural cadence instruments. Every waveform bar, throughput readout,
+//! phase indicator, streaming token, VAD weather micro-gauge, inner-stance quote,
+//! and visual file delta preview is driven strictly from live runtime telemetry
+//! in `StageModel`, `FileRevisionLedger`, and `DeltaService`.
+//! Stays at 0.0 Hz when no persona is live or settling from an active stream.
+
+mod dock;
+mod flow_dock;
+mod mind_card;
+mod prose;
+
+pub(crate) use dock::show_live_dock;
+pub(crate) use prose::{
+    paint_cadence_wave, paint_live_snippet_line, paint_micro_cadence_spark, paint_phase_stepper,
+    paint_streaming_draft_well, paint_tool_trail,
+};
+
+use self::dock::LatestChangeSourceTag;
+use super::super::{widgets, TEAL};
+use super::{
+    model::{clip, NowState, PersonaNow, StageModel},
+    View,
+};
+use crate::desktop::{
+    delta::{self, ChangeKind, DeltaResult, FileRevision, FileRevisionLedger},
+    design, fmt,
+    flow::{FlowRelay, FlowRelayKind},
+    theme,
+};
+use eframe::egui::{
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, RichText, Sense, Stroke,
+    StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
+
+const INDIGO_AGREEMENT: Color32 = Color32::from_rgb(142, 152, 232);
+
+pub(crate) const WAVE_SAMPLES: usize = 28;
+
+const SAMPLE_INTERVAL_SECS: f64 = 0.5_f64;
+
+const DECAY_WINDOW_SECS: f64 = 1.6_f64;
+
+/// Discrete real-time execution phase for an active persona turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MindPhase {
+    Appraising,
+    Reasoning,
+    Tool,
+    Composing,
+}
+
+impl MindPhase {
+    const ALL: [Self; 4] = [
+        Self::Appraising,
+        Self::Reasoning,
+        Self::Tool,
+        Self::Composing,
+    ];
+
+    /// Derive the active phase strictly from real runtime fields on `PersonaNow`.
+    pub(crate) fn from_persona(person: &PersonaNow) -> Option<Self> {
+        if person.state == NowState::Acting
+            || person.call_stage == "tool"
+            || person.tool.is_some()
+        {
+            Some(Self::Tool)
+        } else if person.state == NowState::Thinking {
+            if person.live_draft.is_some() {
+                Some(Self::Composing)
+            } else if person.call_stage == "appraisal" {
+                Some(Self::Appraising)
+            } else {
+                Some(Self::Reasoning)
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Appraising => "Appraising",
+            Self::Reasoning => "Reasoning",
+            Self::Tool => "Tool",
+            Self::Composing => "Composing",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Appraising => "Appraise",
+            Self::Reasoning => "Reason",
+            Self::Tool => "Tool",
+            Self::Composing => "Compose",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Appraising => 0,
+            Self::Reasoning => 1,
+            Self::Tool => 2,
+            Self::Composing => 3,
+        }
+    }
+
+    fn tone(self, persona_hue: Color32, p: theme::Palette) -> Color32 {
+        match self {
+            Self::Appraising => p.amber,
+            Self::Reasoning => persona_hue,
+            Self::Tool => TEAL,
+            Self::Composing => theme::GREEN,
+        }
+    }
+}
+
+/// Per-persona rolling ring buffer of real `stream_bytes` velocity samples.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PersonaStreamTrace {
+    call_id: Option<String>,
+    last_bytes: u64,
+    last_sample_t: f64,
+    last_byte_arrival_t: f64,
+    last_active_t: f64,
+    was_live: bool,
+    /// Smoothed real bytes/sec throughput observed for the active call.
+    pub bytes_per_sec: f32,
+    samples: VecDeque<f32>,
+    window_peak: f32,
+}
+
+impl PersonaStreamTrace {
+    pub(crate) fn samples(&self) -> &VecDeque<f32> {
+        &self.samples
+    }
+
+    pub(crate) fn window_peak(&self) -> f32 {
+        self.window_peak
+    }
+
+    pub(crate) fn recently_received(&self, ui_time: f64) -> bool {
+        self.last_byte_arrival_t > 0.0_f64
+            && ui_time >= self.last_byte_arrival_t
+            && (ui_time - self.last_byte_arrival_t) < 1.25_f64
+    }
+
+    fn push_sample(&mut self, value: f32) {
+        let clamped = if value.is_finite() && value > 0.0_f32 {
+            value
+        } else {
+            0.0_f32
+        };
+        if self.samples.len() >= WAVE_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(clamped);
+        self.window_peak = self
+            .samples
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+    }
+}
+
+/// Active view tab inside the Always-Live Bottom Dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DockMode {
+    #[default]
+    LiveAndChanges,
+    FlowAndOutputs,
+    DeltaSequence,
+    RawLog,
+}
+
+/// User-selectable compact strip mode when a Mind Card has both a recent
+/// command output and a recent visual file change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CardStripKind {
+    Command,
+    Delta,
+}
+
+/// Primary category filter inside the `Flow & Outputs` tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FlowKindFilter {
+    #[default]
+    All,
+    Commands,
+    Passing,
+    Responses,
+    Reviews,
+    Agreements,
+}
+
+impl FlowKindFilter {
+    const ALL: [Self; 6] = [
+        Self::All,
+        Self::Commands,
+        Self::Passing,
+        Self::Responses,
+        Self::Reviews,
+        Self::Agreements,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Commands => "Commands",
+            Self::Passing => "Passing",
+            Self::Responses => "Responses",
+            Self::Reviews => "Reviews",
+            Self::Agreements => "Agreements",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Commands => "Cmd",
+            Self::Passing => "Pass",
+            Self::Responses => "Resp",
+            Self::Reviews => "Rev",
+            Self::Agreements => "Agree",
+        }
+    }
+
+    fn matches(self, relay: &FlowRelay) -> bool {
+        match self {
+            Self::All => true,
+            Self::Commands => relay.kind == FlowRelayKind::Command,
+            Self::Passing => !relay.is_self_loop,
+            Self::Responses => relay.response.is_some(),
+            Self::Reviews => matches!(relay.kind, FlowRelayKind::Review | FlowRelayKind::Delivery),
+            Self::Agreements => relay.kind == FlowRelayKind::Agreement,
+        }
+    }
+}
+
+/// Terminal stream display filter in the Expanded Command Output Inspector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CommandStreamTab {
+    #[default]
+    Combined,
+    Stdout,
+    Stderr,
+}
+
+/// Vertical sizing posture for the Always-Live Bottom Dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DockSize {
+    Ticker,
+    #[default]
+    Docked,
+    Expanded,
+}
+
+/// Output intents emitted by `show_live_dock` for Stage Canvas coordination.
+#[derive(Default)]
+pub(crate) struct DockOutput {
+    /// Revision id to open/expand in-place on the Stage Canvas.
+    pub open_delta_on_stage: Option<u64>,
+    /// Revision id selected inside the dock.
+    pub select_revision: Option<u64>,
+}
+
+struct FlowCountsCache {
+    flow_gen: u64,
+    records_gen: u64,
+    scope_work: Option<String>,
+    items: Arc<Vec<(String, String, usize)>>,
+}
+
+struct FlowRelaysCache {
+    flow_gen: u64,
+    scope_work: Option<String>,
+    persona_filter: Option<String>,
+    kind_filter: FlowKindFilter,
+    indices: Arc<Vec<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedLatestChangeEntry {
+    rev_id: u64,
+    paired_rev_id: Option<u64>,
+    source_tag: LatestChangeSourceTag,
+}
+
+struct LatestChangesCache {
+    ledger_gen: u64,
+    revisions_len: usize,
+    scope_work: Option<String>,
+    entries: Vec<CachedLatestChangeEntry>,
+    merged_pairs: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct DeltaBinStat {
+    pub start: usize,
+    pub count: usize,
+    pub created: usize,
+    pub modified: usize,
+    pub retired: usize,
+    pub magnitude: f32,
+    pub rep_disp_idx: usize,
+    pub rep_step_no: usize,
+    pub rep_rev_id: u64,
+}
+
+pub(super) struct DeltaDensityCache {
+    pub ledger_gen: u64,
+    pub revisions_len: usize,
+    pub scope_work: Option<String>,
+    pub persona_filter: Option<String>,
+    pub newest_first: bool,
+    pub bins: Vec<DeltaBinStat>,
+    pub max_magnitude: f32,
+    pub min_magnitude: f32,
+}
+
+#[derive(Clone)]
+pub(super) enum CachedTermRow {
+    Section {
+        label: String,
+        is_stderr: bool,
+    },
+    Line {
+        line_no: usize,
+        start: usize,
+        end: usize,
+        is_stderr: bool,
+    },
+}
+
+pub(super) struct TermRowsCache {
+    pub cmd_id: u64,
+    pub stream_tab: CommandStreamTab,
+    pub is_hydrated: bool,
+    pub stdout_len: usize,
+    pub stderr_len: usize,
+    pub stderr_total: u64,
+    pub stdout_sig: u64,
+    pub stderr_sig: u64,
+    pub rows: Vec<CachedTermRow>,
+}
+
+/// Persistent Stage state for the Always-Live Real-Time Streaming & Visual Delta Dock.
+pub(crate) struct StreamMonitorState {
+    /// Whether the docked live band is open (defaults to `true` — open on launch).
+    pub(crate) open: bool,
+    /// Kept synced with `size == DockSize::Expanded` so existing callers never break.
+    pub(crate) theater_expanded: bool,
+    /// Optionally restrict the Live Minds gallery to actively working personas.
+    pub(crate) filter_live_only: bool,
+    /// Active dock tab (`LiveAndChanges`, `FlowAndOutputs`, `DeltaSequence`, `RawLog`).
+    pub(crate) mode: DockMode,
+    /// Active dock size (`Ticker`, `Docked`, `Expanded`). Defaults to `Docked`.
+    pub(crate) size: DockSize,
+    /// Optional persona filter in `DeltaSequence` and `FlowAndOutputs` modes.
+    pub(crate) persona_filter: Option<String>,
+    /// Interactive visual delta inspector state used in Expanded `DeltaSequence`.
+    pub(crate) inspector: delta::ui::DeltaInspectorState,
+    /// Currently selected flow relay id inside `FlowAndOutputs`.
+    pub(crate) selected_flow_id: Option<u64>,
+    /// Follow the newest relay automatically in `FlowAndOutputs`.
+    flow_follow_live: bool,
+    /// Active category filter in `FlowAndOutputs`.
+    flow_kind_filter: FlowKindFilter,
+    /// Ordering in `FlowAndOutputs` (`false` = chronological left-to-right baton chain).
+    flow_newest_first: bool,
+    /// Active stream selector inside the Expanded Command Output Inspector.
+    cmd_stream_tab: CommandStreamTab,
+    /// Last relay id auto-scrolled to (ensures one-shot scroll & strict 0.0 Hz idle).
+    last_scrolled_flow_id: Option<u64>,
+    /// Last posture used for `FlowAndOutputs` scroll tracking.
+    last_flow_expanded: bool,
+    /// Per-persona choice between Command Strip and Visual Delta Strip in compact Mind Cards.
+    pub(super) card_strip_pref: BTreeMap<String, CardStripKind>,
+    /// Display order in `DeltaSequence` (`true` = newest-first, `false` = chronological).
+    delta_newest_first: bool,
+    /// Internal fallback revision selection when caller passes `None`.
+    selected_delta_rev: Option<u64>,
+    /// One-shot scroll target inside `DeltaSequence` filmstrip (triggered by density rail or Prev/Next).
+    pub(super) pending_delta_scroll_rev: Option<u64>,
+    last_generation: u64,
+    personas: BTreeMap<String, PersonaStreamTrace>,
+    flow_counts_cache: Option<FlowCountsCache>,
+    flow_relays_cache: Option<FlowRelaysCache>,
+    latest_changes_cache: Option<LatestChangesCache>,
+    pub(super) delta_density_cache: Option<DeltaDensityCache>,
+    pub(super) term_rows_cache: Option<TermRowsCache>,
+}
+
+impl Default for StreamMonitorState {
+    fn default() -> Self {
+        Self {
+            open: true,
+            theater_expanded: false,
+            filter_live_only: false,
+            mode: DockMode::LiveAndChanges,
+            size: DockSize::Docked,
+            persona_filter: None,
+            inspector: delta::ui::DeltaInspectorState::default(),
+            selected_flow_id: None,
+            flow_follow_live: true,
+            flow_kind_filter: FlowKindFilter::All,
+            flow_newest_first: false,
+            cmd_stream_tab: CommandStreamTab::Combined,
+            last_scrolled_flow_id: None,
+            last_flow_expanded: false,
+            card_strip_pref: BTreeMap::new(),
+            delta_newest_first: true,
+            selected_delta_rev: None,
+            pending_delta_scroll_rev: None,
+            last_generation: 0,
+            personas: BTreeMap::new(),
+            flow_counts_cache: None,
+            flow_relays_cache: None,
+            latest_changes_cache: None,
+            delta_density_cache: None,
+            term_rows_cache: None,
+        }
+    }
+}
+
+impl StreamMonitorState {
+    /// Transition dock size while keeping legacy `open` and `theater_expanded` flags in sync.
+    pub(crate) fn set_size(&mut self, size: DockSize) {
+        self.size = size;
+        self.open = size != DockSize::Ticker;
+        self.theater_expanded = size == DockSize::Expanded;
+    }
+
+    /// Select a specific flow relay inside `FlowAndOutputs`, optionally expanding in-place.
+    pub(crate) fn select_flow_relay(&mut self, relay_id: u64, expand: bool) {
+        self.mode = DockMode::FlowAndOutputs;
+        self.selected_flow_id = Some(relay_id);
+        self.flow_follow_live = false;
+        self.flow_kind_filter = FlowKindFilter::All;
+        self.persona_filter = None;
+        self.last_scrolled_flow_id = None;
+        if expand {
+            self.set_size(DockSize::Expanded);
+        } else if self.size == DockSize::Ticker {
+            self.set_size(DockSize::Docked);
+        }
+    }
+
+    fn sync_from_legacy_flags(&mut self) {
+        if !self.open && self.size != DockSize::Ticker {
+            self.size = DockSize::Ticker;
+            self.theater_expanded = false;
+        } else if self.open && self.size == DockSize::Ticker {
+            self.size = DockSize::Docked;
+            self.theater_expanded = false;
+        } else {
+            self.theater_expanded = self.size == DockSize::Expanded;
+        }
+    }
+
+    /// Sample real `stream_bytes` progression for every persona in `model`.
+    /// Performs zero work on completely static idle workspaces.
+    pub(crate) fn record_sample(&mut self, model: &StageModel, ui_time: f64) {
+        let gen_changed = model.generation != self.last_generation;
+        let any_live = model.personas.iter().any(|p| p.state.is_live());
+        let any_decaying = self.personas.values().any(|t| {
+            t.was_live
+                || (t.last_active_t > 0.0_f64
+                    && ui_time >= t.last_active_t
+                    && (ui_time - t.last_active_t) < DECAY_WINDOW_SECS)
+        });
+        if !gen_changed && !any_live && !any_decaying {
+            return;
+        }
+
+        for person in &model.personas {
+            if !self.personas.contains_key(person.id.as_str()) {
+                self.personas
+                    .insert(person.id.clone(), PersonaStreamTrace::default());
+            }
+            let Some(trace) = self.personas.get_mut(person.id.as_str()) else {
+                continue;
+            };
+            if person.call_id != trace.call_id {
+                trace.call_id = person.call_id.clone();
+                trace.last_bytes = person.stream_bytes;
+                trace.last_sample_t = ui_time;
+                trace.bytes_per_sec = 0.0_f32;
+                if person.state.is_live() {
+                    trace.last_active_t = ui_time;
+                }
+            }
+
+            if person.state.is_live() {
+                trace.was_live = true;
+                trace.last_active_t = ui_time;
+                if person.stream_bytes > trace.last_bytes {
+                    let delta = person.stream_bytes.saturating_sub(trace.last_bytes) as f32;
+                    let dt = (ui_time - trace.last_sample_t).max(0.12_f64) as f32;
+                    let rate = delta / dt;
+                    trace.push_sample(rate);
+                    trace.bytes_per_sec = if trace.bytes_per_sec <= 0.5_f32 {
+                        rate
+                    } else {
+                        trace.bytes_per_sec * 0.42_f32 + rate * 0.58_f32
+                    };
+                    trace.last_bytes = person.stream_bytes;
+                    trace.last_sample_t = ui_time;
+                    trace.last_byte_arrival_t = ui_time;
+                } else if person.stream_bytes < trace.last_bytes {
+                    trace.last_bytes = person.stream_bytes;
+                    trace.last_sample_t = ui_time;
+                    trace.bytes_per_sec = 0.0_f32;
+                } else if trace.last_sample_t <= 0.0_f64 {
+                    trace.last_sample_t = ui_time;
+                } else if (ui_time - trace.last_sample_t) >= SAMPLE_INTERVAL_SECS {
+                    trace.push_sample(0.0_f32);
+                    trace.bytes_per_sec *= 0.62_f32;
+                    if trace.bytes_per_sec < 1.0_f32 {
+                        trace.bytes_per_sec = 0.0_f32;
+                    }
+                    trace.last_sample_t = ui_time;
+                }
+            } else {
+                if trace.was_live {
+                    trace.was_live = false;
+                    trace.last_active_t = ui_time;
+                    trace.bytes_per_sec = 0.0_f32;
+                    trace.push_sample(0.0_f32);
+                } else if trace.last_active_t > 0.0_f64
+                    && (ui_time - trace.last_active_t) < DECAY_WINDOW_SECS
+                    && (ui_time - trace.last_sample_t) >= SAMPLE_INTERVAL_SECS
+                {
+                    trace.push_sample(0.0_f32);
+                    trace.last_sample_t = ui_time;
+                }
+                trace.bytes_per_sec = 0.0_f32;
+            }
+        }
+
+        if gen_changed {
+            let valid: BTreeSet<&str> = model.personas.iter().map(|p| p.id.as_str()).collect();
+            self.personas.retain(|id, _| valid.contains(id.as_str()));
+            self.last_generation = model.generation;
+        }
+    }
+
+    /// True ONLY while a visible high-frequency stream animation (active streaming
+    /// draft/bytes or decaying real waveform bars) is on screen. Awaiting TTFT/tool
+    /// ticks calmly at 1 Hz instead of burning 30 Hz, and static idle stays at 0.0 Hz.
+    pub(crate) fn is_animating(&self, model: &StageModel, ui_time: f64) -> bool {
+        let dock_hides_live_views = self.size == DockSize::Expanded
+            && matches!(self.mode, DockMode::DeltaSequence | DockMode::FlowAndOutputs);
+        if dock_hides_live_views {
+            return false;
+        }
+        let any_streaming = model.personas.iter().any(|p| {
+            if !p.state.is_live() {
+                return false;
+            }
+            let has_draft = p
+                .live_draft
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let recent_bytes = self
+                .personas
+                .get(p.id.as_str())
+                .is_some_and(|t| t.recently_received(ui_time));
+            has_draft || recent_bytes
+        });
+        if any_streaming {
+            return true;
+        }
+        self.personas.values().any(|t| {
+            t.window_peak > 0.5_f32
+                && t.last_active_t > 0.0_f64
+                && ui_time >= t.last_active_t
+                && (ui_time - t.last_active_t) < DECAY_WINDOW_SECS
+        })
+    }
+
+    pub(crate) fn trace(&self, id: &str) -> Option<&PersonaStreamTrace> {
+        self.personas.get(id)
+    }
+
+    pub(crate) fn total_bytes_per_sec(&self, model: &StageModel) -> f32 {
+        model
+            .personas
+            .iter()
+            .filter(|p| p.state.is_live())
+            .filter_map(|p| self.personas.get(&p.id))
+            .map(|t| t.bytes_per_sec)
+            .sum()
+    }
+
+    pub(crate) fn live_count(model: &StageModel) -> usize {
+        model.personas.iter().filter(|p| p.state.is_live()).count()
+    }
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    fmt::format_bytes(bytes)
+}
+
+pub(crate) fn format_rate(bps: f32) -> String {
+    if !bps.is_finite() || bps < 1.0_f32 {
+        "0 B/s".to_owned()
+    } else if bps >= 1024.0_f32 {
+        format!("{:.1} KB/s", bps / 1024.0_f32)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+thread_local! {
+    static FRAME_UNIX_SECS: Cell<(u64, i64)> = const { Cell::new((u64::MAX, 0)) };
+}
+
+pub(crate) fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Hoist `SystemTime::now()` once per egui frame so repeated elapsed/relative
+/// timestamp formatters across cards and rows never make per-widget syscalls.
+pub(crate) fn frame_unix_secs(ctx: &egui::Context) -> i64 {
+    let frame = ctx.cumulative_frame_nr();
+    FRAME_UNIX_SECS.with(|cell| {
+        let (cached_frame, cached_secs) = cell.get();
+        if cached_frame == frame && cached_secs > 0 {
+            return cached_secs;
+        }
+        let now = current_unix_secs();
+        cell.set((frame, now));
+        now
+    })
+}
+
+pub(crate) fn format_elapsed_at(started_at: Option<i64>, now_unix: i64) -> Option<String> {
+    let start = started_at.filter(|&ts| ts > 0)?;
+    if now_unix <= 0 {
+        return None;
+    }
+    let secs = (now_unix - start).max(0);
+    if secs >= 3600 {
+        Some(format!(
+            "{}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        ))
+    } else {
+        Some(format!("{:02}:{:02}", secs / 60, secs % 60))
+    }
+}
+
+pub(crate) fn format_elapsed(started_at: Option<i64>) -> Option<String> {
+    format_elapsed_at(started_at, current_unix_secs())
+}
+
+pub(super) fn is_visual_delta(delta: Option<&DeltaResult>) -> bool {
+    crate::desktop::delta::ui::is_visual_delta(delta)
+}
+
+pub(super) fn short_format_badge(path: &str) -> (String, Color32) {
+    let (pill_tag, pill_tone) = widgets::format_pill(path);
+    let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = Path::new(leaf)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !ext.is_empty() {
+        let lower = ext.to_ascii_lowercase();
+        let short = match lower.as_str() {
+            "markdown" | "mdown" | "mkd" | "mdx" => Some("MD".to_owned()),
+            "yaml" => Some("YML".to_owned()),
+            "kicad_pcb" => Some("PCB".to_owned()),
+            "kicad_sch" => Some("SCH".to_owned()),
+            "kicad_pro" => Some("PRO".to_owned()),
+            "jsonl" | "ndjson" => Some("JSONL".to_owned()),
+            other if (1..=4).contains(&other.len()) && other.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                Some(other.to_ascii_uppercase())
+            }
+            _ => None,
+        };
+        if let Some(tag) = short {
+            return (tag, pill_tone);
+        }
+    }
+    (pill_tag.to_owned(), pill_tone)
+}
+
+pub(crate) fn throughput_summary(
+    person: &PersonaNow,
+    trace: Option<&PersonaStreamTrace>,
+) -> Option<String> {
+    let bps = trace.map_or(0.0_f32, |t| t.bytes_per_sec);
+    if person.stream_bytes > 0 && bps >= 1.0_f32 {
+        Some(format!(
+            "{} · {}",
+            format_bytes(person.stream_bytes),
+            format_rate(bps)
+        ))
+    } else if person.stream_bytes > 0 {
+        Some(format_bytes(person.stream_bytes))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn phosphor_caret_color(hue: Color32, time: f64, p: theme::Palette) -> Color32 {
+    let breath = 0.35_f32 + 0.65_f32 * (((time * 4.6_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+    p.ink(hue).gamma_multiply(breath)
+}
+
+fn scoped_revision_count(view: &View, ledger: &FileRevisionLedger) -> usize {
+    match view.scope_work {
+        Some(wid) => ledger.work_revision_count(wid),
+        None => ledger.revisions.len(),
+    }
+}
+
+fn scoped_flow_count(view: &View) -> usize {
+    match view.scope_work {
+        Some(wid) => view.flow.work_relay_indices(wid).len(),
+        None => view.flow.relays.len(),
+    }
+}
+
+fn short_target_leaf(target: &str) -> &str {
+    fmt::short_path_leaf(target)
+}
+
+fn format_tool_activity_chip(person: &PersonaNow, max_total_chars: usize) -> Option<(String, String)> {
+    let active_tool = person
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let target_raw = person
+        .tool_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    if let Some(tool) = active_tool {
+        let verb = if person.tool_queued { "Queued" } else { "Running" };
+        let (label, tip) = if let Some(tgt) = target_raw {
+            let leaf = short_target_leaf(tgt);
+            let combined = format!("{verb} {tool} · {leaf}");
+            (
+                clip(&combined, max_total_chars),
+                format!("{verb} {tool}\nTarget: {tgt}"),
+            )
+        } else {
+            let combined = format!("{verb} {tool}");
+            (clip(&combined, max_total_chars), format!("{verb} tool: {tool}"))
+        };
+        return Some((label, tip));
+    }
+
+    if person.state.is_live() {
+        if let Some(detail) = person
+            .active_phase_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            return Some((clip(detail, max_total_chars), detail.to_owned()));
+        }
+    }
+    None
+}
+
+fn revision_headline_text(rev: &FileRevision, delta: Option<&DeltaResult>) -> String {
+    if let Some(d) = delta {
+        let h = d.headline.trim();
+        if !h.is_empty() {
+            return h.to_owned();
+        }
+    }
+    let desc = rev.description.trim();
+    if !desc.is_empty() {
+        return desc.to_owned();
+    }
+    match rev.change_kind {
+        ChangeKind::Created => "Created file".to_owned(),
+        ChangeKind::PathRecreated => "Recreated file".to_owned(),
+        ChangeKind::Retired => "Retired file".to_owned(),
+        ChangeKind::MetadataOnly => "Updated metadata".to_owned(),
+        ChangeKind::Modified => "Updated file".to_owned(),
+    }
+}
+
+pub(super) fn paint_filter_chip(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    tone: Color32,
+    dot: Option<Color32>,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let rt = if active {
+        design::semibold(label, 10.5_f32)
+    } else {
+        design::medium(label, 10.5_f32)
+    };
+    let galley = WidgetText::from(rt).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let gsz = galley.size();
+    let dot_zone = if dot.is_some() { 10.0_f32 } else { 0.0_f32 };
+    let pad_x = 7.0_f32;
+    let w = (pad_x * 2.0_f32 + dot_zone + gsz.x).ceil();
+    let h = 20.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if active {
+            p.panel
+                .lerp_to_gamma(tone, if dark { 0.20_f32 } else { 0.12_f32 })
+        } else if hovered {
+            p.hover.gamma_multiply(0.75_f32)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let ink = if active {
+            p.ink_on(tone, fill)
+        } else if hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(6), fill);
+        }
+        if active {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(0.85_f32, p.border_for(tone)),
+                StrokeKind::Inside,
+            );
+        }
+        let cy = rect.center().y;
+        let mut x = rect.left() + pad_x;
+        if let Some(dot_tone) = dot {
+            let dot_bg = if fill != Color32::TRANSPARENT {
+                fill
+            } else {
+                p.panel
+            };
+            let dot_col = p.ink_on(dot_tone, dot_bg);
+            painter.circle_filled(pos2(x + 2.5_f32, cy), 2.5_f32, dot_col);
+            x += dot_zone;
+        }
+        painter.galley(pos2(x, cy - gsz.y * 0.5_f32), galley, ink);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn paint_persona_filter_chips(
+    ui: &mut Ui,
+    view: &View,
+    current_filter: Option<&str>,
+    total_count: usize,
+    items: &[(String, String, usize)],
+    compact: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> Option<Option<String>> {
+    let mut picked: Option<Option<String>> = None;
+    let all_active = current_filter.is_none();
+    let all_lbl = if compact {
+        "All".to_owned()
+    } else {
+        format!("All ({total_count})")
+    };
+    if paint_filter_chip(ui, &all_lbl, all_active, p.accent, None, p, dark).clicked()
+        && !all_active
+    {
+        picked = Some(None);
+    }
+    let name_cap = if compact { 8 } else { 14 };
+    for (pid, label, cnt) in items {
+        let active = current_filter == Some(pid.as_str());
+        let hue = view.color(pid);
+        let chip_lbl = format!("{} ({cnt})", clip(label, name_cap));
+        if paint_filter_chip(ui, &chip_lbl, active, hue, Some(hue), p, dark).clicked() {
+            picked = Some(if active { None } else { Some(pid.clone()) });
+        }
+    }
+    picked
+}
+
+fn scoped_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
+    let model = view.model;
+    match view.scope_work {
+        Some(wid) => {
+            let member_ids: BTreeSet<&str> = model
+                .work(wid)
+                .map(|w| w.members.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let delivery_owners: BTreeSet<&str> = model
+                .deliveries
+                .iter()
+                .filter(|d| d.work == wid)
+                .map(|d| d.owner.as_str())
+                .collect();
+            model
+                .personas
+                .iter()
+                .filter(|person| {
+                    person.work.as_deref() == Some(wid)
+                        || person.works.iter().any(|w| w == wid)
+                        || member_ids.contains(person.id.as_str())
+                        || delivery_owners.contains(person.id.as_str())
+                })
+                .collect()
+        }
+        None => model.personas.iter().collect(),
+    }
+}
+
+fn theater_pill_btn(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    if !ui.is_enabled() {
+        let fill = if dark { p.field } else { p.header };
+        let ink = p.muted_subtle();
+        let stroke = Stroke::new(0.75_f32, p.border);
+        let rt = RichText::new(label).monospace().size(10.0_f32).color(ink);
+        return ui
+            .scope(|ui| {
+                if ui.is_visible() {
+                    ui.set_opacity(1.0_f32);
+                }
+                ui.add(
+                    egui::Button::new(rt)
+                        .small()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(0.0_f32, 19.0_f32))
+                        .wrap_mode(TextWrapMode::Extend),
+                )
+            })
+            .inner;
+    }
+    let fill = if active {
+        p.panel
+            .lerp_to_gamma(tone, if dark { 0.22_f32 } else { 0.13_f32 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let ink = if active {
+        p.ink_on(tone, fill)
+    } else {
+        p.muted
+    };
+    let stroke = if active {
+        Stroke::new(0.95_f32, p.border_for(tone))
+    } else {
+        Stroke::new(0.75_f32, p.hairline)
+    };
+    let rt = if active {
+        design::mono_bold(label, 10.0_f32).color(ink)
+    } else {
+        RichText::new(label).monospace().size(10.0_f32).color(ink)
+    };
+    ui.add(
+        egui::Button::new(rt)
+            .small()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(0.0_f32, 19.0_f32))
+            .wrap_mode(TextWrapMode::Extend),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn clock_hms(ts: i64) -> String {
+    fmt::clock_hms(ts)
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms == 0 {
+        "<1s".to_owned()
+    } else if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0_f64)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+pub(super) fn humanize_work_status(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("ongoing") {
+        "Ongoing"
+    } else if trimmed.eq_ignore_ascii_case("partial") {
+        "Partial"
+    } else if trimmed.eq_ignore_ascii_case("blocked") {
+        "Blocked"
+    } else if trimmed.eq_ignore_ascii_case("individual_sufficient") {
+        "Slice ready"
+    } else if trimmed.eq_ignore_ascii_case("shared_sufficient") {
+        "Shared sufficient"
+    } else {
+        trimmed
+    }
+}
+
+fn actor_display_name(view: &View, actor: &str, is_operator: bool) -> String {
+    if is_operator || actor.eq_ignore_ascii_case("user") || actor.starts_with("operator:") {
+        let trimmed = actor.strip_prefix("operator:").unwrap_or(actor).trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("user") {
+            "You".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else if actor.is_empty() {
+        "System".to_owned()
+    } else {
+        view.model.label(actor).to_owned()
+    }
+}
+
+fn actor_tone(view: &View, actor: &str, is_operator: bool, p: theme::Palette) -> Color32 {
+    if is_operator || actor.eq_ignore_ascii_case("user") || actor.starts_with("operator:") {
+        p.accent
+    } else if actor.is_empty() {
+        p.muted
+    } else {
+        view.color(actor)
+    }
+}
+
+fn is_path_boundary(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b'"' | b'=' | b':' | b'(' | b')' | b'[' | b']'
+            | b',' | b';'
+    )
+}
+
+fn replace_root_prefix(input: &str, root: &str) -> String {
+    if root.is_empty() || root == "/" || !input.contains(root) {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while let Some(rel) = input[i..].find(root) {
+        let start = i + rel;
+        let end = start + root.len();
+        let left_ok = start == 0 || is_path_boundary(bytes[start - 1]);
+        let next_b = bytes.get(end).copied();
+        if left_ok && matches!(next_b, Some(b'/' | b'\\')) {
+            out.push_str(&input[i..start]);
+            i = end + 1;
+        } else if left_ok && next_b.is_none_or(is_path_boundary) {
+            out.push_str(&input[i..start]);
+            out.push('.');
+            i = end;
+        } else {
+            out.push_str(&input[i..end]);
+            i = end;
+        }
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
+fn strip_known_workspaces_marker(input: &str, marker: &str, sep: u8) -> String {
+    if !input.contains(marker) {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(marker) {
+        let m_start = cursor + rel;
+        let mut tok_start = m_start;
+        while tok_start > cursor && !is_path_boundary(bytes[tok_start - 1]) {
+            tok_start -= 1;
+        }
+        let after_marker = m_start + marker.len();
+        let mut slug_end = after_marker;
+        while slug_end < bytes.len()
+            && bytes[slug_end] != sep
+            && bytes[slug_end] != b'/'
+            && bytes[slug_end] != b'\\'
+            && !is_path_boundary(bytes[slug_end])
+        {
+            slug_end += 1;
+        }
+        if slug_end == after_marker {
+            out.push_str(&input[cursor..after_marker]);
+            cursor = after_marker;
+            continue;
+        }
+        out.push_str(&input[cursor..tok_start]);
+        if bytes.get(slug_end).is_some_and(|&b| b == sep || b == b'/' || b == b'\\') {
+            cursor = slug_end + 1;
+        } else {
+            out.push('.');
+            cursor = slug_end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Strip the active workspace's absolute host directory prefix (and standard
+/// `~/.local/share/ai-personas/workspaces/<slug>/` prefixes) so command previews
+/// and single-line logs show short relative paths instead of host paths.
+pub(crate) fn strip_workspace_prefixes(text: &str, root: &Path) -> String {
+    let root_raw = root.to_string_lossy();
+    let root_clean = root_raw.trim_end_matches(['/', '\\']);
+    let mut out = replace_root_prefix(text, root_clean);
+    if out.contains("/.local/share/ai-personas/workspaces/") {
+        out = strip_known_workspaces_marker(&out, "/.local/share/ai-personas/workspaces/", b'/');
+    }
+    if out.contains("\\ai-personas\\workspaces\\") {
+        out = strip_known_workspaces_marker(&out, "\\ai-personas\\workspaces\\", b'\\');
+    }
+    out
+}
+
+fn is_box_drawing_char(c: char) -> bool {
+    matches!(c, '\u{2500}'..='\u{257F}' | '❱' | '▲' | '▼' | '◀' | '▶')
+}
+
+fn strip_pipe_line_gutters(s: &str) -> String {
+    if !s.contains('|') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let d_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let d_len = j - d_start;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if d_len > 0 && d_len <= 6 && bytes.get(j) == Some(&b'|') {
+                out.push(' ');
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_inline_fragments(s: &str) -> String {
+    let no_gutters = strip_pipe_line_gutters(s);
+    let mut stripped = String::with_capacity(no_gutters.len());
+    for ch in no_gutters.chars() {
+        if is_box_drawing_char(ch) || matches!(ch, '\n' | '\r' | '\t') {
+            stripped.push(' ');
+        } else {
+            stripped.push(ch);
+        }
+    }
+    let mut out = String::with_capacity(stripped.len());
+    for tok in stripped.split_whitespace() {
+        let is_divider = tok.len() >= 3
+            && tok
+                .chars()
+                .all(|c| matches!(c, '-' | '=' | '_' | '~' | '+' | '|'));
+        if is_divider || tok == "|" || tok == "||" {
+            continue;
+        }
+        let cleaned_tok = tok.trim_matches('|');
+        if cleaned_tok.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(cleaned_tok);
+    }
+    out.trim_matches(|c: char| matches!(c, ' ' | '|' | '·' | '-'))
+        .trim()
+        .to_owned()
+}
+
+fn looks_like_exception_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with("File ") || t.starts_with("Traceback ") {
+        return false;
+    }
+    let Some((head, tail)) = t.split_once(':') else {
+        return false;
+    };
+    let head = head.trim();
+    if head.is_empty() || tail.trim().is_empty() || head.contains(' ') {
+        return false;
+    }
+    head.ends_with("Error")
+        || head.ends_with("Exception")
+        || head.ends_with("Warning")
+        || head.ends_with("Exit")
+        || head.ends_with("Interrupt")
+        || head.ends_with("Failure")
+}
+
+fn sanitize_preview_body(body: &str) -> String {
+    let has_box = body.chars().any(is_box_drawing_char);
+    let has_closing_box = body.contains(['╰', '╯', '└', '┘']);
+
+    // 1. If a Rich traceback box closes before the actual exception line, prefer the exception tail.
+    if has_closing_box {
+        if let Some((last_idx, last_ch)) = body
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| is_box_drawing_char(c))
+        {
+            let tail = &body[last_idx + last_ch.len_utf8()..];
+            let cleaned_tail = clean_inline_fragments(tail);
+            if cleaned_tail.chars().any(char::is_alphanumeric) {
+                return cleaned_tail;
+            }
+        }
+    }
+
+    // 2. For multi-line text, scan in reverse for an explicit `SomeError: message` exception line,
+    //    or pick the cleanest non-box, non-boilerplate line.
+    if body.contains('\n') {
+        for raw_line in body.lines().rev() {
+            let cleaned = clean_inline_fragments(raw_line);
+            if looks_like_exception_line(&cleaned) {
+                return cleaned;
+            }
+        }
+        for raw_line in body.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Traceback (most recent call last)")
+                || trimmed.starts_with("File \"")
+            {
+                continue;
+            }
+            if has_box {
+                let box_cnt = trimmed.chars().filter(|&c| is_box_drawing_char(c)).count();
+                let total_cnt = trimmed.chars().count().max(1);
+                if box_cnt * 2 >= total_cnt {
+                    continue;
+                }
+            }
+            let cleaned = clean_inline_fragments(trimmed);
+            if cleaned.chars().any(char::is_alphanumeric) {
+                return cleaned;
+            }
+        }
+    }
+
+    clean_inline_fragments(body)
+}
+
+/// Sanitize raw single-line error/log/command previews by removing Python Rich traceback
+/// box-drawing frames (`╭───`, `│ 307 │`, `└───`), ASCII pipe line gutters (`| 307 |`),
+/// and multi-line noise while preserving clean prefixes like `Runner failure · `.
+pub(crate) fn sanitize_single_line_preview(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let needs_clean = trimmed.contains(['\n', '\r', '|'])
+        || trimmed.contains("---")
+        || trimmed.contains("___")
+        || trimmed.contains("===")
+        || trimmed.chars().any(is_box_drawing_char);
+    if !needs_clean {
+        return trimmed.to_owned();
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(" · ") {
+        let prefix_clean = !prefix.contains(['\n', '\r', '|'])
+            && !prefix.chars().any(is_box_drawing_char)
+            && !prefix.trim().is_empty();
+        if prefix_clean {
+            let body = sanitize_preview_body(rest);
+            if body.is_empty() {
+                return prefix.trim().to_owned();
+            }
+            return format!("{} · {body}", prefix.trim());
+        }
+    }
+    sanitize_preview_body(trimmed)
+}
+
+fn split_filename_ext(filename: &str) -> (&str, &str) {
+    if let Some(dot) = filename.rfind('.') {
+        if dot > 0 {
+            let ext = &filename[dot..];
+            if ext.len() >= 2 && ext.len() <= 11 && !ext[1..].contains(['/', '\\', ' ']) {
+                return (&filename[..dot], ext);
+            }
+        }
+    }
+    (filename, "")
+}
+
+fn trim_before_ellipsis(s: &str) -> &str {
+    let trimmed = s.trim_end_matches(['.', ' ', '_', '-']);
+    if !trimmed.is_empty() {
+        return trimmed;
+    }
+    let no_dot = s.trim_end_matches('.');
+    if !no_dot.is_empty() {
+        no_dot
+    } else {
+        s
+    }
+}
+
+/// Character-capped middle elision for filenames that preserves `.ext` and avoids
+/// producing `….ext` / `....` (4-dot truncation).
+pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(4);
+    if filename.chars().count() <= max_chars {
+        return filename.to_owned();
+    }
+    let (stem, ext) = split_filename_ext(filename);
+    let stem_chars: Vec<char> = stem.chars().collect();
+    let ext_len = ext.chars().count();
+
+    if !ext.is_empty() && max_chars >= ext_len + 3 && stem_chars.len() >= 3 {
+        let tail_n = if max_chars >= ext_len + 9 && stem_chars.len() >= 6 {
+            2
+        } else {
+            1
+        };
+        let prefix_budget = max_chars.saturating_sub(ext_len + tail_n + 1).max(1);
+        let prefix_raw: String = stem_chars.iter().take(prefix_budget).collect();
+        let prefix = trim_before_ellipsis(&prefix_raw);
+        let tail: String = stem_chars[stem_chars.len().saturating_sub(tail_n)..]
+            .iter()
+            .collect();
+        return format!("{prefix}…{tail}{ext}");
+    }
+
+    let chars: Vec<char> = filename.chars().collect();
+    let take_n = max_chars.saturating_sub(1).max(1).min(chars.len());
+    let prefix_raw: String = chars.iter().take(take_n).collect();
+    let prefix = trim_before_ellipsis(&prefix_raw);
+    format!("{prefix}…")
+}
+
+/// Pixel-accurate middle elision for filenames inside bounded UI slots:
+/// preserves the extension (`.py`, `.json`, `.mp3`, etc.) plus 1–2 trailing stem chars
+/// before the dot so `extract_instrumental.py` elides to `extract_inst…al.py` rather
+/// than `extract_instrumental....`.
+pub(crate) fn elide_filename_middle(
+    ui: &Ui,
+    filename: &str,
+    font: &FontId,
+    max_w: f32,
+) -> String {
+    let max_w = max_w.max(16.0_f32);
+    let measure = |text: &str| -> f32 {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    if measure(filename) <= max_w + 0.5_f32 {
+        return filename.to_owned();
+    }
+    let (stem, ext) = split_filename_ext(filename);
+    let stem_chars: Vec<char> = stem.chars().collect();
+
+    if !ext.is_empty() && stem_chars.len() >= 3 {
+        let tail_candidates: &[usize] = if stem_chars.len() >= 6 {
+            &[2, 1]
+        } else {
+            &[1]
+        };
+        for &tail_n in tail_candidates {
+            let max_prefix = stem_chars.len().saturating_sub(tail_n + 1);
+            if max_prefix == 0 {
+                continue;
+            }
+            let tail: String = stem_chars[stem_chars.len() - tail_n..].iter().collect();
+            let suffix = format!("{tail}{ext}");
+            let min_cand = {
+                let p1: String = stem_chars.iter().take(1).collect();
+                format!("{}…{suffix}", trim_before_ellipsis(&p1))
+            };
+            if measure(&min_cand) > max_w + 0.5_f32 {
+                continue;
+            }
+            let mut best = min_cand;
+            let mut lo = 1usize;
+            let mut hi = max_prefix;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let pref_raw: String = stem_chars.iter().take(mid).collect();
+                let cand = format!("{}…{suffix}", trim_before_ellipsis(&pref_raw));
+                if measure(&cand) <= max_w + 0.5_f32 {
+                    best = cand;
+                    lo = mid + 1;
+                } else {
+                    hi = mid.saturating_sub(1);
+                }
+            }
+            return best;
+        }
+    }
+
+    let chars: Vec<char> = filename.chars().collect();
+    let mut best = format!("{}…", chars.first().copied().unwrap_or(' '));
+    let mut lo = 1usize;
+    let mut hi = chars.len().saturating_sub(1);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let pref_raw: String = chars.iter().take(mid).collect();
+        let cand = format!("{}…", trim_before_ellipsis(&pref_raw));
+        if measure(&cand) <= max_w + 0.5_f32 {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    best
+}

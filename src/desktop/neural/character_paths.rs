@@ -163,13 +163,10 @@ impl Window {
         let dark = ctx.style().visuals.dark_mode;
         let pal = theme::Palette::new(dark);
         let modal_frame = egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(Stroke::new(
-                1.0_f32,
-                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
-            ))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(12))
+            .fill(pal.canvas)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::ZERO)
             .shadow(pal.elevated_shadow());
         let scrim_id = egui::Id::new("decision-paths-scrim");
         let win_id = egui::Id::new("decision-paths");
@@ -236,14 +233,9 @@ impl Window {
                     design::persona_sigil(ui, sig_rect, name, owner_color, &spec);
                     theme::badge(ui, "Decision paths", TEAL);
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(name)
-                                .size(15.0_f32)
-                                .strong()
-                                .color(owner_ink),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .selectable(false),
+                        egui::Label::new(design::semibold(name, 15.0_f32).color(owner_ink))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(false),
                     )
                     .on_hover_text(&self.owner);
                     ui.add(
@@ -273,7 +265,7 @@ impl Window {
 
                 let draw_close_btn = |ui: &mut Ui, visible: &mut bool| -> egui::Response {
                     let close_btn = egui::Button::new(
-                        RichText::new("×").size(15.0_f32).strong().color(p.text),
+                        design::semibold("×", 15.0_f32).color(p.text),
                     )
                     .small()
                     .fill(p.field)
@@ -360,13 +352,19 @@ impl Window {
                             .response
                     };
 
-                // Draggable, responsive Studio modal header bar
+                // Flush edge-to-edge Studio sheet header bar matching stage.rs::tool_sheet
+                let saved_spacing_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
                 let mut header_ctrl_hovered = false;
                 let hdr_resp = egui::Frame::new()
                     .fill(p.header)
-                    .stroke(Stroke::new(0.85_f32, p.border))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         if width >= 880.0_f32 {
@@ -434,7 +432,13 @@ impl Window {
                     })
                     .response;
                 let hr = hdr_resp.rect;
-                design::specimen_card_chrome(ui.painter(), hr, 6.0_f32, Some(TEAL), p, dark);
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(hr.left(), hr.bottom()),
+                        egui::pos2(hr.right(), hr.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, p.border),
+                );
                 let move_id = win_id.with("move");
                 if ctx.is_being_dragged(move_id) {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -444,8 +448,12 @@ impl Window {
                 {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
-                ui.add_space(6.0_f32);
-                match &self.result {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = saved_spacing_y;
+                        ui.set_min_width(ui.available_width());
+                        match &self.result {
                     None => {
                         ui.horizontal(|ui| {
                             design::inline_calm_spinner(ui, 15.0_f32, p.accent);
@@ -453,7 +461,9 @@ impl Window {
                         });
                     }
                     Some(Err(error)) => {
-                        ui.strong("Cannot verify this decision");
+                        ui.label(
+                            design::semibold("Cannot verify this decision", 14.5_f32).color(p.text),
+                        );
                         ui.colored_label(p.ink(theme::ACCENT), error);
                         refresh |= ui.button("Retry").clicked();
                     }
@@ -466,7 +476,13 @@ impl Window {
                                 if let (Some(epoch), Some(change)) =
                                     (prior["epoch"].as_u64(), prior["change"].as_str())
                                 {
-                                    ui.strong(format!("Compared with epoch {epoch}"));
+                                    ui.label(
+                                        design::semibold(
+                                            format!("Compared with epoch {epoch}"),
+                                            14.0_f32,
+                                        )
+                                        .color(p.text),
+                                    );
                                     if ui.link("Open switch record").clicked() {
                                         open = Some(change.into());
                                     }
@@ -588,6 +604,7 @@ impl Window {
                         }
                     }
                 }
+                    });
             });
         if visible
             && !popup_open_before
@@ -654,20 +671,14 @@ fn render_inclination_list(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                     let name_lbl = egui::Label::new(
-                        RichText::new(title(&axis.id))
-                            .size(12.5_f32)
-                            .strong()
+                        design::semibold(title(&axis.id), 12.5_f32)
                             .color(if is_sel { p.text } else { p.muted }),
                     )
                     .selectable(false)
                     .truncate();
                     ui.add_sized([92.0_f32, 18.0_f32], name_lbl);
                     ui.label(
-                        RichText::new(format!("{value:+.3}"))
-                            .monospace()
-                            .size(11.5_f32)
-                            .strong()
-                            .color(val_ink),
+                        design::mono_bold(format!("{value:+.3}"), 11.5_f32).color(val_ink),
                     );
                     inclination_bar_compared(ui, value, other);
                     if let Some(other_val) = other {
@@ -716,12 +727,7 @@ fn render_path_detail(
         let axis_id = axis_owned.as_str();
         if supplied["selected"].is_object() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(title(axis_id))
-                        .size(16.0_f32)
-                        .strong()
-                        .color(p.text),
-                );
+                ui.label(design::semibold(title(axis_id), 16.0_f32).color(p.text));
                 if let Some(axis_meta) = contract.outputs.iter().find(|a| a.id == axis_id) {
                     ui.small(&axis_meta.meaning);
                 }
@@ -808,31 +814,38 @@ fn render_path_detail(
     let label = if ui.available_width() < 520.0_f32 {
         "Recorded choice".into()
     } else {
-        format!(
-            "Recorded choice · {}",
-            excerpt(caption.lines().next().unwrap_or(""), 52)
-        )
+        format!("Recorded choice · {}", document::excerpt(caption, 52))
     };
     egui::CollapsingHeader::new(label)
         .id_salt(("paths-choice", decision))
         .show(ui, |ui| {
             if let Some(reply) = choice["reply"].as_str() {
-                ui.label(reply);
+                document::message_markdown(ui, reply);
             }
             if !judgment.is_empty() {
-                ui.weak(judgment);
+                document::message_markdown(ui, judgment);
             }
             if let Some(w) = choice.get("work_choice") {
                 let route = &w["independent"];
-                ui.label(format!("Still open: {}", s(w, "open_result")));
-                ui.strong(match s(route, "kind") {
-                    "pursue" => "Independent step chosen",
-                    "defer" => "Avenue deliberately deferred",
-                    _ => "No useful independent step identified",
-                });
+                let open_result = s(w, "open_result");
+                if !open_result.trim().is_empty() {
+                    ui.small(RichText::new("Still open").color(theme::palette(ui).muted));
+                    document::message_markdown(ui, open_result);
+                }
+                ui.label(
+                    design::semibold(
+                        match s(route, "kind") {
+                            "pursue" => "Independent step chosen",
+                            "defer" => "Avenue deliberately deferred",
+                            _ => "No useful independent step identified",
+                        },
+                        14.0_f32,
+                    )
+                    .color(theme::palette(ui).text),
+                );
                 for k in ["action", "reason"] {
-                    if let Some(text) = route[k].as_str() {
-                        ui.label(text);
+                    if let Some(text) = route[k].as_str().filter(|t| !t.trim().is_empty()) {
+                        document::message_markdown(ui, text);
                     }
                 }
                 ui.small(format!("Basis at this decision: {}", s(w, "basis")));
@@ -859,7 +872,13 @@ fn render_path_detail(
                     let object = s(item, "object");
                     ui.push_id(i, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("{} · {}", i + 1, s(item, "mime")));
+                            ui.label(
+                                design::semibold(
+                                    format!("{} · {}", i + 1, s(item, "mime")),
+                                    14.0_f32,
+                                )
+                                .color(theme::palette(ui).text),
+                            );
                             let bytes_text = match item["bytes"].as_u64() {
                                 Some(bytes) => counted(bytes, "byte", "bytes"),
                                 None => format!("{} bytes", item["bytes"]),
@@ -914,7 +933,10 @@ fn render_path_detail(
                             )
                         });
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(label).on_hover_text(reference);
+                        ui.label(
+                            design::semibold(label, 14.0_f32).color(theme::palette(ui).text),
+                        )
+                        .on_hover_text(reference);
                         if ui
                             .small_button("Copy range")
                             .on_hover_text("Copy the exact file selection, not the whole file")
@@ -955,8 +977,132 @@ fn render_path_detail(
     });
 }
 
+#[derive(Clone)]
+struct CachedInlineDecomp {
+    model_hash: u64,
+    appraisal_hash: u64,
+    axis_id: String,
+    bias: f64,
+    direct: f64,
+    hidden: f64,
+    pre: f64,
+    out: f64,
+    at_limit: bool,
+    drivers: Vec<(String, f64)>,
+}
+
+fn hash_model_package(model: &ai_personas::persona_model::ModelPackage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    model.version.hash(&mut h);
+    model.persona.hash(&mut h);
+    model.contract.hash(&mut h);
+    model.predecessor.hash(&mut h);
+    model.hidden_units.hash(&mut h);
+    model.parameters.len().hash(&mut h);
+    for p in &model.parameters {
+        (p.tensor as u8).hash(&mut h);
+        p.row.hash(&mut h);
+        p.column.hash(&mut h);
+        p.value.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_appraisal(appraisal: &ai_personas::persona_model::Appraisal) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    appraisal.features.len().hash(&mut h);
+    for (k, feat) in &appraisal.features {
+        k.hash(&mut h);
+        feat.value.map(f64::to_bits).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn compute_inline_decomp(
+    model: &ai_personas::persona_model::ModelPackage,
+    contract: &FeatureContract,
+    appraisal: &ai_personas::persona_model::Appraisal,
+    axis_id: &str,
+    model_hash: u64,
+    appraisal_hash: u64,
+) -> Option<CachedInlineDecomp> {
+    let eval = model.evaluate(contract, appraisal).ok()?;
+    let row = contract.outputs.iter().position(|a| a.id == axis_id)?;
+    let total = eval.outputs.get(axis_id)?;
+    let bias = total.bias;
+    let direct = total.direct;
+    let hidden = total.interaction;
+    let raw_pre = bias + direct + hidden;
+    let pre = if raw_pre == 0.0_f64 { 0.0_f64 } else { raw_pre };
+    let out = total.value;
+    let at_limit = out.abs() == 1.0_f64;
+
+    let mut drivers: Vec<(String, f64)> = Vec::new();
+    for param in &model.parameters {
+        if param.value == 0.0_f64 || param.row != row {
+            continue;
+        }
+        match param.tensor {
+            Tensor::Direct => {
+                let in_idx = param.column / 2;
+                let Some(in_axis) = contract.inputs.get(in_idx) else {
+                    continue;
+                };
+                let is_known = param.column % 2 == 1;
+                let feat_val = appraisal
+                    .features
+                    .get(&in_axis.id)
+                    .and_then(|f| f.value)
+                    .filter(|v| v.is_finite());
+                let input_val = match (feat_val, is_known) {
+                    (Some(_), true) => 1.0_f64,
+                    (Some(v), false) => {
+                        if v == 0.0_f64 {
+                            0.0_f64
+                        } else {
+                            v
+                        }
+                    }
+                    (None, _) => 0.0_f64,
+                };
+                let prod = param.value * input_val;
+                if prod.abs() >= 1e-4_f64 {
+                    let ch = if is_known { "known" } else { "val" };
+                    drivers.push((format!("{} ({ch})", title(&in_axis.id)), prod));
+                }
+            }
+            Tensor::Output => {
+                let act = eval.hidden.get(param.column).copied().unwrap_or(0.0_f64);
+                let contrib = param.value * act;
+                if contrib.abs() >= 1e-4_f64 {
+                    drivers.push((format!("Hidden h{}", param.column + 1), contrib));
+                }
+            }
+            _ => {}
+        }
+    }
+    drivers.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    drivers.truncate(4);
+
+    Some(CachedInlineDecomp {
+        model_hash,
+        appraisal_hash,
+        axis_id: axis_id.to_owned(),
+        bias,
+        direct,
+        hidden,
+        pre,
+        out,
+        at_limit,
+        drivers,
+    })
+}
+
 /// Compact inline forward-pass path decomposition embedded directly in
-/// Character Lab's `Stance & Voice` lens for the auto-selected leading axis.
+/// Character Lab's `Stance & Voice` lens for the selected axis.
+/// Reads typed model & evaluation fields directly and memoizes per `(model, appraisal, axis)`.
 pub(super) fn inline_axis_decomposition(
     ui: &mut Ui,
     model: &ai_personas::persona_model::ModelPackage,
@@ -965,22 +1111,40 @@ pub(super) fn inline_axis_decomposition(
     axis_id: &str,
     accent: Color32,
 ) {
-    let Ok(paths) = model.output_paths(contract, appraisal, Some(axis_id), None) else {
-        return;
+    let model_hash = hash_model_package(model);
+    let appraisal_hash = hash_appraisal(appraisal);
+    let cache_id = ui.id().with("inline-axis-decomp-cache");
+    let cached = ui
+        .data(|d| d.get_temp::<Arc<CachedInlineDecomp>>(cache_id))
+        .filter(|c| {
+            c.model_hash == model_hash
+                && c.appraisal_hash == appraisal_hash
+                && c.axis_id == axis_id
+        });
+    let decomp = match cached {
+        Some(hit) => hit,
+        None => {
+            let Some(fresh) = compute_inline_decomp(
+                model,
+                contract,
+                appraisal,
+                axis_id,
+                model_hash,
+                appraisal_hash,
+            ) else {
+                return;
+            };
+            let arc = Arc::new(fresh);
+            ui.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&arc)));
+            arc
+        }
     };
-    let Ok(val) = serde_json::to_value(&paths) else {
-        return;
-    };
-    let axis = &val["selected"];
-    let total = &axis["total"];
-    let bias = total["bias"].as_f64().unwrap_or_default();
-    let direct = total["direct"].as_f64().unwrap_or_default();
-    let hidden = total["interaction"].as_f64().unwrap_or_default();
-    let pre = axis["preactivation"]
-        .as_f64()
-        .unwrap_or(bias + direct + hidden);
-    let out = total["value"].as_f64().unwrap_or_default();
-    let at_limit = axis["tanh_at_limit"] == true;
+    let bias = decomp.bias;
+    let direct = decomp.direct;
+    let hidden = decomp.hidden;
+    let pre = decomp.pre;
+    let out = decomp.out;
+    let at_limit = decomp.at_limit;
     let p = theme::palette(ui);
 
     egui::Frame::new()
@@ -992,12 +1156,7 @@ pub(super) fn inline_axis_decomposition(
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 eyebrow(ui, "Active pathway decomposition");
-                ui.label(
-                    RichText::new(title(axis_id))
-                        .size(12.5_f32)
-                        .strong()
-                        .color(p.ink(accent)),
-                );
+                ui.label(design::semibold(title(axis_id), 12.5_f32).color(p.ink(accent)));
                 ui.label(
                     RichText::new(format!(
                         "Bias {bias:+.3}  ·  Direct {direct:+.3}  ·  Hidden {hidden:+.3}  →  tanh({pre:+.3}) = {out:+.3}"
@@ -1011,34 +1170,13 @@ pub(super) fn inline_axis_decomposition(
             decomposition_waterfall(ui, bias, direct, hidden, pre, out, at_limit);
             ui.add_space(3.0_f32);
             paint_waterfall_lane_legend(ui, bias, direct, hidden, p);
-            // Highlight top active direct & hidden contributors inline
-            let mut drivers: Vec<(String, f64)> = Vec::new();
-            for term in axis["direct_terms"].as_array().into_iter().flatten() {
-                let prod = term["product"].as_f64().unwrap_or(0.0_f64);
-                if prod.abs() >= 1e-4_f64 {
-                    let ch = if term["channel"] == "known" {
-                        "known"
-                    } else {
-                        "val"
-                    };
-                    drivers.push((format!("{} ({ch})", title(s(term, "axis"))), prod));
-                }
-            }
-            for unit in axis["hidden_paths"].as_array().into_iter().flatten() {
-                let contrib = unit["contribution"].as_f64().unwrap_or(0.0_f64);
-                if contrib.abs() >= 1e-4_f64 {
-                    let idx = unit["unit"].as_u64().unwrap_or(0) + 1;
-                    drivers.push((format!("Hidden h{idx}"), contrib));
-                }
-            }
-            drivers.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-            if !drivers.is_empty() {
+            if !decomp.drivers.is_empty() {
                 ui.add_space(4.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                     ui.label(RichText::new("Top terms:").size(11.0_f32).color(p.muted));
-                    for (name, contrib) in drivers.into_iter().take(4) {
-                        let col = if contrib >= 0.0_f64 {
+                    for (name, contrib) in &decomp.drivers {
+                        let col = if *contrib >= 0.0_f64 {
                             TEAL
                         } else {
                             theme::ACCENT
@@ -1050,7 +1188,7 @@ pub(super) fn inline_axis_decomposition(
         });
 }
 
-/// Compact inline lane legend identifying the 3 waterfall rows (Bias / Direct / Hidden).
+/// Compact inline lane legend identifying active waterfall rows (collapsing zero Direct/Hidden lanes cleanly).
 fn paint_waterfall_lane_legend(
     ui: &mut Ui,
     bias: f64,
@@ -1060,18 +1198,28 @@ fn paint_waterfall_lane_legend(
 ) {
     let pos_ink = p.ink(TEAL);
     let neg_ink = p.ink(theme::ACCENT);
+    let bias_only = direct.abs() < 1e-9_f64 && hidden.abs() < 1e-9_f64;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 2.0_f32);
         ui.label(
-            RichText::new("Lanes (top → bottom):")
-                .size(10.5_f32)
-                .color(p.muted),
+            RichText::new(if bias_only {
+                "Single lane:"
+            } else {
+                "Lanes (top → bottom):"
+            })
+            .size(10.5_f32)
+            .color(p.muted),
         );
-        for (label, val, alpha) in [
-            ("Bias", bias, 0.78_f32),
-            ("Direct", direct, 0.92_f32),
-            ("Hidden", hidden, 0.88_f32),
-        ] {
+        let items: &[(&str, f64, f32)] = if bias_only {
+            &[("Bias", bias, 0.85_f32)]
+        } else {
+            &[
+                ("Bias", bias, 0.78_f32),
+                ("Direct", direct, 0.92_f32),
+                ("Hidden", hidden, 0.88_f32),
+            ]
+        };
+        for &(label, val, alpha) in items {
             let swatch_col = if val > 1e-9_f64 {
                 pos_ink.gamma_multiply(alpha)
             } else if val < -1e-9_f64 {
@@ -1096,6 +1244,14 @@ fn paint_waterfall_lane_legend(
                 );
             });
         }
+        if bias_only {
+            ui.label(
+                RichText::new("· Direct 0.00 · Hidden 0.00 (collapsed)")
+                    .monospace()
+                    .size(10.0_f32)
+                    .color(p.muted),
+            );
+        }
     });
 }
 
@@ -1114,19 +1270,26 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             eyebrow(ui, if received { "Appraisal received before acting" } else { "Decision to pause" });
-            ui.add(egui::Label::new(s(frame, "reason")).wrap());
+            document::message_markdown(ui, s(frame, "reason"));
             ui.collapsing("What the persona weighed", |ui| {
                 if frame["alternatives"].as_array().is_some_and(Vec::is_empty) { ui.small("No options named at the pause."); }
                 for (index, alternative) in frame["alternatives"].as_array().into_iter().flatten().enumerate() {
                     if let Some(label) = alternative.as_str().or(alternative["action"].as_str()) {
-                        ui.add(egui::Label::new(format!("{}. {label}", index + 1)).wrap());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.label(RichText::new(format!("{}.", index + 1)).color(p.muted));
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width().max(1.0_f32));
+                                document::message_markdown(ui, label);
+                            });
+                        });
                     }
                 }
                 if frame["shared_input"] == "all_unknown" { ui.small("No feature was scored for all options. The shared result is the unknown-input baseline."); }
                 for report in frame["peer_reports_then"].as_array().into_iter().flatten() {
                     let source = &report["publication"];
                     ui.collapsing(format!("Desk report · {} · #{}", s(source,"author"), source["event"]), |ui| {
-                        ui.label(s(&report["record"], "text"));
+                        document::message_markdown(ui, s(&report["record"], "text"));
                         ui.small("What the peer reported, not an independent read of any linked source.");
                     });
                 }
@@ -1134,7 +1297,17 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
                     ui.collapsing(format!("Conditional inclinations · option {}", route["option"]), |ui| {
                         ui.small("On the persona’s appraisal of this route, not a probability of success or a selected action.");
                         for (axis, feature) in route["appraisal"]["features"].as_object().into_iter().flatten() {
-                            ui.label(format!("{}: {} · {}", title(axis), feature["value"], s(feature, "interpretation")));
+                            ui.label(
+                                design::semibold(
+                                    format!("{}: {}", title(axis), feature["value"]),
+                                    14.0_f32,
+                                )
+                                .color(p.text),
+                            );
+                            let interp = s(feature, "interpretation");
+                            if !interp.trim().is_empty() {
+                                document::message_markdown(ui, interp);
+                            }
                         }
                         for (axis, v) in route["inclinations"].as_object().into_iter().flatten() {
                             if let Some(n) = v.as_f64() { ui.small(format!("{} {n:+.3}", title(axis))); }
@@ -1143,8 +1316,14 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
                 }
                 for (axis, feature) in frame["appraisal"]["features"].as_object().into_iter().flatten() {
                     if let Some(value) = feature["value"].as_f64() {
-                        ui.strong(format!("{}  {value:+.2}", title(axis)));
-                        ui.add(egui::Label::new(s(feature, "interpretation")).wrap());
+                        ui.label(
+                            design::semibold(format!("{}  {value:+.2}", title(axis)), 14.0_f32)
+                                .color(p.text),
+                        );
+                        let interp = s(feature, "interpretation");
+                        if !interp.trim().is_empty() {
+                            document::message_markdown(ui, interp);
+                        }
                     }
                 }
             });
@@ -1157,7 +1336,13 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
                     ui.small("Same model · supplied baseline → appraised output");
                     for difference in differences {
                         if let (Some(a), Some(b)) = (difference["baseline"].as_f64(), difference["contextual"].as_f64()) {
-                            ui.strong(format!("{}   {a:+.4} → {b:+.4}", title(s(difference, "axis"))));
+                            ui.label(
+                                design::semibold(
+                                    format!("{}   {a:+.4} → {b:+.4}", title(s(difference, "axis"))),
+                                    14.0_f32,
+                                )
+                                .color(p.text),
+                            );
                         }
                     }
                 }
@@ -1286,16 +1471,17 @@ fn inclination_bar_compared(ui: &mut Ui, value: f64, compare: Option<f64>) {
 
 fn reversal_pill(ui: &mut Ui, value: f64, other: f64) {
     let p = theme::palette(ui);
-    let ink = p.ink(theme::ACCENT);
+    let fill = p.ink(theme::ACCENT).gamma_multiply(0.12_f32);
+    let ink = p.ink_on(theme::ACCENT, fill);
     let frame = egui::Frame::new()
-        .fill(ink.gamma_multiply(0.12_f32))
+        .fill(fill)
         .stroke(Stroke::new(0.8_f32, ink.gamma_multiply(0.45_f32)))
         .inner_margin(egui::Margin::symmetric(4, 1))
         .corner_radius(egui::CornerRadius::same(5));
     let response = frame
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new("↔").size(11.0_f32).strong().color(ink))
+                egui::Label::new(design::mono_bold("↔", 11.0_f32).color(ink))
                     .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
             );
@@ -1323,11 +1509,14 @@ fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: O
                     ui.label(format!("{name} {}", number(&total[key])))
                         .on_hover_text(total[key].to_string());
                 }
-                ui.strong(format!("→ tanh({})", number(&axis["preactivation"])))
-                    .on_hover_text(format!(
-                        "tanh({}) = {}",
-                        axis["preactivation"], total["value"]
-                    ));
+                ui.label(
+                    design::mono_bold(format!("→ tanh({})", number(&axis["preactivation"])), 13.5_f32)
+                        .color(theme::palette(ui).text),
+                )
+                .on_hover_text(format!(
+                    "tanh({}) = {}",
+                    axis["preactivation"], total["value"]
+                ));
                 theme::badge(ui, &number(&total["value"]), color);
             });
             ui.add_space(6.0_f32);
@@ -2554,9 +2743,15 @@ fn decomposition_waterfall(
         let cue_w = if saturated { 88.0_f32 } else { 0.0_f32 };
         let bar_w =
             (ui.available_width() - if saturated { cue_w + 6.0_f32 } else { 0.0_f32 }).max(80.0_f32);
+        let bar_h = 31.0_f32;
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(bar_w, 22.0_f32), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(bar_w, bar_h), egui::Sense::hover());
         let painter = ui.painter_at(rect);
+
+        let plot_top = rect.top() + 2.0_f32;
+        let plot_bot = rect.bottom() - 11.5_f32;
+        let plot_cy = (plot_top + plot_bot) * 0.5_f32;
+        let tick_lbl_y = rect.bottom() - 5.5_f32;
 
         painter.rect_filled(rect, egui::CornerRadius::same(6), p.field);
         painter.rect_stroke(
@@ -2582,7 +2777,7 @@ fn decomposition_waterfall(
             .filter(|v| v.is_finite())
             .fold(1.0_f64, f64::max);
         let scale = max_abs * 1.15_f64;
-        let pad_x = 8.0_f32;
+        let pad_x = 12.0_f32;
         let half_span = (rect.width() * 0.5_f32 - pad_x).max(12.0_f32);
         let x_of = |v: f64| -> f32 {
             let norm = if v.is_finite() {
@@ -2599,11 +2794,11 @@ fn decomposition_waterfall(
             let pos_sat_x = x_of(2.0_f64);
             let left_zone = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 1.0_f32, rect.top() + 1.0_f32),
-                egui::pos2(neg_sat_x, rect.bottom() - 1.0_f32),
+                egui::pos2(neg_sat_x, plot_bot),
             );
             let right_zone = egui::Rect::from_min_max(
                 egui::pos2(pos_sat_x, rect.top() + 1.0_f32),
-                egui::pos2(rect.right() - 1.0_f32, rect.bottom() - 1.0_f32),
+                egui::pos2(rect.right() - 1.0_f32, plot_bot),
             );
             let tint = amber_ink.gamma_multiply(if dark { 0.11_f32 } else { 0.09_f32 });
             painter.rect_filled(left_zone, egui::CornerRadius::same(4), tint);
@@ -2611,46 +2806,47 @@ fn decomposition_waterfall(
             for sx in [neg_sat_x, pos_sat_x] {
                 painter.vline(
                     sx,
-                    (rect.top() + 2.0_f32)..=(rect.bottom() - 2.0_f32),
+                    plot_top..=plot_bot,
                     Stroke::new(0.8_f32, amber_ink.gamma_multiply(0.45_f32)),
                 );
             }
         }
 
-        // Crisp 0.0 meridian
-        let x0 = x_of(0.0_f64);
-        painter.vline(
-            x0,
-            (rect.top() + 1.5_f32)..=(rect.bottom() - 1.5_f32),
-            Stroke::new(1.1_f32, p.muted.gamma_multiply(0.75_f32)),
+        // Subtle horizontal baseline separating plot lanes from calibrated −1 / 0 / +1 ticks
+        painter.hline(
+            (rect.left() + 4.0_f32)..=(rect.right() - 4.0_f32),
+            plot_bot,
+            Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.85_f32)),
         );
 
-        // Three stepped waterfall lanes: Bias (top), Direct (middle), Hidden (bottom)
-        let lanes: [(f64, f64, f32, f32, f32); 3] = [
-            (s0, s1, rect.top() + 3.0_f32, rect.top() + 7.2_f32, 0.78_f32),
-            (s1, s2, rect.top() + 8.9_f32, rect.top() + 13.1_f32, 0.92_f32),
-            (
-                s2,
-                s3,
-                rect.top() + 14.8_f32,
-                rect.top() + 19.0_f32,
-                0.88_f32,
-            ),
-        ];
+        // Crisp −1 / 0 / +1 scale ticks & labels
+        let tick_ink = p.ink_on(p.muted, p.field);
+        for (val, lbl) in [(-1.0_f64, "−1"), (0.0_f64, "0"), (1.0_f64, "+1")] {
+            let tx = x_of(val);
+            if val == 0.0_f64 {
+                painter.vline(
+                    tx,
+                    plot_top..=(plot_bot + 1.5_f32),
+                    Stroke::new(1.1_f32, tick_ink.gamma_multiply(0.75_f32)),
+                );
+            } else {
+                painter.vline(
+                    tx,
+                    (plot_bot - 2.0_f32)..=(plot_bot + 1.5_f32),
+                    Stroke::new(0.9_f32, tick_ink.gamma_multiply(0.65_f32)),
+                );
+            }
+            let clamped_x = tx.clamp(rect.left() + 10.0_f32, rect.right() - 10.0_f32);
+            painter.text(
+                egui::pos2(clamped_x, tick_lbl_y),
+                egui::Align2::CENTER_CENTER,
+                lbl,
+                FontId::monospace(8.5_f32),
+                tick_ink,
+            );
+        }
 
-        // Vertical step connectors between sequential terms
-        painter.vline(
-            x_of(s1),
-            (rect.top() + 5.0_f32)..=(rect.top() + 11.0_f32),
-            Stroke::new(0.9_f32, p.muted.gamma_multiply(0.55_f32)),
-        );
-        painter.vline(
-            x_of(s2),
-            (rect.top() + 11.0_f32)..=(rect.top() + 17.0_f32),
-            Stroke::new(0.9_f32, p.muted.gamma_multiply(0.55_f32)),
-        );
-
-        for (start, end, y0, y1, alpha) in lanes {
+        let paint_lane = |start: f64, end: f64, y0: f32, y1: f32, alpha: f32| {
             let delta = end - start;
             if delta.abs() < 1e-9_f64 {
                 let x = x_of(start);
@@ -2659,7 +2855,7 @@ fn decomposition_waterfall(
                     1.3_f32,
                     p.muted.gamma_multiply(0.50_f32),
                 );
-                continue;
+                return;
             }
             let xa = x_of(start);
             let xb = x_of(end);
@@ -2679,9 +2875,34 @@ fn decomposition_waterfall(
                 egui::CornerRadius::same(2),
                 seg_ink.gamma_multiply(alpha),
             );
+        };
+
+        // Collapse redundant zero-lane duplication when Direct == 0 && Hidden == 0
+        if direct.abs() < 1e-9_f64 && hidden.abs() < 1e-9_f64 {
+            paint_lane(s0, s1, plot_cy - 3.6_f32, plot_cy + 3.6_f32, 0.86_f32);
+        } else {
+            // Three stepped waterfall lanes: Bias (top), Direct (middle), Hidden (bottom)
+            let lanes: [(f64, f64, f32, f32, f32); 3] = [
+                (s0, s1, plot_top + 1.2_f32, plot_top + 4.8_f32, 0.78_f32),
+                (s1, s2, plot_top + 6.4_f32, plot_top + 10.0_f32, 0.92_f32),
+                (s2, s3, plot_top + 11.6_f32, plot_top + 15.2_f32, 0.88_f32),
+            ];
+            painter.vline(
+                x_of(s1),
+                (plot_top + 3.0_f32)..=(plot_top + 8.2_f32),
+                Stroke::new(0.9_f32, p.muted.gamma_multiply(0.55_f32)),
+            );
+            painter.vline(
+                x_of(s2),
+                (plot_top + 8.2_f32)..=(plot_top + 13.4_f32),
+                Stroke::new(0.9_f32, p.muted.gamma_multiply(0.55_f32)),
+            );
+            for (start, end, y0, y1, alpha) in lanes {
+                paint_lane(start, end, y0, y1, alpha);
+            }
         }
 
-        // Full-height preactivation Σ marker needle
+        // Preactivation Σ marker needle inside plot band
         let pre_x = x_of(preactivation);
         let pre_ink = if saturated {
             amber_ink
@@ -2692,17 +2913,13 @@ fn decomposition_waterfall(
         } else {
             p.muted
         };
-        painter.vline(
-            pre_x,
-            (rect.top() + 1.5_f32)..=(rect.bottom() - 1.5_f32),
-            Stroke::new(1.8_f32, pre_ink),
-        );
-        let d = 3.0_f32;
+        painter.vline(pre_x, plot_top..=plot_bot, Stroke::new(1.8_f32, pre_ink));
+        let d = 2.8_f32;
         let cap = vec![
-            egui::pos2(pre_x, rect.center().y - d),
-            egui::pos2(pre_x + d, rect.center().y),
-            egui::pos2(pre_x, rect.center().y + d),
-            egui::pos2(pre_x - d, rect.center().y),
+            egui::pos2(pre_x, plot_cy - d),
+            egui::pos2(pre_x + d, plot_cy),
+            egui::pos2(pre_x, plot_cy + d),
+            egui::pos2(pre_x - d, plot_cy),
         ];
         painter.add(egui::Shape::convex_polygon(
             cap,
@@ -2716,7 +2933,7 @@ fn decomposition_waterfall(
 
         if saturated {
             let (cue_rect, cue_resp) =
-                ui.allocate_exact_size(egui::vec2(cue_w, 22.0_f32), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(cue_w, bar_h), egui::Sense::hover());
             let cue_fill = p
                 .panel
                 .lerp_to_gamma(p.ink(p.amber), if dark { 0.16_f32 } else { 0.10_f32 });
@@ -2828,13 +3045,7 @@ fn input_terms(ui: &mut Ui, terms: &[Value]) {
                         .color(if known { p.text } else { p.muted }),
                 )
                 .on_hover_text(t["input"].to_string());
-                ui.label(
-                    RichText::new(format!("{product:+.4}"))
-                        .monospace()
-                        .size(11.5_f32)
-                        .strong()
-                        .color(eq_color),
-                )
+                ui.label(design::mono_bold(format!("{product:+.4}"), 11.5_f32).color(eq_color))
                 .on_hover_text(format!("{} × {} = {}", t["weight"], t["input"], t["product"]));
                 ui.end_row();
             }

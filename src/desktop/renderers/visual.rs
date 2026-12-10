@@ -1,12 +1,12 @@
 //! Unified studio image canvas (`ImageCanvas`) and built-in raster & SVG renderers.
 
 use super::{
+    canvas_kit::{glass_hud_btn, glass_hud_divider, paint_checkerboard},
     FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
     RendererDescriptor, RendererGroup, RendererRegistry, ShellAction, ViewCapabilities,
     ViewCommand,
 };
 use crate::desktop::{
-    design,
     page_view::{self, Orientation},
     theme,
 };
@@ -18,8 +18,8 @@ use std::{
     io::Cursor,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc,
     },
 };
 
@@ -30,6 +30,8 @@ const HARD_DECODE_PIXELS_LIMIT: u64 = 256_000_000;
 const MIN_ZOOM: f32 = 0.10;
 const MAX_ZOOM: f32 = 16.0;
 const PIXEL_GRID_ZOOM_THRESHOLD: f32 = 4.0;
+const SVG_RERASTER_ZOOM_THRESHOLD: f32 = 2.5;
+const SVG_MAX_RASTER_DIM: u32 = 4096;
 
 static NEXT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -48,16 +50,6 @@ pub enum ImageBackdrop {
     Paper,
     /// Deep studio dark mat.
     Dark,
-}
-
-impl ImageBackdrop {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Checker => "Checker",
-            Self::Paper => "Paper",
-            Self::Dark => "Dark",
-        }
-    }
 }
 
 /// Interactive viewport state for [`show`].
@@ -141,16 +133,6 @@ impl ImageCanvasState {
     pub fn rotation_degrees(&self) -> u16 {
         self.orientation.degrees()
     }
-
-    #[allow(dead_code)]
-    pub(in crate::desktop) fn orientation(&self) -> Orientation {
-        self.orientation
-    }
-
-    #[allow(dead_code)]
-    pub(in crate::desktop) fn set_orientation(&mut self, orientation: Orientation) {
-        self.orientation = orientation;
-    }
 }
 
 /// Render the reusable studio `ImageCanvas` widget edge-to-edge (0px top chrome) with
@@ -163,9 +145,22 @@ pub fn show(
     state: &mut ImageCanvasState,
     source_dims: Option<(u32, u32)>,
 ) -> egui::Response {
+    show_impl(ui, texture, state, source_dims, None)
+}
+
+fn show_impl(
+    ui: &mut Ui,
+    texture: &egui::TextureHandle,
+    state: &mut ImageCanvasState,
+    source_dims: Option<(u32, u32)>,
+    logical_size_override: Option<Vec2>,
+) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let p = theme::palette(ui);
     let tex_size = texture.size_vec2();
+    let display_size = logical_size_override
+        .unwrap_or(tex_size)
+        .max(Vec2::splat(1.0_f32));
 
     // Edge-to-edge viewport canvas allocation (0px top chrome).
     let (rect, mut response) = ui.allocate_exact_size(
@@ -177,7 +172,7 @@ pub fn show(
     let stage = rect.shrink(pad);
 
     // Compute pre-shortcut fit scale from actual canvas dimensions for keyboard `+`/`-`.
-    let pre_oriented = state.orientation.size(tex_size);
+    let pre_oriented = state.orientation.size(display_size);
     let pre_fit = (stage.width() / pre_oriented.x.max(1.0_f32))
         .min(stage.height() / pre_oriented.y.max(1.0_f32))
         .max(0.01_f32);
@@ -249,7 +244,7 @@ pub fn show(
         response = response.on_hover_cursor(CursorIcon::Grab);
     }
 
-    let oriented_size = state.orientation.size(tex_size);
+    let oriented_size = state.orientation.size(display_size);
     let fit_scale = (stage.width() / oriented_size.x.max(1.0_f32))
         .min(stage.height() / oriented_size.y.max(1.0_f32))
         .max(0.01_f32);
@@ -326,14 +321,14 @@ pub fn show(
     state.pan.y = state.pan.y.clamp(-max_pan_y, max_pan_y);
     state.zoom = scale;
 
-    // Paint viewport backdrop surround.
+    // Paint full-bleed viewport backdrop surround (zero corner radius avoids corner bleed).
     let painter = ui.painter().with_clip_rect(rect);
     let stage_bg = match state.backdrop {
         ImageBackdrop::Checker => p.plinth,
         ImageBackdrop::Paper => Color32::from_rgb(233, 230, 222),
         ImageBackdrop::Dark => Color32::from_rgb(19, 21, 24),
     };
-    painter.rect_filled(rect, 7, stage_bg);
+    painter.rect_filled(rect, CornerRadius::ZERO, stage_bg);
 
     // Paint image backdrop mat behind the image bounds.
     let target = Rect::from_center_size(rect.center() + state.pan, oriented_size * scale);
@@ -373,15 +368,6 @@ pub fn show(
         paint_pixel_grid(&painter, visible_target, target, scale, state.backdrop);
     }
 
-    // Viewport frame stroke + subtle specular chrome.
-    painter.rect_stroke(
-        rect,
-        7,
-        Stroke::new(1.0_f32, p.border),
-        StrokeKind::Inside,
-    );
-    design::specimen_card_chrome(&painter, rect, 7.0_f32, None, p, dark);
-
     // Glass surface palette matching the active stage backdrop.
     let light_glass = match state.backdrop {
         ImageBackdrop::Paper => true,
@@ -414,9 +400,9 @@ pub fn show(
     if rect.width() >= 140.0_f32 && rect.height() >= 56.0_f32 {
         let inset = 10.0_f32;
         let capsule_h = 26.0_f32;
-        let show_dims = rect.width() >= 340.0_f32;
-        let show_extended = rect.width() >= 256.0_f32;
-        let est_w = 138.0_f32
+        let show_dims = rect.width() >= 370.0_f32;
+        let show_extended = rect.width() >= 286.0_f32;
+        let est_w = 168.0_f32
             + if show_extended { 96.0_f32 } else { 0.0_f32 }
             + if show_dims { 74.0_f32 } else { 0.0_f32 }
             + if state.rotation_degrees() != 0 {
@@ -501,7 +487,7 @@ pub fn show(
                         ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
 
                         // [ − | 100% (click: Fit/1:1) | + ]
-                        if hud_btn(ui, "−", hud_text, false, hud_active_bg, true)
+                        if glass_hud_btn(ui, "−", hud_text, false, hud_active_bg, true)
                             .on_hover_text("Zoom out (-)")
                             .clicked()
                         {
@@ -514,7 +500,7 @@ pub fn show(
                         } else {
                             "Click to fit image inside viewport (0)"
                         };
-                        if hud_btn(
+                        if glass_hud_btn(
                             ui,
                             state.cached_zoom_label.as_str(),
                             if is_fit_now { hud_text } else { hud_accent },
@@ -534,7 +520,7 @@ pub fn show(
                             }
                             hud_changed = true;
                         }
-                        if hud_btn(ui, "+", hud_text, false, hud_active_bg, true)
+                        if glass_hud_btn(ui, "+", hud_text, false, hud_active_bg, true)
                             .on_hover_text("Zoom in (+)")
                             .clicked()
                         {
@@ -542,18 +528,33 @@ pub fn show(
                             state.zoom = (scale * 1.25_f32).clamp(MIN_ZOOM, MAX_ZOOM);
                             hud_changed = true;
                         }
+                        glass_hud_divider(ui, hud_border);
+                        if glass_hud_btn(
+                            ui,
+                            "Fit",
+                            if is_fit_now { hud_accent } else { hud_muted },
+                            is_fit_now,
+                            hud_active_bg,
+                            false,
+                        )
+                        .on_hover_text("Fit image inside viewport (0)")
+                        .clicked()
+                        {
+                            state.reset();
+                            hud_changed = true;
+                        }
 
                         // [ ⟲ ⟳ ]
                         if show_extended {
-                            hud_divider(ui, hud_border);
-                            if hud_btn(ui, "⟲", hud_text, false, hud_active_bg, false)
+                            glass_hud_divider(ui, hud_border);
+                            if glass_hud_btn(ui, "⟲", hud_text, false, hud_active_bg, false)
                                 .on_hover_text("Rotate 90° counter-clockwise (Shift+R)")
                                 .clicked()
                             {
                                 state.rotate_ccw();
                                 hud_changed = true;
                             }
-                            if hud_btn(ui, "⟳", hud_text, false, hud_active_bg, false)
+                            if glass_hud_btn(ui, "⟳", hud_text, false, hud_active_bg, false)
                                 .on_hover_text("Rotate 90° clockwise (R)")
                                 .clicked()
                             {
@@ -567,7 +568,7 @@ pub fn show(
                                     270 => "270°",
                                     _ => "0°",
                                 };
-                                if hud_btn(ui, deg_lbl, hud_accent, true, hud_active_bg, true)
+                                if glass_hud_btn(ui, deg_lbl, hud_accent, true, hud_active_bg, true)
                                     .on_hover_text("Reset rotation to 0°")
                                     .clicked()
                                 {
@@ -578,7 +579,7 @@ pub fn show(
                         }
 
                         // [ Paper / Checker / Dark swatch dots ]
-                        hud_divider(ui, hud_border);
+                        glass_hud_divider(ui, hud_border);
                         for mat in [
                             ImageBackdrop::Paper,
                             ImageBackdrop::Checker,
@@ -603,13 +604,13 @@ pub fn show(
 
                         // [ Grid ]
                         if show_extended {
-                            hud_divider(ui, hud_border);
+                            glass_hud_divider(ui, hud_border);
                             let grid_tip = if state.show_grid && scale < PIXEL_GRID_ZOOM_THRESHOLD {
                                 "Pixel grid armed — appears at ≥ 400% zoom (G)"
                             } else {
                                 "Toggle source pixel grid overlay at ≥ 400% zoom (G)"
                             };
-                            if hud_btn(
+                            if glass_hud_btn(
                                 ui,
                                 "Grid",
                                 if state.show_grid {
@@ -631,7 +632,7 @@ pub fn show(
 
                         // W×H readout
                         if show_dims {
-                            hud_divider(ui, hud_border);
+                            glass_hud_divider(ui, hud_border);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(state.cached_dims_label.as_str())
@@ -698,46 +699,6 @@ pub fn show(
     }
 
     response
-}
-
-fn hud_btn(
-    ui: &mut Ui,
-    label: &str,
-    color: Color32,
-    active: bool,
-    active_bg: Color32,
-    mono: bool,
-) -> egui::Response {
-    let mut rt = RichText::new(label).size(11.0_f32).color(color);
-    if mono {
-        rt = rt.monospace();
-    }
-    ui.add(
-        egui::Button::new(rt)
-            .fill(if active {
-                active_bg
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(18.0_f32, 20.0_f32)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn hud_divider(ui: &mut Ui, border: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let x = rect.center().x;
-        ui.painter().line_segment(
-            [
-                egui::pos2(x, rect.top() + 2.5_f32),
-                egui::pos2(x, rect.bottom() - 2.5_f32),
-            ],
-            Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
-        );
-    }
 }
 
 fn backdrop_swatch_dot(
@@ -826,53 +787,6 @@ fn backdrop_swatch_dot(
     resp
 }
 
-/// Fetch or lazily upload the shared 2×2 repeating checkerboard backdrop texture.
-fn checkerboard_texture_id(ctx: &egui::Context) -> egui::TextureId {
-    let id = egui::Id::new("visual-checkerboard-2x2-tex");
-    if let Some(tex_id) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id).map(|h| h.id())) {
-        return tex_id;
-    }
-    // Mid-tone neutral grays ensure both #000 and #FFF transparent strokes stay legible.
-    const PIXELS: [u8; 16] = [
-        154, 158, 164, 255, // (0, 0) light
-        116, 120, 126, 255, // (1, 0) dark
-        116, 120, 126, 255, // (0, 1) dark
-        154, 158, 164, 255, // (1, 1) light
-    ];
-    let image = egui::ColorImage::from_rgba_unmultiplied([2, 2], &PIXELS);
-    let handle = ctx.load_texture(
-        "visual-checkerboard-2x2",
-        image,
-        egui::TextureOptions::NEAREST_REPEAT,
-    );
-    let tex_id = handle.id();
-    ctx.data_mut(|d| d.insert_temp(id, handle));
-    tex_id
-}
-
-/// Paint a crisp neutral mid-tone transparency checkerboard in a single textured GPU quad.
-fn paint_checkerboard(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    visible: Rect,
-    origin: Pos2,
-) {
-    let tex_id = checkerboard_texture_id(ctx);
-    let period = 24.0_f32; // 2×2 texels at 12 pt per checker cell
-    let u0_raw = (visible.left() - origin.x) / period;
-    let v0_raw = (visible.top() - origin.y) / period;
-    let u_shift = u0_raw.floor();
-    let v_shift = v0_raw.floor();
-    let uv = Rect::from_min_max(
-        egui::pos2(u0_raw - u_shift, v0_raw - v_shift),
-        egui::pos2(
-            (visible.right() - origin.x) / period - u_shift,
-            (visible.bottom() - origin.y) / period - v_shift,
-        ),
-    );
-    painter.image(tex_id, visible, uv, Color32::WHITE);
-}
-
 /// Paint a 1×1 source-pixel grid overlay when zoomed to >= 400%.
 fn paint_pixel_grid(
     painter: &egui::Painter,
@@ -956,7 +870,11 @@ fn paint_hud_pill(
             Color32::from_rgb(236, 234, 228),
         )
     };
-    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(11.0_f32), fg);
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0_f32, theme::font_mono_bold()),
+        fg,
+    );
     let size = galley.size() + egui::vec2(14.0_f32, 6.0_f32);
     let min = egui::pos2(
         match align.x() {
@@ -990,8 +908,8 @@ fn paint_hud_pill(
 // ---------------------------------------------------------------------------
 
 const RASTER_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "ppm", "pgm", "pbm", "pnm",
-    "qoi", "tga", "hdr", "dds", "ff",
+    "png", "apng", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "ppm", "pgm", "pbm",
+    "pnm", "qoi", "tga", "hdr", "dds", "ff",
 ];
 
 struct RasterImageRenderer {
@@ -1023,11 +941,11 @@ impl FileRenderer for RasterImageRenderer {
         let ext = probe.ext.as_str();
         let fmt = probe.format_id.as_str();
         if RASTER_EXTENSIONS.contains(&ext) || RASTER_EXTENSIONS.contains(&fmt) {
-            return Some(92);
+            return Some(if probe.is_animated { 86 } else { 92 });
         }
         let mime = probe.declared_mime.to_ascii_lowercase();
         if mime.starts_with("image/") && !mime.contains("svg") {
-            return Some(86);
+            return Some(if probe.is_animated { 84 } else { 86 });
         }
         None
     }
@@ -1135,6 +1053,7 @@ impl FileRenderer for RasterImageRenderer {
             source_dims: (orig_w, orig_h),
             chips,
             copy_payload: summary,
+            svg_reraster: None,
         }))
     }
 }
@@ -1263,8 +1182,73 @@ impl FileRenderer for SvgVectorRenderer {
             source_dims: (pw, ph),
             chips,
             copy_payload,
+            svg_reraster: Some(SvgRerasterState {
+                tree: Arc::new(tree),
+                base_size: Vec2::new(pw as f32, ph as f32),
+                raster_max_dim: pw.max(ph),
+                pending: None,
+            }),
         }))
     }
+}
+
+struct PendingSvgReraster {
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Option<(egui::ColorImage, u32, u32)>>,
+}
+
+struct SvgRerasterState {
+    tree: Arc<resvg::usvg::Tree>,
+    base_size: Vec2,
+    raster_max_dim: u32,
+    pending: Option<PendingSvgReraster>,
+}
+
+impl Drop for SvgRerasterState {
+    fn drop(&mut self) {
+        if let Some(job) = self.pending.take() {
+            job.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn reraster_svg_tree(
+    tree: &resvg::usvg::Tree,
+    max_dim: u32,
+    cancel: &AtomicBool,
+) -> Option<(egui::ColorImage, u32, u32)> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let clamped_max = max_dim.clamp(1, SVG_MAX_RASTER_DIM);
+    let size = tree.size();
+    let lw = size.width().max(1.0_f32);
+    let lh = size.height().max(1.0_f32);
+    let scale = (clamped_max as f32) / lw.max(lh);
+    if !scale.is_finite() || scale <= 0.0_f32 {
+        return None;
+    }
+    let pw = (lw * scale).round().clamp(1.0_f32, SVG_MAX_RASTER_DIM as f32) as u32;
+    let ph = (lh * scale).round().clamp(1.0_f32, SVG_MAX_RASTER_DIM as f32) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let sx = pw as f32 / lw;
+    let sy = ph as f32 / lh;
+    resvg::render(
+        tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let img = egui::ColorImage::from_rgba_premultiplied(
+        [pw as usize, ph as usize],
+        pixmap.data(),
+    );
+    Some((img, pw, ph))
 }
 
 struct ImageCanvasView {
@@ -1277,6 +1261,87 @@ struct ImageCanvasView {
     source_dims: (u32, u32),
     chips: Vec<MetadataChip>,
     copy_payload: String,
+    svg_reraster: Option<SvgRerasterState>,
+}
+
+impl ImageCanvasView {
+    fn poll_svg_reraster(&mut self) {
+        let finished = self.svg_reraster.as_ref().and_then(|svg| {
+            let rx = &svg.pending.as_ref()?.rx;
+            match rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            }
+        });
+        let Some(outcome) = finished else {
+            return;
+        };
+        if let Some(svg) = &mut self.svg_reraster {
+            svg.pending = None;
+        }
+        if let Ok(Some((img, rw, rh))) = outcome {
+            if let Some(tex) = &mut self.texture {
+                tex.set(img, page_view::SAMPLING);
+            } else {
+                self.pending = Some(img);
+            }
+            if let Some(svg) = &mut self.svg_reraster {
+                svg.raster_max_dim = rw.max(rh);
+            }
+            self.source_dims = (rw, rh);
+            for chip in &mut self.chips {
+                if chip.label.starts_with("Raster ") {
+                    chip.label = format!("Raster {rw} × {rh} px");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn maybe_request_svg_reraster(&mut self, ctx: &egui::Context) {
+        let Some(svg) = &mut self.svg_reraster else {
+            return;
+        };
+        if self.canvas.zoom <= SVG_RERASTER_ZOOM_THRESHOLD
+            || svg.raster_max_dim >= SVG_MAX_RASTER_DIM
+            || svg.pending.is_some()
+        {
+            return;
+        }
+        let base_longest = svg.base_size.x.max(svg.base_size.y).max(1.0_f32);
+        let ppp = ctx.pixels_per_point().clamp(1.0_f32, 4.0_f32);
+        let clamped_needed = (base_longest * self.canvas.zoom * ppp)
+            .ceil()
+            .min(SVG_MAX_RASTER_DIM as f32);
+        if clamped_needed <= (svg.raster_max_dim as f32) * 1.15_f32 {
+            return;
+        }
+        let boosted = (clamped_needed * 1.25_f32)
+            .ceil()
+            .min(SVG_MAX_RASTER_DIM as f32) as u32;
+        let quantized = (boosted.saturating_add(255) / 256).saturating_mul(256);
+        let target_max_dim =
+            quantized.clamp(svg.raster_max_dim.saturating_add(1), SVG_MAX_RASTER_DIM);
+
+        let tree = Arc::clone(&svg.tree);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("svg-hidpi-reraster".into())
+            .spawn(move || {
+                let out = reraster_svg_tree(&tree, target_max_dim, &worker_cancel);
+                if tx.send(out).is_ok() {
+                    worker_ctx.request_repaint();
+                }
+            })
+            .is_ok()
+        {
+            svg.pending = Some(PendingSvgReraster { cancel, rx });
+        }
+    }
 }
 
 impl RenderedView for ImageCanvasView {
@@ -1297,6 +1362,10 @@ impl RenderedView for ImageCanvasView {
         }
     }
 
+    fn has_own_hud(&self) -> bool {
+        true
+    }
+
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match cmd {
             ViewCommand::ResetZoom => {
@@ -1315,6 +1384,7 @@ impl RenderedView for ImageCanvasView {
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+        self.poll_svg_reraster();
         if self.texture.is_none() {
             if let Some(img) = self.pending.take() {
                 self.texture = Some(ui.ctx().load_texture(
@@ -1324,10 +1394,22 @@ impl RenderedView for ImageCanvasView {
                 ));
             }
         }
-        if let Some(tex) = &self.texture {
-            show(ui, tex, &mut self.canvas, Some(self.source_dims));
+        let logical_override = self.svg_reraster.as_ref().map(|s| s.base_size);
+        let rendered = if let Some(tex) = &self.texture {
+            show_impl(
+                ui,
+                tex,
+                &mut self.canvas,
+                Some(self.source_dims),
+                logical_override,
+            );
+            true
         } else {
             ui.weak("No image pixels available.");
+            false
+        };
+        if rendered {
+            self.maybe_request_svg_reraster(ui.ctx());
         }
     }
 }

@@ -279,7 +279,11 @@ fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
 
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(e) = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed writing {}: {e}", path.display()));
@@ -299,6 +303,12 @@ fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         {
             let _ = fs::remove_file(&tmp);
             return Err(format!("Failed saving {}: {e}", path.display()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
         }
     }
     Ok(())
@@ -430,6 +440,11 @@ pub fn resolve_local_api_key(endpoint_base: &str) -> ResolvedLocalApiKey {
     }
 }
 
+#[cfg(unix)]
+fn valid_unix_pid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&p| p > 1)
+}
+
 fn process_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
@@ -437,11 +452,16 @@ fn process_alive(pid: u32) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(raw_pid) = valid_unix_pid(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc != 0 {
             return false;
         }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{raw_pid}/stat")) else {
             return false;
         };
         let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else {
@@ -453,23 +473,31 @@ fn process_alive(pid: u32) -> bool {
         if matches!(state_ch, 'Z' | 'X' | 'x') {
             return false;
         }
-        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        let Ok(cmdline) = fs::read(format!("/proc/{raw_pid}/cmdline")) else {
             return false;
         };
-        if cmdline.is_empty() {
+        let Some(argv0) = cmdline.split(|&b| b == 0).next().filter(|s| !s.is_empty()) else {
             return false;
-        }
-        let cmd_str = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
-        cmd_str.contains("llama-server")
+        };
+        let Some(basename) = Path::new(std::ffi::OsStr::from_bytes(argv0))
+            .file_name()
+            .and_then(|s| s.to_str())
+        else {
+            return false;
+        };
+        basename.to_ascii_lowercase().starts_with("llama-server")
     }
 
     #[cfg(target_os = "macos")]
     {
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let Some(raw_pid) = valid_unix_pid(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc != 0 {
             return false;
         }
-        let pid_str = pid.to_string();
+        let pid_str = raw_pid.to_string();
         let mut state_cmd = Command::new("ps");
         state_cmd.args(["-p", &pid_str, "-o", "state="]);
         if let Some(state_out) = run_cmd_with_timeout(&mut state_cmd, Duration::from_secs(5)) {
@@ -488,13 +516,21 @@ fn process_alive(pid: u32) -> bool {
         if !comm_out.status.success() {
             return false;
         }
-        let comm = String::from_utf8_lossy(&comm_out.stdout).to_ascii_lowercase();
-        comm.contains("llama-server")
+        let comm = String::from_utf8_lossy(&comm_out.stdout);
+        let Some(basename) = Path::new(comm.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+        else {
+            return false;
+        };
+        basename.to_ascii_lowercase().starts_with("llama-server")
     }
 
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        // Do not assume PID identity from `kill(pid, 0)` alone without process-name
+        // verification, preventing accidental signaling of a reused PID.
+        false
     }
 
     #[cfg(target_os = "windows")]
@@ -518,26 +554,38 @@ fn process_alive(pid: u32) -> bool {
 }
 
 fn kill_and_reap_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
     #[cfg(unix)]
-    {
-        let pid = child.id();
-        if pid > 1 {
-            let pgid = -(pid as libc::pid_t);
-            unsafe {
-                let _ = libc::kill(pgid, libc::SIGTERM);
-                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    let unix_pid = valid_unix_pid(child.id());
+
+    #[cfg(unix)]
+    if let Some(pid) = unix_pid {
+        let pgid = -pid;
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
         }
     }
+
     let _ = child.kill();
     #[cfg(unix)]
-    {
-        let pid = child.id();
-        if pid > 1 {
-            let pgid = -(pid as libc::pid_t);
-            unsafe {
-                let _ = libc::kill(pgid, libc::SIGKILL);
-            }
+    if let Some(pid) = unix_pid {
+        let pgid = -pid;
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGKILL);
         }
     }
     let _ = child.wait();
@@ -553,23 +601,24 @@ fn stop_managed_server_locked() -> Result<bool, String> {
     if process_alive(state.pid) {
         #[cfg(unix)]
         {
-            let pid = state.pid as libc::pid_t;
-            unsafe {
-                let _ = libc::kill(-pid, libc::SIGTERM);
-                let _ = libc::kill(pid, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline && process_alive(state.pid) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if process_alive(state.pid) {
+            if let Some(pid) = valid_unix_pid(state.pid) {
                 unsafe {
-                    let _ = libc::kill(-pid, libc::SIGKILL);
-                    let _ = libc::kill(pid, libc::SIGKILL);
+                    let _ = libc::kill(-pid, libc::SIGTERM);
+                    let _ = libc::kill(pid, libc::SIGTERM);
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && process_alive(state.pid) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if process_alive(state.pid) {
+                    unsafe {
+                        let _ = libc::kill(-pid, libc::SIGKILL);
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                stopped = true;
             }
-            stopped = true;
         }
         #[cfg(target_os = "windows")]
         {
@@ -1594,10 +1643,21 @@ fn locate_binary_in_dir(root: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn extract_zip_file(archive: &Path, dest: &Path) -> Result<(), String> {
+    const MAX_ZIP_ENTRIES: usize = 1024;
+    const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
     let file = File::open(archive).map_err(|e| format!("Failed opening zip: {e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Zip archive exceeds maximum entry count ({} > {MAX_ZIP_ENTRIES})",
+            zip.len()
+        ));
+    }
+    let mut total_bytes: u64 = 0;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name() else {
             continue;
         };
@@ -1608,8 +1668,32 @@ fn extract_zip_file(archive: &Path, dest: &Path) -> Result<(), String> {
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
+            let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+            let limit = MAX_ENTRY_BYTES.min(remaining);
             let mut writer = File::create(&out).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut writer).map_err(|e| e.to_string())?;
+            let mut limited = entry.take(limit.saturating_add(1));
+            let written = match std::io::copy(&mut limited, &mut writer) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&out);
+                    return Err(e.to_string());
+                }
+            };
+            if written > limit {
+                drop(writer);
+                let _ = fs::remove_file(&out);
+                if written > MAX_ENTRY_BYTES {
+                    return Err(format!(
+                        "Zip entry {} exceeds maximum size ({MAX_ENTRY_BYTES} bytes)",
+                        out.display()
+                    ));
+                }
+                return Err(format!(
+                    "Zip archive exceeds maximum total extracted size ({MAX_TOTAL_BYTES} bytes)"
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(written);
         }
     }
     Ok(())
@@ -2991,7 +3075,7 @@ async fn launch_llama_server(
     })
     .await
     .unwrap_or_default();
-    let supports_flag = |flag: &str| help_text.is_empty() || help_text.contains(flag);
+    let supports_flag = |flag: &str| !help_text.is_empty() && help_text.contains(flag);
 
     let mut cmd = Command::new(bin_path);
     cmd.env_remove("LLAMA_API_KEY")
@@ -3298,14 +3382,40 @@ async fn launch_llama_server(
 
     state.status = "running".into();
     save_server_state(&state)?;
-    let mut child = child_guard.disarm();
+    let child = child_guard.disarm();
 
     // Reap the detached child when it eventually exits so it never becomes a zombie inside Studio.
-    let _ = std::thread::Builder::new()
+    let reaper_child = Arc::new(std::sync::Mutex::new(Some(child)));
+    let thread_child = Arc::clone(&reaper_child);
+    if let Err(err) = std::thread::Builder::new()
         .name("llama-server-reaper".into())
         .spawn(move || {
-            let _ = child.wait();
-        });
+            let child = thread_child
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(mut child) = child {
+                let _ = child.wait();
+            }
+        })
+    {
+        eprintln!(
+            "Failed spawning llama-server reaper thread ({err}); terminating managed server pid {}",
+            state.pid
+        );
+        if let Some(mut child) = reaper_child
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            kill_and_reap_child(&mut child);
+        }
+        remove_server_state();
+        remove_server_key();
+        return Err(format!(
+            "Failed spawning llama-server reaper thread: {err}"
+        ));
+    }
 
     on_progress(PullProgress {
         phase: "ready".into(),

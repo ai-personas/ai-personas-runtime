@@ -212,6 +212,33 @@ fn canonical_workspace_dir(workspace_root: &Path, relative: &str) -> Option<Path
     (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some(canonical)
 }
 
+/// Resolve a planned subdirectory path strictly inside `workspace_root` even before it is
+/// created on disk, refusing any existing symlink/reparse point or non-directory component.
+fn planned_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option<PathBuf> {
+    let mut current = workspace_root.to_path_buf();
+    for &part in components {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    return None;
+                }
+                let canonical = crate::platform::canonicalize(&current).ok()?;
+                if !canonical.is_dir() || !canonical.starts_with(workspace_root) {
+                    return None;
+                }
+                current = canonical;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(current)
+}
+
 /// Create and open a nested directory strictly inside `workspace_root` using
 /// descriptor-anchored `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
 /// Refuses symlinks at any component so workspace symlinks can never redirect
@@ -943,14 +970,15 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<TruncatedText> {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
-    /// Executable name on PATH (including workspace tool dirs in workspace mode) or path; arguments are literal (not shell syntax).
+    /// Single executable name on PATH (e.g. "bash", "python3", "ffmpeg") or executable file path — NEVER a full command line with spaces/flags/pipes. Put flags/paths in `arguments` (or use program:"bash", arguments:["-c", "..."]).
     pub program: String,
-    /// `workspace` runs in the shared project (edits persist; wires workspace-installed tools, venv, libs, and local install prefixes); `scratch` (default) runs isolated with exact staged files only.
+    /// IMPORTANT: defaults to "scratch" (isolated temp dir WITHOUT shared workspace files, .venv, or .local packages). Pass "workspace" for shared project work, file access, and installing/using workspace tools or Python packages.
     #[serde(default, skip_serializing_if = "Directory::is_scratch")]
     pub directory: Directory,
     /// Receiving check in fresh scratch with exact issued files only; do not combine with files, stdin, stdin_text, or directory:workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiving: Option<Receiving>,
+    /// Literal CLI arguments (flags, subcommands, file paths, or ["-c", "..."] for bash/sh). Do NOT put CLI args/paths in `program` or `stdin_text`.
     #[serde(default)]
     pub arguments: Vec<String>,
     /// Relative paths mapped to exact asset revisions or byte objects (workspace mode never overwrites differing files).
@@ -965,7 +993,7 @@ pub struct Run {
     /// Exact asset revision or byte object for stdin.
     #[serde(default)]
     pub stdin: Option<String>,
-    /// Inline UTF-8 text for stdin when `stdin` is omitted (e.g. scripts via `python3 -`).
+    /// Inline UTF-8 text piped to stdin when `stdin` is omitted (e.g. script source for `python3 -` or piped text data). NEVER pass CLI flags or file paths here — put those in `arguments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_text: Option<String>,
     /// Streams to include inline as UTF-8 text (capped at 24 KiB head+tail; full stream is always retained as an object).
@@ -999,7 +1027,215 @@ pub enum Stream {
     Stderr,
 }
 
+fn has_shell_operator(program: &str) -> bool {
+    program.contains("&&")
+        || program.contains("||")
+        || program.contains('|')
+        || program.contains(';')
+}
+
+fn is_path_like(program: &str) -> bool {
+    program.contains('/') || (cfg!(windows) && program.contains('\\'))
+}
+
+/// Whether `program` is a whole command line (shell operators, or an executable followed by
+/// whitespace-separated arguments) rather than an executable name or a path that merely
+/// contains spaces. A path-like first word only counts as an executable when it names an
+/// existing file (resolved against `cwd`, or only when absolute while `cwd` is unknown), so
+/// legitimate executable paths containing spaces are never misreported as command lines.
+fn program_looks_like_command_line(program: &str, cwd: Option<&Path>) -> bool {
+    if has_shell_operator(program) {
+        return true;
+    }
+    let mut words = program.split_whitespace();
+    let (Some(head), Some(_)) = (words.next(), words.next()) else {
+        return false;
+    };
+    if !is_path_like(head) {
+        return true;
+    }
+    let head = Path::new(head);
+    match cwd {
+        Some(cwd) => cwd.join(head).is_file(),
+        None => head.is_absolute() && head.is_file(),
+    }
+}
+
+fn shell_command_program_error(program: &str, arguments: &[String]) -> String {
+    const MAX_ECHO: usize = 160;
+    const MAX_EXAMPLE: usize = 4096;
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| format!("{text:?}"));
+    let trimmed = program.trim();
+    let got = if trimmed.len() > MAX_ECHO {
+        let end = utf8_floor_boundary(trimmed, MAX_ECHO);
+        quoted(&format!("{}...", &trimmed[..end]))
+    } else {
+        quoted(trimmed)
+    };
+    let script = if trimmed.len() <= MAX_EXAMPLE {
+        quoted(trimmed)
+    } else {
+        quoted("<your full command line>")
+    };
+    let split_example = (!has_shell_operator(trimmed)
+        && !trimmed.contains(['\'', '"', '`', '$', '>', '<', '\\', '&', '\n', '\r']))
+    .then(|| {
+        let mut words = trimmed.split_whitespace();
+        let exe = words.next()?;
+        let args: Vec<&str> = words.chain(arguments.iter().map(String::as_str)).collect();
+        if args.is_empty() || trimmed.len() > MAX_EXAMPLE {
+            return None;
+        }
+        Some(format!(
+            r#"{{"program": {}, "arguments": {}}}"#,
+            quoted(exe),
+            serde_json::to_string(&args).ok()?
+        ))
+    })
+    .flatten();
+    let shell_example = format!(r#"{{"program": "bash", "arguments": ["-c", {script}]}}"#);
+    let fold_note = if arguments.is_empty() || split_example.is_some() {
+        ""
+    } else {
+        " (fold your existing arguments into that command string)"
+    };
+    match split_example {
+        Some(example) => format!(
+            r#"program must be a single executable name (like "bash" or "python3") or an executable file path, not a full command line (got {got}). Put flags/paths in "arguments", e.g. {example}, or run it as a shell command with {shell_example}."#
+        ),
+        None => format!(
+            r#"program must be a single executable name (like "bash" or "python3") or an executable file path, not a full command line (got {got}). Run it as a shell command with {shell_example}{fold_note}, or put the executable in "program" and each flag/path in "arguments"."#
+        ),
+    }
+}
+
+fn output_diagnostic_sample(bytes: &[u8]) -> String {
+    const MAX_HALF: usize = 8 * 1024;
+    if bytes.len() <= MAX_HALF * 2 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let head = String::from_utf8_lossy(&bytes[..MAX_HALF]);
+    let tail = String::from_utf8_lossy(&bytes[bytes.len() - MAX_HALF..]);
+    format!("{head}\n{tail}")
+}
+
+fn build_failure_hint(
+    input: &Run,
+    project: &Path,
+    shared_directory: &Path,
+    process_started: bool,
+    exit: Option<i32>,
+    error: Option<&str>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Option<String> {
+    let failed_exit = process_started && exit.is_some_and(|code| code != 0);
+    let mut hints = Vec::new();
+    let combined = if failed_exit {
+        format!(
+            "{}\n{}",
+            output_diagnostic_sample(stderr),
+            output_diagnostic_sample(stdout)
+        )
+    } else {
+        String::new()
+    };
+    let combined_lower = if failed_exit {
+        combined.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+
+    if input.directory == Directory::Scratch && input.receiving.is_none() {
+        let scratch_launch_miss =
+            !process_started && error.is_some_and(|msg| msg.contains("was not found"));
+        let scratch_runtime_miss = failed_exit
+            && (combined.contains("ModuleNotFoundError")
+                || combined.contains("FileNotFoundError")
+                || combined.contains("No module named")
+                || combined_lower.contains("no such file")
+                || combined_lower.contains("command not found"));
+        if scratch_launch_miss || scratch_runtime_miss {
+            hints.push(
+                "Command ran in isolated 'scratch' directory (without shared workspace files or workspace .local packages). Pass directory: \"workspace\" to access project files and installed packages.".to_owned(),
+            );
+        }
+    }
+
+    if failed_exit && input.arguments.is_empty() {
+        if let Some(raw_stdin) = input.stdin_text.as_deref() {
+            let trimmed = raw_stdin.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r') {
+                let matches_file = !trimmed.contains('\0')
+                    && (project.join(trimmed).is_file()
+                        || shared_directory.join(trimmed).is_file());
+                let is_short_line = trimmed.len() <= 200;
+                if is_short_line || matches_file {
+                    let has_usage_error = combined_lower.contains("usage:")
+                        || combined_lower.contains("required:")
+                        || combined_lower.contains("arguments are required")
+                        || combined_lower.contains("missing operand")
+                        || combined_lower.contains("missing file operand");
+                    let has_name_error = combined.contains("NameError")
+                        && (matches_file || !trimmed.contains(['(', ')', '=', ';', '{', '}']));
+                    if has_usage_error || has_name_error {
+                        let snippet = if trimmed.len() > 80 {
+                            let end = utf8_floor_boundary(trimmed, 80);
+                            format!("{}...", &trimmed[..end])
+                        } else {
+                            trimmed.to_owned()
+                        };
+                        let suggested_args = if trimmed.len() <= 80
+                            && !matches_file
+                            && !trimmed.contains(['\'', '"'])
+                            && trimmed.chars().any(char::is_whitespace)
+                        {
+                            let tokens: Vec<&str> = snippet.split_whitespace().collect();
+                            serde_json::to_string(&tokens).unwrap_or_else(|_| {
+                                let q = serde_json::to_string(&snippet)
+                                    .unwrap_or_else(|_| format!("{snippet:?}"));
+                                format!("[{q}]")
+                            })
+                        } else {
+                            let q = serde_json::to_string(&snippet)
+                                .unwrap_or_else(|_| format!("{snippet:?}"));
+                            format!("[{q}]")
+                        };
+                        hints.push(format!(
+                            "You passed '{snippet}' via stdin_text with empty arguments. CLI file paths/flags must be passed in \"arguments\": {suggested_args}, not stdin_text."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    (!hints.is_empty()).then(|| hints.join(" "))
+}
+
 impl Run {
+    pub(in crate::neural) fn validate_program(&self) -> Result<()> {
+        if self.program.trim().is_empty() || self.program.contains('\0') {
+            return Err(failure("Name the local executable to run"));
+        }
+        // Workspace-relative paths cannot be resolved before launch; `launch::executable`
+        // repeats this check against the actual working directory once the program is not found.
+        let existing_absolute_path = {
+            let path = Path::new(&self.program);
+            path.is_absolute() && path.exists()
+        };
+        if self.arguments.is_empty()
+            && !existing_absolute_path
+            && program_looks_like_command_line(&self.program, None)
+        {
+            return Err(failure(shell_command_program_error(
+                &self.program,
+                &self.arguments,
+            )));
+        }
+        Ok(())
+    }
+
     pub(in crate::neural) fn project_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
         if let Some(subject) = &self.receiving {
             if self.directory != Directory::Scratch
@@ -1021,9 +1257,7 @@ impl Run {
     }
 
     pub(crate) fn validated_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
-        if self.program.trim().is_empty() || self.program.contains('\0') {
-            return Err(failure("Name the local executable to run"));
-        }
+        self.validate_program()?;
         if self.timeout_seconds == Some(0) {
             return Err(failure(
                 "Choose a positive timeout_seconds or omit the deadline",
@@ -1424,6 +1658,7 @@ pub(crate) fn run(
         if let Ok(workspace_root) = crate::platform::canonicalize(project) {
             let usable_venv = canonical_workspace_dir(&workspace_root, ".venv")
                 .filter(|venv_dir| is_usable_venv(venv_dir));
+            let workspace_writable = is_dir_writable(&workspace_root);
 
             let mut bin_paths = Vec::new();
             let mut seen_bins = BTreeSet::new();
@@ -1431,7 +1666,21 @@ pub(crate) fn run(
                 if matches!(rel, ".venv/bin" | ".venv/Scripts") && usable_venv.is_none() {
                     continue;
                 }
-                if let Some(dir) = canonical_workspace_dir(&workspace_root, rel) {
+                let dir = canonical_workspace_dir(&workspace_root, rel).or_else(|| {
+                    if !workspace_writable {
+                        return None;
+                    }
+                    match rel {
+                        ".local/bin" => {
+                            planned_workspace_subdir(&workspace_root, &[".local", "bin"])
+                        }
+                        ".local/Scripts" if cfg!(windows) => {
+                            planned_workspace_subdir(&workspace_root, &[".local", "Scripts"])
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(dir) = dir {
                     if seen_bins.insert(dir.clone()) {
                         bin_paths.push(dir);
                     }
@@ -1492,7 +1741,7 @@ pub(crate) fn run(
             let pkgconfig_dirs = collect_workspace_pkgconfig_dirs(&workspace_root, &lib_paths);
             prepend_env_paths(&mut environment, "PKG_CONFIG_PATH", &pkgconfig_dirs);
 
-            if is_dir_writable(&workspace_root) {
+            if workspace_writable {
                 set_env_var_default(
                     &mut environment,
                     "PIP_CACHE_DIR",
@@ -1600,6 +1849,7 @@ pub(crate) fn run(
         staged?;
         let mut command = launch::prepare(
             &input.program,
+            &input.arguments,
             project,
             &environment,
             launcher.as_deref(),
@@ -1716,6 +1966,16 @@ pub(crate) fn run(
         .iter()
         .filter(|p| !outputs.contains_key(p))
         .collect();
+    let hint = build_failure_hint(
+        &input,
+        project,
+        shared_directory,
+        process_started,
+        exit,
+        error.as_deref(),
+        &stdout,
+        &stderr,
+    );
     workspace.transaction(|db| {
         let outputs = outputs.iter().map(|(name, bytes)| Ok((name, store_output_bytes(db, bytes)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1728,6 +1988,9 @@ pub(crate) fn run(
             "error":error,"outputs":outputs,"missing_outputs":missing,"file_errors":file_errors,
             "stdout":stream(db,&stdout)?,"stderr":stream(db,&stderr)?,"started":started,"finished":now(),
             "outputs_complete":missing.is_empty(),"success":ok && missing.is_empty()});
+        if let Some(hint) = &hint {
+            body["hint"] = json!(hint);
+        }
         if let Some(text) = &input.stdin_text {
             if input.stdin.is_none() {
                 body["stdin_text"] = store_output_bytes(db, text.as_bytes())?;

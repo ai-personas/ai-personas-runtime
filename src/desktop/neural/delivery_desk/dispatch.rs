@@ -25,7 +25,6 @@ impl App {
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                theme::glyph(ui, Icon::Files, ink);
                 eyebrow(ui, "Dispatch slips");
                 status_pill(
                     ui,
@@ -133,13 +132,15 @@ impl App {
                 let recipient = s(slip, "recipient");
                 ui.add(
                     egui::Label::new(
-                        RichText::new(if recipient.is_empty() {
-                            "Unnamed recipient"
-                        } else {
-                            recipient
-                        })
-                        .size(19.0_f32)
-                        .strong(),
+                        design::semibold(
+                            if recipient.is_empty() {
+                                "Unnamed recipient"
+                            } else {
+                                recipient
+                            },
+                            19.0_f32,
+                        )
+                        .color(colors.text),
                     )
                     .wrap(),
                 );
@@ -148,7 +149,7 @@ impl App {
                 if instructions.is_empty() {
                     ui.weak("No recipient instructions recorded.");
                 } else {
-                    ui.add(egui::Label::new(instructions).wrap());
+                    document::message_markdown(ui, instructions);
                 }
                 ui.add_space(6.0_f32);
                 if ui
@@ -261,14 +262,15 @@ impl App {
                                                             );
                                                             ui.add(
                                                                 egui::Label::new(
-                                                                    RichText::new(basename)
-                                                                        .size(13.0_f32)
-                                                                        .strong()
-                                                                        .color(if is_selected {
-                                                                            colors.text
-                                                                        } else {
-                                                                            colors.accent
-                                                                        }),
+                                                                    design::semibold(
+                                                                        basename,
+                                                                        13.0_f32,
+                                                                    )
+                                                                    .color(if is_selected {
+                                                                        colors.text
+                                                                    } else {
+                                                                        colors.ink(colors.accent)
+                                                                    }),
                                                                 )
                                                                 .truncate()
                                                                 .selectable(false),

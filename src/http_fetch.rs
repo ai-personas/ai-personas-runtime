@@ -15,7 +15,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub fn client_revision() -> String {
     let mut bytes = include_bytes!("http_fetch.rs").to_vec();
     bytes.extend_from_slice(include_bytes!("../Cargo.toml"));
-    bytes.extend_from_slice(include_bytes!("../Cargo.lock"));
+    bytes.extend_from_slice(crate::computation::CARGO_LOCK.as_bytes());
     crate::store::sha256_bytes(&bytes)
 }
 

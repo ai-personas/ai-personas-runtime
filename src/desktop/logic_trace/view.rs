@@ -56,10 +56,11 @@ fn compact_tab(ui: &mut Ui, active: bool, label: &str, p: theme::Palette) -> egu
     } else {
         p.muted
     };
-    let mut rt = RichText::new(label).size(12.0_f32).color(fg);
-    if active {
-        rt = rt.strong();
-    }
+    let rt = if active {
+        design::semibold(label, 12.0_f32).color(fg)
+    } else {
+        design::medium(label, 12.0_f32).color(fg)
+    };
     ui.add(
         egui::Button::new(rt)
             .small()
@@ -77,7 +78,7 @@ fn compact_tab(ui: &mut Ui, active: bool, label: &str, p: theme::Palette) -> egu
 
 fn bit_color(p: theme::Palette, bg: Color32, class: BitClass, bus_slot: usize) -> Color32 {
     match class {
-        BitClass::Unrecorded => p.muted.gamma_multiply(0.65_f32),
+        BitClass::Unrecorded => p.ink_on(p.muted, bg),
         BitClass::Unknown => p.ink_on(Color32::from_rgb(232, 102, 96), bg),
         BitClass::HighZ => p.ink_on(Color32::from_rgb(232, 178, 72), bg),
         BitClass::Zero => p.ink_on(Color32::from_rgb(84, 176, 152), bg),
@@ -111,9 +112,12 @@ fn nice_tick_step(span: f64, max_ticks: usize) -> f64 {
 }
 
 fn pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::monospace(11.0_f32), color);
+    let ink = p.ink_on(color, p.plinth);
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0_f32, theme::font_mono_bold()),
+        ink,
+    );
     let size = egui::vec2(galley.size().x + 12.0_f32, 18.0_f32);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -129,7 +133,7 @@ fn pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) -> egui::Res
             rect.left() + 6.0_f32,
             rect.center().y - galley.size().y * 0.5_f32,
         );
-        painter.galley(text_pos, galley, color);
+        painter.galley(text_pos, galley, ink);
     }
     resp
 }
@@ -255,15 +259,7 @@ impl View {
 
     pub(in super::super) fn show(&mut self, ui: &mut Ui, trace: &Trace, name: &str) {
         self.sync_trace(trace);
-        if ui.available_height() < 320. {
-            egui::ScrollArea::vertical()
-                .id_salt("vcd-short")
-                .show(ui, |ui| {
-                    self.body(ui, trace, name);
-                });
-        } else {
-            self.body(ui, trace, name);
-        }
+        self.body(ui, trace, name);
     }
 
     fn body(&mut self, ui: &mut Ui, trace: &Trace, name: &str) {
@@ -338,7 +334,7 @@ impl View {
             let render_copy = |ui: &mut Ui, copy_timing: &mut bool, copy_source: &mut bool| {
                 let resp = ui
                     .add(
-                        egui::Button::new(RichText::new("Copy").size(12.0_f32).color(p.text))
+                        egui::Button::new(design::medium("Copy", 12.0_f32).color(p.text))
                             .small()
                             .frame_when_inactive(false)
                             .corner_radius(4),
@@ -408,14 +404,14 @@ impl View {
                     } else {
                         p.muted
                     };
+                    let radix_rt = if active {
+                        design::mono_bold(r.label(), 11.5_f32).color(fg)
+                    } else {
+                        RichText::new(r.label()).monospace().size(11.5_f32).color(fg)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(r.label())
-                                    .monospace()
-                                    .size(11.5_f32)
-                                    .color(fg),
-                            )
+                            egui::Button::new(radix_rt)
                             .small()
                             .fill(fill)
                             .stroke(if active {
@@ -442,13 +438,14 @@ impl View {
 
                 if *tab == Tab::Waveform {
                     let tree_lbl = if *tree_hidden { "▸ Tree" } else { "▾ Tree" };
+                    let tree_rt = if *tree_hidden {
+                        design::medium(tree_lbl, 11.5_f32).color(p.muted)
+                    } else {
+                        design::semibold(tree_lbl, 11.5_f32).color(p.text)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(tree_lbl)
-                                    .size(11.5_f32)
-                                    .color(if *tree_hidden { p.muted } else { p.text }),
-                            )
+                            egui::Button::new(tree_rt)
                             .small()
                             .frame_when_inactive(false)
                             .corner_radius(4),
@@ -518,9 +515,14 @@ impl View {
                     } else {
                         p.text
                     };
+                    let ref_rt = if has_ref {
+                        design::semibold("Ref", 11.5_f32).color(ref_fg)
+                    } else {
+                        design::medium("Ref", 11.5_f32).color(ref_fg)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Ref").size(11.5_f32).color(ref_fg))
+                            egui::Button::new(ref_rt)
                                 .small()
                                 .fill(ref_fill)
                                 .frame_when_inactive(has_ref)
@@ -597,9 +599,14 @@ impl View {
                     } else {
                         p.text
                     };
+                    let ref_rt = if has_ref {
+                        design::semibold("Ref", 11.5_f32).color(ref_fg)
+                    } else {
+                        design::medium("Ref", 11.5_f32).color(ref_fg)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Ref").size(11.5_f32).color(ref_fg))
+                            egui::Button::new(ref_rt)
                                 .small()
                                 .fill(ref_fill)
                                 .frame_when_inactive(has_ref)
@@ -768,10 +775,12 @@ impl View {
         let p = theme::palette(ui);
         let cur_tick = self.active_tick(trace);
 
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let bottom_reserve = safe.bottom_right_height.max(0.0_f32);
         let avail = ui.available_size();
         let total_w = avail.x.max(200.0_f32);
         let show_tree = !self.tree_hidden && total_w >= 460.0_f32;
-        let body_h = avail.y.clamp(240.0_f32, 1600.0_f32);
+        let body_h = (avail.y - bottom_reserve).clamp(80.0_f32, 1600.0_f32);
         let tree_w = if show_tree {
             220.0_f32.min((total_w * 0.34_f32).max(175.0_f32))
         } else {
@@ -814,6 +823,9 @@ impl View {
                 );
             },
         );
+        if bottom_reserve > 0.0_f32 {
+            ui.add_space(bottom_reserve);
+        }
     }
 
     fn signal_tree(&mut self, ui: &mut Ui, trace: &Trace, cur_tick: u64) {
@@ -926,9 +938,7 @@ impl View {
                             |ui| {
                                 let arrow = if collapsed { "▸" } else { "▾" };
                                 let btn = egui::Button::new(
-                                    RichText::new(format!("{arrow} {display_scope}"))
-                                        .size(12.0_f32)
-                                        .strong()
+                                    design::semibold(format!("{arrow} {display_scope}"), 12.0_f32)
                                         .color(p.text),
                                 )
                                 .frame(false)
@@ -1149,11 +1159,7 @@ impl View {
                 |ui| {
                     ui.label(RichText::new("Cursor").size(11.0_f32).color(p.muted));
                     ui.label(
-                        RichText::new(trace.time(latest_tick.into()))
-                            .monospace()
-                            .size(11.5_f32)
-                            .strong()
-                            .color(p.accent),
+                        design::mono_bold(trace.time(latest_tick.into()), 11.5_f32).color(p.accent),
                     );
                     if let Some(rt) = self.ref_tick {
                         ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
@@ -1169,10 +1175,7 @@ impl View {
                         let dt_col = p.ink_on(p.amber, p.header);
                         ui.label(RichText::new("Δt").size(11.0_f32).color(p.muted));
                         ui.label(
-                            RichText::new(trace.time_delta(rt, latest_tick))
-                                .monospace()
-                                .size(11.5_f32)
-                                .strong()
+                            design::mono_bold(trace.time_delta(rt, latest_tick), 11.5_f32)
                                 .color(dt_col),
                         );
                     }
@@ -1525,8 +1528,16 @@ impl View {
                 egui::pos2(gutter_rect.left() + 8.0_f32, row_top + 11.0_f32),
                 egui::Align2::LEFT_CENTER,
                 short_value(&title, title_max),
-                FontId::monospace(11.5_f32),
-                if is_selected { p.accent } else { p.text },
+                if is_selected {
+                    FontId::new(11.5_f32, theme::font_mono_bold())
+                } else {
+                    FontId::monospace(11.5_f32)
+                },
+                if is_selected {
+                    p.ink_on(p.accent, row_bg)
+                } else {
+                    p.text
+                },
             );
 
             let raw_at_cur = trace.state_at_tick(d.signal, latest_tick);
@@ -1544,7 +1555,7 @@ impl View {
                 egui::Align2::CENTER_CENTER,
                 "×",
                 FontId::proportional(12.0_f32),
-                p.muted.gamma_multiply(0.75_f32),
+                p.ink_on(p.muted, row_bg),
             );
 
             // Waveform rendering for this signal across [view_start, view_end].
@@ -1905,11 +1916,7 @@ impl View {
                     |ui| {
                         ui.label(RichText::new("Cursor").size(11.0_f32).color(p.muted));
                         ui.label(
-                            RichText::new(trace.time(r.tick.into()))
-                                .monospace()
-                                .size(12.0_f32)
-                                .strong()
-                                .color(p.accent),
+                            design::mono_bold(trace.time(r.tick.into()), 12.0_f32).color(p.accent),
                         );
                         ui.label(
                             RichText::new(format!("#{}", self.cursor + 1))
@@ -1940,11 +1947,11 @@ impl View {
                                 trace.assignment(a)
                             );
                             ui.label(
-                                RichText::new(format!("Δt {}", trace.interval(a, self.cursor)))
-                                    .monospace()
-                                    .size(11.5_f32)
-                                    .strong()
-                                    .color(p.ink(p.amber)),
+                                design::mono_bold(
+                                    format!("Δt {}", trace.interval(a, self.cursor)),
+                                    11.5_f32,
+                                )
+                                .color(p.ink(p.amber)),
                             )
                             .on_hover_text(tip);
                         } else {
@@ -2004,9 +2011,11 @@ impl View {
                 });
             });
 
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let bottom_reserve = safe.bottom_right_height.max(0.0_f32);
         let mut area = egui::ScrollArea::vertical()
             .id_salt("vcd-rows")
-            .max_height(ui.available_height().clamp(160.0_f32, 1600.0_f32))
+            .max_height((ui.available_height() - bottom_reserve).clamp(80.0_f32, 1600.0_f32))
             .auto_shrink([false, false]);
         if cursor_changed {
             area = area.vertical_scroll_offset(
@@ -2092,6 +2101,9 @@ impl View {
                 }
             }
         });
+        if bottom_reserve > 0.0_f32 {
+            ui.add_space(bottom_reserve);
+        }
     }
 
     fn signals_view(&mut self, ui: &mut Ui, trace: &Trace) {
@@ -2151,10 +2163,12 @@ impl View {
                 });
             });
 
+        let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+        let bottom_reserve = safe.bottom_right_height.max(0.0_f32);
         let row_h = 24.0_f32;
         egui::ScrollArea::vertical()
             .id_salt("vcd-signals")
-            .max_height(ui.available_height().clamp(160.0_f32, 1600.0_f32))
+            .max_height((ui.available_height() - bottom_reserve).clamp(80.0_f32, 1600.0_f32))
             .auto_shrink([false, false])
             .show_rows(ui, row_h, filtered.len(), |ui, rows| {
                 for slot in rows {
@@ -2226,5 +2240,8 @@ impl View {
                     resp.on_hover_text(details);
                 }
             });
+        if bottom_reserve > 0.0_f32 {
+            ui.add_space(bottom_reserve);
+        }
     }
 }

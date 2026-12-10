@@ -8,6 +8,10 @@ use crate::provider as p;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const CLEANUP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RpcError {
@@ -135,10 +139,16 @@ fn cleanup_child_group(child: &mut std::process::Child, pgid: i32) -> Result<(),
         }
         Err(_) => uncertain = true,
     }
+    let deadline = std::time::Instant::now() + CLEANUP_WAIT_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) => {}
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    uncertain = true;
+                    break;
+                }
+            }
             Err(_) => { uncertain = true; break; }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -153,7 +163,17 @@ impl ProcessJsonRpcPeer {
         // SAFETY: fd is an owned nonblocking pipe; chunk is writable.
         let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
         if n > 0 {
-            if let Some(output) = output { output.extend_from_slice(&chunk[..n as usize]); }
+            if let Some(output) = output {
+                let slice = &chunk[..n as usize];
+                if output
+                    .len()
+                    .checked_add(slice.len())
+                    .is_none_or(|len| len > MAX_RPC_LINE_BYTES.saturating_add(PROCESS_READ_CHUNK))
+                {
+                    return Err(RpcError::MalformedFrame);
+                }
+                output.extend_from_slice(slice);
+            }
             return Ok(false);
         }
         if n == 0 { return Ok(true); }
@@ -164,14 +184,14 @@ impl ProcessJsonRpcPeer {
         }
     }
 
-    fn poll_io(&mut self, writing: bool) -> Result<(), RpcError> {
+    fn poll_io(&mut self, writing: bool, deadline: std::time::Instant) -> Result<(), RpcError> {
         use std::os::fd::AsRawFd;
         if self.cancellation.as_ref().is_some_and(p::Cancellation::is_cancelled)
             || (self.cleanup_deadline.is_none() && crate::process_control::signal().is_some())
         {
             return Err(RpcError::Cancelled);
         }
-        if self.cleanup_deadline.is_some_and(|deadline|std::time::Instant::now() >= deadline) {
+        if std::time::Instant::now() >= deadline {
             return Err(RpcError::Transport);
         }
         let mut fds = [
@@ -202,6 +222,9 @@ impl ProcessJsonRpcPeer {
     fn write_all(&mut self, frame: &[u8]) -> Result<(), RpcError> {
         use std::os::fd::AsRawFd;
         if frame.is_empty() || !frame.ends_with(b"\n") { return Err(RpcError::MalformedFrame); }
+        let deadline = self
+            .cleanup_deadline
+            .unwrap_or_else(|| std::time::Instant::now() + RPC_READ_TIMEOUT);
         let mut offset = 0;
         while offset < frame.len() {
             // SAFETY: stdin is owned and nonblocking; frame is readable.
@@ -211,7 +234,7 @@ impl ProcessJsonRpcPeer {
             match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
                 #[allow(unreachable_patterns)]
-                Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => self.poll_io(true)?,
+                Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => self.poll_io(true, deadline)?,
                 _ => return Err(RpcError::Transport),
             }
         }
@@ -219,12 +242,21 @@ impl ProcessJsonRpcPeer {
     }
 
     fn read_line(&mut self) -> Result<Vec<u8>, RpcError> {
+        let deadline = self
+            .cleanup_deadline
+            .unwrap_or_else(|| std::time::Instant::now() + RPC_READ_TIMEOUT);
         loop {
             if let Some(end) = self.stdout_buffer.iter().position(|byte| *byte == b'\n') {
+                if end >= MAX_RPC_LINE_BYTES {
+                    return Err(RpcError::MalformedFrame);
+                }
                 return Ok(self.stdout_buffer.drain(..=end).collect());
             }
+            if self.stdout_buffer.len() >= MAX_RPC_LINE_BYTES {
+                return Err(RpcError::MalformedFrame);
+            }
             if self.stdout_eof { return Err(RpcError::Transport); }
-            self.poll_io(false)?;
+            self.poll_io(false, deadline)?;
         }
     }
 
@@ -330,8 +362,19 @@ impl ProcessJsonRpcPeer {
         self.closed = true;
         self.stdin.take();
         crate::platform::kill_process_tree(&mut self.child);
-        self.child.wait().map_err(|_| RpcError::CleanupFailure)?;
-        Ok(())
+        let deadline = std::time::Instant::now() + CLEANUP_WAIT_TIMEOUT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(RpcError::CleanupFailure);
+                    }
+                }
+                Err(_) => return Err(RpcError::CleanupFailure),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -355,8 +398,14 @@ impl JsonRpcPeer for ProcessJsonRpcPeer {
     }
 
     fn read_frame(&mut self) -> Result<Vec<u8>, RpcError> {
+        let deadline = self
+            .cleanup_deadline
+            .unwrap_or_else(|| std::time::Instant::now() + RPC_READ_TIMEOUT);
         loop {
             self.check_cancelled()?;
+            if std::time::Instant::now() >= deadline {
+                return Err(RpcError::Transport);
+            }
             match self.lines.recv_timeout(Duration::from_millis(20)) {
                 Ok(result) => return result,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -397,7 +446,12 @@ impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             crate::platform::kill_process_tree(&mut child);
-            let _ = child.wait();
+            let deadline = std::time::Instant::now() + CLEANUP_WAIT_TIMEOUT;
+            while matches!(child.try_wait(), Ok(None))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             return Err(RpcError::Transport);
         };
         std::thread::spawn(move || {
@@ -407,11 +461,16 @@ impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
         let (tx, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
+            let limit = (MAX_RPC_LINE_BYTES as u64).saturating_add(1);
             loop {
                 let mut line = Vec::new();
-                match reader.read_until(b'\n', &mut line) {
+                match reader.by_ref().take(limit).read_until(b'\n', &mut line) {
                     Ok(0) => break,
                     Ok(_) => {
+                        if line.len() > MAX_RPC_LINE_BYTES {
+                            let _ = tx.send(Err(RpcError::MalformedFrame));
+                            break;
+                        }
                         if tx.send(Ok(line)).is_err() {
                             break;
                         }

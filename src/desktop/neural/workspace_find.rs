@@ -201,85 +201,16 @@ impl Finder {
                 ui.set_width(modal_w);
                 ui.spacing_mut().item_spacing.y = if tight { 4.0_f32 } else { 7.0_f32 };
 
-                // Precision Studio Palette Header
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0_f32;
-                    let (emblem_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(22.0_f32, 22.0_f32),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(emblem_rect, 5, p.plinth);
-                    ui.painter().rect_stroke(
-                        emblem_rect,
-                        5,
-                        Stroke::new(0.85_f32, p.accent.gamma_multiply(0.45_f32)),
-                        egui::StrokeKind::Inside,
-                    );
-                    theme::paint_icon(
-                        ui.painter(),
-                        emblem_rect.shrink(4.5_f32),
-                        Icon::Search,
-                        p.accent,
-                    );
-                    if tight {
-                        ui.label(RichText::new("Find").strong().size(15.0_f32).color(p.text));
-                    } else {
-                        ui.label(design::safe_display("Find in workspace", 23.0_f32, p.text));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        let close_btn = egui::Button::new(
-                            RichText::new("Esc")
-                                .monospace()
-                                .size(10.5_f32)
-                                .color(p.muted),
-                        )
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.75_f32, p.border))
-                        .corner_radius(4)
-                        .small();
-                        if ui
-                            .add(close_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Close search palette (Esc)")
-                            .clicked()
-                        {
-                            ui.close();
-                        }
-                        if !tight {
-                            let cmd_key = if cfg!(target_os = "macos") {
-                                "⌘K"
-                            } else {
-                                "Ctrl+K"
-                            };
-                            let cmd_btn = egui::Button::new(
-                                RichText::new(format!("{cmd_key} Commands"))
-                                    .size(11.0_f32)
-                                    .color(p.muted),
-                            )
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.75_f32, p.hairline))
-                            .corner_radius(4)
-                            .small();
-                            if ui
-                                .add(cmd_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!(
-                                    "Switch to Command & Jump Palette ({cmd_key})"
-                                ))
-                                .clicked()
-                            {
-                                switch_to_commands = true;
-                            }
-                        }
-                    });
-                });
-
-                // Framed Precision Search Plate with inline Clear button
+                // Spotlight-style top bar: single search plate with ⌘K Commands trigger and single Esc button
                 let has_query = !self.query.is_empty();
                 let mut cleared_query = false;
+                let mut close_clicked = false;
                 let input_has_focus = ctx.memory(|m| m.has_focus(field_id));
                 let mut field_response: Option<egui::Response> = None;
+                let input_font_sz = if tight { 13.5_f32 } else { 15.0_f32 };
+                let bar_h = ui
+                    .fonts_mut(|f| f.row_height(&FontId::proportional(input_font_sz)))
+                    .max(ui.spacing().interact_size.y);
                 egui::Frame::new()
                     .fill(p.field)
                     .stroke(Stroke::new(
@@ -289,47 +220,130 @@ impl Finder {
                     .corner_radius(7)
                     .inner_margin(egui::Margin::symmetric(9, 5))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            let (icon_r, _) = ui.allocate_exact_size(
-                                egui::vec2(14.0_f32, 14.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            theme::paint_icon(
-                                ui.painter(),
-                                icon_r,
-                                Icon::Search,
-                                if input_has_focus { p.accent } else { p.muted },
-                            );
-                            let clear_reserve = if has_query { 24.0_f32 } else { 0.0_f32 };
-                            let edit_w = (ui.available_width() - clear_reserve).max(40.0_f32);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.query)
-                                    .id(field_id)
-                                    .frame(false)
-                                    .hint_text("Name, filename, format, reference or #event number…")
-                                    .desired_width(edit_w),
-                            );
-                            field_response = Some(resp);
-                            if has_query
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("×")
-                                                .monospace()
-                                                .size(13.0_f32)
-                                                .color(p.muted),
-                                        )
-                                        .frame(false),
-                                    )
+                        let inner_w = ui.available_width().max(40.0_f32);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, bar_h),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                let close_btn = egui::Button::new(
+                                    RichText::new("Esc")
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                )
+                                .fill(p.panel)
+                                .stroke(Stroke::new(0.75_f32, p.border))
+                                .corner_radius(4)
+                                .small();
+                                if ui
+                                    .add(close_btn)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Clear search query")
+                                    .on_hover_text("Close search palette (Esc)")
                                     .clicked()
-                            {
-                                cleared_query = true;
-                            }
-                        });
+                                {
+                                    close_clicked = true;
+                                }
+                                if !tight {
+                                    let cmd_key = if cfg!(target_os = "macos") {
+                                        "⌘K"
+                                    } else {
+                                        "Ctrl+K"
+                                    };
+                                    let clicked = ui
+                                        .scope(|ui| {
+                                            let w = &mut ui.visuals_mut().widgets;
+                                            w.inactive.fg_stroke = Stroke::new(1.0_f32, p.muted);
+                                            w.hovered.weak_bg_fill = p.hover;
+                                            w.hovered.bg_fill = p.hover;
+                                            w.hovered.bg_stroke = Stroke::NONE;
+                                            w.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
+                                            w.active.weak_bg_fill = p.selection;
+                                            w.active.bg_fill = p.selection;
+                                            w.active.bg_stroke = Stroke::NONE;
+                                            w.active.fg_stroke = Stroke::new(1.0_f32, p.text);
+                                            ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(format!("{cmd_key} Commands"))
+                                                        .size(11.0_f32),
+                                                )
+                                                .frame_when_inactive(false)
+                                                .corner_radius(4)
+                                                .small()
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "Switch to Command & Jump Palette ({cmd_key})"
+                                            ))
+                                            .clicked()
+                                        })
+                                        .inner;
+                                    if clicked {
+                                        switch_to_commands = true;
+                                    }
+                                }
+                                if has_query {
+                                    let (clear_rect, clear_resp) = ui.allocate_exact_size(
+                                        egui::vec2(18.0_f32, 18.0_f32),
+                                        egui::Sense::click(),
+                                    );
+                                    let clear_resp = clear_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Clear search query");
+                                    if clear_resp.hovered() || clear_resp.has_focus() {
+                                        ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
+                                    }
+                                    theme::paint_icon(
+                                        ui.painter(),
+                                        clear_rect.shrink(4.0_f32),
+                                        Icon::Close,
+                                        if clear_resp.hovered() {
+                                            p.text
+                                        } else {
+                                            p.muted
+                                        },
+                                    );
+                                    if clear_resp.clicked() {
+                                        cleared_query = true;
+                                    }
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                        let (icon_r, _) = ui.allocate_exact_size(
+                                            egui::vec2(15.0_f32, 15.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        theme::paint_icon(
+                                            ui.painter(),
+                                            icon_r,
+                                            Icon::Search,
+                                            if input_has_focus { p.accent } else { p.muted },
+                                        );
+                                        let edit_w = ui.available_width().max(40.0_f32);
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.query)
+                                                .id(field_id)
+                                                .frame(false)
+                                                .font(FontId::proportional(input_font_sz))
+                                                .hint_text(if tight {
+                                                    "Find in workspace…"
+                                                } else {
+                                                    "Find in workspace — name, file, format, or #event…"
+                                                })
+                                                .desired_width(edit_w),
+                                        );
+                                        field_response = Some(resp);
+                                    },
+                                );
+                            },
+                        );
                     });
+                if close_clicked {
+                    ui.close();
+                }
                 let field = field_response.expect("search input rendered");
                 if cleared_query {
                     self.query.clear();
@@ -479,7 +493,7 @@ impl Finder {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0_f32;
                                     ui.label(
-                                        RichText::new(
+                                        design::semibold(
                                             if app.snapshot.status.is_null()
                                                 && app.error.is_some()
                                             {
@@ -491,9 +505,8 @@ impl Finder {
                                             } else {
                                                 "No matching items"
                                             },
+                                            13.0_f32,
                                         )
-                                        .strong()
-                                        .size(13.0_f32)
                                         .color(p.text),
                                     );
                                     ui.label(
@@ -683,10 +696,9 @@ impl Finder {
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                keycap_hint(ui, "Esc", "Close");
+                                ui.spacing_mut().item_spacing.x = 8.0_f32;
                                 keycap_hint(ui, "Enter", "Open");
-                                if ui.available_width() >= 220.0_f32 {
+                                if ui.available_width() >= 180.0_f32 {
                                     keycap_hint(ui, "Tab", "Filter");
                                 }
                                 keycap_hint(ui, "↑ ↓", "Select");
@@ -709,7 +721,6 @@ impl Finder {
                             ui.spacing_mut().item_spacing.x = 8.0_f32;
                             keycap_hint(ui, "↑ ↓", "Select");
                             keycap_hint(ui, "Enter", "Open");
-                            keycap_hint(ui, "Esc", "Close");
                         });
                     }
                 }
@@ -777,125 +788,152 @@ impl Finder {
                 });
         } else {
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 3.0_f32);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    // ALL category chip with live total count
-                    let all_active = self.kind.is_none();
-                    let all_fill = if all_active {
-                        p.panel
-                            .lerp_to_gamma(p.accent, if dark { 0.16_f32 } else { 0.12_f32 })
-                    } else {
-                        p.field
-                    };
-                    let all_label_col =
-                        p.ink_on(if all_active { p.text } else { p.muted }, all_fill);
-                    let all_count_col =
-                        p.ink_on(if all_active { p.accent } else { p.muted }, all_fill);
-                    let mut all_job = egui::text::LayoutJob::default();
-                    all_job.append(
-                        "All",
-                        0.0_f32,
-                        egui::TextFormat::simple(FontId::proportional(12.0_f32), all_label_col),
-                    );
-                    all_job.append(
-                        &format!(" {}", self.all_count),
-                        0.0_f32,
-                        egui::TextFormat::simple(FontId::monospace(10.5_f32), all_count_col),
-                    );
-                    let all_stroke = Stroke::new(
-                        if all_active { 1.2_f32 } else { 0.75_f32 },
-                        if all_active {
-                            p.ink_on(p.accent, all_fill)
+                    let render_tab = |ui: &mut Ui,
+                                      label: &str,
+                                      count: usize,
+                                      active: bool,
+                                      accent: Color32,
+                                      tint_label: bool,
+                                      tooltip: String|
+                     -> bool {
+                        let empty = count == 0 && !active;
+                        let active_fill = p.panel.lerp_to_gamma(
+                            accent,
+                            if dark { 0.18_f32 } else { 0.12_f32 },
+                        );
+                        let label_text = if active {
+                            design::semibold(label, 12.0_f32)
                         } else {
-                            p.border
-                        },
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(all_job)
-                                .fill(all_fill)
-                                .stroke(all_stroke)
-                                .corner_radius(6)
-                                .small(),
+                            design::medium(label, 12.0_f32)
+                        };
+                        let label_g = egui::WidgetText::from(label_text).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let count_g = egui::WidgetText::from(
+                            RichText::new(count.to_string()).monospace().size(11.0_f32),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!(
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let pad_x = 8.0_f32;
+                        let pad_y = 3.5_f32;
+                        let gap = 5.0_f32;
+                        let total_w =
+                            (pad_x * 2.0_f32 + label_g.size().x + gap + count_g.size().x).ceil();
+                        let total_h = (label_g.size().y.max(count_g.size().y) + pad_y * 2.0_f32)
+                            .max(22.0_f32)
+                            .ceil();
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(total_w, total_h),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let fill = if active {
+                            active_fill
+                        } else if hovered {
+                            p.hover.gamma_multiply(0.65_f32)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, 6.0_f32, fill);
+                        }
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                6.0_f32,
+                                Stroke::new(1.1_f32, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let surface = if fill == Color32::TRANSPARENT {
+                            p.panel
+                        } else {
+                            fill
+                        };
+                        let label_col = if active {
+                            if tint_label {
+                                p.ink_on(accent, active_fill)
+                            } else {
+                                p.ink_on(p.text, active_fill)
+                            }
+                        } else if hovered {
+                            p.ink_on(p.text, surface)
+                        } else if empty {
+                            p.muted_subtle()
+                        } else {
+                            p.muted
+                        };
+                        let count_col = if active {
+                            p.ink_on(accent, active_fill)
+                        } else if hovered {
+                            p.ink_on(p.muted, surface)
+                        } else {
+                            p.muted_subtle()
+                        };
+                        let label_x = rect.left() + pad_x;
+                        let label_w = label_g.size().x;
+                        let label_h = label_g.size().y;
+                        let count_h = count_g.size().y;
+                        ui.painter().galley(
+                            egui::pos2(label_x, rect.center().y - label_h * 0.5_f32),
+                            label_g,
+                            label_col,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(label_x + label_w + gap, rect.center().y - count_h * 0.5_f32),
+                            count_g,
+                            count_col,
+                        );
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                active,
+                                format!("{label} ({count})"),
+                            )
+                        });
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tooltip)
+                            .clicked()
+                    };
+
+                    if render_tab(
+                        ui,
+                        "All",
+                        self.all_count,
+                        self.kind.is_none(),
+                        p.accent,
+                        false,
+                        format!(
                             "Show all {} across every category",
                             counted(self.all_count as u64, "match", "matches")
-                        ))
-                        .clicked()
-                    {
+                        ),
+                    ) {
                         self.kind = None;
                     }
 
-                    // Category chips with live hit counts
                     for (idx, &kind) in Kind::FILTERS.iter().enumerate() {
                         let count = self.kind_counts[idx];
                         let active = self.kind == Some(kind);
-                        let accent = kind.accent();
-                        let empty = count == 0 && !active;
-
-                        let fill = if active {
-                            p.panel
-                                .lerp_to_gamma(accent, if dark { 0.18_f32 } else { 0.13_f32 })
+                        let tip = if active {
+                            format!("Showing {} · Click to show all categories", kind.filter())
                         } else {
-                            p.field
+                            format!(
+                                "Filter to {} ({})",
+                                kind.filter(),
+                                counted(count as u64, "match", "matches")
+                            )
                         };
-                        let ink = p.ink_on(accent, fill);
-                        let label_color = if active {
-                            p.ink_on(p.text, fill)
-                        } else if empty {
-                            p.ink_on(p.muted, fill)
-                        } else {
-                            ink
-                        };
-                        let count_color = if active {
-                            ink
-                        } else {
-                            p.ink_on(p.muted, fill)
-                        };
-
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            kind.filter(),
-                            0.0_f32,
-                            egui::TextFormat::simple(FontId::proportional(12.0_f32), label_color),
-                        );
-                        job.append(
-                            &format!(" {count}"),
-                            0.0_f32,
-                            egui::TextFormat::simple(FontId::monospace(10.5_f32), count_color),
-                        );
-                        let stroke = Stroke::new(
-                            if active { 1.2_f32 } else { 0.75_f32 },
-                            if active {
-                                ink
-                            } else if empty {
-                                p.border.gamma_multiply(0.55_f32)
-                            } else {
-                                ink.gamma_multiply(0.40_f32)
-                            },
-                        );
-                        let chip = egui::Button::new(job)
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(6)
-                            .small();
-                        if ui
-                            .add(chip)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(if active {
-                                format!("Showing {} · Click to show all categories", kind.filter())
-                            } else {
-                                format!(
-                                    "Filter to {} ({})",
-                                    kind.filter(),
-                                    counted(count as u64, "match", "matches")
-                                )
-                            })
-                            .clicked()
-                        {
+                        if render_tab(ui, kind.filter(), count, active, kind.accent(), true, tip) {
                             self.kind = if active { None } else { Some(kind) };
                         }
                     }
@@ -1111,7 +1149,7 @@ fn render_result_row(
         .map(|spec| {
             let galley = ui
                 .painter()
-                .layout_no_wrap(spec.text, FontId::monospace(10.5_f32), spec.fg);
+                .layout_no_wrap(spec.text, FontId::monospace(11.0_f32), spec.fg);
             (galley, spec.fg, spec.bg, spec.border)
         })
         .collect();
@@ -1246,10 +1284,9 @@ fn render_result_row(
                     Stroke::new(0.85_f32, ink.gamma_multiply(0.48_f32)),
                     egui::StrokeKind::Inside,
                 );
-                let font_sz = if ext_code.len() >= 4 { 10.0_f32 } else { 10.5_f32 };
                 let g = ui.painter().layout_no_wrap(
                     ext_code.clone(),
-                    FontId::monospace(font_sz),
+                    FontId::new(11.0_f32, theme::font_mono_bold()),
                     ink,
                 );
                 ui.painter().galley(

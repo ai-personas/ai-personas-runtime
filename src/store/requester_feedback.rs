@@ -16,6 +16,9 @@ impl Store {
         F: FnOnce(StoredObject, StoredObject, &RuntimeInspection<'_, '_>)
             -> std::result::Result<(T, Vec<Change>), E>,
     {
+        if let Some(owner) = owner {
+            self.verify_owner(owner)?;
+        }
         self.transaction(|work| {
             let runtime = work.required("object", RUNTIME_CONTROL_STATE_ID)?;
             let launch = work.required("object", "runtime-launch-v1")?;

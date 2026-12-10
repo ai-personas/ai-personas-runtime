@@ -3,7 +3,7 @@
 //! on the monitor thread from each workspace refresh, so the UI thread only
 //! paints an `Arc<StageModel>` and stays at 0 Hz while the workspace is quiet.
 use super::super::{
-    data::{self, HydrationState},
+    data::{self, HydrationState, SharedVec},
     s, title, widgets,
 };
 use crate::desktop::design;
@@ -22,51 +22,6 @@ use std::{
 fn standard_contract() -> &'static FeatureContract {
     static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
     CONTRACT.get_or_init(FeatureContract::standard)
-}
-
-/// Cheaply cloneable (`O(1)` `Arc`) read-only vector wrapper preserving
-/// `Deref<Target = Vec<T>>` and `&SharedVec<T>: IntoIterator` so callers can
-/// iterate or index without deep-cloning record tables on stream-only ticks.
-#[derive(Debug)]
-pub(crate) struct SharedVec<T>(Arc<Vec<T>>);
-
-impl<T> SharedVec<T> {
-    fn from_vec(v: Vec<T>) -> Self {
-        Self(Arc::new(v))
-    }
-}
-
-impl<T> Clone for SharedVec<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<T> Default for SharedVec<T> {
-    fn default() -> Self {
-        Self(Arc::new(Vec::new()))
-    }
-}
-
-impl<T> std::ops::Deref for SharedVec<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T> AsRef<[T]> for SharedVec<T> {
-    fn as_ref(&self) -> &[T] {
-        self.0.as_slice()
-    }
-}
-
-impl<'a, T> IntoIterator for &'a SharedVec<T> {
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
 }
 
 const TIMELINE_COALESCE_CHUNK_MAX: usize = 256;
@@ -324,11 +279,8 @@ pub(crate) struct PeerLink {
     pub count: u32,
     pub last_seq: i64,
     pub last_snippet: Option<String>,
-    #[allow(dead_code)]
     pub sent_count: u32,
-    #[allow(dead_code)]
     pub recv_count: u32,
-    #[allow(dead_code)]
     pub last_outbound: Option<String>,
 }
 
@@ -389,14 +341,11 @@ pub(crate) struct PersonaNow {
     /// Tool or program in flight.
     pub tool: Option<String>,
     /// Target file path, command, or resource for the active tool effect.
-    #[allow(dead_code)]
     pub tool_target: Option<String>,
     /// `true` when the active tool effect is queued (`outbox.state == "pending"`).
-    #[allow(dead_code)]
     pub tool_queued: bool,
     /// Rich human-readable detail for the active live phase (e.g. `"Appraising context"`,
     /// `"Running workspace.write · inverter.kicad_pcb"`, `"Streaming response"`).
-    #[allow(dead_code)]
     pub active_phase_detail: Option<String>,
     /// Last 3 non-bookkeeping tool names executed by this persona (oldest → newest).
     pub recent_tools: Vec<String>,
@@ -426,21 +375,13 @@ pub(crate) struct PersonaNow {
     pub radar_base: Vec<(String, f32)>,
     /// `"Contextual"`, `"Baseline"`, or `"Pending"`.
     pub eval_basis: String,
-    /// Latest event this persona authored.
-    #[allow(dead_code)]
-    pub last_seq: Option<i64>,
-    /// Unix timestamp of that event.
+    /// Unix timestamp of the latest event this persona authored.
     pub last_created: Option<i64>,
     /// Summary of that event.
     pub last_line: Option<String>,
-    /// Number of events authored (turn activity).
-    #[allow(dead_code)]
-    pub events: usize,
     /// Precomputed optical-astrolabe sigil specification (built off-thread).
-    #[allow(dead_code)]
     pub sigil: design::PersonaSigilSpec,
     /// Precomputed OKLCH persona identity color (built off-thread).
-    #[allow(dead_code)]
     pub color: egui::Color32,
 }
 
@@ -461,7 +402,6 @@ pub(crate) struct OutcomeNode {
 }
 
 /// Standing summary of one current agreement edition attached to a work.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct AgreementSummary {
     pub reference: String,
@@ -476,7 +416,6 @@ pub(crate) struct AgreementSummary {
     pub status: ai_personas::neural::agreements::Status,
 }
 
-#[allow(dead_code)]
 impl AgreementSummary {
     pub(crate) fn is_withdrawn(&self) -> bool {
         self.status == ai_personas::neural::agreements::Status::Withdrawn
@@ -496,35 +435,25 @@ pub(crate) struct WorkNode {
     pub title: String,
     /// Full original need.
     pub need: String,
-    /// `task` or `social`.
-    #[allow(dead_code)]
-    pub kind: String,
     /// `open` or `dissolved`.
     pub phase: String,
     /// Exact brief edition, `work:<id>@<revision>`.
     pub brief: String,
-    #[allow(dead_code)]
-    pub requester: String,
     pub members: Vec<String>,
     /// Outcome editions for this work.
     pub outcomes: Vec<String>,
     /// Delivery editions for this work, newest first.
     pub deliveries: Vec<String>,
     /// Standing head agreements for this work, current brief first.
-    #[allow(dead_code)]
     pub agreements: Vec<AgreementSummary>,
     pub deliveries_verified: usize,
     pub deliveries_issues: usize,
     pub deliveries_accepted: usize,
     pub outcomes_complete: usize,
-    #[allow(dead_code)]
     pub outcomes_active: usize,
     pub open_requests: usize,
-    #[allow(dead_code)]
     pub events: usize,
     pub last_seq: Option<i64>,
-    #[allow(dead_code)]
-    pub last_created: Option<i64>,
 }
 
 impl WorkNode {
@@ -576,42 +505,17 @@ pub(crate) struct DeliveryNode {
     pub checks_passed: usize,
     pub checks_failed: usize,
     pub checks_list: Vec<DeliveryCheck>,
-    #[allow(dead_code)]
     pub peer_supported: usize,
-    #[allow(dead_code)]
     pub peer_concern: usize,
-    #[allow(dead_code)]
     pub peer_inconclusive: usize,
     pub issued_seq: Option<i64>,
     pub issued_created: Option<i64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum EdgeKind {
-    /// persona → work (accepted participation).
-    Participates,
-    /// persona → persona / user, user → persona (messages, replies, briefs).
-    Message,
-    /// persona → persona handoff record.
-    Handoff,
-    /// persona → delivery (owner).
-    Owns,
-    /// work → delivery.
-    Delivers,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Edge {
     pub from: Node,
     pub to: Node,
-    #[allow(dead_code)]
-    pub kind: EdgeKind,
-    #[allow(dead_code)]
-    pub count: u32,
-    #[allow(dead_code)]
-    pub last_seq: i64,
-    #[allow(dead_code)]
-    pub latest_snippet: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -679,10 +583,8 @@ pub(crate) struct Entry {
     /// Delivery editions, outcomes, and personas this event points at.
     pub links: Vec<Node>,
     /// Workspace or asset path produced/touched by a tool result, if any.
-    #[allow(dead_code)]
     pub file_path: Option<String>,
     /// Immutable asset or object handle (`asset:...` or `object:...`) for live linking.
-    #[allow(dead_code)]
     pub file_reference: Option<String>,
     /// True for internal `persona.*` bookkeeping tool results.
     quiet_tool: bool,
@@ -747,17 +649,9 @@ pub(crate) struct StageModel {
     /// Bumps on every rebuild; kept for backwards compatibility with existing caches.
     pub generation: u64,
     /// Bumps ONLY when new events are appended or prepended to `timeline`.
-    #[allow(dead_code)]
     pub timeline_generation: u64,
     /// Bumps ONLY when a fresh DB snapshot is ingested.
-    #[allow(dead_code)]
     pub records_generation: u64,
-    /// Bumps on stream-only ticks (`snapshot == None`).
-    #[allow(dead_code)]
-    pub stream_generation: u64,
-    #[allow(dead_code)]
-    pub cursor: i64,
-    #[allow(dead_code)]
     pub hydration: HydrationState,
     pub personas: Vec<PersonaNow>,
     /// Open works first, then most recent activity.
@@ -768,28 +662,20 @@ pub(crate) struct StageModel {
     pub deliveries: SharedVec<DeliveryNode>,
     pub edges: SharedVec<Edge>,
     pub needs: SharedVec<Need>,
-    #[allow(dead_code)]
-    pub urgent_need_count: usize,
     pub unreviewed_partial_count: usize,
     /// Whole workspace timeline, oldest first.
     pub timeline: Arc<Timeline>,
     /// Seqs of newest 6 non-quiet `EntryKind::Dialogue` entries (newest first).
-    #[allow(dead_code)]
     pub recent_dialogue: Arc<Vec<i64>>,
     /// Seqs of newest 6 non-quiet `EntryKind::Dialogue` entries per work (newest first).
-    #[allow(dead_code)]
     pub recent_dialogue_by_work: Arc<BTreeMap<String, Vec<i64>>>,
     /// Seqs of newest 32 non-quiet entries touching each persona (newest first).
-    #[allow(dead_code)]
     pub recent_by_persona: Arc<BTreeMap<String, Vec<i64>>>,
     /// Seqs of newest 32 non-quiet entries per work (newest first).
-    #[allow(dead_code)]
     pub recent_by_work: Arc<BTreeMap<String, Vec<i64>>>,
     /// Seqs of newest 32 non-quiet entries touching each delivery (newest first).
-    #[allow(dead_code)]
     pub recent_by_delivery: Arc<BTreeMap<String, Vec<i64>>>,
     /// Seqs of newest 32 non-quiet entries touching each outcome (newest first).
-    #[allow(dead_code)]
     pub recent_by_outcome: Arc<BTreeMap<String, Vec<i64>>>,
     pub pulse: Pulse,
     /// Active workspace connection route label when unanimous or primary (e.g. `"Local LLM"`).
@@ -1842,26 +1728,23 @@ struct WorkEventAcc {
     loaded_count: usize,
     seeded_count: usize,
     max_seq: Option<i64>,
-    max_created: Option<i64>,
 }
 
 impl WorkEventAcc {
-    fn seed(&mut self, count: usize, max_seq: i64, max_created: i64) {
+    fn seed(&mut self, count: usize, max_seq: i64) {
         self.seeded_count = self.seeded_count.max(count);
         if self.max_seq.is_none_or(|cur| max_seq > cur) {
             self.max_seq = Some(max_seq);
-            self.max_created = Some(max_created);
         }
     }
 
-    fn observe(&mut self, seq: i64, created: i64, seed_cursor: Option<i64>) {
+    fn observe(&mut self, seq: i64, seed_cursor: Option<i64>) {
         self.loaded_count += 1;
         if seed_cursor.is_some_and(|sc| seq > sc) {
             self.seeded_count += 1;
         }
         if self.max_seq.is_none_or(|cur| seq > cur) {
             self.max_seq = Some(seq);
-            self.max_created = Some(created);
         }
     }
 
@@ -1876,8 +1759,6 @@ impl WorkEventAcc {
 
 #[derive(Clone, Debug, Default)]
 struct AuthoredAcc {
-    loaded_count: usize,
-    seeded_count: usize,
     max_seq: Option<i64>,
     max_created: Option<i64>,
     latest_summary_seq: Option<i64>,
@@ -1885,19 +1766,14 @@ struct AuthoredAcc {
 }
 
 impl AuthoredAcc {
-    fn seed(&mut self, count: usize, max_seq: i64, max_created: i64) {
-        self.seeded_count = self.seeded_count.max(count);
+    fn seed(&mut self, max_seq: i64, max_created: i64) {
         if self.max_seq.is_none_or(|cur| max_seq > cur) {
             self.max_seq = Some(max_seq);
             self.max_created = Some(max_created);
         }
     }
 
-    fn observe(&mut self, seq: i64, created: i64, summary: &str, seed_cursor: Option<i64>) {
-        self.loaded_count += 1;
-        if seed_cursor.is_some_and(|sc| seq > sc) {
-            self.seeded_count += 1;
-        }
+    fn observe(&mut self, seq: i64, created: i64, summary: &str) {
         if self.max_seq.is_none_or(|cur| seq > cur) {
             self.max_seq = Some(seq);
             self.max_created = Some(created);
@@ -1905,14 +1781,6 @@ impl AuthoredAcc {
         if self.latest_summary_seq.is_none_or(|cur| seq > cur) {
             self.latest_summary_seq = Some(seq);
             self.latest_summary = Some(summary.to_owned());
-        }
-    }
-
-    fn count(&self, events_complete: bool) -> usize {
-        if events_complete {
-            self.loaded_count
-        } else {
-            self.loaded_count.max(self.seeded_count)
         }
     }
 }
@@ -2065,8 +1933,6 @@ pub(crate) struct Builder {
     generation: u64,
     timeline_generation: u64,
     records_generation: u64,
-    stream_generation: u64,
-    cursor: i64,
     hydration: HydrationState,
     seed_cursor: Option<i64>,
     timeline: Arc<Timeline>,
@@ -2111,7 +1977,6 @@ pub(crate) struct Builder {
     deliveries: SharedVec<DeliveryNode>,
     edges: SharedVec<Edge>,
     needs: SharedVec<Need>,
-    urgent_need_count: usize,
     unreviewed_partial_count: usize,
     paused_count: usize,
     open_works: BTreeSet<String>,
@@ -2182,7 +2047,6 @@ impl Builder {
             }
         } else {
             self.last_model = None;
-            self.stream_generation = self.stream_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
         let personas = self.personas(runner, streams);
@@ -2215,7 +2079,7 @@ impl Builder {
         }
         let workspace_route_label = derive_workspace_route_label(&personas);
         let has_rejection_loop = personas.iter().any(|p| p.consecutive_rejections >= 2);
-        let (needs, need_idx, urgent_need_count) = if has_rejection_loop {
+        let (needs, need_idx) = if has_rejection_loop {
             let mut merged: Vec<Need> = self.needs.iter().cloned().collect();
             for p in &personas {
                 if p.consecutive_rejections >= 2 {
@@ -2241,21 +2105,14 @@ impl Builder {
             for (i, n) in merged.iter().enumerate() {
                 idx.entry(n.reference.clone()).or_insert(i);
             }
-            let urgent_count = merged.iter().filter(|n| n.urgent).count();
-            (SharedVec::from_vec(merged), Arc::new(idx), urgent_count)
+            (SharedVec::from_vec(merged), Arc::new(idx))
         } else {
-            (
-                self.needs.clone(),
-                Arc::clone(&self.need_idx),
-                self.urgent_need_count,
-            )
+            (self.needs.clone(), Arc::clone(&self.need_idx))
         };
         let model = Arc::new(StageModel {
             generation: self.generation,
             timeline_generation: self.timeline_generation,
             records_generation: self.records_generation,
-            stream_generation: self.stream_generation,
-            cursor: self.cursor,
             hydration: self.hydration.clone(),
             personas,
             works: self.works.clone(),
@@ -2263,7 +2120,6 @@ impl Builder {
             deliveries: self.deliveries.clone(),
             edges: self.edges.clone(),
             needs,
-            urgent_need_count,
             unreviewed_partial_count: self.unreviewed_partial_count,
             timeline: Arc::clone(&self.timeline),
             recent_dialogue: Arc::clone(&self.recent_dialogue),
@@ -2382,12 +2238,12 @@ impl Builder {
         self.work_events
             .entry(entry.work.clone())
             .or_default()
-            .observe(seq, created, self.seed_cursor);
+            .observe(seq, self.seed_cursor);
         if !event["invocation"].is_null() && kind != "appraisal_selected" {
             self.authored
                 .entry(entry.actor.clone())
                 .or_default()
-                .observe(seq, created, &entry.summary, self.seed_cursor);
+                .observe(seq, created, &entry.summary);
         }
         if kind == "decision_rejected" && !target.is_empty() && target != "*" {
             let reason = event["body"]["reason"]
@@ -2741,17 +2597,17 @@ impl Builder {
                 self.seed_cursor
                     .map_or(snapshot.cursor, |c| c.max(snapshot.cursor)),
             );
-            for (work, &(count, max_seq, max_created)) in &seeds.work_agg {
+            for (work, &(count, max_seq, _)) in &seeds.work_agg {
                 self.work_events
                     .entry(work.clone())
                     .or_default()
-                    .seed(count, max_seq, max_created);
+                    .seed(count, max_seq);
             }
-            for (actor, &(count, max_seq, max_created)) in &seeds.actor_agg {
+            for (actor, &(_, max_seq, max_created)) in &seeds.actor_agg {
                 self.authored
                     .entry(actor.clone())
                     .or_default()
-                    .seed(count, max_seq, max_created);
+                    .seed(max_seq, max_created);
             }
             for event in &seeds.delivery_events {
                 let Some(seq) = event["event"].as_i64() else {
@@ -2839,7 +2695,6 @@ impl Builder {
 
     fn ingest_records(&mut self, snap: &data::Snapshot) {
         let status = &snap.status;
-        self.cursor = snap.cursor;
         let rows = |key: &str| status[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
         self.people = rows("personas")
             .iter()
@@ -3332,15 +3187,11 @@ impl Builder {
                         .then_with(|| lhs.title.cmp(&rhs.title))
                         .then_with(|| lhs.reference.cmp(&rhs.reference))
                 });
-                let (events, last_seq, last_created) = self
+                let (events, last_seq) = self
                     .work_events
                     .get(id)
-                    .map_or((0, None, None), |acc| {
-                        (
-                            acc.count(self.hydration.events_complete),
-                            acc.max_seq,
-                            acc.max_created,
-                        )
+                    .map_or((0, None), |acc| {
+                        (acc.count(self.hydration.events_complete), acc.max_seq)
                     });
                 let (work_outcomes, outcomes_complete, outcomes_active) =
                     outcomes_by_work.remove(id).unwrap_or_default();
@@ -3354,10 +3205,8 @@ impl Builder {
                     id: id.to_owned(),
                     title: short_title(need, kind),
                     need: need.to_owned(),
-                    kind: kind.to_owned(),
                     phase: s(b, "phase").to_owned(),
                     brief,
-                    requester: s(b, "requester").to_owned(),
                     members: work_members,
                     outcomes: work_outcomes,
                     deliveries: work_deliveries,
@@ -3370,7 +3219,6 @@ impl Builder {
                     open_requests: requests_by_work.get(id).copied().unwrap_or(0),
                     events,
                     last_seq,
-                    last_created,
                 })
             })
             .collect();
@@ -3401,23 +3249,13 @@ impl Builder {
                 edges.push(Edge {
                     from: Node::Persona(m.clone()),
                     to: Node::Work(w.id.clone()),
-                    kind: EdgeKind::Participates,
-                    count: 1,
-                    last_seq: w.last_seq.unwrap_or(0),
-                    latest_snippet: None,
                 });
             }
         }
-        for (key, &(count, last_seq)) in &self.talk {
-            let (from, to) = key;
-            let snippet = self.talk_snippet.get(key);
+        for (from, to) in self.talk.keys() {
             edges.push(Edge {
                 from: from.clone(),
                 to: to.clone(),
-                kind: EdgeKind::Message,
-                count,
-                last_seq,
-                latest_snippet: snippet.map(|(_, snip)| snip.clone()),
             });
         }
         for h in rows("handoffs") {
@@ -3427,38 +3265,21 @@ impl Builder {
                 edges.push(Edge {
                     from: Node::Persona(from.to_owned()),
                     to: Node::Persona(to.to_owned()),
-                    kind: EdgeKind::Handoff,
-                    count: 1,
-                    last_seq: 0,
-                    latest_snippet: b["reason"]
-                        .as_str()
-                        .filter(|r| !r.trim().is_empty())
-                        .map(|r| clip(r, 160)),
                 });
             }
         }
         for d in &deliveries {
-            let seq = d.issued_seq.unwrap_or(0);
             if !d.owner.is_empty() {
                 edges.push(Edge {
                     from: Node::Persona(d.owner.clone()),
                     to: Node::Delivery(d.reference.clone()),
-                    kind: EdgeKind::Owns,
-                    count: 1,
-                    last_seq: seq,
-                    latest_snippet: None,
                 });
             }
             edges.push(Edge {
                 from: Node::Work(d.work.clone()),
                 to: Node::Delivery(d.reference.clone()),
-                kind: EdgeKind::Delivers,
-                count: 1,
-                last_seq: seq,
-                latest_snippet: None,
             });
         }
-        self.urgent_need_count = needs.iter().filter(|n| n.urgent).count();
         self.unreviewed_partial_count = needs
             .iter()
             .filter(|n| n.kind == NeedKind::Review && !n.urgent)
@@ -4010,16 +3831,11 @@ impl Builder {
                         })
                     });
 
-                let (events, last_seq, last_created, last_line) = self
+                let (last_created, last_line) = self
                     .authored
                     .get(id)
-                    .map_or((0, None, None, None), |acc| {
-                        (
-                            acc.count(self.hydration.events_complete),
-                            acc.max_seq,
-                            acc.max_created,
-                            acc.latest_summary.clone(),
-                        )
+                    .map_or((None, None), |acc| {
+                        (acc.max_created, acc.latest_summary.clone())
                     });
                 let owned_outcomes = self
                     .outcomes_by_owner
@@ -4135,10 +3951,8 @@ impl Builder {
                     radar_live,
                     radar_base,
                     eval_basis,
-                    last_seq,
                     last_created,
                     last_line,
-                    events,
                     sigil,
                     color,
                 }

@@ -129,29 +129,46 @@ pub fn builtin_community_benchmarks_ref() -> &'static [HardwareBenchmarkProfile]
 pub fn cached_community_benchmarks() -> Arc<Vec<HardwareBenchmarkProfile>> {
     const STAT_TTL: Duration = Duration::from_secs(5);
     let cache_mutex = MERGED_PROFILES_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache_mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
     let path = custom_benchmarks_path();
     let now = Instant::now();
 
-    if let Some(entry) = guard.as_ref() {
-        if entry.custom_path == path && now.duration_since(entry.checked_at) < STAT_TTL {
-            return Arc::clone(&entry.profiles);
+    let cached_snapshot = {
+        let guard = cache_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.custom_path == path {
+                if now.duration_since(entry.checked_at) < STAT_TTL {
+                    return Arc::clone(&entry.profiles);
+                }
+                Some((entry.custom_sig, Arc::clone(&entry.profiles)))
+            } else {
+                None
+            }
+        } else {
+            None
         }
-    }
+    };
 
+    let checked_at = Instant::now();
     let sig = path.as_ref().and_then(|p| {
         fs::metadata(p)
             .ok()
             .map(|m| (m.modified().ok(), m.len()))
     });
 
-    if let Some(entry) = guard.as_mut() {
-        if entry.custom_path == path && entry.custom_sig == sig {
-            entry.checked_at = now;
-            return Arc::clone(&entry.profiles);
+    if let Some((cached_sig, cached_profiles)) = cached_snapshot {
+        if cached_sig == sig {
+            let mut guard = cache_mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.as_mut() {
+                if entry.custom_path == path && entry.custom_sig == sig {
+                    entry.checked_at = checked_at;
+                    return Arc::clone(&entry.profiles);
+                }
+            }
+            return cached_profiles;
         }
     }
 
@@ -171,8 +188,11 @@ pub fn cached_community_benchmarks() -> Arc<Vec<HardwareBenchmarkProfile>> {
     }
 
     let arc = Arc::new(profiles);
+    let mut guard = cache_mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(MergedBenchmarksCache {
-        checked_at: now,
+        checked_at,
         custom_path: path,
         custom_sig: sig,
         profiles: Arc::clone(&arc),

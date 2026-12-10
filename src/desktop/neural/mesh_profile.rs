@@ -113,14 +113,44 @@ impl Window {
         let mut visible = true;
         let mut command = None;
         let mut open = None;
-        egui::Window::new("Mesh line profile")
-            .id(egui::Id::new("studio-mesh-line"))
-            .open(&mut visible)
-            .default_width(660.0_f32)
-            .default_height(520.0_f32)
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let available = viewport.size().max(egui::vec2(260.0_f32, 180.0_f32));
+        let default_size = egui::vec2(660.0_f32, 520.0_f32).min(available);
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_id = egui::Id::new("studio-mesh-line-scrim");
+        let win_id = egui::Id::new("studio-mesh-line");
+        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let window_frame = egui::Frame::new()
+            .fill(pal.canvas)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(pal.elevated_shadow());
+        let win = egui::Window::new("Mesh line profile")
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(window_frame)
+            .default_size(default_size)
+            .default_pos(viewport.center() - default_size * 0.5_f32)
+            .min_size(egui::vec2(300.0_f32, 220.0_f32).min(available))
+            .max_size(available)
+            .constrain_to(viewport)
+            .resizable(true)
             .show(ctx, |ui| {
+                let p = theme::palette(ui);
+                if design::sheet_header_bar(ui, "Mesh line profile", None, true) {
+                    visible = false;
+                }
                 if let Some(path) = &self.member {
-                    ui.strong(path);
+                    ui.label(design::mono_bold(path, theme::MONO_TEXT).color(p.text));
                     ui.small("Member of this exact ZIP");
                 }
                 ui.monospace(&self.reference);
@@ -137,7 +167,15 @@ impl Window {
                     ui.horizontal_wrapped(|ui| {
                         ui.small("Model envelope");
                         for (axis, span) in ["X", "Y", "Z"].iter().zip(extent) {
-                            if let Some(value) = span.as_f64() { ui.strong(format!("{axis}  {}", number(value))); }
+                            if let Some(value) = span.as_f64() {
+                                ui.label(
+                                    design::mono_bold(
+                                        format!("{axis}  {}", number(value)),
+                                        theme::MONO_TEXT,
+                                    )
+                                    .color(p.text),
+                                );
+                            }
                         }
                         ui.small("model units");
                     });
@@ -145,7 +183,7 @@ impl Window {
                 let mut changed = false;
                 ui.add_enabled_ui(self.pending.is_none(), |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong("Measure along");
+                        ui.label(design::semibold("Measure along", 14.0_f32).color(p.text));
                         for (axis, label) in [(Axis::X, "X"), (Axis::Y, "Y"), (Axis::Z, "Z")] {
                             changed |= ui.selectable_value(&mut self.axis, Some(axis), label).changed();
                         }
@@ -187,7 +225,13 @@ impl Window {
                 let spans = profile["intervals"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let crossings = profile["crossings"].as_array().map(Vec::as_slice).unwrap_or_default();
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("{} surface crossings", crossings.len()));
+                    ui.label(
+                        design::semibold(
+                            format!("{} surface crossings", crossings.len()),
+                            14.5_f32,
+                        )
+                        .color(p.text),
+                    );
                     if ui.small_button("Open receipt").clicked() {
                         open = Some(s(result, "receipt").to_owned());
                     }
@@ -210,7 +254,10 @@ impl Window {
                 if let Some(span) = self.selected.and_then(|index| spans.get(index)) {
                     let region = super::title(s(span, "region"));
                     let length = number(span["length"].as_f64().unwrap_or_default());
-                    ui.strong(format!("{region} · {length} model units"));
+                    ui.label(
+                        design::semibold(format!("{region} · {length} model units"), 14.0_f32)
+                            .color(p.text),
+                    );
                 }
                 egui::ScrollArea::vertical().id_salt("mesh-profile-rows").auto_shrink([false,false]).show(ui, |ui| {
                     if spans.is_empty() {
@@ -222,7 +269,7 @@ impl Window {
                     }
                     egui::Grid::new("mesh-profile-table").striped(true).spacing([22.0_f32, 5.0_f32]).show(ui, |ui| {
                         for heading in ["Region", "From", "To", "Span"] {
-                            ui.strong(heading);
+                            ui.label(design::semibold(heading, 13.5_f32).color(p.text));
                         }
                         ui.end_row();
                         for (i, span) in spans.iter().enumerate() {
@@ -238,8 +285,28 @@ impl Window {
                     });
                 });
             });
+        if let Some(resp) = win {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(theme::ACCENT),
+                pal,
+                dark,
+            );
+        }
+        if visible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && (scrim.clicked()
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            visible = false;
+        }
         self.visible = visible && open.is_none();
-        if let Some(c) = command {
+        if let Some(c) = command.filter(|_| self.visible) {
             self.start(ctx, root, operator, c, Answer::Profile);
         }
         open

@@ -26,8 +26,13 @@ pub(super) fn identify(header: &[u8], ext: &str, file: &File) -> String {
     } else if header.get(4..8) == Some(b"ftyp") {
         match header.get(8..12) {
             Some(b"avif" | b"avis") => "avif",
-            Some(b"M4A ") => "m4a",
-            Some(b"heic" | b"heix" | b"mif1") => "heic",
+            Some(b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") => "heic",
+            Some(b"M4A " | b"M4B ") => "m4a",
+            Some(b"M4V ") => "m4v",
+            Some(b"qt  ") => "mov",
+            _ if ext == "m4a" => "m4a",
+            _ if ext == "m4v" => "m4v",
+            _ if ext == "mov" => "mov",
             _ => "mp4",
         }
     } else if header.get(257..262) == Some(b"ustar") {
@@ -71,6 +76,18 @@ pub(super) fn identify(header: &[u8], ext: &str, file: &File) -> String {
     .find(|(magic, _)| header.starts_with(magic))
     {
         kind
+    } else if header.len() >= 2
+        && header[0] == 0xff
+        && matches!(header[1], 0xfb | 0xf3 | 0xf2)
+        && (ext == "mp3" || generic(ext))
+    {
+        "mp3"
+    } else if header.len() >= 2
+        && header[0] == 0xff
+        && matches!(header[1], 0xf1 | 0xf9)
+        && ext == "aac"
+    {
+        "aac"
     } else {
         let start = header
             .strip_prefix(&[0xef, 0xbb, 0xbf])

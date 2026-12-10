@@ -590,12 +590,7 @@ fn paint_corner_chip(
     p: theme::Palette,
 ) {
     let max_text_w = (well_rect.width() - 28.0_f32).max(36.0_f32);
-    let galley = egui::WidgetText::from(
-        RichText::new(label)
-            .monospace()
-            .strong()
-            .size(10.0_f32),
-    )
+    let galley = egui::WidgetText::from(design::mono_bold(label, 10.0_f32))
     .into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -737,10 +732,7 @@ fn contact_sheet_card(
         .map_or(item.work.as_str(), |a| a.title.as_str());
     ui.add(
         egui::Label::new(
-            RichText::new(widgets::short_text(activity, 68))
-                .size(13.5_f32)
-                .strong()
-                .color(p.text),
+            design::semibold(widgets::short_text(activity, 68), 13.5_f32).color(p.text),
         )
         .truncate(),
     )
@@ -927,7 +919,6 @@ impl VisualHistory {
         }
 
         let p = theme::palette(ui);
-        design::section_header(ui, "Visual history", Some(label));
         ui.label(
             RichText::new(format!(
                 "Images supplied to {label}’s accepted decisions, in their original input order. Open a decision to read the judgment separately."

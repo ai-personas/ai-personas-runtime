@@ -19,8 +19,10 @@ impl ReportCache {
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
                 .and_then(|text| {
-                    let short = excerpt(text, 600);
-                    (short != text).then_some(short)
+                    text.chars()
+                        .nth(600)
+                        .is_some()
+                        .then(|| document::excerpt(text, 600))
                 })
         } else {
             None
@@ -240,7 +242,13 @@ impl App {
                                 card(ui).show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     if resume {
-                                        ui.strong("Decision request unavailable");
+                                        ui.label(
+                                            design::semibold(
+                                                "Decision request unavailable",
+                                                14.5_f32,
+                                            )
+                                            .color(pal.text),
+                                        );
                                     }
                                     ui.colored_label(ui.visuals().error_fg_color, error);
                                     ui.add_space(4.0_f32);
@@ -305,9 +313,8 @@ impl App {
                             ui.set_min_width(ui.available_width());
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("{heading} to {recipient}"))
-                                        .strong()
-                                        .size(18.5_f32),
+                                    design::semibold(format!("{heading} to {recipient}"), 18.5_f32)
+                                        .color(pal.text),
                                 )
                                 .wrap(),
                             );
@@ -342,7 +349,7 @@ impl App {
                                     if expanded {
                                         document::message_edition(
                                             ui,
-                                            ui.id().with("original"),
+                                            ui.id().with((event, "original")),
                                             text,
                                             false,
                                         );
@@ -357,7 +364,12 @@ impl App {
                                         ui.ctx().data_mut(|d| d.insert_temp(expand_id, !expanded));
                                     }
                                 } else {
-                                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                                    document::message_edition(
+                                        ui,
+                                        ui.id().with((event, "original")),
+                                        text,
+                                        false,
+                                    );
                                 }
                             }
                         });
@@ -429,7 +441,10 @@ impl App {
                                 );
                                 if let Some(state) = recipient_state {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.strong("Participation now");
+                                        ui.label(
+                                            design::semibold("Participation now", 14.0_f32)
+                                                .color(pal.text),
+                                        );
                                         review_choice = state.show(ui, can_review);
                                     });
                                 }
@@ -473,7 +488,10 @@ impl App {
                             ui.add_space(8.0_f32);
                             card(ui).show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.strong("Replies to this message");
+                                ui.label(
+                                    design::semibold("Replies to this message", 14.5_f32)
+                                        .color(pal.text),
+                                );
                                 let gaps = report["unverified_replies"]
                                     .as_array()
                                     .map(Vec::as_slice)
@@ -540,11 +558,17 @@ impl App {
                             ui.add_space(8.0_f32);
                             card(ui).show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.strong(if report["request"].is_string() {
-                                    "Returned files"
-                                } else {
-                                    "Attached files"
-                                });
+                                ui.label(
+                                    design::semibold(
+                                        if report["request"].is_string() {
+                                            "Returned files"
+                                        } else {
+                                            "Attached files"
+                                        },
+                                        14.5_f32,
+                                    )
+                                    .color(pal.text),
+                                );
                                 if elsewhere.is_object() {
                                     ui.weak(
                                         "File and page receipts below refer to the original activity.",
@@ -617,7 +641,13 @@ impl App {
                                                 ui.small("These exact bytes were staged after the message arrived.");
                                                 for run in runs {
                                                     ui.horizontal_wrapped(|ui| {
-                                                        ui.strong(s(run, "program"));
+                                                        ui.label(
+                                                            design::mono_bold(
+                                                                s(run, "program"),
+                                                                13.5_f32,
+                                                            )
+                                                            .color(pal.text),
+                                                        );
                                                         ui.monospace(s(run, "path"));
                                                         if run["process_started"] == false {
                                                             ui.weak("Did not start");
@@ -785,6 +815,7 @@ fn page_receipts(ui: &mut Ui, file: &Value, pages: &[Value], recipient: &str) ->
         ui.weak("No page render verified for this PDF.");
         return None;
     }
+    let p = theme::palette(ui);
     let supplied = pages.iter().filter(|p| p["supplied"].is_object()).count();
     let mut inspect = None;
     egui::CollapsingHeader::new(format!("PDF pages · {} rendered · {supplied} supplied", pages.len()))
@@ -793,12 +824,18 @@ fn page_receipts(ui: &mut Ui, file: &Value, pages: &[Value], recipient: &str) ->
             for page in pages {
                 ui.push_id(page["page"].as_u64(), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!("Page {} of {}", page["page"], page["page_count"]))
+                        ui.label(
+                            design::semibold(
+                                format!("Page {} of {}", page["page"], page["page_count"]),
+                                13.5_f32,
+                            )
+                            .color(p.text),
+                        )
                             .on_hover_text(format!("{}\n{}\n{}", s(file, "name"), s(page,"source_bytes"), s(page,"image")));
                         if page["supplied"].is_object() {
                             theme::badge(ui, "Page pixels supplied", TEAL);
                         } else {
-                            theme::badge(ui, "Page rendered", theme::palette(ui).muted);
+                            theme::badge(ui, "Page rendered", p.muted);
                         }
                     });
                     if let Some(decision) = page["supplied"]["decision"].as_str() {

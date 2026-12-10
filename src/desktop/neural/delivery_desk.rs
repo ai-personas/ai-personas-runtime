@@ -41,6 +41,35 @@ struct CitedReviewCache {
     index_by_ref: BTreeMap<String, usize>,
 }
 
+#[derive(Default)]
+struct AssetPathIndex {
+    populated: bool,
+    generation: u64,
+    cursor: i64,
+    assets_len: usize,
+    index_by_ref: std::collections::HashMap<String, usize>,
+}
+
+impl AssetPathIndex {
+    fn is_fresh(&self, generation: u64, cursor: i64, assets_len: usize) -> bool {
+        self.populated
+            && self.generation == generation
+            && self.cursor == cursor
+            && self.assets_len == assets_len
+    }
+}
+
+#[derive(Default)]
+struct ExplorerListCache {
+    populated: bool,
+    package: String,
+    file_count: usize,
+    directory: String,
+    query: String,
+    category: Option<ArtifactGroup>,
+    rows: Vec<ai_personas::library_folders::Entry>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct DeliveryModelStamp {
     delivery_ref: String,
@@ -88,6 +117,8 @@ pub(super) struct Desk {
     check_page: usize,
     updates: updates::Updates,
     cited_reviews: CitedReviewCache,
+    asset_index: AssetPathIndex,
+    explorer_cache: ExplorerListCache,
     origins: Option<origins::Window>,
     compare: Option<compare::Window>,
     lookup_return: Option<compare::Return>,
@@ -124,6 +155,8 @@ impl Default for Desk {
             check_page: 0,
             updates: updates::Updates::default(),
             cited_reviews: CitedReviewCache::default(),
+            asset_index: AssetPathIndex::default(),
+            explorer_cache: ExplorerListCache::default(),
             origins: None,
             compare: None,
             lookup_return: None,
@@ -148,11 +181,14 @@ impl Desk {
         Self { inline: Inline::new(gl), ..Self::default() }
     }
     pub(super) fn close_overlay(&mut self) { self.cam = None; }
+    pub(super) fn find_is_open(&self) -> bool { self.inline.find_is_open() }
     pub(super) fn release(&mut self) {
         self.close_overlay();
         self.inline.release();
         self.model_stamp = None;
         self.check_tally_cache = CheckTallyCache::default();
+        self.asset_index = AssetPathIndex::default();
+        self.explorer_cache = ExplorerListCache::default();
         self.updates = updates::Updates::default();
     }
 
@@ -221,7 +257,7 @@ impl Package {
     fn load(app: &App, record: &Value) -> Self {
         let reference = inbox::handle(record);
         let body = &record["body"];
-        let assets: BTreeMap<_, _> = app
+        let assets: std::collections::HashMap<&str, &Value> = app
             .snapshot
             .assets
             .iter()
@@ -331,7 +367,8 @@ pub(super) fn scope(body: &Value) -> (&str, egui::Color32) {
 }
 
 fn heading(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).size(18.0_f32).strong());
+    let p = theme::palette(ui);
+    ui.label(design::semibold(title, 18.0_f32).color(p.text));
 }
 
 fn panel(ui: &Ui) -> egui::Frame {
@@ -341,6 +378,20 @@ fn panel(ui: &Ui) -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, p.border))
         .inner_margin(13)
         .corner_radius(8)
+}
+
+/// Padded, horizontally centered empty-state card for the delivery page.
+fn centered_empty_card(ui: &mut Ui, title: &str, detail: &str) {
+    let avail = ui.available_size();
+    let card_w = (avail.x - 48.0_f32).clamp(240.0_f32, 480.0_f32).min(avail.x);
+    ui.add_space((avail.y * 0.16_f32).clamp(24.0_f32, 120.0_f32));
+    ui.horizontal(|ui| {
+        ui.add_space(((avail.x - card_w) * 0.5_f32).max(0.0_f32));
+        ui.vertical(|ui| {
+            ui.set_width(card_w);
+            design::state_card(ui, design::StateKind::Empty, title, detail, |_| {});
+        });
+    });
 }
 
 #[derive(PartialEq)]
@@ -450,93 +501,36 @@ fn classify_artifact(path: &str) -> FileTag {
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
-    match ext.as_str() {
-        "kicad_sch" | "kicad_sym" | "sch" => FileTag {
-            label: "SCH",
-            color: Color32::from_rgb(238, 178, 88),
-            group: ArtifactGroup::Schematic,
-        },
-        "cir" | "spice" | "sp" | "ckt" | "net" | "vcd" => FileTag {
-            label: "SIM",
-            color: Color32::from_rgb(104, 176, 232),
-            group: ArtifactGroup::Schematic,
-        },
-        "kicad_pcb" | "kicad_mod" | "pcb" | "kicad_pro" | "kicad_prl" => FileTag {
-            label: "PCB",
-            color: theme::ACCENT,
-            group: ArtifactGroup::Pcb,
-        },
-        "drl" | "xln" | "exc" => FileTag {
-            label: "DRL",
-            color: Color32::from_rgb(76, 194, 178),
-            group: ArtifactGroup::Cam,
-        },
-        "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
-        | "gbp" | "gko" | "gml" | "gm1" => FileTag {
-            label: "GBR",
-            color: Color32::from_rgb(82, 206, 152),
-            group: ArtifactGroup::Cam,
-        },
-        other if widgets::is_numbered_gerber_ext(other) => FileTag {
-            label: "GBR",
-            color: Color32::from_rgb(82, 206, 152),
-            group: ArtifactGroup::Cam,
-        },
-        "csv" | "tsv" | "xlsx" | "ods" | "json" if is_bom_basename(basename) => FileTag {
+    if matches!(ext.as_str(), "csv" | "tsv" | "xlsx" | "ods" | "json") && is_bom_basename(basename) {
+        return FileTag {
             label: "BOM",
             color: PURPLE,
             group: ArtifactGroup::Bom,
+        };
+    }
+    let pres = crate::desktop::renderers::probe_path(path, None);
+    let group = match ext.as_str() {
+        "kicad_sch" | "kicad_sym" | "sch" | "cir" | "spice" | "sp" | "ckt" | "net" | "vcd" => {
+            ArtifactGroup::Schematic
+        }
+        "kicad_pcb" | "kicad_mod" | "pcb" | "kicad_pro" | "kicad_prl" => ArtifactGroup::Pcb,
+        "drl" | "xln" | "exc" | "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs"
+        | "gto" | "gbo" | "gtp" | "gbp" | "gko" | "gml" | "gm1" => ArtifactGroup::Cam,
+        other if widgets::is_numbered_gerber_ext(other) => ArtifactGroup::Cam,
+        _ => match pres.discipline {
+            "EDA/PCB" => ArtifactGroup::Pcb,
+            "CAM" => ArtifactGroup::Cam,
+            "CAD/3D" => ArtifactGroup::Cad,
+            "Media" | "Diagrams" => ArtifactGroup::Visual,
+            "Docs" => ArtifactGroup::Docs,
+            "Archives" => ArtifactGroup::Archive,
+            _ => ArtifactGroup::DataCode,
         },
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => FileTag {
-            label: "IMG",
-            color: Color32::from_rgb(219, 134, 158),
-            group: ArtifactGroup::Visual,
-        },
-        "stl" | "scad" | "obj" | "3mf" | "step" | "stp" | "dxf" | "glb" | "gltf" => FileTag {
-            label: "CAD",
-            color: theme::GREEN,
-            group: ArtifactGroup::Cad,
-        },
-        "pdf" => FileTag {
-            label: "PDF",
-            color: theme::ACCENT,
-            group: ArtifactGroup::Docs,
-        },
-        "html" | "htm" => FileTag {
-            label: "HTML",
-            color: theme::ACCENT,
-            group: ArtifactGroup::Docs,
-        },
-        "md" | "markdown" => FileTag {
-            label: "MD",
-            color: TEAL,
-            group: ArtifactGroup::Docs,
-        },
-        "txt" | "rst" => FileTag {
-            label: "TXT",
-            color: TEAL,
-            group: ArtifactGroup::Docs,
-        },
-        "zip" | "tar" | "gz" => FileTag {
-            label: "ZIP",
-            color: Color32::from_rgb(230, 180, 96),
-            group: ArtifactGroup::Archive,
-        },
-        "py" | "rs" | "js" | "ts" | "sh" | "c" | "cpp" | "h" => FileTag {
-            label: "CODE",
-            color: Color32::from_rgb(121, 166, 230),
-            group: ArtifactGroup::DataCode,
-        },
-        "json" | "csv" | "tsv" | "yaml" | "yml" | "toml" | "xml" | "sha256" => FileTag {
-            label: "DATA",
-            color: PURPLE,
-            group: ArtifactGroup::DataCode,
-        },
-        _ => FileTag {
-            label: "FILE",
-            color: Color32::from_rgb(160, 166, 172),
-            group: ArtifactGroup::DataCode,
-        },
+    };
+    FileTag {
+        label: pres.tag,
+        color: pres.color,
+        group,
     }
 }
 
@@ -643,9 +637,9 @@ fn status_pill_button(ui: &mut Ui, text: &str, color: Color32, active: bool, hov
     let dark = ui.visuals().dark_mode;
     let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
     let rich = if active {
-        RichText::new(text).size(11.5_f32).strong()
+        design::semibold(text, 11.5_f32)
     } else {
-        RichText::new(text).size(11.5_f32)
+        design::medium(text, 11.5_f32)
     };
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
@@ -709,7 +703,7 @@ fn file_tag_pill(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
     let fill = widgets::dual_wash(p, dark, color);
     let ink = p.ink_on(color, fill);
     let border = widgets::dual_border(p, dark, color);
-    let galley = egui::WidgetText::from(RichText::new(tag).monospace().size(10.0_f32).strong())
+    let galley = egui::WidgetText::from(design::mono_bold(tag, 10.0_f32))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
@@ -746,7 +740,6 @@ fn detail_tab_button(
     ui: &mut Ui,
     current: &mut DetailTab,
     target: DetailTab,
-    icon: Icon,
     label: &str,
     badge: Option<(&str, Color32)>,
     compact: bool,
@@ -756,9 +749,9 @@ fn detail_tab_button(
     let text_col = if selected { p.text } else { p.muted };
     let font_size = if compact { 11.5_f32 } else { 14.0_f32 };
     let galley = egui::WidgetText::from(if selected {
-        RichText::new(label).size(font_size).strong()
+        design::semibold(label, font_size)
     } else {
-        RichText::new(label).size(font_size)
+        design::medium(label, font_size)
     })
     .into_galley(
         ui,
@@ -779,15 +772,14 @@ fn detail_tab_button(
         );
         (g, col)
     });
-    let pad_x = if compact { 5.0_f32 } else { 10.0_f32 };
-    let icon_w = if compact { 11.0_f32 } else { 14.0_f32 };
-    let gap = if compact { 3.5_f32 } else { 6.0_f32 };
+    let pad_x = if compact { 6.0_f32 } else { 10.0_f32 };
+    let gap = if compact { 4.0_f32 } else { 6.0_f32 };
     let badge_pad_x = if compact { 3.5_f32 } else { 5.5_f32 };
     let badge_w = badge_galley
         .as_ref()
         .map_or(0.0_f32, |(g, _)| gap + g.size().x + badge_pad_x * 2.0_f32);
-    let width = (pad_x * 2.0_f32 + icon_w + gap + galley.size().x + badge_w)
-        .min(ui.max_rect().width().max(64.0_f32));
+    let width = (pad_x * 2.0_f32 + galley.size().x + badge_w)
+        .min(ui.max_rect().width().max(56.0_f32));
     let height = if compact { 25.0_f32 } else { 31.0_f32 };
     let (r, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     resp.widget_info(|| {
@@ -822,19 +814,7 @@ fn detail_tab_button(
             egui::StrokeKind::Inside,
         );
     }
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(r.left() + pad_x + icon_w * 0.5_f32, r.center().y),
-        egui::vec2(icon_w, icon_w),
-    );
-    let icon_col = if selected {
-        p.accent
-    } else if hovered {
-        p.text
-    } else {
-        p.muted
-    };
-    theme::paint_icon(ui.painter(), icon_rect, icon, icon_col);
-    let label_x = r.left() + pad_x + icon_w + gap;
+    let label_x = r.left() + pad_x;
     let label_w = galley.size().x;
     ui.painter().galley(
         egui::pos2(label_x, r.center().y - galley.size().y * 0.5_f32),
@@ -1209,9 +1189,51 @@ impl App {
         None
     }
 
+    fn ensure_asset_index(&mut self) {
+        let generation = self.home_index.generation;
+        let cursor = self.cursor;
+        let assets_len = self.snapshot.assets.len();
+        let cache = &mut self.delivery_desk.asset_index;
+        if cache.is_fresh(generation, cursor, assets_len) {
+            return;
+        }
+        cache.populated = true;
+        cache.generation = generation;
+        cache.cursor = cursor;
+        cache.assets_len = assets_len;
+        cache.index_by_ref.clear();
+        cache.index_by_ref.reserve(assets_len);
+        for (idx, asset) in self.snapshot.assets.iter().enumerate() {
+            let reference = s(asset, "reference");
+            if !reference.is_empty() {
+                cache.index_by_ref.insert(reference.to_owned(), idx);
+            }
+        }
+    }
+
+    fn asset_path_by_ref<'a>(&'a self, reference: &str) -> Option<&'a str> {
+        let cache = &self.delivery_desk.asset_index;
+        if cache.is_fresh(
+            self.home_index.generation,
+            self.cursor,
+            self.snapshot.assets.len(),
+        ) {
+            cache
+                .index_by_ref
+                .get(reference)
+                .and_then(|&idx| self.snapshot.assets.get(idx))
+                .and_then(|a| a["body"]["path"].as_str())
+        } else {
+            self.snapshot
+                .assets
+                .iter()
+                .find(|a| a["reference"] == reference)
+                .and_then(|a| a["body"]["path"].as_str())
+        }
+    }
+
     pub(super) fn issued_selection(&self, edition: String, file: &str) -> (String, String) {
-        let path = self.snapshot.assets.iter().find(|a| a["reference"] == file)
-            .and_then(|a| a["body"]["path"].as_str()).unwrap_or_default();
+        let path = self.asset_path_by_ref(file).unwrap_or_default();
         (edition, path.into())
     }
 
@@ -1373,23 +1395,6 @@ impl App {
         let has_md = p.files.iter().any(|f| f.format.markdown());
         let has_zip = p.files.iter().any(|f| f.format.archive());
 
-        let activity_editions: Vec<(String, String, Option<String>)> = self
-            .home_index
-            .activity(work)
-            .map(|act| {
-                act.deliveries
-                    .iter()
-                    .filter_map(|&idx| {
-                        let d = self.records("deliveries").get(idx)?;
-                        let handle = inbox::handle(d);
-                        let d_title = s(&d["body"], "title").to_owned();
-                        let rev = revision(&handle).map(str::to_owned);
-                        Some((handle, d_title, rev))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
         // Compute ONE canonical honest status badge for the slim command bar.
         let check_tally = self.cached_active_check_tally(&p.reference);
         let check_badge = self.cached_active_check_badge(&p.reference);
@@ -1467,6 +1472,7 @@ impl App {
             OpenActivity(String),
             SwitchEdition(String),
             OpenChecks,
+            OpenUseAndLimits,
             AcceptReview,
             ReturnFeedback,
             OpenFindings,
@@ -1509,12 +1515,25 @@ impl App {
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         let picker = ui.menu_button(
-                            RichText::new(&picker_title)
-                                .size(12.5_f32)
-                                .strong()
-                                .color(colors.text),
+                            design::semibold(&picker_title, 12.5_f32).color(colors.text),
                             |ui| {
                                 ui.set_min_width(240.0_f32);
+                                let activity_editions: Vec<(String, String, Option<String>)> = self
+                                    .home_index
+                                    .activity(work)
+                                    .map(|act| {
+                                        act.deliveries
+                                            .iter()
+                                            .filter_map(|&idx| {
+                                                let d = self.records("deliveries").get(idx)?;
+                                                let handle = inbox::handle(d);
+                                                let d_title = s(&d["body"], "title").to_owned();
+                                                let rev = revision(&handle).map(str::to_owned);
+                                                Some((handle, d_title, rev))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
                                 if !activity_editions.is_empty() {
                                     ui.small("Editions in this activity");
                                     egui::ScrollArea::vertical()
@@ -1573,6 +1592,20 @@ impl App {
 
                         if status_pill_button(ui, &status_label, status_col, false, &status_hover) {
                             left_action = Some(CmdAction::OpenChecks);
+                        }
+                        if !self.delivery_desk.folio_drawer_open
+                            && open_n > 0
+                            && !status_label.contains("open")
+                        {
+                            let open_lbl = format!("! {open_n} open");
+                            let open_hover = format!(
+                                "{} recorded by the issuer at release.\nClick to inspect Use & limits.",
+                                counted(open_n as u64, "open item", "open items"),
+                            );
+                            if status_pill_button(ui, &open_lbl, theme::ACCENT, false, &open_hover)
+                            {
+                                left_action = Some(CmdAction::OpenUseAndLimits);
+                            }
                         }
                     },
                     |ui| {
@@ -1726,10 +1759,7 @@ impl App {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(accept_lbl)
-                                        .size(11.5_f32)
-                                        .strong()
-                                        .color(accept_ink),
+                                    design::semibold(accept_lbl, 11.5_f32).color(accept_ink),
                                 )
                                 .fill(accept_wash)
                                 .stroke(Stroke::new(0.9_f32, accept_border))
@@ -1760,6 +1790,11 @@ impl App {
                     self.delivery_desk.folio_drawer_open = true;
                     self.delivery_desk.drawer_pane = DrawerPane::ChecksAndReviews;
                     self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                }
+                CmdAction::OpenUseAndLimits => {
+                    self.delivery_desk.folio_drawer_open = true;
+                    self.delivery_desk.drawer_pane = DrawerPane::UseAndLimits;
+                    self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
                 }
                 CmdAction::AcceptReview => {
                     if let Some(form) = edition_review::Form::open(self, &p.reference, title) {
@@ -1835,8 +1870,6 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
             if !compact_pane && ui.available_width() >= 760.0_f32 {
-                let owner_ink = colors.ink(persona_color(s(b, "owner")));
-                theme::glyph(ui, Icon::Files, owner_ink);
                 eyebrow(ui, "Delivery record");
             }
             status_pill(
@@ -2009,14 +2042,14 @@ impl App {
         });
     }
 
-    fn folio_header(&mut self, ui: &mut Ui, p: &Package, compact_pane: bool) -> Option<Jump> {
+    fn folio_header(&mut self, ui: &mut Ui, p: &Package) -> Option<Jump> {
         let b = &p.body;
         let mut jump = None;
         let mut open_issuer = None;
         let mut toggle_category = None;
         let colors = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let compact = compact_pane || ui.available_width() < 760.0_f32;
+        let compact = ui.available_width() < 760.0_f32;
         let owner = s(b, "owner");
         let work = s(b, "work");
         let owner_label = self.label(owner).to_owned();
@@ -2029,14 +2062,7 @@ impl App {
         let group_counts = &p.group_counts;
         let active_category = self.delivery_desk.explorer_category;
 
-        let margin = if compact_pane {
-            egui::Margin {
-                left: 13,
-                right: 11,
-                top: 9,
-                bottom: 9,
-            }
-        } else if compact {
+        let margin = if compact {
             egui::Margin {
                 left: 11,
                 right: 8,
@@ -2055,104 +2081,29 @@ impl App {
         let hero_resp = egui::Frame::new()
             .fill(colors.header)
             .stroke(Stroke::new(1.0_f32, colors.border))
-            .corner_radius(if compact_pane { 8 } else { 9 })
+            .corner_radius(9)
             .inner_margin(margin)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if compact_pane {
-                    // Compact 2-pane workbench left header: Issuer + Title + Unified Status Strip
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                        let (av, av_resp) = ui.allocate_exact_size(
-                            egui::vec2(24.0_f32, 24.0_f32),
-                            egui::Sense::click(),
-                        );
-                        if owner.starts_with("operator:") {
-                            theme::paint_icon(
-                                ui.painter(),
-                                av.shrink(3.0_f32),
-                                Icon::People,
-                                colors.muted,
-                            );
-                        } else {
-                            self.paint_persona_sigil(
-                                ui,
-                                av,
-                                owner,
-                                (!work.is_empty()).then_some(work),
-                            );
-                        }
-                        if !owner.is_empty()
-                            && av_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Open {owner_label}'s profile ({owner})"))
-                                .clicked()
-                        {
-                            open_issuer = Some(owner.to_owned());
-                        }
-                        if ui
-                            .link(RichText::new(&owner_label).strong().color(owner_ink))
-                            .on_hover_text(format!("Open {owner_label}'s profile ({owner})"))
-                            .clicked()
-                        {
-                            open_issuer = Some(owner.to_owned());
-                        }
-                        if let Some(rev) = revision(&p.reference) {
-                            ui.weak(RichText::new(format!("Rev\u{00A0}{rev}")).monospace().small())
-                                .on_hover_text(&p.reference);
-                        }
-                        if let Some(utc) = &p.issued {
-                            ui.weak(RichText::new(short_utc(utc)).small())
-                                .on_hover_text(utc);
-                        }
-                        let count_str = counted(p.files.len() as u64, "file", "files");
-                        let files_label = if has_any_bytes {
-                            format!(
-                                "{}\u{00A0}·\u{00A0}{}",
-                                count_str.replace(' ', "\u{00A0}"),
-                                size(total_bytes).replace(' ', "\u{00A0}")
-                            )
-                        } else {
-                            count_str.replace(' ', "\u{00A0}")
-                        };
-                        if ui
-                            .link(RichText::new(files_label).small())
-                            .on_hover_text("Jump to full package manifest and provenance")
-                            .clicked()
-                        {
-                            jump = Some(Jump::Files);
-                        }
-                    });
-                    ui.add_space(4.0_f32);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title)
-                                .size(16.5_f32)
-                                .strong()
-                                .color(colors.text),
+                // Stacked narrow/single-column folio header: Status Strip + Title + Provenance + Export Actions
+                self.folio_status_strip(ui, p, false, &mut jump);
+                ui.add_space(3.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        design::semibold(
+                            title,
+                            if compact {
+                                17.0_f32
+                            } else if ui.available_width() < 460.0_f32 {
+                                22.0_f32
+                            } else {
+                                25.0_f32
+                            },
                         )
-                        .wrap(),
-                    );
-                    ui.add_space(6.0_f32);
-                    self.folio_status_strip(ui, p, true, &mut jump);
-                } else {
-                    // Stacked narrow/single-column folio header: Status Strip + Title + Provenance + Export Actions
-                    self.folio_status_strip(ui, p, false, &mut jump);
-                    ui.add_space(3.0_f32);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title)
-                                .size(if compact {
-                                    17.0_f32
-                                } else if ui.available_width() < 460.0_f32 {
-                                    22.0_f32
-                                } else {
-                                    25.0_f32
-                                })
-                                .strong(),
-                        )
-                        .wrap(),
-                    );
+                        .color(colors.text),
+                    )
+                    .wrap(),
+                );
                     ui.add_space(3.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         let (av, _) = ui.allocate_exact_size(
@@ -2175,7 +2126,7 @@ impl App {
                             );
                         }
                         if ui
-                            .link(RichText::new(&owner_label).strong().color(owner_ink))
+                            .link(design::semibold(&owner_label, theme::BODY_TEXT).color(owner_ink))
                             .on_hover_text(format!("Open {owner_label}'s profile ({owner})"))
                             .clicked()
                         {
@@ -2480,14 +2431,13 @@ impl App {
                         }
                         None => {}
                     }
-                }
             })
             .response;
 
         design::specimen_card_chrome(
             ui.painter(),
             hero_resp.rect,
-            if compact_pane { 8.0_f32 } else { 9.0_f32 },
+            9.0_f32,
             Some(owner_hue),
             colors,
             dark,
@@ -2511,10 +2461,6 @@ impl App {
         }
         if let Some(person) = open_issuer {
             self.show_person(&person);
-        }
-        ui.add_space(4.0_f32);
-        if let Some(ribbon_jump) = self.provenance_trail_ribbon(ui, p, compact_pane) {
-            jump = Some(ribbon_jump);
         }
         jump
     }
@@ -2658,9 +2604,9 @@ impl App {
                 .hairline
                 .lerp_to_gamma(ink, if dark { 0.32_f32 } else { 0.24_f32 });
             let rich = if mono {
-                RichText::new(label).monospace().size(10.0_f32).color(ink)
+                design::mono_bold(label, 10.0_f32).color(ink)
             } else {
-                RichText::new(label).size(10.5_f32).strong().color(ink)
+                design::semibold(label, 10.5_f32).color(ink)
             };
             let galley = egui::WidgetText::from(rich).into_galley(
                 ui,
@@ -2913,7 +2859,6 @@ impl App {
                 ui,
                 &mut self.delivery_desk.detail_tab,
                 DetailTab::ChecksAndReviews,
-                Icon::Activity,
                 "Checks & reviews",
                 checks_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
                 compact_tabs,
@@ -2922,7 +2867,6 @@ impl App {
                 ui,
                 &mut self.delivery_desk.detail_tab,
                 DetailTab::UseAndLimits,
-                Icon::Task,
                 "Use & limits",
                 use_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
                 compact_tabs,
@@ -2931,7 +2875,6 @@ impl App {
                 ui,
                 &mut self.delivery_desk.detail_tab,
                 DetailTab::Provenance,
-                Icon::Files,
                 if compact_tabs {
                     "Provenance"
                 } else {
@@ -2943,6 +2886,26 @@ impl App {
         });
         ui.separator();
         ui.add_space(6.0_f32);
+
+        if matches!(
+            self.delivery_desk.detail_tab,
+            DetailTab::ChecksAndReviews | DetailTab::Provenance
+        ) {
+            if let Some(jump) = self.provenance_trail_ribbon(ui, p, false) {
+                match jump {
+                    Jump::UseAndLimits => {
+                        self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+                    }
+                    Jump::Updates => {
+                        self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                    }
+                    Jump::Files => {
+                        self.delivery_desk.detail_tab = DetailTab::Provenance;
+                    }
+                }
+            }
+            ui.add_space(6.0_f32);
+        }
 
         self.detail_ledger_body(ui, p);
     }
@@ -2986,11 +2949,15 @@ impl App {
         }
     }
 
-    fn drawer_tab_dots(&self, p: &Package) -> (Option<Color32>, Option<Color32>, Option<Color32>) {
+    fn drawer_tab_signals(&self, p: &Package) -> DrawerTabSignals {
         let check_tally = self.cached_active_check_tally(&p.reference);
+        let review_n = self.snapshot.status["delivery_reviews"][&p.reference]["decision_count"]
+            .as_u64()
+            .unwrap_or(0) as usize;
         let operator_accepted =
             self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
-        let cited_concerns = cited_reviews(&p.body)
+        let cited = cited_reviews(&p.body);
+        let cited_concerns = cited
             .iter()
             .filter(|r| {
                 self.find_cited_review_event(r)
@@ -3001,7 +2968,11 @@ impl App {
             .delivery_desk
             .updates
             .summary(&p.reference, self.updates_stamp());
-        let checks_dot = if updates_summary.concerns + cited_concerns > 0
+        let total_concerns = updates_summary.concerns + cited_concerns;
+        let checks_total = check_tally.total + review_n + cited.len() + updates_summary.total;
+        let checks_has_issue =
+            total_concerns > 0 || check_tally.issues > 0 || operator_accepted == Some(false);
+        let checks_dot = if total_concerns > 0
             || (check_tally.issues > 0 && check_tally.passed == 0)
             || operator_accepted == Some(false)
         {
@@ -3015,6 +2986,24 @@ impl App {
         } else {
             None
         };
+        let checks_badge = if total_concerns > 0 {
+            Some((
+                format!("!{}", total_concerns + check_tally.issues),
+                widgets::PEER_CONCERN_COLOR,
+            ))
+        } else if check_tally.issues > 0 {
+            Some((format!("!{}", check_tally.issues), theme::ACCENT))
+        } else if check_tally.all_passed() {
+            Some((format!("✓{}", check_tally.total), theme::GREEN))
+        } else if operator_accepted == Some(true) {
+            Some(("✓".to_owned(), theme::BLUE))
+        } else if operator_accepted == Some(false) {
+            Some(("!".to_owned(), widgets::PEER_CONCERN_COLOR))
+        } else if checks_total > 0 {
+            Some((checks_total.to_string(), TEAL))
+        } else {
+            None
+        };
 
         let open_n = strings(&p.body["remaining"]).count();
         let slips_n = p.body["dispatches"].as_array().map_or(0, Vec::len);
@@ -3025,9 +3014,23 @@ impl App {
         } else {
             None
         };
+        let use_badge = if open_n > 0 {
+            Some((format!("!{open_n}"), theme::ACCENT))
+        } else if slips_n > 0 {
+            Some((slips_n.to_string(), TEAL))
+        } else {
+            None
+        };
 
         let prov_dot = (p.requests.len() + p.briefs.len() > 0).then_some(TEAL);
-        (checks_dot, use_dot, prov_dot)
+        DrawerTabSignals {
+            checks_dot,
+            checks_badge,
+            checks_has_issue,
+            use_dot,
+            use_badge,
+            prov_dot,
+        }
     }
 
     pub(super) fn home_package_page(&mut self, ui: &mut Ui) {
@@ -3048,8 +3051,18 @@ impl App {
                 } else {
                     "Opening delivery…"
                 });
+            } else if self.records("deliveries").is_empty() {
+                centered_empty_card(
+                    ui,
+                    "No issued deliveries yet",
+                    "Deliveries appear here once a persona issues a package.",
+                );
             } else {
-                ui.label("This delivery revision is unavailable in the workspace.");
+                centered_empty_card(
+                    ui,
+                    "Delivery unavailable",
+                    "This delivery revision is unavailable in the workspace.",
+                );
             }
             return;
         };
@@ -3062,6 +3075,7 @@ impl App {
             updates_stamp,
         );
         self.ensure_cited_review_index();
+        self.ensure_asset_index();
 
         let avail_w = ui.available_width();
         let wide_workbench = !compact && !p.files.is_empty() && avail_w >= 880.0_f32;
@@ -3092,27 +3106,250 @@ impl App {
             };
             let right_w = (avail_w - gap - left_w).max(420.0_f32);
             let spacing_x = ui.spacing().item_spacing.x;
-            let (checks_dot, use_dot, prov_dot) = self.drawer_tab_dots(&p);
+            let signals = self.drawer_tab_signals(&p);
             let colors = theme::palette(ui);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
                 if drawer_open {
-                    // Open Left Folio Drawer: 4-tab switcher (clicking active tab collapses to 36px rail).
+                    // Open Left Folio Drawer: compact 1-row edition identity strip + 4-tab switcher.
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing_x;
                         ui.set_width(left_w);
                         ui.set_max_width(left_w);
                         ui.set_min_height(pane_h);
 
-                        let files_lbl = format!("Files ({})", p.files.len());
-                        let tab_specs = [
+                        let dark = ui.visuals().dark_mode;
+                        let owner = s(&p.body, "owner");
+                        let work = s(&p.body, "work");
+                        let owner_label = self.label(owner).to_owned();
+                        let owner_ink = if owner.starts_with("operator:") {
+                            colors.text
+                        } else {
+                            colors.ink(persona_color(owner))
+                        };
+                        let total_bytes: u64 = p.files.iter().filter_map(|f| f.bytes).sum();
+                        let has_any_bytes = p.files.iter().any(|f| f.bytes.is_some());
+                        let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
+                        let open_n = open_items.len();
+                        let operator_accepted =
+                            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"]
+                                .as_bool();
+                        let mut meta_suffix = String::new();
+                        if let Some(rev) = revision(&p.reference) {
+                            meta_suffix.push_str(&format!("· Rev {rev}"));
+                        }
+                        if has_any_bytes {
+                            if !meta_suffix.is_empty() {
+                                meta_suffix.push(' ');
+                            }
+                            meta_suffix.push_str(&format!("· {}", size(total_bytes)));
+                        }
+                        let mut meta_hover = format!(
+                            "Issued by {owner_label} ({owner})\n{}",
+                            p.reference
+                        );
+                        if has_any_bytes {
+                            meta_hover.push_str(&format!(
+                                "\n{} ({})",
+                                counted(p.files.len() as u64, "file", "files"),
+                                size(total_bytes)
+                            ));
+                        }
+                        if let Some(utc) = &p.issued {
+                            meta_hover.push_str(&format!("\nIssued {}", short_utc(utc)));
+                        }
+                        let (review_lbl, review_col, review_hover) = match operator_accepted {
+                            Some(true) => (
+                                "Accepted",
+                                colors.ink(theme::BLUE),
+                                "Operator verdict: Accepted · Click to open Checks & reviews",
+                            ),
+                            Some(false) => (
+                                "Changes req.",
+                                colors.ink(widgets::PEER_CONCERN_COLOR),
+                                "Operator requested changes · Click to open Checks & reviews",
+                            ),
+                            None => (
+                                "Awaiting review",
+                                colors.muted,
+                                "No operator review recorded yet · Click to open Checks & reviews",
+                            ),
+                        };
+                        let mut open_issuer: Option<String> = None;
+                        let mut strip_pane_jump: Option<DrawerPane> = None;
+
+                        let id_strip_resp = egui::Frame::new()
+                            .fill(colors.panel)
+                            .stroke(Stroke::new(0.9_f32, colors.border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(7, 3))
+                            .show(ui, |ui| {
+                                ui.set_width((left_w - 16.0_f32).max(180.0_f32));
+                                egui::Sides::new().height(18.0_f32).shrink_left().spacing(5.0_f32).show(
+                                    ui,
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        let (av, _) = ui.allocate_exact_size(
+                                            egui::vec2(14.0_f32, 14.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        if owner.starts_with("operator:") {
+                                            theme::paint_icon(
+                                                ui.painter(),
+                                                av.shrink(1.0_f32),
+                                                Icon::People,
+                                                colors.muted,
+                                            );
+                                        } else {
+                                            self.paint_persona_sigil(
+                                                ui,
+                                                av,
+                                                owner,
+                                                (!work.is_empty()).then_some(work),
+                                            );
+                                        }
+                                        let issuer_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    design::semibold(&owner_label, 11.0_f32)
+                                                        .color(owner_ink),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "Open {owner_label}'s profile ({owner})"
+                                            ));
+                                        if issuer_resp.clicked() {
+                                            open_issuer = Some(owner.to_owned());
+                                        }
+                                        if !meta_suffix.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&meta_suffix)
+                                                        .size(10.5_f32)
+                                                        .color(colors.muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&meta_hover);
+                                        }
+                                    },
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        // Right side is RTL: rightmost item first.
+                                        let rev_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    design::medium(review_lbl, 10.5_f32)
+                                                        .color(review_col),
+                                                )
+                                                .selectable(false)
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(review_hover);
+                                        if rev_resp.clicked() {
+                                            strip_pane_jump = Some(DrawerPane::ChecksAndReviews);
+                                        }
+                                        if open_n > 0 {
+                                            ui.label(
+                                                RichText::new("·")
+                                                    .size(10.5_f32)
+                                                    .color(colors.muted),
+                                            );
+                                            let open_lbl = format!("! {open_n} open");
+                                            let mut open_hover =
+                                                "Open items recorded by the issuer at release:"
+                                                    .to_owned();
+                                            for item in open_items.iter().take(4) {
+                                                open_hover.push_str("\n• ");
+                                                open_hover.push_str(item);
+                                            }
+                                            if open_n > 4 {
+                                                open_hover
+                                                    .push_str(&format!("\n… +{} more", open_n - 4));
+                                            }
+                                            let wash =
+                                                widgets::dual_wash(colors, dark, theme::ACCENT);
+                                            let ink = colors.ink_on(theme::ACCENT, wash);
+                                            let border =
+                                                widgets::dual_border(colors, dark, theme::ACCENT);
+                                            let galley = egui::WidgetText::from(
+                                                design::semibold(&open_lbl, 10.0_f32),
+                                            )
+                                            .into_galley(
+                                                ui,
+                                                Some(egui::TextWrapMode::Extend),
+                                                f32::INFINITY,
+                                                egui::TextStyle::Small,
+                                            );
+                                            let pad = egui::vec2(4.5_f32, 1.5_f32);
+                                            let sz = galley.size() + pad * 2.0_f32;
+                                            let (pill_r, pill_resp) =
+                                                ui.allocate_exact_size(sz, egui::Sense::click());
+                                            let hovered =
+                                                pill_resp.hovered() || pill_resp.has_focus();
+                                            ui.painter().rect(
+                                                pill_r,
+                                                4.0_f32,
+                                                wash,
+                                                Stroke::new(
+                                                    if hovered { 1.1_f32 } else { 0.8_f32 },
+                                                    if hovered { ink } else { border },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().galley(
+                                                egui::pos2(
+                                                    pill_r.left() + pad.x,
+                                                    pill_r.center().y - galley.size().y * 0.5_f32,
+                                                ),
+                                                galley,
+                                                ink,
+                                            );
+                                            if pill_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(&open_hover)
+                                                .clicked()
+                                            {
+                                                strip_pane_jump = Some(DrawerPane::UseAndLimits);
+                                            }
+                                        }
+                                    },
+                                );
+                            })
+                            .response;
+                        if let Some(person) = open_issuer {
+                            self.show_person(&person);
+                        }
+                        if let Some(target_pane) = strip_pane_jump {
+                            self.delivery_desk.drawer_pane = target_pane;
+                            match target_pane {
+                                DrawerPane::ChecksAndReviews => {
+                                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                                }
+                                DrawerPane::UseAndLimits => {
+                                    self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+                                }
+                                DrawerPane::Provenance => {
+                                    self.delivery_desk.detail_tab = DetailTab::Provenance;
+                                }
+                                DrawerPane::Files => {}
+                            }
+                        }
+                        ui.add_space(4.0_f32);
+
+                        let files_count_str = p.files.len().to_string();
+                        let files_badge = Some((files_count_str.as_str(), colors.muted));
+                        let tab_specs: [(DrawerPane, &str, Option<(&str, Color32)>, String); 4] = [
                             (
                                 DrawerPane::Files,
-                                Icon::Folder,
-                                files_lbl.as_str(),
-                                None,
+                                "Files",
+                                files_badge,
                                 format!(
                                     "Files ({})\nClick active tab to collapse to 36px rail (Ctrl+B)",
                                     p.files.len()
@@ -3120,25 +3357,28 @@ impl App {
                             ),
                             (
                                 DrawerPane::ChecksAndReviews,
-                                Icon::Activity,
                                 "Checks",
-                                checks_dot,
+                                signals
+                                    .checks_badge
+                                    .as_ref()
+                                    .map(|(t, c)| (t.as_str(), *c)),
                                 "Checks & Reviews\nClick active tab to collapse to 36px rail (Ctrl+B)"
                                     .to_owned(),
                             ),
                             (
                                 DrawerPane::UseAndLimits,
-                                Icon::Task,
                                 "Use",
-                                use_dot,
+                                signals
+                                    .use_badge
+                                    .as_ref()
+                                    .map(|(t, c)| (t.as_str(), *c)),
                                 "Use & Limits\nClick active tab to collapse to 36px rail (Ctrl+B)"
                                     .to_owned(),
                             ),
                             (
                                 DrawerPane::Provenance,
-                                Icon::Files,
-                                "Prov",
-                                prov_dot,
+                                "Provenance",
+                                None,
                                 "Provenance & Manifest\nClick active tab to collapse to 36px rail (Ctrl+B)"
                                     .to_owned(),
                             ),
@@ -3152,12 +3392,29 @@ impl App {
                                 ui.set_width((left_w - 8.0_f32).max(200.0_f32));
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0_f32;
-                                    let each_w =
-                                        ((ui.available_width() - 6.0_f32) / 4.0_f32).max(48.0_f32);
-                                    for (pane, icon, lbl, dot, tip) in &tab_specs {
+                                    let avail_tabs = (ui.available_width() - 6.0_f32).max(160.0_f32);
+                                    let nat_widths: [f32; 4] = std::array::from_fn(|idx| {
+                                        let (_, lbl, badge, _) = &tab_specs[idx];
+                                        drawer_tab_natural_width(ui, lbl, *badge)
+                                    });
+                                    let nat_sum: f32 = nat_widths.iter().sum();
+                                    let tab_widths: [f32; 4] = if avail_tabs >= nat_sum {
+                                        let extra = (avail_tabs - nat_sum) / 4.0_f32;
+                                        std::array::from_fn(|i| nat_widths[i] + extra)
+                                    } else {
+                                        let scale = avail_tabs / nat_sum.max(1.0_f32);
+                                        std::array::from_fn(|i| (nat_widths[i] * scale).max(34.0_f32))
+                                    };
+                                    for (idx, (pane, lbl, badge, tip)) in tab_specs.iter().enumerate() {
                                         let active = self.delivery_desk.drawer_pane == *pane;
-                                        if drawer_tab_chip(ui, each_w, *icon, lbl, active, *dot, tip)
-                                        {
+                                        if drawer_tab_chip(
+                                            ui,
+                                            tab_widths[idx],
+                                            lbl,
+                                            *badge,
+                                            active,
+                                            tip,
+                                        ) {
                                             if active {
                                                 self.delivery_desk.folio_drawer_open = false;
                                             } else {
@@ -3185,7 +3442,12 @@ impl App {
                             .response;
                         ui.add_space(4.0_f32);
 
-                        let body_h = (pane_h - tab_bar_resp.rect.height() - 4.0_f32).max(200.0_f32);
+                        let body_h = (pane_h
+                            - id_strip_resp.rect.height()
+                            - 4.0_f32
+                            - tab_bar_resp.rect.height()
+                            - 4.0_f32)
+                            .max(200.0_f32);
                         if self.delivery_desk.drawer_pane == DrawerPane::Files {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(left_w, body_h),
@@ -3193,9 +3455,6 @@ impl App {
                                 |ui| {
                                     ui.set_width(left_w);
                                     ui.set_max_width(left_w);
-                                    let jump = self.folio_header(ui, &p, true);
-                                    self.apply_drawer_jump(jump);
-                                    ui.add_space(6.0_f32);
                                     self.package_file_explorer(ui, &p, true);
                                 },
                             );
@@ -3212,9 +3471,14 @@ impl App {
                                     let inner_w = (left_w - 6.0_f32).max(240.0_f32);
                                     ui.set_width(inner_w);
                                     ui.set_max_width(inner_w);
-                                    let jump = self.folio_header(ui, &p, true);
-                                    self.apply_drawer_jump(jump);
-                                    ui.add_space(6.0_f32);
+                                    if matches!(
+                                        self.delivery_desk.drawer_pane,
+                                        DrawerPane::ChecksAndReviews | DrawerPane::Provenance
+                                    ) {
+                                        let jump = self.provenance_trail_ribbon(ui, &p, true);
+                                        self.apply_drawer_jump(jump);
+                                        ui.add_space(6.0_f32);
+                                    }
                                     self.detail_ledger_body(ui, &p);
                                     ui.add_space(8.0_f32);
                                 });
@@ -3235,37 +3499,45 @@ impl App {
                                 let rail_items = [
                                     (
                                         DrawerPane::Files,
-                                        Icon::Folder,
+                                        RailIndicator::Folder,
                                         Some(p.files.len()),
                                         None,
                                         format!("Files ({})\nClick to open drawer (Ctrl+B)", p.files.len()),
                                     ),
                                     (
                                         DrawerPane::ChecksAndReviews,
-                                        Icon::Activity,
+                                        RailIndicator::Check {
+                                            issue: signals.checks_has_issue,
+                                        },
                                         None,
-                                        checks_dot,
+                                        signals.checks_dot,
                                         "Checks & Reviews\nClick to open drawer (Ctrl+B)".to_owned(),
                                     ),
                                     (
                                         DrawerPane::UseAndLimits,
-                                        Icon::Task,
+                                        RailIndicator::Scope,
                                         None,
-                                        use_dot,
+                                        signals.use_dot,
                                         "Use & Limits\nClick to open drawer (Ctrl+B)".to_owned(),
                                     ),
                                     (
                                         DrawerPane::Provenance,
-                                        Icon::Files,
+                                        RailIndicator::Provenance,
                                         None,
-                                        prov_dot,
+                                        signals.prov_dot,
                                         "Provenance & Manifest\nClick to open drawer (Ctrl+B)".to_owned(),
                                     ),
                                 ];
-                                for (pane, icon, count, dot, tip) in &rail_items {
+                                for (pane, indicator, count, dot, tip) in &rail_items {
                                     let last_active = self.delivery_desk.drawer_pane == *pane;
-                                    if drawer_rail_button(ui, *icon, last_active, *count, *dot, tip)
-                                    {
+                                    if drawer_rail_button(
+                                        ui,
+                                        *indicator,
+                                        last_active,
+                                        *count,
+                                        *dot,
+                                        tip,
+                                    ) {
                                         self.delivery_desk.drawer_pane = *pane;
                                         match pane {
                                             DrawerPane::ChecksAndReviews => {
@@ -3328,7 +3600,7 @@ impl App {
                 .id_salt(("issued-delivery", &p.reference))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let jump = self.folio_header(ui, &p, false);
+                    let jump = self.folio_header(ui, &p);
                     if compact {
                         self.delivery_breadcrumb(ui, Some(&p), true);
                         ui.add_space(4.0_f32);
@@ -3416,10 +3688,7 @@ impl App {
                                 file_tag_pill(ui, tag.label, tag.color, &file.format.label);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(basename)
-                                            .size(12.5_f32)
-                                            .strong()
-                                            .color(colors.text),
+                                        design::semibold(basename, 12.5_f32).color(colors.text),
                                     )
                                     .truncate(),
                                 );
@@ -3435,6 +3704,185 @@ impl App {
             if resp.clicked() {
                 self.delivery_desk.selected = 0;
                 self.delivery_desk.document_trail.clear();
+            }
+
+            // Compact inline Package Snapshot beneath the lone file row instead of empty void.
+            ui.add_space(6.0_f32);
+            let mut snapshot_jump: Option<DrawerPane> = None;
+            let use_text = s(&p.body, "supported_use").trim();
+            let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
+            let latest_detail = self
+                .cached_active_check_tally(&p.reference)
+                .latest_detail
+                .clone();
+            let check_badge = self.cached_active_check_badge(&p.reference).cloned();
+            let review_badge = self.review_summary_badge(&p.reference);
+            let snap_max_h = (ui.available_height() - 6.0_f32).max(120.0_f32);
+            egui::ScrollArea::vertical()
+                .id_salt(("single-archive-snapshot", &p.reference))
+                .max_height(snap_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(colors.panel)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            eyebrow(ui, "PACKAGE SNAPSHOT");
+                            ui.add_space(5.0_f32);
+
+                            // Supported Use excerpt
+                            ui.label(design::semibold("Supported use", 11.5_f32).color(colors.muted));
+                            ui.add_space(2.0_f32);
+                            if use_text.is_empty() {
+                                ui.label(
+                                    RichText::new("No supported use recorded.")
+                                        .size(12.0_f32)
+                                        .color(colors.muted),
+                                );
+                            } else {
+                                let excerpt = widgets::short_text(use_text, 240);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(excerpt)
+                                            .size(12.0_f32)
+                                            .color(colors.text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+
+                            ui.add_space(8.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(6.0_f32);
+
+                            // Open caveats
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(
+                                    design::semibold("Open caveats", 11.5_f32).color(colors.muted),
+                                );
+                                if open_items.is_empty() {
+                                    status_pill(
+                                        ui,
+                                        "✓ None at issue",
+                                        theme::GREEN,
+                                        "No open caveats recorded at release",
+                                    );
+                                } else if status_pill_button(
+                                    ui,
+                                    &format!("! {} open", open_items.len()),
+                                    theme::ACCENT,
+                                    false,
+                                    "Inspect all open items in Use & limits",
+                                ) {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                            });
+                            if !open_items.is_empty() {
+                                ui.add_space(3.0_f32);
+                                for item in open_items.iter().take(2) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "• {}",
+                                                widgets::short_text(item, 96)
+                                            ))
+                                            .size(11.5_f32)
+                                            .color(colors.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if open_items.len() > 2 {
+                                    if ui
+                                        .link(
+                                            RichText::new(format!(
+                                                "+{} more in Use & limits →",
+                                                open_items.len() - 2
+                                            ))
+                                            .size(11.0_f32),
+                                        )
+                                        .clicked()
+                                    {
+                                        snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                    }
+                                }
+                            }
+
+                            ui.add_space(8.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(6.0_f32);
+
+                            // Latest check / review result
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(
+                                    design::semibold("Latest check", 11.5_f32).color(colors.muted),
+                                );
+                                if let Some((lbl, col, hover)) = &check_badge {
+                                    if status_pill_button(ui, lbl, *col, false, hover) {
+                                        snapshot_jump = Some(DrawerPane::ChecksAndReviews);
+                                    }
+                                } else if let Some((lbl, col, hover)) = &review_badge {
+                                    if status_pill_button(ui, lbl, *col, false, hover) {
+                                        snapshot_jump = Some(DrawerPane::ChecksAndReviews);
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("None recorded yet")
+                                            .size(11.5_f32)
+                                            .color(colors.muted),
+                                    );
+                                }
+                            });
+                            if let Some(detail) = &latest_detail {
+                                if !detail.is_empty() {
+                                    ui.add_space(3.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(widgets::short_text(detail, 120))
+                                                .size(11.5_f32)
+                                                .color(colors.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                            ui.add_space(6.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0_f32;
+                                if ui
+                                    .link(RichText::new("Checks & reviews →").size(11.0_f32))
+                                    .clicked()
+                                {
+                                    snapshot_jump = Some(DrawerPane::ChecksAndReviews);
+                                }
+                                if ui
+                                    .link(RichText::new("Use & limits →").size(11.0_f32))
+                                    .clicked()
+                                {
+                                    snapshot_jump = Some(DrawerPane::UseAndLimits);
+                                }
+                            });
+                        });
+                });
+            if let Some(pane) = snapshot_jump {
+                self.delivery_desk.drawer_pane = pane;
+                match pane {
+                    DrawerPane::ChecksAndReviews => {
+                        self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                    }
+                    DrawerPane::UseAndLimits => {
+                        self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+                    }
+                    DrawerPane::Provenance => {
+                        self.delivery_desk.detail_tab = DetailTab::Provenance;
+                    }
+                    DrawerPane::Files => {}
+                }
             }
             return;
         }
@@ -3532,173 +3980,341 @@ impl App {
                 let folders = &mut self.delivery_desk.explorer_folders;
                 folders.location(ui, "Root", !query.is_empty());
             }
-            let matching = library_folders::entries(
-                (!flattened).then_some(&self.delivery_desk.explorer_folders.directory),
-                p.files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
-                        let matches_cat = active_cat.is_none_or(|c| f.tag.group == c);
-                        let matches_query = query.is_empty()
-                            || f.lower_path.contains(&query)
-                            || f.lower_reference.contains(&query)
-                            || f.tag.label.to_ascii_lowercase().contains(&query);
-                        matches_cat && matches_query
-                    })
-                    .map(|(i, f)| (i, f.path.as_str())),
-            );
+            let cur_dir = self.delivery_desk.explorer_folders.directory.clone();
+            let explorer_dirty = !self.delivery_desk.explorer_cache.populated
+                || self.delivery_desk.explorer_cache.package != p.reference
+                || self.delivery_desk.explorer_cache.file_count != p.files.len()
+                || self.delivery_desk.explorer_cache.directory != cur_dir
+                || self.delivery_desk.explorer_cache.query != query
+                || self.delivery_desk.explorer_cache.category != active_cat;
+            if explorer_dirty {
+                let matching = library_folders::entries(
+                    (!flattened).then_some(cur_dir.as_str()),
+                    p.files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| {
+                            let matches_cat = active_cat.is_none_or(|c| f.tag.group == c);
+                            let matches_query = query.is_empty()
+                                || f.lower_path.contains(&query)
+                                || f.lower_reference.contains(&query)
+                                || f.tag.label.to_ascii_lowercase().contains(&query);
+                            matches_cat && matches_query
+                        })
+                        .map(|(i, f)| (i, f.path.as_str())),
+                );
+                let cache = &mut self.delivery_desk.explorer_cache;
+                cache.populated = true;
+                cache.package.clone_from(&p.reference);
+                cache.file_count = p.files.len();
+                cache.directory = cur_dir;
+                cache.query = query;
+                cache.category = active_cat;
+                cache.rows = matching;
+            }
             ui.add_space(4.0_f32);
             let explorer_h = if compact_pane {
                 (ui.available_height() - 10.0_f32).max(200.0_f32)
             } else {
                 420.0_f32
             };
-            egui::ScrollArea::vertical()
-                .id_salt(("delivery-explorer", &p.reference))
-                .max_height(explorer_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    for row in &matching {
-                        let index = match row {
-                            Entry::Folder { name, files } => {
-                                self.delivery_desk
-                                    .explorer_folders
-                                    .open_button(ui, name, *files);
-                                ui.add_space(3.0_f32);
-                                continue;
-                            }
-                            Entry::File(i) => *i,
-                        };
-                        let file = &p.files[index];
-                        let selected = self.delivery_desk.selected == index;
-                        let (dir, basename) = library_folders::split(&file.path);
-                        let tag = file.tag;
-                        let mut hover = format!("{}\n{}", file.path, file.reference);
-                        hover.push_str(&format!("\n{}", file.format.label));
-                        if let Some(n) = file.bytes {
-                            hover.push_str(&format!(" · {}", size(n)));
-                        }
-                        if let Some(author) = &file.author {
-                            hover.push_str(&format!("\nAuthor: {}", self.label(author)));
-                        }
-                        if !file.qualifications.is_empty() {
-                            hover.push_str(if file.qualifications.len() == 1 {
-                                "\n\nQualification:"
-                            } else {
-                                "\n\nQualifications:"
-                            });
-                            for q in &file.qualifications {
-                                hover.push_str("\n• ");
-                                hover.push_str(q);
-                            }
-                        }
-                        let resp = egui::Frame::new()
-                            .fill(if selected {
-                                colors.selection
-                            } else {
-                                colors.field
-                            })
-                            .stroke(Stroke::new(
-                                if selected { 1.2_f32 } else { 0.75_f32 },
-                                if selected { colors.accent } else { colors.border },
-                            ))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin {
-                                left: 10,
-                                right: 8,
-                                top: 5,
-                                bottom: 5,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    file_tag_pill(ui, tag.label, tag.color, "");
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(basename)
-                                                .size(12.5_f32)
-                                                .strong()
-                                                .color(colors.text),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                if flattened && !dir.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{dir}/"))
-                                                .size(10.5_f32)
-                                                .color(colors.muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                    if let Some(n) = file.bytes {
-                                        ui.label(
-                                            RichText::new(size(n))
-                                                .size(11.0_f32)
-                                                .color(colors.muted),
-                                        );
-                                    }
-                                    if let Some(rev) = revision(&file.reference) {
-                                        ui.label(
-                                            RichText::new(format!("v{rev}"))
-                                                .size(11.0_f32)
-                                                .color(colors.muted),
-                                        );
-                                    }
-                                    if !file.qualifications.is_empty() {
-                                        file_tag_pill(ui, "QUAL", theme::ACCENT, "");
-                                    }
-                                    if let Some(author) = &file.author {
-                                        if ui.available_width() >= 34.0_f32 {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(self.label(author))
-                                                                .size(11.0_f32)
-                                                                .color(colors.ink(persona_color(
-                                                                    author,
-                                                                ))),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
+            let row_count = self.delivery_desk.explorer_cache.rows.len();
+            if row_count == 0 {
+                ui.weak("No matching files.");
+            } else {
+                let card_h = if flattened { 62.0_f32 } else { 48.0_f32 };
+                let row_stride = card_h + 3.0_f32;
+                let mut open_folder_name: Option<String> = None;
+                let mut select_index: Option<usize> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt(("delivery-explorer", &p.reference))
+                    .max_height(explorer_h)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_stride, row_count, |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                        let avail_w = ui.available_width().max(1.0_f32);
+                        let end = row_range.end.min(self.delivery_desk.explorer_cache.rows.len());
+                        let start = row_range.start.min(end);
+                        for row_idx in start..end {
+                            let row = &self.delivery_desk.explorer_cache.rows[row_idx];
+                            match row {
+                                Entry::Folder { name, files } => {
+                                    let folder_name = name.clone();
+                                    let folder_files = *files;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(avail_w, card_h),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            let pad_top = ((card_h - 30.0_f32) * 0.5_f32).max(0.0_f32);
+                                            if pad_top > 0.0_f32 {
+                                                ui.add_space(pad_top);
+                                            }
+                                            let next_dir = library_folders::child(
+                                                &self.delivery_desk.explorer_folders.directory,
+                                                &folder_name,
                                             );
-                                        }
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                egui::vec2(avail_w, 30.0_f32),
+                                                egui::Sense::click(),
+                                            );
+                                            let hovered = resp.hovered() || resp.has_focus();
+                                            let fill = if hovered {
+                                                colors.hover
+                                            } else {
+                                                colors.field
+                                            };
+                                            ui.painter().rect(
+                                                rect,
+                                                6,
+                                                fill,
+                                                Stroke::new(0.75_f32, colors.border),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let icon_r = egui::Rect::from_center_size(
+                                                egui::pos2(rect.left() + 16.0_f32, rect.center().y),
+                                                egui::Vec2::splat(13.0_f32),
+                                            );
+                                            theme::paint_icon(
+                                                ui.painter(),
+                                                icon_r,
+                                                Icon::Folder,
+                                                colors.ink_on(theme::ACCENT, fill),
+                                            );
+                                            let count_txt =
+                                                counted(folder_files as u64, "file", "files");
+                                            let count_g = egui::WidgetText::from(
+                                                RichText::new(format!("{count_txt} ›"))
+                                                    .monospace()
+                                                    .size(10.5_f32),
+                                            )
+                                            .into_galley(
+                                                ui,
+                                                Some(egui::TextWrapMode::Extend),
+                                                f32::INFINITY,
+                                                egui::TextStyle::Small,
+                                            );
+                                            let name_max_w =
+                                                (rect.width() - 36.0_f32 - count_g.size().x - 14.0_f32)
+                                                    .max(24.0_f32);
+                                            let name_g = egui::WidgetText::from(
+                                                design::semibold(&folder_name, 12.5_f32),
+                                            )
+                                            .into_galley(
+                                                ui,
+                                                Some(egui::TextWrapMode::Truncate),
+                                                name_max_w,
+                                                egui::TextStyle::Body,
+                                            );
+                                            ui.painter().galley(
+                                                egui::pos2(
+                                                    rect.left() + 28.0_f32,
+                                                    rect.center().y - name_g.size().y * 0.5_f32,
+                                                ),
+                                                name_g,
+                                                colors.text,
+                                            );
+                                            ui.painter().galley(
+                                                egui::pos2(
+                                                    rect.right() - 8.0_f32 - count_g.size().x,
+                                                    rect.center().y - count_g.size().y * 0.5_f32,
+                                                ),
+                                                count_g,
+                                                colors.muted,
+                                            );
+                                            let resp = resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_ui(|ui| {
+                                                    ui.label(format!("{next_dir}/ · {count_txt}"));
+                                                });
+                                            if resp.clicked() {
+                                                open_folder_name = Some(next_dir);
+                                            }
+                                        },
+                                    );
+                                    ui.add_space(3.0_f32);
+                                }
+                                Entry::File(i) => {
+                                    let index = *i;
+                                    let file = &p.files[index];
+                                    let selected = self.delivery_desk.selected == index;
+                                    let (dir, basename) = library_folders::split(&file.path);
+                                    let tag = file.tag;
+                                    let resp = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(avail_w, card_h),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                egui::Frame::new()
+                                                    .fill(if selected {
+                                                        colors.selection
+                                                    } else {
+                                                        colors.field
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        if selected { 1.2_f32 } else { 0.75_f32 },
+                                                        if selected {
+                                                            colors.accent
+                                                        } else {
+                                                            colors.border
+                                                        },
+                                                    ))
+                                                    .corner_radius(6)
+                                                    .inner_margin(egui::Margin {
+                                                        left: 10,
+                                                        right: 8,
+                                                        top: 5,
+                                                        bottom: 5,
+                                                    })
+                                                    .show(ui, |ui| {
+                                                        ui.set_width((avail_w - 18.0_f32).max(1.0_f32));
+                                                        ui.set_min_height(
+                                                            (card_h - 10.0_f32).max(1.0_f32),
+                                                        );
+                                                        ui.set_max_height(
+                                                            (card_h - 10.0_f32).max(1.0_f32),
+                                                        );
+                                                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                                            file_tag_pill(
+                                                                ui, tag.label, tag.color, "",
+                                                            );
+                                                            let name_cap = ui.available_width();
+                                                            theme::filename_label(
+                                                                ui,
+                                                                basename,
+                                                                name_cap,
+                                                                |s| {
+                                                                    design::semibold(s, 12.5_f32)
+                                                                        .color(colors.text)
+                                                                },
+                                                            );
+                                                        });
+                                                        if flattened && !dir.is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(format!("{dir}/"))
+                                                                        .size(10.5_f32)
+                                                                        .color(colors.muted),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                            if let Some(n) = file.bytes {
+                                                                ui.label(
+                                                                    RichText::new(size(n))
+                                                                        .size(11.0_f32)
+                                                                        .color(colors.muted),
+                                                                );
+                                                            }
+                                                            if let Some(rev) =
+                                                                revision(&file.reference)
+                                                            {
+                                                                ui.label(
+                                                                    RichText::new(format!("v{rev}"))
+                                                                        .size(11.0_f32)
+                                                                        .color(colors.muted),
+                                                                );
+                                                            }
+                                                            if !file.qualifications.is_empty() {
+                                                                file_tag_pill(
+                                                                    ui,
+                                                                    "QUAL",
+                                                                    theme::ACCENT,
+                                                                    "",
+                                                                );
+                                                            }
+                                                            if let Some(author) = &file.author {
+                                                                if ui.available_width() >= 34.0_f32 {
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(
+                                                                                        self.label(
+                                                                                            author,
+                                                                                        ),
+                                                                                    )
+                                                                                    .size(11.0_f32)
+                                                                                    .color(
+                                                                                        colors.ink(
+                                                                                            persona_color(
+                                                                                                author,
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                )
+                                                                                .truncate(),
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    })
+                                                    .response
+                                            },
+                                        )
+                                        .inner
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_ui(|ui| {
+                                            let mut hover =
+                                                format!("{}\n{}", file.path, file.reference);
+                                            hover.push_str(&format!("\n{}", file.format.label));
+                                            if let Some(n) = file.bytes {
+                                                hover.push_str(&format!(" · {}", size(n)));
+                                            }
+                                            if let Some(author) = &file.author {
+                                                hover.push_str(&format!(
+                                                    "\nAuthor: {}",
+                                                    self.label(author)
+                                                ));
+                                            }
+                                            if !file.qualifications.is_empty() {
+                                                hover.push_str(if file.qualifications.len() == 1 {
+                                                    "\n\nQualification:"
+                                                } else {
+                                                    "\n\nQualifications:"
+                                                });
+                                                for q in &file.qualifications {
+                                                    hover.push_str("\n• ");
+                                                    hover.push_str(q);
+                                                }
+                                            }
+                                            ui.label(hover);
+                                        });
+                                    if selected {
+                                        paint_left_stripe(
+                                            ui,
+                                            resp.rect,
+                                            2.5_f32,
+                                            3.0_f32,
+                                            4.0_f32,
+                                            colors.accent,
+                                        );
                                     }
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(hover);
-                        if selected {
-                            paint_left_stripe(
-                                ui,
-                                resp.rect,
-                                2.5_f32,
-                                3.0_f32,
-                                4.0_f32,
-                                colors.accent,
-                            );
+                                    if resp.clicked() {
+                                        select_index = Some(index);
+                                    }
+                                    ui.add_space(3.0_f32);
+                                }
+                            }
                         }
-                        if resp.clicked() {
-                            self.delivery_desk.selected = index;
-                            self.delivery_desk.document_trail.clear();
-                        }
-                        ui.add_space(3.0_f32);
-                    }
-                    if matching.is_empty() {
-                        ui.weak("No matching files.");
-                    }
-                });
+                    });
+                if let Some(dir) = open_folder_name {
+                    self.delivery_desk.explorer_folders.directory = dir;
+                }
+                if let Some(index) = select_index {
+                    self.delivery_desk.selected = index;
+                    self.delivery_desk.document_trail.clear();
+                }
+            }
         });
     }
 
@@ -3857,9 +4473,7 @@ impl App {
                                 if !wide_split && file_count > 1 {
                                     let short = widgets::short_text(&cur.path, 38);
                                     let picker = ui.menu_button(
-                                        RichText::new(format!("{short} ▾"))
-                                            .size(12.0_f32)
-                                            .strong()
+                                        design::semibold(format!("{short} ▾"), 12.0_f32)
                                             .color(colors.text),
                                         |ui| {
                                             ui.set_min_width(240.0_f32);
@@ -3887,9 +4501,7 @@ impl App {
                                 } else {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&cur.path)
-                                                .size(12.5_f32)
-                                                .strong()
+                                            design::semibold(&cur.path, 12.5_f32)
                                                 .color(colors.text),
                                         )
                                         .truncate(),
@@ -3936,10 +4548,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                                 // Right side of egui::Sides is RTL: add rightmost item first.
                                 let more_resp = ui.menu_button(
-                                    RichText::new("···")
-                                        .size(12.0_f32)
-                                        .strong()
-                                        .color(colors.text),
+                                    design::semibold("···", 12.0_f32).color(colors.text),
                                     |ui| {
                                         ui.set_min_width(216.0_f32);
                                         // File metadata summary inside menu
@@ -4209,9 +4818,8 @@ impl App {
 
                                 if let Err(reason) = &viewed_member {
                                     ui.label(
-                                        RichText::new("!")
-                                            .strong()
-                                            .color(ui.visuals().error_fg_color),
+                                        design::semibold("!", theme::BODY_TEXT)
+                                            .color(colors.ink(theme::CORAL)),
                                     )
                                     .on_hover_text(reason.as_str());
                                 }
@@ -4396,11 +5004,11 @@ impl App {
                 ui.push_id(("package-file", &file.reference), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         file_tag_pill(ui, tag.label, tag.color, &file.format.label);
+                        let pal = theme::palette(ui);
                         if ui
                             .link(
-                                RichText::new(name)
-                                    .color(theme::palette(ui).accent)
-                                    .strong(),
+                                design::semibold(name, theme::BODY_TEXT)
+                                    .color(pal.ink(pal.accent)),
                             )
                             .on_hover_text(format!("{}\n{}", file.path, file.reference))
                             .clicked()
@@ -4449,7 +5057,14 @@ impl App {
                             "Qualifications"
                         });
                         for item in &file.qualifications {
-                            ui.add(egui::Label::new(format!("•  {item}")).wrap());
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                ui.label(RichText::new("•").color(theme::palette(ui).muted));
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    document::message_markdown(ui, item);
+                                });
+                            });
                         }
                     }
                     if self.delivery_desk.show_references {
@@ -4580,7 +5195,6 @@ impl App {
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                theme::glyph(ui, Icon::Files, colors.ink(TEAL));
                 heading(ui, "Pre-issue cited reviews");
                 status_pill(
                     ui,
@@ -4675,7 +5289,10 @@ impl App {
                                         colors.muted,
                                         "Operator review finding",
                                     );
-                                    ui.strong(operator);
+                                    ui.label(
+                                        design::semibold(operator, theme::BODY_TEXT)
+                                            .color(colors.text),
+                                    );
                                 } else if !actor.is_empty() {
                                     let display_name = self.label(actor);
                                     let (av, _) = ui.allocate_exact_size(
@@ -4689,17 +5306,15 @@ impl App {
                                         actor,
                                         (!work_id.is_empty()).then_some(work_id),
                                     );
-                                    ui.strong(display_name).on_hover_text(actor);
+                                    ui.label(
+                                        design::semibold(display_name, theme::BODY_TEXT)
+                                            .color(colors.text),
+                                    )
+                                    .on_hover_text(actor);
                                 } else {
-                                    let display = self
-                                        .snapshot
-                                        .assets
-                                        .iter()
-                                        .find(|f| f["reference"] == r)
-                                        .and_then(|f| f["body"]["path"].as_str())
-                                        .unwrap_or(r);
+                                    let display = self.asset_path_by_ref(r).unwrap_or(r);
                                     if ui
-                                        .link(RichText::new(display).strong())
+                                        .link(design::semibold(display, theme::BODY_TEXT))
                                         .on_hover_text(r)
                                         .clicked()
                                     {
@@ -4733,7 +5348,8 @@ impl App {
                                 ui.add_space(2.0_f32);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(criterion).strong().color(colors.text),
+                                        design::semibold(criterion, theme::BODY_TEXT)
+                                            .color(colors.text),
                                     )
                                     .wrap(),
                                 );
@@ -4783,7 +5399,8 @@ impl App {
         egui::CollapsingHeader::new("Evidence and package record")
             .id_salt(("delivery-sources", &p.reference))
             .show(ui, |ui| {
-                ui.strong("Issued package");
+                let colors = theme::palette(ui);
+                ui.label(design::semibold("Issued package", theme::BODY_TEXT).color(colors.text));
                 exact_ref(ui, &p.reference);
                 if ui.link("Open package record ↗").clicked() {
                     open = Some(p.reference.clone());
@@ -4800,15 +5417,9 @@ impl App {
                         continue;
                     }
                     ui.add_space(4.0_f32);
-                    ui.strong(label);
+                    ui.label(design::semibold(label, theme::BODY_TEXT).color(colors.text));
                     for r in refs {
-                        let text = self
-                            .snapshot
-                            .assets
-                            .iter()
-                            .find(|f| f["reference"] == r)
-                            .and_then(|f| f["body"]["path"].as_str())
-                            .unwrap_or(r);
+                        let text = self.asset_path_by_ref(r).unwrap_or(r);
                         if ui.link(text).on_hover_text(r).clicked() {
                             open = Some(r.to_owned());
                         }
@@ -4827,7 +5438,7 @@ fn supported_use(ui: &mut Ui, p: &Package) {
     if use_text.is_empty() {
         ui.weak("No supported use was recorded.");
     } else {
-        ui.add(egui::Label::new(use_text).wrap());
+        document::message_markdown(ui, use_text);
     }
 }
 
@@ -4855,7 +5466,14 @@ fn remaining_work(ui: &mut Ui, p: &Package) {
         ui.weak("The issuer listed no open items.");
     }
     for item in items {
-        ui.add(egui::Label::new(format!("•  {item}")).wrap());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(RichText::new("•").color(theme::palette(ui).muted));
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                document::message_markdown(ui, item);
+            });
+        });
     }
 }
 
@@ -4916,17 +5534,35 @@ fn paint_drawer_toggle_button(ui: &mut Ui, open: bool, hover: &str) -> bool {
         .clicked()
 }
 
-/// Crisp `28×28` icon button with optional status dot & file count for the collapsed `36px` rail.
+struct DrawerTabSignals {
+    checks_dot: Option<Color32>,
+    checks_badge: Option<(String, Color32)>,
+    checks_has_issue: bool,
+    use_dot: Option<Color32>,
+    use_badge: Option<(String, Color32)>,
+    prov_dot: Option<Color32>,
+}
+
+#[derive(Clone, Copy)]
+enum RailIndicator {
+    Folder,
+    Check { issue: bool },
+    Scope,
+    Provenance,
+}
+
+/// Crisp `28×28` line-free indicator button with optional status dot & file count for the collapsed `36px` rail.
 fn drawer_rail_button(
     ui: &mut Ui,
-    icon: Icon,
+    indicator: RailIndicator,
     selected: bool,
     count: Option<usize>,
     dot: Option<Color32>,
     hover: &str,
 ) -> bool {
     let p = theme::palette(ui);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::click());
+    let btn_h = if count.is_some() { 32.0_f32 } else { 28.0_f32 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0_f32, btn_h), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, hover)
     });
@@ -4955,27 +5591,58 @@ fn drawer_rail_button(
         egui::pos2(
             rect.center().x,
             if count.is_some() {
-                rect.center().y - 3.5_f32
+                rect.top() + 9.0_f32
             } else {
                 rect.center().y
             },
         ),
         egui::vec2(13.0_f32, 13.0_f32),
     );
-    theme::paint_icon(ui.painter(), icon_rect, icon, fg);
+    let painter = ui.painter();
+    match indicator {
+        RailIndicator::Folder => {
+            theme::paint_icon(painter, icon_rect, Icon::Folder, fg);
+        }
+        RailIndicator::Check { issue } => {
+            theme::paint_icon(
+                painter,
+                icon_rect,
+                if issue { Icon::Alert } else { Icon::Check },
+                fg,
+            );
+        }
+        RailIndicator::Scope => {
+            let c = icon_rect.center();
+            painter.circle_stroke(c, 5.2_f32, Stroke::new(1.3_f32, fg));
+            painter.circle_filled(c, 1.9_f32, fg);
+        }
+        RailIndicator::Provenance => {
+            let a = egui::pos2(icon_rect.left() + 3.2_f32, icon_rect.top() + 3.2_f32);
+            let b = egui::pos2(icon_rect.right() - 3.2_f32, icon_rect.bottom() - 3.2_f32);
+            painter.line_segment(
+                [
+                    egui::pos2(a.x + 1.6_f32, a.y + 1.6_f32),
+                    egui::pos2(b.x - 1.6_f32, b.y - 1.6_f32),
+                ],
+                Stroke::new(1.3_f32, fg),
+            );
+            painter.circle_stroke(a, 2.3_f32, Stroke::new(1.3_f32, fg));
+            painter.circle_stroke(b, 2.3_f32, Stroke::new(1.3_f32, fg));
+        }
+    }
     if let Some(n) = count {
         let lbl = if n > 99 { "99+".to_owned() } else { n.to_string() };
-        let galley = egui::WidgetText::from(RichText::new(lbl).monospace().size(8.5_f32).strong())
+        let galley = egui::WidgetText::from(design::mono_bold(lbl, 10.5_f32))
             .into_galley(
                 ui,
                 Some(egui::TextWrapMode::Extend),
                 f32::INFINITY,
                 egui::TextStyle::Small,
             );
-        ui.painter().galley(
+        painter.galley(
             egui::pos2(
                 rect.center().x - galley.size().x * 0.5_f32,
-                rect.bottom() - galley.size().y - 1.5_f32,
+                rect.bottom() - galley.size().y - 1.0_f32,
             ),
             galley,
             if selected || hovered { p.text } else { p.muted },
@@ -4983,26 +5650,50 @@ fn drawer_rail_button(
     }
     if let Some(dot_col) = dot {
         let center = egui::pos2(rect.right() - 5.0_f32, rect.top() + 5.0_f32);
-        ui.painter().circle_filled(center, 3.6_f32, p.panel);
-        ui.painter().circle_filled(center, 2.6_f32, p.ink(dot_col));
+        painter.circle_filled(center, 3.6_f32, p.panel);
+        painter.circle_filled(center, 2.6_f32, p.ink(dot_col));
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(hover)
         .clicked()
 }
 
+fn drawer_tab_natural_width(
+    ui: &Ui,
+    label: &str,
+    badge: Option<(&str, Color32)>,
+) -> f32 {
+    let label_g = egui::WidgetText::from(design::semibold(label, 11.0_f32)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let badge_w = badge.map_or(0.0_f32, |(txt, _)| {
+        let bg = egui::WidgetText::from(design::mono_bold(txt, 9.5_f32)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+        3.5_f32 + bg.size().x + 7.0_f32
+    });
+    (label_g.size().x + badge_w + 10.0_f32).ceil()
+}
+
 /// Compact 4-way drawer tab button for the open left folio drawer.
+/// Renders crisp text + optional semantic status pill (no cramped icons, no `"Prov"` truncation).
 /// Clicking the active tab collapses the drawer to the `36px` vertical icon rail.
 fn drawer_tab_chip(
     ui: &mut Ui,
     width: f32,
-    icon: Icon,
     label: &str,
+    badge: Option<(&str, Color32)>,
     selected: bool,
-    dot: Option<Color32>,
     hover: &str,
 ) -> bool {
     let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0_f32), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -5036,13 +5727,27 @@ fn drawer_tab_chip(
             egui::StrokeKind::Inside,
         );
     }
-    let icon_w = 10.5_f32;
+    let pad_x = 4.0_f32;
     let gap = 3.5_f32;
-    let max_lbl_w = (width - icon_w - gap - 10.0_f32).max(16.0_f32);
+    let badge_pad_x = 3.5_f32;
+    let badge_galley = badge.map(|(txt, col)| {
+        let g = egui::WidgetText::from(design::mono_bold(txt, 9.5_f32)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+        (g, col)
+    });
+    let badge_total_w = badge_galley
+        .as_ref()
+        .map_or(0.0_f32, |(g, _)| gap + g.size().x + badge_pad_x * 2.0_f32);
+    let usable_w = (rect.width() - pad_x * 2.0_f32).max(16.0_f32);
+    let max_lbl_w = (usable_w - badge_total_w).max(18.0_f32);
     let rich = if selected {
-        RichText::new(label).size(10.5_f32).strong()
+        design::semibold(label, 11.0_f32)
     } else {
-        RichText::new(label).size(10.5_f32)
+        design::medium(label, 11.0_f32)
     };
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
@@ -5050,32 +5755,43 @@ fn drawer_tab_chip(
         max_lbl_w,
         egui::TextStyle::Small,
     );
-    let content_w = icon_w + gap + galley.size().x;
-    let start_x = rect.center().x - content_w * 0.5_f32;
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(start_x + icon_w * 0.5_f32, rect.center().y),
-        egui::vec2(icon_w, icon_w),
-    );
-    let icon_col = if selected {
-        p.accent
-    } else if hovered {
-        p.text
-    } else {
-        p.muted
-    };
-    theme::paint_icon(ui.painter(), icon_rect, icon, icon_col);
+    let content_w = galley.size().x + badge_total_w;
+    let start_x = (rect.center().x - content_w * 0.5_f32).max(rect.left() + pad_x);
     let text_col = if selected || hovered { p.text } else { p.muted };
-    ui.painter().galley(
-        egui::pos2(
-            start_x + icon_w + gap,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.galley(
+        egui::pos2(start_x, rect.center().y - galley.size().y * 0.5_f32),
+        galley.clone(),
         text_col,
     );
-    if let Some(dot_col) = dot {
-        let center = egui::pos2(rect.right() - 4.5_f32, rect.top() + 4.5_f32);
-        ui.painter().circle_filled(center, 2.3_f32, p.ink(dot_col));
+    if let Some((bg, col)) = badge_galley {
+        let bx = start_x + galley.size().x + gap;
+        let bw = bg.size().x + badge_pad_x * 2.0_f32;
+        let bh = (bg.size().y + 2.5_f32).min(16.0_f32);
+        if bx + bw <= rect.right() - 2.0_f32 {
+            let br = egui::Rect::from_center_size(
+                egui::pos2(bx + bw * 0.5_f32, rect.center().y),
+                egui::vec2(bw, bh),
+            );
+            let badge_fill = widgets::dual_wash(p, dark, col);
+            let badge_ink = p.ink_on(col, badge_fill);
+            let badge_border = widgets::dual_border(p, dark, col);
+            painter.rect(
+                br,
+                egui::CornerRadius::same(4),
+                badge_fill,
+                Stroke::new(0.75_f32, badge_border),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                egui::pos2(
+                    br.left() + badge_pad_x,
+                    br.center().y - bg.size().y * 0.5_f32,
+                ),
+                bg,
+                badge_ink,
+            );
+        }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(hover)

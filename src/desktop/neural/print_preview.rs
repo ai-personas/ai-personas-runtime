@@ -253,50 +253,32 @@ impl Preview {
 
     fn show(&mut self, ctx: &egui::Context, root: &Path, exporting: bool) -> (bool, bool) {
         self.poll(ctx, root);
-        let viewport = ctx.content_rect();
-        let rect = viewport.shrink(12.0_f32);
-        let bounds =
-            (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(160.0_f32, 160.0_f32));
-        let width = bounds.x.min(680.0_f32);
-        let default_height = bounds.y.min(780.0_f32);
-        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let modal_frame = egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(Stroke::new(
-                1.0_f32,
-                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
-            ))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
-                    140
-                } else {
-                    48
-                }),
-            });
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let origin = if self.source.package.is_some() {
+            "Issued package"
+        } else {
+            "Retained file"
+        };
+        let edition = self
+            .source
+            .reference
+            .rsplit_once('@')
+            .map(|(_, n)| format!("Revision {n}"))
+            .unwrap_or_else(|| "Exact object".into());
+        let subtitle = format!("{}  ·  {origin}  ·  {edition}", self.source.path);
         let mut open = true;
-        let mut close = false;
         let mut save = false;
-        egui::Window::new("Print preview")
-            .id(egui::Id::new("retained-html-print"))
-            .open(&mut open)
-            .collapsible(false)
-            .frame(modal_frame)
-            .resizable(true)
-            .fade_out(false)
-            .min_size(egui::vec2(bounds.x.min(260.0_f32), bounds.y.min(240.0_f32)))
-            .default_size(egui::vec2(width, default_height))
-            .max_size(bounds)
-            .constrain_to(rect)
-            .default_pos(egui::pos2(
-                viewport.center().x - width * 0.5_f32,
-                viewport.top() + 26.0_f32,
-            ))
-            .show(ctx, |ui| {
+        design::modal_sheet(
+            ctx,
+            &mut open,
+            design::ModalSheetSpec::new("retained-html-print", "Print preview")
+                .subtitle(&subtitle)
+                .chrome(design::ModalChrome::None)
+                .default_size(egui::vec2(680.0_f32, 780.0_f32))
+                .min_size(egui::vec2(280.0_f32, 240.0_f32))
+                .fade_out(false)
+                .dismissible(!exporting),
+            |ui| {
                 let live_h = ui.available_height().max(180.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt("print-window-scroll")
@@ -304,42 +286,25 @@ impl Preview {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let top = ui.cursor().top();
-                        ui.set_min_width(width.min(ui.available_width()));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.source.path).size(21.0_f32).strong(),
-                            )
-                            .wrap(),
-                        );
-                        let origin = if self.source.package.is_some() {
-                            "Issued package"
-                        } else {
-                            "Retained file"
-                        };
-                        let edition = self
-                            .source
-                            .reference
-                            .rsplit_once('@')
-                            .map(|(_, n)| format!("Revision {n}"))
-                            .unwrap_or_else(|| "Exact object".into());
-                        ui.small(format!("{origin}  ·  {edition}"));
-                        ui.add_space(4.0_f32);
+                        ui.set_min_width(680.0_f32.min(ui.available_width()));
                         ui.horizontal_wrapped(|ui| {
-                            save = ui
-                                .add_enabled(
-                                    self.document.is_some() && !exporting,
-                                    theme::primary("Save PDF…"),
-                                )
-                                .on_hover_text("Save the PDF shown in this preview")
-                                .clicked();
-                            let dismiss = ui
-                                .button("Close preview")
-                                .on_hover_text("Close print preview (Esc)");
+                            let can_save = self.document.is_some() && !exporting;
+                            let save_resp = ui
+                                .add_enabled(can_save, theme::primary("Save PDF…"))
+                                .on_hover_text("Save the PDF shown in this preview");
                             if !exporting && std::mem::take(&mut self.focus) {
                                 ctx.move_to_top(ui.layer_id());
-                                dismiss.request_focus();
+                                if can_save {
+                                    save_resp.request_focus();
+                                } else {
+                                    ctx.memory_mut(|m| {
+                                        if let Some(id) = m.focused() {
+                                            m.surrender_focus(id);
+                                        }
+                                    });
+                                }
                             }
-                            close = dismiss.clicked();
+                            save = save_resp.clicked();
                             if matches!(self.state, State::Working(_))
                                 && ui.button("Cancel rendering").clicked()
                             {
@@ -348,20 +313,6 @@ impl Preview {
                         });
                         if let Some(destination) = &self.saved_to {
                             ui.add(egui::Label::new(destination).wrap());
-                        }
-                        let focused = ctx
-                            .memory(|m| m.focused())
-                            .and_then(|id| ctx.read_response(id));
-                        let shortcuts = !exporting
-                            && !egui::Popup::is_any_open(ctx)
-                            && ctx.top_layer_id() == Some(ui.layer_id())
-                            && focused.is_none_or(|w| w.layer_id == ui.layer_id());
-                        if shortcuts
-                            && ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                            })
-                        {
-                            close = true;
                         }
                         egui::CollapsingHeader::new("Print details")
                             .id_salt(("print-origin", &self.source.reference))
@@ -386,6 +337,14 @@ impl Preview {
                         if self.document.is_some() {
                             ui.add_space(5.0_f32);
                             let original = self.pages.page;
+                            let focused = ctx
+                                .memory(|m| m.focused())
+                                .and_then(|id| ctx.read_response(id));
+                            let shortcuts = !exporting
+                                && !popup_open_before
+                                && !egui::Popup::is_any_open(ctx)
+                                && ctx.top_layer_id() == Some(ui.layer_id())
+                                && focused.is_none_or(|w| w.layer_id == ui.layer_id());
                             if shortcuts {
                                 ui.input_mut(|i| {
                                     if i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
@@ -428,11 +387,17 @@ impl Preview {
                                 &self.source.reference,
                             ),
                             State::Error(reason) => {
-                                ui.strong(if self.document.is_some() {
-                                    "Page preview unavailable"
-                                } else {
-                                    "Print layout unavailable"
-                                });
+                                ui.label(
+                                    design::semibold(
+                                        if self.document.is_some() {
+                                            "Page preview unavailable"
+                                        } else {
+                                            "Print layout unavailable"
+                                        },
+                                        14.5_f32,
+                                    )
+                                    .color(theme::palette(ui).text),
+                                );
                                 ui.add(egui::Label::new(reason).wrap());
                                 if ui.button("Retry rendering").clicked() {
                                     self.request(ctx, root);
@@ -446,8 +411,9 @@ impl Preview {
                             }
                         }
                     });
-            });
-        (open && !close, save)
+            },
+        );
+        (open, save)
     }
 }
 

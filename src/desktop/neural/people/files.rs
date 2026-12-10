@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 use std::{collections::VecDeque, path::Path};
 
@@ -10,9 +10,9 @@ const VIEWS: [&str; 5] = ["all", "current", "superseded", "retired", "unknown"];
 fn footer_action_chip(ui: &mut Ui, label: &str, tone: Option<Color32>, hover: &str) -> bool {
     let p = theme::palette(ui);
     let rich = if tone.is_some() {
-        RichText::new(label).size(11.5_f32).strong()
+        design::semibold(label, 11.5_f32)
     } else {
-        RichText::new(label).size(11.5_f32)
+        design::medium(label, 11.5_f32)
     };
     let galley = egui::WidgetText::from(rich).into_galley(
         ui,
@@ -102,7 +102,25 @@ impl Filter {
     }
 }
 
-type Stamp = (u64, i64);
+type Stamp = (u64, i64, usize);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct AuthoredSummary {
+    pub total_files: usize,
+    pub asset_files: usize,
+    pub workspace_files: usize,
+    pub total_edits: usize,
+    pub workspace_edits: usize,
+}
+
+pub(super) fn normalize_path_key(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+        s = rest;
+    }
+    s.to_owned()
+}
 
 struct FastName {
     reference: String,
@@ -119,6 +137,7 @@ impl FastName {
 
 struct FastFile {
     id: String,
+    is_workspace: bool,
     state: &'static str,
     last_write: i64,
     contribution_count: usize,
@@ -139,6 +158,21 @@ struct FastAuthoredCatalog {
 impl FastAuthoredCatalog {
     fn total(&self) -> usize {
         self.files.len()
+    }
+
+    fn summary(&self) -> AuthoredSummary {
+        let mut out = AuthoredSummary::default();
+        for f in &self.files {
+            out.total_files += 1;
+            out.total_edits += f.contribution_count;
+            if f.is_workspace {
+                out.workspace_files += 1;
+                out.workspace_edits += f.contribution_count;
+            } else {
+                out.asset_files += 1;
+            }
+        }
+        out
     }
 
     fn page(
@@ -261,6 +295,7 @@ impl GroupState {
             .map(str::to_lowercase);
         Some(FastFile {
             id: self.id,
+            is_workspace: false,
             state,
             last_write: self.last_write,
             contribution_count: self.contribution_count,
@@ -446,6 +481,236 @@ fn fast_author_catalog(db: &Connection, person: &str) -> Result<FastAuthoredCata
         files.push(finished);
     }
 
+    // Include workspace-authored file writes/edits (`workspace.write`, `workspace.edit`)
+    // for paths not already represented as formal library assets authored by this persona.
+    let mut covered_asset_paths: BTreeSet<String> = BTreeSet::new();
+    for f in &files {
+        if let Some(p) = f.authored["path"].as_str() {
+            covered_asset_paths.insert(normalize_path_key(p));
+        }
+        if let Some(p) = f.current.as_ref().and_then(|c| c["path"].as_str()) {
+            covered_asset_paths.insert(normalize_path_key(p));
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct WsEventLite {
+        #[serde(default)]
+        tool: Option<String>,
+        #[serde(default)]
+        result: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WsSuccess {
+        Bool(bool),
+        Int(i64),
+        #[allow(dead_code)]
+        Other(serde::de::IgnoredAny),
+    }
+
+    #[derive(Deserialize)]
+    struct WsResultLite {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        bytes: Option<u64>,
+        #[serde(default)]
+        error: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        success: Option<WsSuccess>,
+    }
+
+    struct WsGroup {
+        path_key: String,
+        total_writes: usize,
+        person_writes: usize,
+        last_person_seq: i64,
+        authored: Option<Value>,
+        current: Option<Value>,
+        names: Vec<FastName>,
+    }
+
+    let mut ws_groups: BTreeMap<String, WsGroup> = BTreeMap::new();
+    if let Ok(mut ws_stmt) = db.prepare(
+        "SELECT e.seq, e.work, e.actor, eo.bytes
+         FROM events e
+         JOIN objects eo ON eo.digest = e.digest
+         WHERE e.kind = 'tool_result'
+           AND (
+               instr(eo.bytes, CAST('workspace.write' AS BLOB)) > 0
+               OR instr(eo.bytes, CAST('workspace.edit' AS BLOB)) > 0
+           )
+         ORDER BY e.seq ASC",
+    ) {
+        let mut obj_stmt = db
+            .prepare("SELECT bytes FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut len_stmt = db
+            .prepare("SELECT length(bytes) FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut ws_rows = ws_stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = ws_rows.next().map_err(|e| e.to_string())? {
+            let seq: i64 = row.get(0).map_err(|e| e.to_string())?;
+            let work: String = row
+                .get::<_, Option<String>>(1)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let actor: String = row
+                .get::<_, Option<String>>(2)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let raw_bytes: Vec<u8> = row.get(3).map_err(|e| e.to_string())?;
+            let Ok(ev) = serde_json::from_slice::<WsEventLite>(&raw_bytes) else {
+                continue;
+            };
+            let Some(tool) = ev
+                .tool
+                .as_deref()
+                .filter(|t| *t == "workspace.write" || *t == "workspace.edit")
+            else {
+                continue;
+            };
+            let Some(result_digest) = ev
+                .result
+                .as_deref()
+                .and_then(|r| r.strip_prefix("object:"))
+                .filter(|d| !d.is_empty())
+            else {
+                continue;
+            };
+            let res_bytes: Option<Vec<u8>> = obj_stmt
+                .query_row([result_digest], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(res_bytes) = res_bytes else {
+                continue;
+            };
+            let Ok(res) = serde_json::from_slice::<WsResultLite>(&res_bytes) else {
+                continue;
+            };
+            let failed = res.error.is_some()
+                || matches!(res.success, Some(WsSuccess::Bool(false) | WsSuccess::Int(0)));
+            if failed {
+                continue;
+            }
+            let Some(path) = res.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            let Some(blob_digest) = res
+                .sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            else {
+                continue;
+            };
+            let path_key = normalize_path_key(path);
+            if path_key.is_empty() || covered_asset_paths.contains(&path_key) {
+                continue;
+            }
+            let blob_len: Option<u64> = len_stmt
+                .query_row([blob_digest], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .and_then(|n| u64::try_from(n).ok());
+            let bytes = res.bytes.or(blob_len);
+            let reference = format!("object:{blob_digest}");
+            let event_ref = format!("experience:event-{seq}@1");
+            let grp = ws_groups
+                .entry(path_key.clone())
+                .or_insert_with(|| WsGroup {
+                    path_key,
+                    total_writes: 0,
+                    person_writes: 0,
+                    last_person_seq: 0,
+                    authored: None,
+                    current: None,
+                    names: Vec::new(),
+                });
+            grp.total_writes += 1;
+            let rev_num = grp.total_writes as i64;
+            let editor = json!({
+                "reference": event_ref,
+                "person": actor,
+                "work": work,
+                "tool": tool,
+            });
+            let summary = json!({
+                "reference": reference,
+                "event_reference": event_ref,
+                "revision": rev_num,
+                "path": path,
+                "sha256": blob_digest,
+                "bytes": bytes,
+                "bytes_verified": blob_len.is_some(),
+                "retired": false,
+                "tool": tool,
+                "workspace": true,
+                "editor": editor,
+                "content_origin": {
+                    "reference": reference,
+                    "person": actor,
+                    "work": work,
+                    "tool": tool,
+                },
+            });
+            grp.current = Some(summary.clone());
+            grp.names.push(FastName {
+                ref_lower: reference.to_lowercase(),
+                path_lower: path.to_lowercase(),
+                reference,
+                path: path.to_owned(),
+            });
+            if actor == person {
+                grp.person_writes += 1;
+                grp.last_person_seq = seq;
+                grp.authored = Some(summary);
+            }
+        }
+    }
+
+    for (_, mut grp) in ws_groups {
+        let Some(authored) = grp.authored else {
+            continue;
+        };
+        grp.names.reverse();
+        let current = grp.current;
+        let current_uses_authored = current
+            .as_ref()
+            .and_then(|row| row["editor"]["person"].as_str())
+            .map(|p_id| p_id == person);
+        let state = match current_uses_authored {
+            Some(true) => "current",
+            Some(false) => "superseded",
+            None => "unknown",
+        };
+        let current_path_lower = current
+            .as_ref()
+            .and_then(|r| r["path"].as_str())
+            .map(str::to_lowercase);
+        let current_ref_lower = current
+            .as_ref()
+            .and_then(|r| r["reference"].as_str())
+            .map(str::to_lowercase);
+        files.push(FastFile {
+            id: format!("workspace:{}", grp.path_key),
+            is_workspace: true,
+            state,
+            last_write: grp.last_person_seq,
+            contribution_count: grp.person_writes,
+            authored,
+            current,
+            current_path_lower,
+            current_ref_lower,
+            current_uses_authored,
+            names: grp.names,
+        });
+    }
+
     files.sort_by_key(|f| std::cmp::Reverse(f.last_write));
     Ok(FastAuthoredCatalog {
         person: person.into(),
@@ -489,6 +754,10 @@ impl AuthoredFiles {
         self.catalog.as_deref().map(FastAuthoredCatalog::total)
     }
 
+    pub(super) fn summary(&self) -> Option<AuthoredSummary> {
+        self.catalog.as_deref().map(FastAuthoredCatalog::summary)
+    }
+
     fn touch_lru(&mut self, person: &str) {
         if let Some(pos) = self.cache_lru.iter().position(|p| p == person) {
             self.cache_lru.remove(pos);
@@ -508,6 +777,7 @@ impl AuthoredFiles {
         person: &str,
         index: &home_index::Index,
         assets: &[Value],
+        delta_ledger: &crate::desktop::delta::FileRevisionLedger,
     ) {
         if self.root != root {
             *self = Self {
@@ -526,13 +796,14 @@ impl AuthoredFiles {
                 ..Default::default()
             };
         }
-        if self.generation != Some(index.generation) {
+        let ws_revs = delta_ledger.revisions.len();
+        if self.generation != Some(index.generation) || self.stamp.2 != ws_revs {
             let versions = assets
                 .iter()
                 .filter(|a| a["current"] == true && asset_touches_person(a, person))
                 .filter_map(|a| a["revision"].as_u64())
                 .fold(0u64, u64::saturating_add);
-            self.stamp = (versions, index.latest_asset_receipt);
+            self.stamp = (versions, index.latest_asset_receipt, ws_revs);
             self.generation = Some(index.generation);
         }
         if self.catalog.is_none() {
@@ -896,16 +1167,25 @@ impl App {
         let p = theme::palette(ui);
         let fmt = crate::desktop::renderers::probe_path(path, None);
         let fmt_ink = p.ink_on(fmt.color, p.panel);
+        let is_workspace = authored["workspace"] == true;
         let (state, tint, state_hover) = match s(row, "state") {
             "current" => (
-                "Current",
+                if is_workspace { "Workspace" } else { "Current" },
                 TEAL,
-                "The current library file still uses this persona’s authored content",
+                if is_workspace {
+                    "The latest workspace write to this path is by this persona"
+                } else {
+                    "The current library file still uses this persona’s authored content"
+                },
             ),
             "superseded" => (
                 "Superseded",
                 theme::ACCENT,
-                "A later write supplies the current library file",
+                if is_workspace {
+                    "A later workspace write by another participant replaced this file"
+                } else {
+                    "A later write supplies the current library file"
+                },
             ),
             "retired" => ("Retired", p.muted, "The current library record is retired"),
             _ => (
@@ -924,7 +1204,18 @@ impl App {
             format!(".{ext} · {} ({})", fmt.display_name, fmt.discipline)
         };
 
-        // Header row: format glyph + unified probe_path format pill + path + status pill
+        let path_obj = Path::new(path);
+        let basename = path_obj
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(path);
+        let dir_path = path_obj
+            .parent()
+            .and_then(|d| d.to_str())
+            .filter(|d| !d.is_empty());
+
+        // Header row: format glyph + unified probe_path format pill + bold unclipped basename + status pill
         if ui.available_width() >= 300.0_f32 {
             egui::Sides::new()
                 .height(22.0_f32)
@@ -939,9 +1230,9 @@ impl App {
                             .on_hover_text(&pill_hover);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(path).size(14.5_f32).strong().color(p.text),
+                                design::semibold(basename, 14.5_f32).color(p.text),
                             )
-                            .truncate(),
+                            .wrap_mode(egui::TextWrapMode::Extend),
                         )
                         .on_hover_text(path);
                     },
@@ -958,8 +1249,19 @@ impl App {
             });
             ui.add_space(2.0_f32);
             ui.add(
-                egui::Label::new(RichText::new(path).size(14.5_f32).strong().color(p.text))
-                    .truncate(),
+                egui::Label::new(design::semibold(basename, 14.5_f32).color(p.text)).wrap(),
+            )
+            .on_hover_text(path);
+        }
+        if let Some(dir) = dir_path {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{dir}/"))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(p.muted),
+                )
+                .truncate(),
             )
             .on_hover_text(path);
         }
@@ -967,12 +1269,20 @@ impl App {
         ui.add_space(3.0_f32);
         let writes = row["contribution_count"].as_u64().unwrap_or(1);
         let bytes = authored["bytes"].as_u64();
-        let mut details = format!("Latest verified write by {} · v{revision}", self.label(person));
+        let mut details = if is_workspace {
+            format!("Latest workspace write by {} · write #{revision}", self.label(person))
+        } else {
+            format!("Latest verified write by {} · v{revision}", self.label(person))
+        };
         if let Some(bytes) = bytes {
             details.push_str(&format!(" · {}", size(bytes)));
         }
         if writes > 1 {
-            details.push_str(&format!(" · {writes} revisions"));
+            if is_workspace {
+                details.push_str(&format!(" · {}", counted(writes, "edit", "edits")));
+            } else {
+                details.push_str(&format!(" · {writes} revisions"));
+            }
         }
         ui.add(
             egui::Label::new(RichText::new(details).size(11.5_f32).color(p.muted)).truncate(),
@@ -1053,24 +1363,44 @@ impl App {
             .as_str()
             .and_then(|work| self.home_index.activity(work).map(|a| (work, a.title.as_str())));
 
-        // One clean footer: Open v{rev}, quiet Current/History chips, right-aligned truncated activity link
+        // One clean footer: Open file/v{rev}, quiet Current/History/Event chips, right-aligned truncated activity link
         let mut activity_overflow = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0_f32;
-            if footer_action_chip(ui, &format!("Open v{revision}"), Some(fmt.color), reference) {
+            let open_label = if is_workspace {
+                "Open file".to_owned()
+            } else {
+                format!("Open v{revision}")
+            };
+            if footer_action_chip(ui, &open_label, Some(fmt.color), reference) {
                 *action = Some(Action::Open(reference.into()));
             }
             if let Some(head) = head.filter(|h| *h != reference) {
-                let label = match row["state"].as_str() {
-                    Some("retired") => "Retired",
-                    Some("current" | "superseded") => "Current",
-                    _ => "Library",
+                let label = if is_workspace {
+                    "Latest"
+                } else {
+                    match row["state"].as_str() {
+                        Some("retired") => "Retired",
+                        Some("current" | "superseded") => "Current",
+                        _ => "Library",
+                    }
                 };
                 if footer_action_chip(ui, label, None, head) {
                     *action = Some(Action::Open(head.into()));
                 }
             }
-            if footer_action_chip(
+            if is_workspace {
+                if let Some(event_ref) = authored["event_reference"].as_str() {
+                    if footer_action_chip(
+                        ui,
+                        "Write record",
+                        None,
+                        event_ref,
+                    ) {
+                        *action = Some(Action::Open(event_ref.into()));
+                    }
+                }
+            } else if footer_action_chip(
                 ui,
                 "History",
                 None,

@@ -77,6 +77,343 @@ impl Config {
     }
 }
 
+fn emit_runner_jsonl(mut event: Value) {
+    if let Some(obj) = event.as_object_mut() {
+        obj.entry("ts_unix".to_owned())
+            .or_insert_with(|| json!(now()));
+    }
+    eprintln!("{event}");
+}
+
+fn round_pct_2dp(pct: Option<f32>) -> Option<f64> {
+    pct.filter(|v| v.is_finite()).map(|v| {
+        let rounded = (f64::from(v) * 100.0).round() / 100.0;
+        if rounded == 0.0 {
+            0.0
+        } else {
+            rounded
+        }
+    })
+}
+
+fn is_box_drawing_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2500}'..='\u{257F}' | '\u{2771}' | '\u{25B2}' | '\u{25BC}'
+    )
+}
+
+fn strip_ansi_sequences(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    static ANSI_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = ANSI_RE.get_or_init(|| {
+        regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex")
+    });
+    re.replace_all(text, "")
+}
+
+fn contains_rich_or_traceback(text: &str) -> bool {
+    if text.chars().any(is_box_drawing_char) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("traceback (most recent call last)")
+        || lower.contains("log tail:")
+        || lower.contains("[kernel-proxy]")
+        || lower.contains("[kernel_proxy]")
+        || (text.contains("File \"") && text.contains("\", line "))
+    {
+        return true;
+    }
+    static ASCII_GUTTER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = ASCII_GUTTER_RE.get_or_init(|| {
+        regex::Regex::new(r"\|\s*(?:>\s*)?\d{1,6}\s*\|").expect("valid ASCII Rich gutter regex")
+    });
+    re.is_match(text)
+}
+
+fn is_box_border_or_noise_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| {
+        c.is_whitespace()
+            || is_box_drawing_char(c)
+            || matches!(c, '|' | '-' | '=' | '+' | '_' | '^' | '~' | '>' | '<' | '.')
+    }) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("traceback (most recent call last)")
+        || (trimmed.starts_with("File \"") && trimmed.contains("\", line "))
+        || lower.starts_with("=== jupyter kernel proxy")
+        || lower.starts_with("openssh_")
+        || lower.starts_with("debug1:")
+        || lower.starts_with("debug2:")
+        || lower.starts_with("debug3:")
+        || lower.starts_with("warning: permanently added")
+        || lower.starts_with("authenticated to ")
+        || lower.starts_with("transferred: ")
+    {
+        return true;
+    }
+    static PY_LOC_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let loc_re = PY_LOC_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^\S*\.py:\d+\s+in\s+\S+").expect("valid python location regex")
+    });
+    loc_re.is_match(trimmed)
+}
+
+fn is_routine_proxy_startup_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    let is_proxy_line = lower.starts_with("[kernel-proxy]")
+        || lower.starts_with("[kernel_proxy]")
+        || lower.starts_with("kernel-proxy:")
+        || lower.starts_with("starting jupyter kernel")
+        || lower.starts_with("listening on http://127.0.0.1")
+        || lower.starts_with("proxy listening");
+    if !is_proxy_line {
+        return false;
+    }
+    let has_error_signal = lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("exception")
+        || lower.contains("lost")
+        || lower.contains("closed")
+        || lower.contains("refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("unreachable")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("cannot")
+        || lower.contains("unable")
+        || lower.contains("denied")
+        || lower.contains("unavailable")
+        || lower.contains("killed")
+        || lower.contains("abort");
+    !has_error_signal
+}
+
+fn looks_like_error_diagnostic_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error:")
+        || lower.contains("exception:")
+        || lower.contains("connection was lost")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("unreachable")
+        || lower.contains("failed")
+        || lower.contains("unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("not found")
+        || lower.contains("refused")
+        || lower.contains("disconnected")
+}
+
+fn strip_kernel_proxy_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    trimmed
+        .strip_prefix("[kernel-proxy]")
+        .or_else(|| trimmed.strip_prefix("[kernel_proxy]"))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+fn strip_rich_inline(text: &str) -> String {
+    static UNICODE_GUTTER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let unicode_gutter_re = UNICODE_GUTTER_RE.get_or_init(|| {
+        regex::Regex::new(r"[│┃]\s*(?:[❱>]\s*)?\d{1,6}\s*[│┃][^│┃\n]*[│┃]?")
+            .expect("valid Unicode Rich gutter regex")
+    });
+    static ASCII_GUTTER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ascii_gutter_re = ASCII_GUTTER_RE.get_or_init(|| {
+        regex::Regex::new(r"\|\s*(?:>\s*)?\d{1,6}\s*\|[^|\n]*\|?")
+            .expect("valid ASCII Rich gutter regex")
+    });
+    static BOX_LINE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let box_line_re = BOX_LINE_RE.get_or_init(|| {
+        regex::Regex::new(r"[│┃][^│┃\n]*[│┃]").expect("valid Rich box line regex")
+    });
+    static BORDER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let border_re = BORDER_RE.get_or_init(|| {
+        regex::Regex::new(r"[┌└├╭╰][^\n]*?[┐┘┤╮╯]|[┌└├╭╰][─━═\-_= ]+|[─━═]{3,}")
+            .expect("valid Rich border regex")
+    });
+
+    let step1 = unicode_gutter_re.replace_all(text, " ");
+    let step2 = ascii_gutter_re.replace_all(&step1, " ");
+    let step3 = box_line_re.replace_all(&step2, " ");
+    let step4 = border_re.replace_all(&step3, " ");
+    let mut out = String::with_capacity(step4.len());
+    for ch in step4.chars() {
+        if is_box_drawing_char(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn clean_rich_fragment(text: &str) -> String {
+    let stripped = strip_rich_inline(text);
+    let mut kept: Vec<String> = Vec::new();
+    for raw_line in stripped.lines() {
+        for raw_piece in raw_line.split(" | ") {
+            let trimmed = raw_piece.trim().trim_matches('|').trim();
+            if trimmed.is_empty()
+                || is_box_border_or_noise_segment(trimmed)
+                || is_routine_proxy_startup_line(trimmed)
+            {
+                continue;
+            }
+            let cleaned = strip_kernel_proxy_prefix(trimmed);
+            if cleaned.is_empty() || is_box_border_or_noise_segment(cleaned) {
+                continue;
+            }
+            let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !normalized.is_empty()
+                && kept.last().map(String::as_str) != Some(normalized.as_str())
+            {
+                kept.push(normalized);
+            }
+        }
+    }
+    let mut joined = String::new();
+    for part in kept {
+        if joined.is_empty() {
+            joined.push_str(&part);
+        } else if joined.ends_with('(')
+            || part.starts_with(')')
+            || part.starts_with('.')
+            || part.starts_with(',')
+        {
+            joined.push_str(&part);
+        } else if joined.ends_with(':') {
+            if part.starts_with("(exit ") {
+                joined.pop();
+            }
+            joined.push(' ');
+            joined.push_str(&part);
+        } else {
+            joined.push_str("; ");
+            joined.push_str(&part);
+        }
+    }
+    let joined = joined
+        .replace(" ()", "")
+        .replace("()", "")
+        .replace("( ", "(")
+        .replace(" )", ")");
+    let mut collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    while collapsed.ends_with(':') || collapsed.ends_with(';') || collapsed.ends_with('(') {
+        collapsed.pop();
+        collapsed = collapsed.trim_end().to_owned();
+    }
+    collapsed
+}
+
+fn find_log_tail_split(text: &str) -> Option<(&str, &str)> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("log tail:")?;
+    let before = text.get(..idx)?;
+    let after = text.get(idx + "log tail:".len()..)?;
+    Some((before, after))
+}
+
+fn extract_tail_diagnostic(tail: &str) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut skip_next_py_code_line = false;
+    for raw_line in tail.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            skip_next_py_code_line = false;
+            continue;
+        }
+        if trimmed.starts_with("File \"") && trimmed.contains("\", line ") {
+            skip_next_py_code_line = true;
+            continue;
+        }
+        if skip_next_py_code_line {
+            skip_next_py_code_line = false;
+            if raw_line.starts_with("    ") && !looks_like_error_diagnostic_line(trimmed) {
+                continue;
+            }
+        }
+        if is_box_border_or_noise_segment(trimmed) || is_routine_proxy_startup_line(trimmed) {
+            continue;
+        }
+        let cleaned = clean_rich_fragment(trimmed);
+        if cleaned.is_empty()
+            || is_box_border_or_noise_segment(&cleaned)
+            || is_routine_proxy_startup_line(&cleaned)
+        {
+            continue;
+        }
+        if candidates.last().map(String::as_str) != Some(cleaned.as_str()) {
+            candidates.push(cleaned);
+        }
+    }
+    let best = candidates
+        .iter()
+        .rev()
+        .find(|line| looks_like_error_diagnostic_line(line))
+        .or_else(|| candidates.last())?;
+    Some(clip_reason(best, 180))
+}
+
+fn sanitize_user_facing_error(raw: &str) -> String {
+    let de_ansi = strip_ansi_sequences(raw);
+    let text = de_ansi.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    if !contains_rich_or_traceback(text) {
+        return text.to_owned();
+    }
+    let result = if let Some((headline_raw, tail_raw)) = find_log_tail_split(text) {
+        let headline = clean_rich_fragment(headline_raw);
+        let diag = extract_tail_diagnostic(tail_raw);
+        match (headline.is_empty(), diag) {
+            (false, Some(d))
+                if !headline
+                    .to_ascii_lowercase()
+                    .contains(&d.to_ascii_lowercase()) =>
+            {
+                let head_clean = headline.trim_end_matches('.');
+                format!("{head_clean} — {d}")
+            }
+            (false, _) => headline,
+            (true, Some(d)) => d,
+            (true, None) => "Colab loopback bridge failed".to_owned(),
+        }
+    } else {
+        let cleaned = clean_rich_fragment(text);
+        if cleaned.is_empty() {
+            "Runtime execution failed".to_owned()
+        } else {
+            cleaned
+        }
+    };
+    clip_reason(&result, 420)
+}
+
 struct LocalLlmDispatchGate {
     semaphore: tokio::sync::Semaphore,
     configured_permits: std::sync::Mutex<usize>,
@@ -189,6 +526,7 @@ async fn acquire_local_llm_guard(
     root: &Path,
     work: &str,
     actor: &str,
+    invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
 ) -> Result<LocalLlmDispatchGuard> {
@@ -254,7 +592,7 @@ async fn acquire_local_llm_guard(
         }
     };
 
-    ensure_local_llm_ready(root, work, actor, cfg, settings).await?;
+    ensure_local_llm_ready(root, work, actor, invocation, cfg, settings).await?;
 
     let _ = tokio::task::spawn_blocking(move || {
         gate.sync_permits(desired_local_llm_permits());
@@ -278,6 +616,7 @@ async fn ensure_local_llm_ready(
     root: &Path,
     work: &str,
     actor: &str,
+    invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
 ) -> Result<()> {
@@ -365,10 +704,16 @@ async fn ensure_local_llm_ready(
         &hw,
         port,
         &|p| {
-            eprintln!(
-                "{}",
-                json!({"event":"local_llm_setup","phase":p.phase,"message":p.message})
-            );
+            let mut payload = json!({
+                "event": "local_llm_setup",
+                "actor": actor,
+                "phase": p.phase,
+                "message": p.message,
+            });
+            if let Some(inv) = invocation {
+                payload["invocation"] = json!(inv);
+            }
+            emit_runner_jsonl(payload);
         },
         Some(cancel),
     )
@@ -537,15 +882,464 @@ async fn colab_cli_needs_start(
             .is_some_and(|s| !crate::colab_cli::managed_state_matches_request(s, &req)))
 }
 
+const COLAB_PRE_DISPATCH_BACKOFF_SECONDS: &[i64] = &[5, 15, 30, 60, 120];
+const MAX_COLAB_PRE_DISPATCH_RETRIES: u64 = 5;
+const COLAB_SETUP_COOLDOWN_TRANSIENT: std::time::Duration = std::time::Duration::from_secs(4);
+const COLAB_SETUP_COOLDOWN_DEAD_SESSION: std::time::Duration = std::time::Duration::from_secs(29);
+const COLAB_SETUP_COOLDOWN_PERMANENT: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[derive(Clone, Debug)]
+struct ColabSetupFailureRecord {
+    failed_at: std::time::Instant,
+    cooldown: std::time::Duration,
+    endpoint_base: String,
+    session_name: String,
+    raw_error: String,
+}
+
+static COLAB_SETUP_FAILURE_BREAKER: std::sync::OnceLock<
+    std::sync::Mutex<Option<ColabSetupFailureRecord>>,
+> = std::sync::OnceLock::new();
+
+struct ColabSetupFailure {
+    raw_error: String,
+    cooldown_remaining: std::time::Duration,
+}
+
+impl ColabSetupFailure {
+    fn plain(msg: impl Into<String>) -> Self {
+        Self {
+            raw_error: msg.into(),
+            cooldown_remaining: std::time::Duration::ZERO,
+        }
+    }
+}
+
+fn colab_setup_breaker() -> &'static std::sync::Mutex<Option<ColabSetupFailureRecord>> {
+    COLAB_SETUP_FAILURE_BREAKER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn clear_colab_setup_failure() {
+    let mut guard = colab_setup_breaker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+fn active_colab_setup_failure(
+    endpoint_base: &str,
+    session_name: &str,
+) -> Option<(String, std::time::Duration)> {
+    let mut guard = colab_setup_breaker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let record = guard.as_ref()?;
+    let elapsed = record.failed_at.elapsed();
+    if elapsed >= record.cooldown {
+        *guard = None;
+        return None;
+    }
+    if record.endpoint_base == endpoint_base && record.session_name == session_name {
+        Some((
+            record.raw_error.clone(),
+            record.cooldown.saturating_sub(elapsed),
+        ))
+    } else {
+        None
+    }
+}
+
+fn record_colab_setup_failure(
+    endpoint_base: &str,
+    session_name: &str,
+    raw_error: &str,
+    cooldown: std::time::Duration,
+) {
+    let mut guard = colab_setup_breaker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(ColabSetupFailureRecord {
+        failed_at: std::time::Instant::now(),
+        cooldown,
+        endpoint_base: endpoint_base.to_owned(),
+        session_name: session_name.to_owned(),
+        raw_error: raw_error.to_owned(),
+    });
+}
+
+fn is_colab_setup_cancelled(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("control stopped before provider dispatch")
+        || lower.starts_with("cancelled ")
+        || lower.starts_with("canceled ")
+        || lower.contains("cancelled trying to ")
+        || lower.contains("cancelled waiting for colab")
+        || lower.contains("cancelled starting ")
+        || lower.contains("cancelled verifying ")
+}
+
+fn is_colab_heavy_timeout_or_dead_session(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timed out after ")
+        || lower.contains("colab session unavailable")
+        || lower.contains("appears to be lost")
+        || lower.contains("is no longer active")
+        || lower.contains("no active sessions found")
+        || (lower.contains("session")
+            && lower.contains("not found")
+            && !lower.contains("command not found"))
+}
+
+fn is_transient_colab_setup_error(msg: &str) -> bool {
+    if is_colab_setup_cancelled(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let primary_lower = find_log_tail_split(msg)
+        .map_or(msg, |(head, _)| head)
+        .to_ascii_lowercase();
+    // Fail-closed on permanent configuration, auth, quota, and missing-CLI errors.
+    let permanent_anywhere = lower.contains("does not match this provider configuration")
+        || lower.contains("cannot be auto-started")
+        || lower.contains("invalid google colab cli loopback endpoint")
+        || lower.contains("invalid session name")
+        || lower.contains("google colab cli ('colab') was not found")
+        || lower.contains("could not locate python interpreter")
+        || lower.contains("colab cli is missing")
+        || lower.contains("missing `colab_cli`")
+        || lower.contains("modulenotfounderror")
+        || lower.contains("not signed in to google colab")
+        || lower.contains("authentication/authorization failed")
+        || lower.contains("authentication check failed")
+        || lower.contains("missing required scopes")
+        || lower.contains("keyring is locked")
+        || lower.contains("no os keyring available")
+        || lower.contains("nokeyringerror")
+        || lower.contains("no valid default credentials")
+        || lower.contains("no valid google application default credentials")
+        || lower.contains("defaultcredentialserror")
+        || lower.contains("to authorize colab-cli")
+        || lower.contains("enter the authorization code")
+        || lower.contains("invalid_grant")
+        || lower.contains("invalid_token")
+        || lower.contains("reauthentication is needed")
+        || lower.contains("token has been expired or revoked")
+        || lower.contains("google colab rejected the request")
+        || lower.contains("backend rejected accelerator")
+        || lower.contains("requires colab pro")
+        || lower.contains("compute units exhausted")
+        || lower.contains("compute_units_exhausted")
+        || lower.contains("out of compute units")
+        || lower.contains("insufficient compute units")
+        || lower.contains("insufficient credits")
+        || lower.contains("insufficient_quota")
+        || lower.contains("refusing unsafe file")
+        || lower.contains("refusing to write")
+        || lower.contains("exceeds maximum size")
+        || lower.contains("semaphore closed")
+        || lower.contains("semaphore init failed")
+        || lower.contains("http 412")
+        || lower.contains("toomanyassignments")
+        || lower.contains("too many active sessions");
+    let permanent_primary = primary_lower.contains("401 unauthorized")
+        || primary_lower.contains("401 client error")
+        || primary_lower.contains("http 401")
+        || primary_lower.contains("403 forbidden")
+        || primary_lower.contains("403 client error")
+        || primary_lower.contains("http 403")
+        || primary_lower.contains("permission_denied")
+        || primary_lower.contains("rejected generated api key");
+    if permanent_anywhere || permanent_primary {
+        return false;
+    }
+
+    // Transient Colab bridge, gateway 5xx/429/408, WebSocket/session loss, timeout, and network errors.
+    lower.contains("/health returned http 502")
+        || lower.contains("/health returned http 503")
+        || lower.contains("/health returned http 504")
+        || lower.contains("/health returned http 500")
+        || lower.contains("/health returned http 429")
+        || lower.contains("/health returned http 408")
+        || lower.contains("/health probe failed")
+        || lower.contains("timed out waiting for colab loopback bridge")
+        || (lower.contains("colab loopback bridge")
+            && (lower.contains("exited prematurely")
+                || lower.contains("exited during readiness check")
+                || lower.contains("timed out")
+                || lower.contains("failed")))
+        || lower.contains("connection was lost")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("connection aborted")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("remotedisconnected")
+        || lower.contains("remote inference server unreachable")
+        || lower.contains("proxy_error")
+        || (lower.contains("websocket")
+            && (lower.contains("closed")
+                || lower.contains("lost")
+                || lower.contains("error")
+                || lower.contains("timed out")
+                || lower.contains("failed")
+                || lower.contains("disconnected")))
+        || lower.contains("http 502")
+        || lower.contains("status 502")
+        || lower.contains("502 bad gateway")
+        || lower.contains("bad gateway")
+        || lower.contains("http 503")
+        || lower.contains("status 503")
+        || lower.contains("503 service unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("http 504")
+        || lower.contains("status 504")
+        || lower.contains("504 gateway timeout")
+        || lower.contains("gateway timeout")
+        || lower.contains("http 500")
+        || lower.contains("status 500")
+        || lower.contains("internal server error")
+        || lower.contains("http 429")
+        || lower.contains("rate limited")
+        || lower.contains("too many requests")
+        || lower.contains("http 408")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("readtimeout")
+        || lower.contains("connecttimeout")
+        || lower.contains("network/dns/tls error")
+        || lower.contains("connectionerror")
+        || lower.contains("proxyerror")
+        || lower.contains("nameresolutionerror")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("colab session unavailable")
+        || lower.contains("appears to be lost")
+        || lower.contains("is no longer active")
+        || lower.contains("no active sessions found")
+}
+
+fn extract_colab_http_status(msg: &str) -> Option<u16> {
+    let lower = msg.to_ascii_lowercase();
+    for code in [502u16, 503, 504, 500, 429, 408] {
+        if lower.contains(&format!("http {code}"))
+            || lower.contains(&format!("status {code}"))
+            || lower.contains(&format!(" {code} "))
+        {
+            return Some(code);
+        }
+    }
+    if lower.contains("bad gateway") {
+        Some(502)
+    } else if lower.contains("service unavailable") {
+        Some(503)
+    } else if lower.contains("gateway timeout") {
+        Some(504)
+    } else {
+        None
+    }
+}
+
+fn apply_colab_recovery_jitter(
+    base_delay: i64,
+    actor: &str,
+    invocation: &str,
+    failures: u64,
+) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(actor.as_bytes());
+    mix(invocation.as_bytes());
+    mix(&failures.to_le_bytes());
+    let max_extra = base_delay.saturating_mul(20) / 100;
+    let extra = if max_extra > 0 {
+        let span = u64::try_from(max_extra).unwrap_or(0).saturating_add(1);
+        i64::try_from(hash % span).unwrap_or(0)
+    } else {
+        0
+    };
+    base_delay.saturating_add(extra)
+}
+
+enum ColabRecoveryOutcome {
+    Scheduled,
+    Exhausted,
+    NotEligible,
+}
+
+fn schedule_colab_pre_dispatch_recovery(
+    store: &mut Store,
+    work: &str,
+    actor: &str,
+    call_id: &str,
+    raw_error: &str,
+    clean_error: &str,
+    cooldown_remaining: std::time::Duration,
+    probe: bool,
+) -> Result<ColabRecoveryOutcome> {
+    if probe || !is_transient_colab_setup_error(raw_error) {
+        return Ok(ColabRecoveryOutcome::NotEligible);
+    }
+    let http_status = extract_colab_http_status(raw_error);
+    let min_cooldown_wait = if cooldown_remaining.is_zero() {
+        0_i64
+    } else {
+        i64::try_from(cooldown_remaining.as_millis().saturating_add(999) / 1000)
+            .unwrap_or(60)
+            .saturating_add(1)
+    };
+    store.transaction(|db| {
+        if crate::process_control::signal().is_some()
+            || store::stopped(db, work, actor)?.is_some()
+        {
+            return Ok(ColabRecoveryOutcome::NotEligible);
+        }
+        let untouched: bool = db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM invocations
+                WHERE id=?1 AND work=?2 AND actor=?3 AND state='prepared' AND response IS NULL
+             )
+             AND NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
+             AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
+            params![call_id, work, actor],
+            |row| row.get(0),
+        )?;
+        if !untouched {
+            return Ok(ColabRecoveryOutcome::NotEligible);
+        }
+
+        let previous_inv: Option<String> = db
+            .query_row(
+                "SELECT id FROM invocations
+                 WHERE actor=?1
+                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                   AND state NOT GLOB 'probe_*'
+                   AND rowid < (SELECT rowid FROM invocations WHERE id=?2)
+                 ORDER BY rowid DESC LIMIT 1",
+                params![actor, call_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let previous_recovery: Option<(i64, Value)> = match previous_inv {
+            Some(prev_id) => db
+                .query_row(
+                    "SELECT seq, digest FROM events
+                     WHERE invocation=?1 AND kind='inference_recovery_scheduled'
+                     ORDER BY seq DESC LIMIT 1",
+                    [&prev_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?
+                .map(|(seq, digest)| {
+                    Ok::<_, super::Error>((seq, store::object::<Value>(db, &digest)?))
+                })
+                .transpose()?,
+            None => None,
+        };
+        let operator_reset = recovery::operator_reset_seq(db, work, actor)?;
+        let (prev_consecutive, prev_pre_dispatch) = match previous_recovery {
+            Some((seq, value)) if seq > operator_reset => (
+                value["consecutive_failures"].as_u64().unwrap_or(0),
+                value["pre_dispatch_failures"].as_u64().unwrap_or(0),
+            ),
+            _ => (0, 0),
+        };
+        let pre_dispatch_failures = prev_pre_dispatch.saturating_add(1);
+        if pre_dispatch_failures > MAX_COLAB_PRE_DISPATCH_RETRIES {
+            return Ok(ColabRecoveryOutcome::Exhausted);
+        }
+        let consecutive_failures = prev_consecutive.saturating_add(1);
+        let idx = usize::try_from(consecutive_failures - 1)
+            .unwrap_or(COLAB_PRE_DISPATCH_BACKOFF_SECONDS.len() - 1)
+            .min(COLAB_PRE_DISPATCH_BACKOFF_SECONDS.len() - 1);
+        let base_delay = COLAB_PRE_DISPATCH_BACKOFF_SECONDS[idx].max(min_cooldown_wait);
+        let delay_seconds =
+            apply_colab_recovery_jitter(base_delay, actor, call_id, consecutive_failures);
+        let current_unix = now();
+        let not_before_unix = current_unix
+            .checked_add(delay_seconds)
+            .ok_or_else(|| failure("inference recovery time overflow"))?;
+
+        let receipt = store::put(
+            db,
+            &json!({
+                "error": clean_error,
+                "dispatch_observation": "Colab bridge setup failed before provider dispatch; fresh inference scheduled after backoff",
+                "http_status": http_status,
+            }),
+        )?;
+        let changed = db.execute(
+            "UPDATE invocations SET state='provider_failed', receipt=?2, updated=?3
+             WHERE id=?1 AND state='prepared'",
+            params![call_id, receipt, current_unix],
+        )?;
+        if changed != 1 {
+            return Ok(ColabRecoveryOutcome::NotEligible);
+        }
+        store::event(
+            db,
+            work,
+            "runtime",
+            actor,
+            "inference_recovery_scheduled",
+            &json!({
+                "failed_invocation": call_id,
+                "failed_receipt": format!("object:{receipt}"),
+                "cause": "colab_bridge_setup",
+                "http_status": http_status,
+                "consecutive_failures": consecutive_failures,
+                "pre_dispatch_failures": pre_dispatch_failures,
+                "max_pre_dispatch_retries": MAX_COLAB_PRE_DISPATCH_RETRIES,
+                "delay_seconds": delay_seconds,
+                "not_before_unix": not_before_unix,
+                "fresh_inference": true,
+                "prior_response_adopted": false,
+                "external_operations_replayed": false,
+                "remote_stop_confirmed": true,
+                "remote_effects_and_charges_may_remain": false,
+                "meaning": "A transient Google Colab bridge or runtime setup failure occurred before provider dispatch and adopted no state or operations. Fresh inference may be scheduled after this time using current state and selected context. All controls, explicit stops and current authority still apply."
+            }),
+            Some(call_id),
+        )?;
+        store::event(
+            db,
+            work,
+            "runtime",
+            actor,
+            "provider_failure",
+            &json!({
+                "invocation": call_id,
+                "error": clean_error,
+                "receipt": format!("object:{receipt}"),
+                "automatic_retry": true,
+                "fresh_inference_scheduled": true,
+                "stage": "colab_pre_dispatch",
+            }),
+            Some(call_id),
+        )?;
+        Ok(ColabRecoveryOutcome::Scheduled)
+    })
+}
+
 async fn acquire_colab_cli_guard(
     root: &Path,
     work: &str,
     actor: &str,
+    invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
-) -> Result<ColabCliDispatchGuard> {
+) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
     if control_stopped_async(root, work, actor).await {
-        return Err(failure("control stopped before provider dispatch"));
+        return Err(ColabSetupFailure::plain(
+            "control stopped before provider dispatch",
+        ));
     }
     let colab_cfg = cfg.colab_cli.clone();
     let gate = tokio::task::spawn_blocking(move || {
@@ -554,18 +1348,20 @@ async fn acquire_colab_cli_guard(
         gate
     })
     .await
-    .map_err(|e| failure(format!("Google Colab CLI semaphore init failed: {e}")))?;
+    .map_err(|e| {
+        ColabSetupFailure::plain(format!("Google Colab CLI semaphore init failed: {e}"))
+    })?;
 
     let acquire = gate.semaphore.acquire();
     tokio::pin!(acquire);
     let permit = loop {
         tokio::select! {
             p = &mut acquire => {
-                break p.map_err(|_| failure("Google Colab CLI dispatch semaphore closed"))?;
+                break p.map_err(|_| ColabSetupFailure::plain("Google Colab CLI dispatch semaphore closed"))?;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                 if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
         }
@@ -578,13 +1374,17 @@ async fn acquire_colab_cli_guard(
             g = &mut read_fut => break g,
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                 if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
         }
     };
 
-    if !colab_cli_needs_start(cfg, settings).await? {
+    if !colab_cli_needs_start(cfg, settings)
+        .await
+        .map_err(|e| ColabSetupFailure::plain(e.to_string()))?
+    {
+        clear_colab_setup_failure();
         return Ok(ColabCliDispatchGuard {
             _lifecycle: read_guard,
             _permit: permit,
@@ -602,13 +1402,13 @@ async fn acquire_colab_cli_guard(
             g = &mut write_fut => break g,
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                 if control_stopped_async(root, work, actor).await {
-                    return Err(failure("control stopped before provider dispatch"));
+                    return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
                 }
             }
         }
     };
 
-    ensure_colab_cli_ready(root, work, actor, cfg, settings).await?;
+    ensure_colab_cli_ready(root, work, actor, invocation, cfg, settings).await?;
 
     let colab_cfg_after = cfg.colab_cli.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -626,9 +1426,10 @@ async fn ensure_colab_cli_ready(
     root: &Path,
     work: &str,
     actor: &str,
+    invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
-) -> Result<()> {
+) -> std::result::Result<(), ColabSetupFailure> {
     if settings.mode != provider::AccessMode::ColabCli {
         return Ok(());
     }
@@ -640,14 +1441,14 @@ async fn ensure_colab_cli_ready(
         || cfg.openrouter_key_file.is_some()
         || cfg.local_llm.is_some()
     {
-        return Err(failure(
+        return Err(ColabSetupFailure::plain(
             "The saved Google Colab CLI configuration does not match this provider configuration",
         ));
     }
     let mut colab_norm = colab.clone();
     colab_norm.normalize();
     let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
-        .map_err(failure)?;
+        .map_err(ColabSetupFailure::plain)?;
     let Some(hf_repo) = colab_norm
         .hf_repo
         .as_deref()
@@ -657,7 +1458,7 @@ async fn ensure_colab_cli_ready(
         return Ok(());
     };
     let parsed_base = url::Url::parse(&base).map_err(|_| {
-        failure(format!(
+        ColabSetupFailure::plain(format!(
             "Invalid Google Colab CLI loopback endpoint '{base}'. Use http://127.0.0.1:<port>/v1."
         ))
     })?;
@@ -668,7 +1469,7 @@ async fn ensure_colab_cli_ready(
         h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")
     });
     if !host_is_ipv4_loopback || parsed_base.scheme() != "http" {
-        return Err(failure(format!(
+        return Err(ColabSetupFailure::plain(format!(
             "Managed Google Colab CLI bridge only binds to IPv4 loopback (http://127.0.0.1:<port>/v1); endpoint '{base}' cannot be auto-started. Configure http://127.0.0.1:{port}/v1 instead."
         )));
     }
@@ -680,7 +1481,29 @@ async fn ensure_colab_cli_ready(
             .as_ref()
             .is_some_and(|s| !crate::colab_cli::managed_state_matches_request(s, &req));
     if !needs_start {
+        clear_colab_setup_failure();
         return Ok(());
+    }
+    if let Some((cached_error, remaining)) = active_colab_setup_failure(&base, &req.session_name) {
+        let mut payload = json!({
+            "event": "colab_cli_setup",
+            "actor": actor,
+            "stage": "cooldown",
+            "message": format!(
+                "Skipping Colab setup during {}s failure cooldown after recent setup error",
+                remaining.as_secs().max(1)
+            ),
+            "pct": Value::Null,
+            "cooldown_remaining_secs": remaining.as_secs().max(1),
+        });
+        if let Some(inv) = invocation {
+            payload["invocation"] = json!(inv);
+        }
+        emit_runner_jsonl(payload);
+        return Err(ColabSetupFailure {
+            raw_error: cached_error,
+            cooldown_remaining: remaining,
+        });
     }
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -704,26 +1527,59 @@ async fn ensure_colab_cli_ready(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     });
+    let setup_actor = actor.to_owned();
+    let setup_invocation = invocation.map(str::to_owned);
+    let setup_started = std::time::Instant::now();
     let result = crate::colab_cli::runtime::ensure_colab_running(
         &req,
-        |p| {
-            eprintln!(
-                "{}",
-                json!({
-                    "event": "colab_cli_setup",
-                    "stage": p.stage,
-                    "message": p.message,
-                    "pct": p.pct,
-                })
-            );
+        move |p| {
+            let mut payload = json!({
+                "event": "colab_cli_setup",
+                "actor": setup_actor,
+                "stage": p.stage,
+                "message": p.message,
+                "pct": round_pct_2dp(p.pct),
+            });
+            if let Some(inv) = setup_invocation.as_deref() {
+                payload["invocation"] = json!(inv);
+            }
+            emit_runner_jsonl(payload);
         },
-        cancel,
+        cancel.clone(),
     )
     .await;
     done.store(true, std::sync::atomic::Ordering::Release);
     let _ = watcher.await;
-    result.map_err(failure)?;
-    Ok(())
+    match result {
+        Ok(_) => {
+            clear_colab_setup_failure();
+            Ok(())
+        }
+        Err(raw_error) => {
+            let cancelled = cancel.load(std::sync::atomic::Ordering::Acquire)
+                || is_colab_setup_cancelled(&raw_error);
+            if cancelled {
+                return Err(ColabSetupFailure {
+                    raw_error,
+                    cooldown_remaining: std::time::Duration::ZERO,
+                });
+            }
+            let cooldown = if is_colab_heavy_timeout_or_dead_session(&raw_error)
+                || setup_started.elapsed() >= std::time::Duration::from_secs(120)
+            {
+                COLAB_SETUP_COOLDOWN_DEAD_SESSION
+            } else if is_transient_colab_setup_error(&raw_error) {
+                COLAB_SETUP_COOLDOWN_TRANSIENT
+            } else {
+                COLAB_SETUP_COOLDOWN_PERMANENT
+            };
+            record_colab_setup_failure(&base, &req.session_name, &raw_error, cooldown);
+            Err(ColabSetupFailure {
+                raw_error,
+                cooldown_remaining: cooldown,
+            })
+        }
+    }
 }
 
 pub fn connect(
@@ -973,14 +1829,55 @@ fn control_observation(store: &Store, work: &str, actor: &str) -> Option<Value> 
     }
 }
 
-fn abandon_prepared_invocation(store: &mut Store, call_id: &str) {
-    let _ = store.transaction(|db| {
-        db.execute(
-            "UPDATE invocations SET state='abandoned_preparation', updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
-            params![call_id, now()],
-        )?;
-        Ok(())
-    });
+fn retry_invocation_cleanup(
+    store: &mut Store,
+    call_id: &str,
+    target_state: &'static str,
+    sql: &str,
+) -> Result<()> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match store.transaction(|db| {
+            db.execute(sql, params![call_id, now()])?;
+            Ok(())
+        }) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    let err = last_err.expect("MAX_ATTEMPTS >= 1");
+    emit_runner_jsonl(json!({
+        "event": "invocation_cleanup_failed",
+        "invocation": call_id,
+        "target_state": target_state,
+        "attempts": MAX_ATTEMPTS,
+        "error": err.to_string(),
+    }));
+    Err(err)
+}
+
+fn abandon_prepared_invocation(store: &mut Store, call_id: &str) -> Result<()> {
+    retry_invocation_cleanup(
+        store,
+        call_id,
+        "abandoned_preparation",
+        "UPDATE invocations SET state='abandoned_preparation', updated=?2 WHERE id=?1 AND state IN ('prepared','probe_prepared')",
+    )
+}
+
+fn cancel_responded_invocation(store: &mut Store, call_id: &str) -> Result<()> {
+    retry_invocation_cleanup(
+        store,
+        call_id,
+        "canceled_response",
+        "UPDATE invocations SET state='canceled_response', updated=?2 WHERE id=?1 AND state='responded'",
+    )
 }
 
 pub async fn invoke(
@@ -1010,10 +1907,10 @@ pub async fn invoke(
     // starting/switching llama-server so concurrent personas can never kill an
     // active stream mid-flight.
     let _local_llm_guard = if is_local_llm {
-        match acquire_local_llm_guard(root, work, actor, &cfg, &settings).await {
+        match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings).await {
             Ok(guard) => Some(guard),
             Err(err) => {
-                abandon_prepared_invocation(&mut store, &call_id);
+                let _ = abandon_prepared_invocation(&mut store, &call_id);
                 return Err(err);
             }
         }
@@ -1021,11 +1918,41 @@ pub async fn invoke(
         None
     };
     let _colab_guard = if is_colab_cli {
-        match acquire_colab_cli_guard(root, work, actor, &cfg, &settings).await {
+        match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings).await {
             Ok(guard) => Some(guard),
-            Err(err) => {
-                abandon_prepared_invocation(&mut store, &call_id);
-                return Err(err);
+            Err(setup_err) => {
+                let clean_error = sanitize_user_facing_error(&setup_err.raw_error);
+                if crate::process_control::signal().is_some()
+                    || store::stopped(&store.db, work, actor)?.is_some()
+                    || is_colab_setup_cancelled(&setup_err.raw_error)
+                {
+                    let _ = abandon_prepared_invocation(&mut store, &call_id);
+                    return Err(failure(clean_error));
+                }
+                match schedule_colab_pre_dispatch_recovery(
+                    &mut store,
+                    work,
+                    actor,
+                    &call_id,
+                    &setup_err.raw_error,
+                    &clean_error,
+                    setup_err.cooldown_remaining,
+                    probe,
+                )? {
+                    ColabRecoveryOutcome::Scheduled => {
+                        return Err(failure(clean_error));
+                    }
+                    ColabRecoveryOutcome::Exhausted => {
+                        let _ = abandon_prepared_invocation(&mut store, &call_id);
+                        return Err(failure(format!(
+                            "Google Colab bridge setup failed after {MAX_COLAB_PRE_DISPATCH_RETRIES} automatic recovery attempts: {clean_error}"
+                        )));
+                    }
+                    ColabRecoveryOutcome::NotEligible => {
+                        let _ = abandon_prepared_invocation(&mut store, &call_id);
+                        return Err(failure(clean_error));
+                    }
+                }
             }
         }
     } else {
@@ -1043,15 +1970,15 @@ pub async fn invoke(
     {
         Ok(Ok(Ok(pair))) => pair,
         Ok(Ok(Err(err))) => {
-            abandon_prepared_invocation(&mut store, &call_id);
+            let _ = abandon_prepared_invocation(&mut store, &call_id);
             return Err(err);
         }
         Ok(Err(err)) => {
-            abandon_prepared_invocation(&mut store, &call_id);
+            let _ = abandon_prepared_invocation(&mut store, &call_id);
             return Err(err.into());
         }
         Err(_) => {
-            abandon_prepared_invocation(&mut store, &call_id);
+            let _ = abandon_prepared_invocation(&mut store, &call_id);
             return Err(failure("provider credential/request preparation timed out"));
         }
     };
@@ -1113,9 +2040,15 @@ pub async fn invoke(
     } else {
         "decision_dispatched"
     };
-    eprintln!("{}", json!({"event": dispatch_event,
-        "actor": actor, "work": work, "invocation": call_id, "model": intent.model,
-        "effort": intent.effort, "prompt_bytes": audit.prompt_bytes}));
+    emit_runner_jsonl(json!({
+        "event": dispatch_event,
+        "actor": actor,
+        "work": work,
+        "invocation": call_id,
+        "model": intent.model,
+        "effort": intent.effort,
+        "prompt_bytes": audit.prompt_bytes,
+    }));
     tokio::pin!(pending);
     let response = loop {
         tokio::select! {
@@ -1467,16 +2400,13 @@ fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<()> {
         Ok(None)
     })?;
     if let Some(pause_reason) = paused_reason {
-        eprintln!(
-            "{}",
-            json!({
+        emit_runner_jsonl(json!({
                 "event": "persona_paused",
                 "work": snapshot.work,
                 "actor": snapshot.actor,
                 "invocation": snapshot.invocation,
                 "reason": pause_reason,
-            })
-        );
+            }));
     }
     Ok(())
 }
@@ -1486,29 +2416,39 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
 }
 
 async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
+    let mut store = Store::open(root)?;
+    let appraisal_floor: i64 = store.db.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM invocations",
+        [],
+        |r| r.get(0),
+    )?;
     if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
-        let check_store = Store::open(root).ok();
         if crate::process_control::signal().is_some()
-            || check_store
-                .as_ref()
-                .is_some_and(|s| store::stopped(&s.db, work, actor).ok().flatten().is_some())
+            || store::stopped(&store.db, work, actor).ok().flatten().is_some()
         {
             return Ok(());
         }
         let rate_limited = error
             .downcast_ref::<provider::ProviderError>()
             .is_some_and(|e| matches!(e, provider::ProviderError::Attempt { receipt, .. } if receipt.http_status == Some(429)));
-        eprintln!(
-            "{}",
-            json!({"event":"pre_decision_appraisal_skipped","actor":actor,"work":work,"reason":error.to_string()})
-        );
+        let appraisal_invocation: Option<String> = store
+            .db
+            .query_row(
+                "SELECT id FROM invocations
+                 WHERE work=?1 AND actor=?2 AND id LIKE 'appr-%' AND rowid>?3
+                 ORDER BY rowid DESC LIMIT 1",
+                params![work, actor, appraisal_floor],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        emit_runner_jsonl(json!({"event":"pre_decision_appraisal_skipped","actor":actor,"work":work,"invocation":appraisal_invocation,"reason":sanitize_user_facing_error(&error.to_string())}));
         if rate_limited {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
                 if crate::process_control::signal().is_some()
-                    || check_store
-                        .as_ref()
-                        .is_some_and(|s| store::stopped(&s.db, work, actor).ok().flatten().is_some())
+                    || store::stopped(&store.db, work, actor).ok().flatten().is_some()
                 {
                     return Ok(());
                 }
@@ -1517,28 +2457,24 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
             }
         }
     }
-    let mut store = Store::open(root)?;
     let Some(snapshot) = context::prepare_when(&mut store, work, actor, |db| {
         Ok(crate::process_control::signal().is_none() && !admission_paused(db)?
             && !super::live::finish_requested(db,session)? && store::stopped(db,work,actor)?.is_none())
     })? else { return Ok(()); };
     let persona = source_persona(&store.db, &snapshot)?;
     let request = context::request_for_mode(&store.db, &snapshot, Some(persona.provider.mode))?;
-    eprintln!(
-        "{}",
-        json!({"event":"decision_prepared","actor":actor,"work":work,"invocation":snapshot.invocation,"model":persona.provider.model,"effort":persona.provider.effort,"character_model":persona.model,"prompt_bytes":request.prompt.len()})
-    );
+    emit_runner_jsonl(json!({"event":"decision_prepared","actor":actor,"work":work,"invocation":snapshot.invocation,"model":persona.provider.model,"effort":persona.provider.effort,"character_model":persona.model,"prompt_bytes":request.prompt.len()}));
     let output = match invoke(root, work, actor, persona.provider, request, false).await {
         Ok(output) => output,
         Err(error) => {
             if crate::process_control::signal().is_some()
                 || store::stopped(&store.db, work, actor)?.is_some()
             {
-                abandon_prepared_invocation(&mut store, &snapshot.invocation);
+                abandon_prepared_invocation(&mut store, &snapshot.invocation)?;
                 return Ok(());
             }
             if let Some(recovery) = recovery::scheduled(&store.db, &snapshot.invocation)? {
-                eprintln!("{}", json!({"event":"inference_recovery_scheduled","actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
+                emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
                 return Ok(());
             }
             if let Some(recovery) = context::pending_context_recovery(&store.db, work, actor)? {
@@ -1556,10 +2492,7 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
                         )?;
                         Ok(())
                     })?;
-                    eprintln!(
-                        "{}",
-                        json!({"event":event,"actor":actor,"invocation":snapshot.invocation,"completed_operations_replayed":false})
-                    );
+                    emit_runner_jsonl(json!({"event":event,"actor":actor,"invocation":snapshot.invocation,"completed_operations_replayed":false}));
                     return Ok(());
                 }
             }
@@ -1568,28 +2501,16 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
     };
     let accepted = operations::adopt(&mut store, &snapshot.invocation);
     match accepted {
-        Ok(value) => eprintln!(
-            "{}",
-            json!({"event":"decision_accepted","actor":actor,"invocation":snapshot.invocation,"work_status":value.work.status,"continuation":value.continuation,"operations":value.operations.iter().map(|o|&o.tool).collect::<Vec<_>>(),"usage":output.usage})
-        ),
+        Ok(value) => emit_runner_jsonl(json!({"event":"decision_accepted","actor":actor,"invocation":snapshot.invocation,"work_status":value.work.status,"continuation":value.continuation,"operations":value.operations.iter().map(|o|&o.tool).collect::<Vec<_>>(),"usage":output.usage})),
         Err(error) => {
             if crate::process_control::signal().is_some()
                 || store::stopped(&store.db, work, actor)?.is_some()
             {
-                let _ = store.transaction(|db| {
-                    db.execute(
-                        "UPDATE invocations SET state='canceled_response', updated=?2 WHERE id=?1 AND state='responded'",
-                        params![snapshot.invocation, now()],
-                    )?;
-                    Ok(())
-                });
+                cancel_responded_invocation(&mut store, &snapshot.invocation)?;
                 return Ok(());
             }
             reject(&mut store, &snapshot, &error.to_string())?;
-            eprintln!(
-                "{}",
-                json!({"event":"decision_rejected","actor":actor,"invocation":snapshot.invocation,"reason":error.to_string()})
-            );
+            emit_runner_jsonl(json!({"event":"decision_rejected","actor":actor,"invocation":snapshot.invocation,"reason":error.to_string()}));
         }
     }
     Ok(())
@@ -2203,18 +3124,12 @@ async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
                     &value,
                     &digest,
                 ) {
-                    eprintln!(
-                        "{}",
-                        json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()})
-                    );
+                    emit_runner_jsonl(json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()}));
                 }
             }
             Ok(())
         })?;
-        eprintln!(
-            "{}",
-            json!({"event":"effect_completed","actor":actor,"tool":op.tool,"effect":effect,"result_digest":crate::store::sha256_bytes(&serde_json::to_vec(&value)?)})
-        );
+        emit_runner_jsonl(json!({"event":"effect_completed","actor":actor,"tool":op.tool,"effect":effect,"result_digest":crate::store::sha256_bytes(&serde_json::to_vec(&value)?)}));
     }
 }
 
@@ -2292,10 +3207,7 @@ fn reconcile_dispatched_outbox(
                         &value,
                         &digest,
                     ) {
-                        eprintln!(
-                            "{}",
-                            json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()})
-                        );
+                        emit_runner_jsonl(json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()}));
                     }
                 }
                 continue;
@@ -2363,7 +3275,8 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
 }
 
 fn pause(db: &rusqlite::Connection, actor: &str, reason: &str, invocation: Option<&str>) -> Result<()> {
-    super::controls::change(db,&format!("persona:{actor}"),"paused",reason,super::controls::Origin::Runtime,invocation)?;
+    let reason = sanitize_user_facing_error(reason);
+    super::controls::change(db,&format!("persona:{actor}"),"paused",&reason,super::controls::Origin::Runtime,invocation)?;
     Ok(())
 }
 
@@ -3043,9 +3956,7 @@ fn detect_and_break_mutual_wait(
             Ok(true)
         })?;
         if emitted {
-            eprintln!(
-                "{}",
-                json!({
+            emit_runner_jsonl(json!({
                     "event": "room_quiescent_wake",
                     "work": wid,
                     "waiting_participants": waiting_parts,
@@ -3055,8 +3966,7 @@ fn detect_and_break_mutual_wait(
                     "claimed_complete_deliveries_count": claimed_complete_deliveries,
                     "has_open_human_request": has_open_human_request,
                     "wake_attempt": wake_attempt
-                })
-            );
+                }));
             woke_any = true;
         } else {
             rescan = true;
@@ -3095,183 +4005,196 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
     let mut observed_signal = None;
     let mut finish_requested = false;
     let mut last_checkpoint = std::time::Instant::now();
+    let mut last_data_version: Option<i64> = None;
+    let mut next_wake = None::<i64>;
     loop {
-        let version = data_version(&store.db)?;
-        if let Some(tree) = &mut tree {
-            loop {
-                let added = tree.refresh(&store.db)?;
-                if added.is_empty() { break; }
-                for child in added {
-                    recover(&mut store,Some(&child),None)?;
-                }
-            }
-        }
-        // A narrow run leaves other activities' interrupted dispatches and
-        // retained responses intact. Those actors still have outstanding authority.
-        let (occupied, occupied_works) = {
-            let mut q = store.db.prepare(
-                "SELECT actor, work FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor, work FROM outbox WHERE state='dispatched'",
-            )?;
-            let mut actors = BTreeSet::new();
-            let mut works = BTreeSet::new();
-            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                let (actor, work) = row?;
-                actors.insert(actor);
-                works.insert(work);
-            }
-            (actors, works)
-        };
         if let Some(signal) = crate::process_control::signal() {
             if observed_signal != Some(signal) {
                 store.control("global", "paused", signal, super::controls::Origin::Runtime)?;
                 observed_signal = Some(signal);
+                last_data_version = None;
             }
         }
-        let released = finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire));
-        let session = owner.as_ref().map(|o| o.id.as_str());
-        finish_requested = finish_requested || super::live::finish_requested(&store.db,session)?;
-        let shutting_down = released || finish_requested || crate::process_control::signal().is_some();
-        let draining = admission_paused(&store.db)?;
-        let mut eligible = Vec::new();
-        let mut next_wake = None::<i64>;
-        for record in store::list(&store.db, "participation")? {
-            let part: Participation = serde_json::from_value(record.body)?;
-            if work.is_some_and(|w|w!=part.work) || tree.as_ref().is_some_and(|t|!t.contains(&part.work))
-                || actor.is_some_and(|a|a!=part.persona) || busy.contains_key(&part.persona) || occupied.contains(&part.persona)
-                || store::stopped(&store.db, &part.work, &part.persona)?.is_some()
-            {
-                continue;
-            }
-            let pending: i64 = store.db.query_row(
-                "SELECT COUNT(*) FROM outbox WHERE actor=?1 AND work=?2 AND state='pending'",
-                params![part.persona, part.work],
-                |r| r.get(0),
-            )?;
-            let mut ready = !draining
-                && (part.pending_resume.is_some() || match &part.continuation {
-                    Continuation::Ready { .. } => true,
-                    Continuation::Stop { .. } => false,
-                    Continuation::Wait { wake_at_unix, .. } => {
-                        if let Some(t) = wake_at_unix.filter(|t| *t > now()) {
-                            next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
-                        }
-                        wake_at_unix.is_some_and(|t| t <= now())
-                            || store::waiting_arrival(&store.db, &part)?
+        let version = data_version(&store.db)?;
+        let skip_scan = !tasks.is_empty()
+            && last_data_version == Some(version)
+            && next_wake.is_none_or(|t| now() < t);
+        if !skip_scan {
+            if let Some(tree) = &mut tree {
+                loop {
+                    let added = tree.refresh(&store.db)?;
+                    if added.is_empty() { break; }
+                    for child in added {
+                        recover(&mut store,Some(&child),None)?;
                     }
-                });
-            if ready {
-                if let Some(recovery) = recovery::pending(&store.db, &part.persona)? {
-                    let not_before = recovery["not_before_unix"].as_i64()
-                        .ok_or_else(|| failure("invalid retained inference recovery time"))?;
-                    if now() < not_before {
+                }
+            }
+            // A narrow run leaves other activities' interrupted dispatches and
+            // retained responses intact. Those actors still have outstanding authority.
+            let (occupied, occupied_works) = {
+                let mut q = store.db.prepare(
+                    "SELECT actor, work FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor, work FROM outbox WHERE state='dispatched'",
+                )?;
+                let mut actors = BTreeSet::new();
+                let mut works = BTreeSet::new();
+                for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (actor, work) = row?;
+                    actors.insert(actor);
+                    works.insert(work);
+                }
+                (actors, works)
+            };
+            let released = finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire));
+            let session = owner.as_ref().map(|o| o.id.as_str());
+            finish_requested = finish_requested || super::live::finish_requested(&store.db,session)?;
+            let shutting_down = released || finish_requested || crate::process_control::signal().is_some();
+            let draining = admission_paused(&store.db)?;
+            let mut eligible = Vec::new();
+            next_wake = None;
+            for record in store::list(&store.db, "participation")? {
+                let part: Participation = serde_json::from_value(record.body)?;
+                if work.is_some_and(|w|w!=part.work) || tree.as_ref().is_some_and(|t|!t.contains(&part.work))
+                    || actor.is_some_and(|a|a!=part.persona) || busy.contains_key(&part.persona) || occupied.contains(&part.persona)
+                    || store::stopped(&store.db, &part.work, &part.persona)?.is_some()
+                {
+                    continue;
+                }
+                let pending: i64 = store.db.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE actor=?1 AND work=?2 AND state='pending'",
+                    params![part.persona, part.work],
+                    |r| r.get(0),
+                )?;
+                let mut ready = !draining
+                    && (part.pending_resume.is_some() || match &part.continuation {
+                        Continuation::Ready { .. } => true,
+                        Continuation::Stop { .. } => false,
+                        Continuation::Wait { wake_at_unix, .. } => {
+                            if let Some(t) = wake_at_unix.filter(|t| *t > now()) {
+                                next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
+                            }
+                            wake_at_unix.is_some_and(|t| t <= now())
+                                || store::waiting_arrival(&store.db, &part)?
+                        }
+                    });
+                if ready {
+                    if let Some(recovery) = recovery::pending(&store.db, &part.persona)? {
+                        let not_before = recovery["not_before_unix"].as_i64()
+                            .ok_or_else(|| failure("invalid retained inference recovery time"))?;
+                        if now() < not_before {
+                            ready = false;
+                            next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
+                        }
+                    }
+                }
+                if ready {
+                    if let Some(not_before) =
+                        recovery::pending_rejection(&store.db, &part.work, &part.persona)?
+                    {
                         ready = false;
                         next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
                     }
                 }
-            }
-            if ready {
-                if let Some(not_before) =
-                    recovery::pending_rejection(&store.db, &part.work, &part.persona)?
-                {
-                    ready = false;
-                    next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
+                if !shutting_down && (pending > 0 || ready) {
+                    // Earlier accepted effects can take time and deliver new events.
+                    // Recheck continuation and admission after they settle.
+                    eligible.push((part.persona, part.work, pending == 0 && ready));
                 }
             }
-            if !shutting_down && (pending > 0 || ready) {
-                // Earlier accepted effects can take time and deliver new events.
-                // Recheck continuation and admission after they settle.
-                eligible.push((part.persona, part.work, pending == 0 && ready));
-            }
-        }
-        eligible.sort_by_key(|(actor, work, _)| {
-            served
-                .get(&(actor.clone(), work.clone()))
-                .copied()
-                .unwrap_or(0)
-        });
-        for (actor, work, ready) in eligible {
-            if finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)) { break; }
-            if busy.contains_key(&actor) {
-                continue;
-            }
-            busy.insert(actor.clone(), work.clone());
-            scheduling_order = scheduling_order
-                .checked_add(1)
-                .ok_or_else(|| failure("scheduler order overflow"))?;
-            served.insert((actor.clone(), work.clone()), scheduling_order);
-            let prior_closure = store::required(&store.db, "work", &work)?.body["last_dissolution"].clone();
-            let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
-            let root = root.clone();
-            let session = session.map(str::to_owned);
-            let handle = tasks.spawn(async move {
-                let result = async {
-                    if ready {
-                        decision(&root, &work, &actor,session.as_deref()).await?;
-                    }
-                    effects(&root, &actor,&work).await?;
-                    Ok::<(), super::Error>(())
-                }
-                .await;
-                (actor, work, prior_closure, result)
+            eligible.sort_by_key(|(actor, work, _)| {
+                served
+                    .get(&(actor.clone(), work.clone()))
+                    .copied()
+                    .unwrap_or(0)
             });
-            task_owners.insert(handle.id(), owner_entry);
-        }
-        if let Some(owner) = &mut owner { owner.update_workers(&busy); }
-        let finish_now = finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-        if !draining && !shutting_down && !finish_now {
-            let (rescan, next_reconsider) = detect_and_break_mutual_wait(
-                &mut store,
-                work,
-                tree.as_ref(),
-                actor,
-                &busy,
-                &occupied,
-                &occupied_works,
-            )?;
-            if let Some(t) = next_reconsider {
-                next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
+            for (actor, work, ready) in eligible {
+                if finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)) { break; }
+                if busy.contains_key(&actor) {
+                    continue;
+                }
+                busy.insert(actor.clone(), work.clone());
+                scheduling_order = scheduling_order
+                    .checked_add(1)
+                    .ok_or_else(|| failure("scheduler order overflow"))?;
+                served.insert((actor.clone(), work.clone()), scheduling_order);
+                let prior_closure = store::required(&store.db, "work", &work)?.body["last_dissolution"].clone();
+                let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
+                let root = root.clone();
+                let session = session.map(str::to_owned);
+                let handle = tasks.spawn(async move {
+                    let result = async {
+                        if ready {
+                            decision(&root, &work, &actor,session.as_deref()).await?;
+                        }
+                        effects(&root, &actor,&work).await?;
+                        Ok::<(), super::Error>(())
+                    }
+                    .await;
+                    (actor, work, prior_closure, result)
+                });
+                task_owners.insert(handle.id(), owner_entry);
             }
-            if rescan {
+            if let Some(owner) = &mut owner { owner.update_workers(&busy); }
+            let finish_now = finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            if !draining && !shutting_down && !finish_now {
+                let (rescan, next_reconsider) = detect_and_break_mutual_wait(
+                    &mut store,
+                    work,
+                    tree.as_ref(),
+                    actor,
+                    &busy,
+                    &occupied,
+                    &occupied_works,
+                )?;
+                if let Some(t) = next_reconsider {
+                    next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
+                }
+                if rescan {
+                    last_data_version = None;
+                    continue;
+                }
+            }
+            last_data_version = Some(version);
+            if tasks.is_empty()
+                && !draining
+                && !shutting_down
+                && !finish_now
+                && !watch
+                && next_wake.is_none()
+                && data_version(&store.db)? != version
+            {
+                last_data_version = None;
                 continue;
             }
-        }
-        if tasks.is_empty()
-            && !draining
-            && !shutting_down
-            && !finish_now
-            && !watch
-            && next_wake.is_none()
-            && data_version(&store.db)? != version
-        {
-            continue;
-        }
-        if tasks.is_empty()
-            && ((draining && !watch) || (!watch && next_wake.is_none()) || shutting_down)
-        {
-            break;
-        }
-        // In a quiet workspace, wait for a commit or the earliest actual timer
-        // without repeatedly decoding every participation, outcome and request.
-        if tasks.is_empty() {
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
-                let _ = store.checkpoint_passive();
-                last_checkpoint = std::time::Instant::now();
-            }
-            while data_version(&store.db)? == version
-                && next_wake.is_none_or(|t| now() < t)
-                && !finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire))
-                && crate::process_control::signal().is_none()
+            if tasks.is_empty()
+                && ((draining && !watch) || (!watch && next_wake.is_none()) || shutting_down)
             {
+                break;
+            }
+            // In a quiet workspace, wait for a commit or the earliest actual timer
+            // without repeatedly decoding every participation, outcome and request.
+            if tasks.is_empty() {
                 if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
                     let _ = store.checkpoint_passive();
                     last_checkpoint = std::time::Instant::now();
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                while data_version(&store.db)? == version
+                    && next_wake.is_none_or(|t| now() < t)
+                    && !finish.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire))
+                    && crate::process_control::signal().is_none()
+                {
+                    if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
+                        let _ = store.checkpoint_passive();
+                        last_checkpoint = std::time::Instant::now();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                last_data_version = None;
+                continue;
             }
-            continue;
         }
         tokio::select! {
             Some(joined)=tasks.join_next_with_id(),if !tasks.is_empty()=>{
+                last_data_version = None;
                 let failed: Option<(String, String, Value, String)> = match joined {
                     Ok((id, (actor, work, prior_closure, result))) => {
                         task_owners.remove(&id);
@@ -3286,7 +4209,8 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         })
                     }
                 };
-                if let Some((actor, work, prior_closure, error_msg)) = failed {
+                if let Some((actor, work, prior_closure, raw_error_msg)) = failed {
+                    let error_msg = sanitize_user_facing_error(&raw_error_msg);
                     let event: Option<&'static str> = store.transaction(|db| {
                         let activity = store::required(db, "work", &work)?;
                         let ended = activity.body["phase"] == "dissolved"
@@ -3326,10 +4250,7 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         Ok(Some("runner_failure"))
                     })?;
                     if let Some(event) = event {
-                        eprintln!(
-                            "{}",
-                            json!({"event":if event=="runner_failure" {"persona_paused"} else {event},"work":work,"actor":actor,"reason":error_msg})
-                        );
+                        emit_runner_jsonl(json!({"event":if event=="runner_failure" {"persona_paused"} else {event},"work":work,"actor":actor,"reason":error_msg}));
                     }
                 }
             },

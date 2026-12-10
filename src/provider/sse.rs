@@ -1,15 +1,17 @@
-use super::{Failure, ReportedTerminalStatus, RetainedResponseId, StreamDiagnostic, StreamStatusObservation, Usage};
+use super::{
+    error_classify,
+    sse_frame::{SseEvent, SseFrameError, SseFrameParser},
+    Failure, ReportedTerminalStatus, RetainedResponseId, StreamDiagnostic, StreamStatusObservation,
+    Usage,
+};
 use crate::files::{parse_json_unique, JsonProfileError};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Defensive local ceilings on a single streaming provider response.
-/// Far above any valid decision JSON or normal SSE stream, while stopping
-/// runaway output or reasoning repetition locally instead of waiting for
-/// remote gateway timeouts.
+/// Defensive local ceiling on a single carrier text payload.
+/// Far above any valid decision JSON, while stopping runaway output or
+/// reasoning repetition locally instead of waiting for remote gateway timeouts.
 pub(super) const MAX_CARRIER_TEXT_BYTES: usize = 256 * 1024;
-pub(super) const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct StreamFailure {
@@ -309,11 +311,7 @@ pub(super) struct Collector {
     terminal_search_items: Option<Vec<Value>>,
     allow_thin_completed: bool,
     thin_lifecycle: bool,
-    line: Vec<u8>,
-    data: Vec<u8>,
-    event_name: Option<String>,
-    saw_data: bool,
-    frame_bytes: usize,
+    frame: SseFrameParser,
     response_id: Option<String>,
     // Separate from protocol binding: a created snapshot can identify remote
     // work even when its model, effort or other semantic fields are rejected.
@@ -376,8 +374,10 @@ impl Collector {
         // Only fixed labels, value types/fingerprints, local flags and byte
         // counts cross this boundary. No output text, IDs or reasoning content.
         serde_json::json!({"profile":"provider-stream-progress-v1","wire":"responses",
-            "last_observed_event":self.last_observed_event,"response_completed":self.completed,"items":items,
-            "buffered_line_bytes":self.line.len(),"buffered_data_bytes":self.data.len()})
+            "last_observed_event":self.frame.pending_event_name().map(safe_event_type).or(self.last_observed_event),
+            "response_completed":self.completed,"items":items,
+            "buffered_line_bytes":self.frame.buffered_line_bytes(),
+            "buffered_data_bytes":self.frame.buffered_data_bytes()})
     }
 
     pub fn new(model: &str) -> Self {
@@ -392,11 +392,7 @@ impl Collector {
             terminal_search_items: None,
             allow_thin_completed: false,
             thin_lifecycle: true,
-            line: Vec::new(),
-            data: Vec::new(),
-            event_name: None,
-            saw_data: false,
-            frame_bytes: 0,
+            frame: SseFrameParser::new(),
             response_id: None,
             observed_response_id: None,
             progress_seen: false,
@@ -576,57 +572,17 @@ impl Collector {
         self.remote_error_event.as_deref()
     }
     // Called only immediately before a sticky remote failure.
-    fn observe_remote_error(&mut self, error_type: Option<&Value>, code: Option<&Value>) {
-        self.remote_error_type = match error_type {
-            Some(Value::String(s)) if s == "unavailable_error" => Some("service_unavailable_error"),
-            other => safe_remote_error_label(
-                other,
-                &[
-                    "server_error",
-                    "invalid_request_error",
-                    "rate_limit_error",
-                    "insufficient_quota",
-                    "service_unavailable_error",
-                    "overloaded_error",
-                    "api_error",
-                ],
-            ),
-        };
-        self.remote_error_type_sha256 = unknown_error_digest(error_type, self.remote_error_type);
-
-        if let Some(num) = code.and_then(Value::as_u64) {
-            let (mapped_type, mapped_code) = match num {
-                402 => (Some("insufficient_quota"), Some("insufficient_quota")),
-                429 => (Some("rate_limit_error"), Some("rate_limit_exceeded")),
-                400 | 422 => (Some("invalid_request_error"), Some("invalid_value")),
-                404 => (Some("invalid_request_error"), Some("model_not_found")),
-                502 | 503 => (Some("service_unavailable_error"), Some("server_error")),
-                500 | 504 => (Some("server_error"), Some("server_error")),
-                _ => (None, Some("unrecognized")),
-            };
-            if self.remote_error_type.is_none() {
-                self.remote_error_type = mapped_type;
-            }
-            self.remote_error_code = mapped_code;
-            self.remote_error_code_sha256 = (mapped_code == Some("unrecognized"))
-                .then(|| super::digest(num.to_string().as_bytes()));
-        } else {
-            self.remote_error_code = safe_remote_error_label(
-                code,
-                &[
-                    "server_error",
-                    "rate_limit_exceeded",
-                    "insufficient_quota",
-                    "context_length_exceeded",
-                    "invalid_encrypted_content",
-                    "invalid_value",
-                    "model_not_found",
-                    "slow_down",
-                    "server_is_overloaded",
-                ],
-            );
-            self.remote_error_code_sha256 = unknown_error_digest(code, self.remote_error_code);
-        }
+    fn observe_remote_error(
+        &mut self,
+        error_type: Option<&Value>,
+        code: Option<&Value>,
+        message: Option<&str>,
+    ) {
+        let classified = error_classify::classify_remote_error(error_type, code, message);
+        self.remote_error_type = classified.error_type;
+        self.remote_error_code = classified.error_code;
+        self.remote_error_type_sha256 = classified.error_type_sha256;
+        self.remote_error_code_sha256 = classified.error_code_sha256;
     }
     fn receipt_response_id(&self) -> Option<&str> {
         // A later rejected created snapshot cannot replace an established ID.
@@ -642,70 +598,45 @@ impl Collector {
         self.receipt_response_id()
             .map(|id| super::digest(id.as_bytes()))
     }
-    fn push_inner(&mut self, bytes: &[u8]) -> Result<()> {
-        self.observed = self
-            .observed
-            .checked_add(bytes.len())
-            .ok_or_else(|| {
-                unrepresentable("stream_byte_count_unrepresentable", "stream_bytes")
-            })?;
-        if self.observed > MAX_STREAM_BYTES {
-            return Err(StreamFailure::from(Failure::Limit).at_field("stream_bytes"));
+    fn map_frame_error(&mut self, err: SseFrameError) -> StreamFailure {
+        if let Some(name) = self.frame.pending_event_name().map(str::to_owned) {
+            self.event_label(&name);
         }
-        for &byte in bytes {
-            self.frame_bytes += 1;
-            if self.frame_bytes > MAX_FRAME_BYTES {
-                return Err(StreamFailure::from(Failure::Limit).at_field("frame_bytes"));
+        match err {
+            SseFrameError::StreamByteCountOverflow => {
+                unrepresentable("stream_byte_count_unrepresentable", "stream_bytes")
             }
-            if byte != b'\n' {
-                self.line.push(byte);
-                continue;
+            SseFrameError::StreamLimitExceeded => {
+                StreamFailure::from(Failure::Limit).at_field("stream_bytes")
             }
-            let mut line = std::mem::take(&mut self.line);
-            if line.last() == Some(&b'\r') {
-                line.pop();
+            SseFrameError::FrameLimitExceeded => {
+                StreamFailure::from(Failure::Limit).at_field("frame_bytes")
             }
-            if line.is_empty() {
-                if self.saw_data {
-                    let data = std::mem::take(&mut self.data);
-                    self.event(&data)?;
-                    self.observe_public_reply();
-                } else if self.event_name.is_some() {
-                    return Err(protocol("frame_event_without_data"));
-                }
-                self.data.clear();
-                self.event_name = None;
-                self.saw_data = false;
-                self.frame_bytes = 0;
-                self.stage = "sse_frame";
-                self.event_index = Some(self.events as u64 + 1);
-                self.event_type = None;
-                self.event_type_sha256 = None;
-                self.last_item_status = None;
-                continue;
-            }
-            let line = std::str::from_utf8(&line).map_err(|_| protocol("frame_invalid_utf8"))?;
-            if line.starts_with(':') {
-                continue;
-            }
-            let (name, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match name {
-                "data" => {
-                    if self.saw_data {
-                        self.data.push(b'\n');
-                    }
-                    self.data.extend_from_slice(value.as_bytes());
-                    self.saw_data = true;
-                }
-                "event" => {
-                    self.event_label(value);
-                    self.event_name = Some(value.into());
-                }
-                // SSE transport IDs and retry hints do not authorize a replay.
-                "id" | "retry" => (),
-                _ => return Err(protocol("frame_unsupported_field")),
-            }
+            SseFrameError::InvalidUtf8 => protocol("frame_invalid_utf8"),
+            SseFrameError::UnsupportedField => protocol("frame_unsupported_field"),
+            SseFrameError::EventWithoutData => protocol("frame_event_without_data"),
+        }
+    }
+    fn reset_frame_diagnostic(&mut self) {
+        self.stage = "sse_frame";
+        self.event_index = Some(self.events as u64 + 1);
+        self.event_type = None;
+        self.event_type_sha256 = None;
+        self.last_item_status = None;
+    }
+    fn push_inner(&mut self, bytes: &[u8]) -> Result<()> {
+        let observed_res = self.frame.observe_chunk(bytes.len());
+        self.observed = self.frame.observed_bytes();
+        observed_res.map_err(|err| self.map_frame_error(err))?;
+        let mut remaining = bytes;
+        while let Some(event) = self
+            .frame
+            .next_event(&mut remaining)
+            .map_err(|err| self.map_frame_error(err))?
+        {
+            self.event(event)?;
+            self.observe_public_reply();
+            self.reset_frame_diagnostic();
         }
         Ok(())
     }
@@ -723,18 +654,22 @@ impl Collector {
         result.map_err(|failure| self.retain_failure(failure))
     }
     fn finish_inner(&mut self) -> Result<String> {
-        if !self.line.is_empty() || self.saw_data || self.event_name.is_some() || !self.completed {
+        if self.frame.has_pending() || !self.completed {
             return Err(protocol("eof_unfinished_or_uncompleted"));
         }
         self.response.take().ok_or(protocol("eof_missing_carrier"))
     }
-    fn event(&mut self, bytes: &[u8]) -> Result<()> {
+    fn event(&mut self, frame: SseEvent) -> Result<()> {
         self.stage = "event";
         self.last_item_status = None;
+        if let Some(name) = frame.event.as_deref() {
+            self.event_label(name);
+        }
+        let bytes = frame.data.as_bytes();
         if self.saw_done_sentinel {
             return Err(protocol("event_after_completion"));
         }
-        if std::str::from_utf8(bytes).ok().map(str::trim) == Some("[DONE]") {
+        if frame.data.trim() == "[DONE]" {
             if !self.completed {
                 return Err(protocol("event_json_invalid"));
             }
@@ -765,7 +700,7 @@ impl Collector {
         if self.completed {
             return Err(protocol("event_after_completion"));
         }
-        if self.event_name.as_deref().is_some_and(|name| name != kind) {
+        if frame.event.as_deref().is_some_and(|name| name != kind) {
             return Err(protocol("event_name_mismatch"));
         }
         if let Some(sequence) = event.get("sequence_number").filter(|v| !v.is_null()) {
@@ -852,6 +787,10 @@ impl Collector {
             self.observe_remote_error(
                 error.and_then(|value| value.get("type")),
                 error.unwrap_or(&event).get("code"),
+                error
+                    .unwrap_or(&event)
+                    .get("message")
+                    .and_then(Value::as_str),
             );
             return Err(StreamFailure {
                 failure: Failure::RemoteFailure,
@@ -1041,15 +980,26 @@ impl Collector {
                         .filter(|v| !v.is_null())
                         .and_then(|value| value.get("reason"))
                         .filter(|v| !v.is_null());
-                    self.incomplete_reason = safe_remote_error_label(reason, &["max_output_tokens", "content_filter"]);
-                    self.incomplete_reason_sha256 = unknown_error_digest(reason, self.incomplete_reason);
+                    let (label, sha) = error_classify::sanitize_label(
+                        reason,
+                        &["max_output_tokens", "content_filter"],
+                    );
+                    self.incomplete_reason = label;
+                    self.incomplete_reason_sha256 = sha;
                 }
                 self.usage = usage(response.get("usage"), relax_openrouter)?;
                 self.reported_search_requests = response["tool_usage"]["web_search"]["num_requests"].as_u64();
                 if kind == "response.failed" {
                     self.remote_error_event = Some(bytes.to_vec());
                     if let Some(error) = response.get("error").filter(|v| !v.is_null()) {
-                        self.observe_remote_error(error.get("type"), error.get("code"));
+                        self.observe_remote_error(
+                            error.get("type"),
+                            error.get("code"),
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| error.as_str()),
+                        );
                     }
                 }
                 return Err(StreamFailure {
@@ -1739,30 +1689,6 @@ fn usage(value: Option<&Value>, relax_openrouter: bool) -> Result<Usage> {
         }
     }
     Ok(result)
-}
-
-fn unknown_error_digest(value: Option<&Value>, label: Option<&str>) -> Option<String> {
-    if label != Some("unrecognized") {
-        return None;
-    }
-    value?.as_str().map(|value| super::digest(value.as_bytes()))
-}
-
-fn safe_remote_error_label(
-    value: Option<&Value>,
-    allowlist: &[&'static str],
-) -> Option<&'static str> {
-    match value {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(
-            allowlist
-                .iter()
-                .copied()
-                .find(|label| *label == value.as_str())
-                .unwrap_or("unrecognized"),
-        ),
-        Some(_) => Some("non_string"),
-    }
 }
 
 fn safe_event_type(name: &str) -> &'static str {

@@ -33,7 +33,7 @@ mod question_commands;
 pub use question_commands::{answer_question, shared_questions, shared_questions_at, QuestionAnswerInput};
 #[path = "launch/native.rs"]
 mod native;
-pub use native::{native_continue_delegation, native_run, NativeInput};
+pub use native::{native_run, NativeInput};
 #[path = "launch/migration.rs"]
 mod migration;
 pub use migration::{
@@ -71,7 +71,7 @@ pub use human_intake::{
 #[path = "launch/optional_activity.rs"]
 mod optional_activity_commands;
 pub use optional_activity_commands::{
-    grant_optional_activity, optional_activity_snapshot, optional_activity_snapshot_at, revoke_optional_activity,
+    grant_optional_activity, optional_activity_snapshot_at, revoke_optional_activity,
     open_optional_activity_at, start_optional_activity, OptionalActivityOpen,
     OptionalActivityRequest, OptionalActivityRevocation, OptionalActivityStart,
 };

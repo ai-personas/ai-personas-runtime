@@ -2,7 +2,7 @@
 //! asynchronous hardware profiling (GPU/CPU + unexposed host GPU notices),
 //! Studio Hardware Instrument Plate with 2-track VRAM/RAM Readiness Meter,
 //! Hugging Face GGUF gallery with live Hub search, community-benchmark &
-//! locally measured tok/s provenance, Suggested Best 1-click spotlight,
+//! locally measured tok/s provenance, inline recommended model highlight,
 //! external loopback server support (Ollama/LM Studio/vLLM), 4-stage live
 //! download/startup stepper, and structured error recovery.
 use super::{design, theme};
@@ -70,6 +70,8 @@ pub(crate) struct LocalLlmPanel {
     hydrate_started: bool,
     workspace_cfg_applied: bool,
     probe_seq: u64,
+    in_flight_probe: bool,
+    pending_probe: bool,
     last_search_query: String,
     last_search_ids: BTreeSet<String>,
     probed_once: bool,
@@ -145,6 +147,8 @@ impl LocalLlmPanel {
             hydrate_started: false,
             workspace_cfg_applied: false,
             probe_seq: 0,
+            in_flight_probe: false,
+            pending_probe: false,
             last_search_query: String::new(),
             last_search_ids: BTreeSet::new(),
             probed_once: false,
@@ -382,6 +386,12 @@ impl LocalLlmPanel {
     pub fn trigger_probe(&mut self, ctx: &egui::Context) {
         self.probed_once = true;
         self.probe_seq = self.probe_seq.wrapping_add(1);
+        if self.in_flight_probe {
+            self.pending_probe = true;
+            return;
+        }
+        self.in_flight_probe = true;
+        self.pending_probe = false;
         let seq = self.probe_seq;
         let endpoint = self.endpoint_base.clone();
         let tx = self.tx.clone();
@@ -398,6 +408,9 @@ impl LocalLlmPanel {
     }
 
     pub fn trigger_hf_search(&mut self, ctx: &egui::Context) {
+        if self.busy_searching {
+            return;
+        }
         let query = self.search_query.trim().to_owned();
         if query.is_empty() {
             return;
@@ -428,6 +441,9 @@ impl LocalLlmPanel {
     }
 
     pub fn trigger_pull_and_start(&mut self, ctx: &egui::Context) {
+        if self.busy_pulling {
+            return;
+        }
         let norm_endpoint = match local_llm::normalize_loopback_endpoint_base(&self.endpoint_base) {
             Ok(norm) => norm,
             Err(err) => {
@@ -643,6 +659,7 @@ impl LocalLlmPanel {
                     ));
                 }
                 WorkerMsg::Probed(seq, status, live_state) => {
+                    self.in_flight_probe = false;
                     if seq != self.probe_seq {
                         continue;
                     }
@@ -770,6 +787,9 @@ impl LocalLlmPanel {
                 }
             }
         }
+        if !self.in_flight_probe && std::mem::take(&mut self.pending_probe) {
+            self.trigger_probe(ctx);
+        }
         selection_changed
     }
 
@@ -884,14 +904,18 @@ impl LocalLlmPanel {
                             );
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0_f32;
+                                let rig_title = if !self.hw_ready {
+                                    "Detecting local hardware…".to_owned()
+                                } else if self.hw.has_gpu() {
+                                    self.hw.recommended_rig_label.clone()
+                                } else {
+                                    clean_cpu_title(&self.hw.cpu_model)
+                                };
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&self.hw.recommended_rig_label)
-                                                .size(13.0_f32)
-                                                .strong()
-                                                .color(p.text),
+                                            design::semibold(&rig_title, 13.0_f32).color(p.text),
                                         )
                                         .truncate(),
                                     );
@@ -906,25 +930,94 @@ impl LocalLlmPanel {
                                     }
                                 });
                                 let subtitle = if self.hw_ready {
-                                    self.hw.summary_line()
+                                    let mut parts = Vec::with_capacity(4);
+                                    if self.hw.has_gpu() {
+                                        parts.push(self.hw.accelerator.label());
+                                        parts.push(format!(
+                                            "{}c/{}t CPU",
+                                            self.hw.physical_cores, self.hw.logical_cores
+                                        ));
+                                        let bw = self.hw.primary_gpu_bandwidth_gb_s();
+                                        if bw > 0.0 {
+                                            parts.push(format!("{bw:.0} GB/s VRAM"));
+                                        }
+                                    } else {
+                                        let simd = if self.hw.has_avx512 {
+                                            "AVX-512"
+                                        } else if self.hw.has_avx2 {
+                                            "AVX2"
+                                        } else if self.hw.has_neon {
+                                            "NEON"
+                                        } else {
+                                            "scalar"
+                                        };
+                                        parts.push(format!(
+                                            "{}c/{}t · {simd}",
+                                            self.hw.physical_cores, self.hw.logical_cores
+                                        ));
+                                        if self.hw.cpu_bandwidth_gb_s > 0.0 {
+                                            parts.push(format!(
+                                                "{:.0} GB/s",
+                                                self.hw.cpu_bandwidth_gb_s
+                                            ));
+                                        }
+                                    }
+                                    if let Some(est) = &baseline_est {
+                                        if !est.matched_profile.is_empty()
+                                            && !rig_title
+                                                .to_ascii_lowercase()
+                                                .contains(&est.matched_profile.to_ascii_lowercase())
+                                        {
+                                            parts.push(format!("Baseline: {}", est.matched_profile));
+                                        }
+                                    }
+                                    parts.join(" · ")
                                 } else {
-                                    "Scanning CPU cores, system memory, and GPU compute backends…"
+                                    "Scanning CPU cores, system memory, and GPU backends…"
                                         .to_owned()
                                 };
-                                ui.add(
+                                let sub_resp = ui.add(
                                     egui::Label::new(
                                         RichText::new(subtitle).size(11.0_f32).color(p.muted),
                                     )
-                                    .wrap(),
+                                    .truncate(),
                                 );
+                                if let Some(est) = &baseline_est {
+                                    if !est.matched_profile.is_empty() {
+                                        let matched = est.matched_profile.clone();
+                                        let source = est.benchmark_source.clone();
+                                        sub_resp.on_hover_ui(move |ui| {
+                                            let tp = theme::palette(ui);
+                                            ui.set_max_width(340.0_f32);
+                                            let header = if source.is_empty() {
+                                                format!("Throughput baseline: {matched}")
+                                            } else {
+                                                format!("Throughput baseline: {matched} · {source}")
+                                            };
+                                            ui.label(
+                                                design::semibold(header, 12.0_f32).color(tp.text),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Token/s predictions come from published community llama-bench measurements for your hardware. Once you run a model, locally measured tok/s replaces the estimate.",
+                                                    )
+                                                    .size(11.5_f32)
+                                                    .color(tp.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
+                                }
                             });
                         });
                     });
                 });
 
-                // 2-Track Painted VRAM & System RAM Readiness Meter
+                // 2-Track Truthful Stacked VRAM & System RAM Readiness Meter
                 if self.hw_ready {
-                    ui.add_space(8.0_f32);
+                    ui.add_space(7.0_f32);
                     paint_memory_readiness_meter(
                         ui,
                         &self.hw,
@@ -934,36 +1027,10 @@ impl LocalLlmPanel {
                     );
                 }
 
-                if let Some(est) = &baseline_est {
-                    if !est.matched_profile.is_empty() {
-                        ui.add_space(4.0_f32);
-                        let src_suffix = if est.benchmark_source.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", est.benchmark_source)
-                        };
-                        let baseline_text = format!(
-                            "Throughput baseline: {}{src_suffix}",
-                            est.matched_profile
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(baseline_text)
-                                    .size(10.5_f32)
-                                    .color(p.muted),
-                            )
-                            .wrap(),
-                        )
-                        .on_hover_text(
-                            "Token/s predictions come from published community llama-bench measurements for your detected hardware. Once you run a model, locally measured tok/s replaces the estimate automatically.",
-                        );
-                    }
-                }
-
                 // Bottom Live Server Lifecycle Status Strip
-                ui.add_space(7.0_f32);
-                design::divider_h(ui);
                 ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(5.0_f32);
                 paint_server_lifecycle_strip(
                     ui,
                     self.server_status.as_ref(),
@@ -988,64 +1055,78 @@ impl LocalLlmPanel {
             self.trigger_stop(ctx);
         }
 
-        // 1b. Prominent Unexposed Host GPU / CPU Fallback Notice
+        // 1b. Unexposed Host GPU / CPU Fallback Banner (compact, zero repeated GPU names)
         if self.hw_ready
             && (self.hw.gpu_access_hint.is_some() || !self.hw.unexposed_host_gpus.is_empty())
         {
-            ui.add_space(6.0_f32);
+            ui.add_space(5.0_f32);
             let banner_fill = p.wash(p.amber);
-            egui::Frame::new()
+            let amber_ink = p.ink_on(p.amber, banner_fill);
+            let note_resp = egui::Frame::new()
                 .fill(banner_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 10,
+                    top: 6,
+                    bottom: 6,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        let tag = if !self.hw.unexposed_host_gpus.is_empty() {
-                            "HOST GPU NOT EXPOSED"
-                        } else {
-                            "CPU FALLBACK"
-                        };
-                        design::pill_tag(ui, tag, p.amber, true, true);
-                        if !self.hw.unexposed_host_gpus.is_empty() {
-                            let names = self
-                                .hw
-                                .unexposed_host_gpus
-                                .iter()
-                                .map(|g| {
-                                    if g.vram_gb > 0.0 {
-                                        format!("{} ({:.0} GB)", g.name, g.vram_gb)
-                                    } else {
-                                        g.name.clone()
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
+                    let tag = if !self.hw.unexposed_host_gpus.is_empty() {
+                        "HOST GPU NOT EXPOSED"
+                    } else {
+                        "CPU FALLBACK"
+                    };
+                    if let Some(hint) = &self.hw.gpu_access_hint {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                            ui.label(design::mono_bold(tag, 10.5_f32).color(amber_ink));
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "Detected on host: {names} — running in CPU mode"
-                                    ))
-                                    .size(11.5_f32)
-                                    .strong()
-                                    .color(p.text),
+                                    RichText::new(hint).size(11.0_f32).color(p.text),
                                 )
                                 .wrap(),
                             );
-                        }
-                    });
-                    if let Some(hint) = &self.hw.gpu_access_hint {
-                        ui.add_space(3.0_f32);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(hint).size(11.0_f32).color(p.text),
-                            )
-                            .wrap(),
-                        );
+                        });
+                    } else if !self.hw.unexposed_host_gpus.is_empty() {
+                        let names = self
+                            .hw
+                            .unexposed_host_gpus
+                            .iter()
+                            .map(|g| {
+                                if g.vram_gb > 0.0 {
+                                    format!("{} ({:.0} GB)", g.name, g.vram_gb)
+                                } else {
+                                    g.name.clone()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                            ui.label(design::mono_bold(tag, 10.5_f32).color(amber_ink));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· {names} — running in CPU mode"))
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                        });
                     }
-                });
+                })
+                .response;
+            let nr = note_resp.rect;
+            if nr.height() > 14.0_f32 {
+                let spine = Rect::from_min_max(
+                    Pos2::new(nr.left() + 2.0_f32, nr.top() + 5.0_f32),
+                    Pos2::new(nr.left() + 4.5_f32, nr.bottom() - 5.0_f32),
+                );
+                ui.painter().rect_filled(spine, 1.5_f32, amber_ink);
+            }
         }
 
         // 1c. Live External Loopback Server Picker (Ollama / LM Studio / vLLM)
@@ -1057,23 +1138,24 @@ impl LocalLlmPanel {
         if let Some(ext) = external_live {
             ui.add_space(6.0_f32);
             let ext_fill = p.wash(p.teal);
-            egui::Frame::new()
+            let teal_ink = p.ink_on(p.teal, ext_fill);
+            let ext_resp = egui::Frame::new()
                 .fill(ext_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 10,
+                    top: 8,
+                    bottom: 8,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        design::pill_tag(ui, "EXTERNAL SERVER", p.teal, true, true);
-                        ui.label(
-                            RichText::new(&ext.endpoint_base)
-                                .monospace()
-                                .size(11.5_f32)
-                                .strong()
-                                .color(p.text),
-                        );
+                        ui.label(design::mono_bold("EXTERNAL SERVER", 11.0_f32).color(teal_ink));
+                        ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                        ui.label(design::mono_bold(&ext.endpoint_base, 11.5_f32).color(p.text));
                         if !ext.served_models.is_empty() {
                             let count_lbl = if ext.served_models.len() == 1 {
                                 "1 served model".to_owned()
@@ -1126,6 +1208,7 @@ impl LocalLlmPanel {
                             .add_enabled(
                                 editable,
                                 egui::TextEdit::singleline(&mut custom_id)
+                                    .font(egui::FontId::proportional(13.0_f32))
                                     .hint_text("e.g. qwen3:8b or llama3.2:latest")
                                     .desired_width(ui.available_width().max(100.0_f32)),
                             )
@@ -1135,48 +1218,73 @@ impl LocalLlmPanel {
                             changed = true;
                         }
                     });
-                });
+                })
+                .response;
+            let er = ext_resp.rect;
+            if er.height() > 14.0_f32 {
+                let spine = Rect::from_min_max(
+                    Pos2::new(er.left() + 2.0_f32, er.top() + 6.0_f32),
+                    Pos2::new(er.left() + 4.5_f32, er.bottom() - 6.0_f32),
+                );
+                ui.painter().rect_filled(spine, 1.5_f32, teal_ink);
+            }
         }
 
-        // 2. Suggested Best Model Spotlight with 1-click "Use & Start"
         let endpoint_ok =
             local_llm::normalize_loopback_endpoint_base(&self.endpoint_base).is_ok();
-        if let Some(best) = self.ranked.iter().find(|m| m.is_suggested_best).cloned() {
-            ui.add_space(7.0_f32);
-            let mut use_and_start_best = false;
-            let mut select_best_only = false;
-            let best_running = self
-                .server_status
-                .as_ref()
-                .is_some_and(|st| st.healthy && st.active_model.as_deref() == Some(best.spec.model_id.as_str()));
-            let best_resp = egui::Frame::new()
-                .fill(p.wash(p.green))
-                .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(11, 9))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            if best_running {
-                                design::pill_tag(ui, "LIVE NOW", p.green, true, true);
-                            } else if !self.is_non_managed_endpoint() {
-                                if ui
-                                    .add_enabled_ui(
-                                        editable && !self.busy_pulling && endpoint_ok,
-                                        |ui| theme::tinted_btn(ui, "Use & Start", p.green),
-                                    )
-                                    .inner
-                                    .on_hover_text(
-                                        "Select this recommended model and immediately pull & start llama-server.",
-                                    )
-                                    .clicked()
-                                {
-                                    use_and_start_best = true;
-                                }
-                            } else if self.selected_model_id != best.spec.model_id {
-                                if ui
+
+        // 1d. Compact SUGGESTED BEST quick-jump card — hidden whenever the best model is ALREADY selected.
+        if self.hw_ready {
+            if let Some(best) = self
+                .ranked
+                .iter()
+                .find(|m| m.is_suggested_best && m.spec.model_id != self.selected_model_id)
+                .cloned()
+            {
+                ui.add_space(6.0_f32);
+                let mut use_and_start_best = false;
+                let mut select_best_only = false;
+                let best_running = self.server_status.as_ref().is_some_and(|st| {
+                    st.healthy && st.active_model.as_deref() == Some(best.spec.model_id.as_str())
+                });
+                let best_resp = egui::Frame::new()
+                    .fill(p.wash(p.green))
+                    .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(11, 7))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                if best_running {
+                                    design::pill_tag(ui, "LIVE NOW", p.green, true, true);
+                                } else if !self.is_non_managed_endpoint() {
+                                    if ui
+                                        .add_enabled_ui(
+                                            editable && !self.busy_pulling && endpoint_ok,
+                                            |ui| theme::tinted_btn(ui, "Use & Start", p.green),
+                                        )
+                                        .inner
+                                        .on_hover_ui(|ui| {
+                                            let tp = theme::palette(ui);
+                                            ui.set_max_width(300.0_f32);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Select this recommended model and immediately pull & start llama-server.",
+                                                    )
+                                                    .size(12.0_f32)
+                                                    .color(tp.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        })
+                                        .clicked()
+                                    {
+                                        use_and_start_best = true;
+                                    }
+                                } else if ui
                                     .add_enabled_ui(editable, |ui| {
                                         theme::tinted_btn(ui, "Select best", p.green)
                                     })
@@ -1185,93 +1293,77 @@ impl LocalLlmPanel {
                                 {
                                     select_best_only = true;
                                 }
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                design::pill_tag(ui, "SUGGESTED BEST", p.green, true, false);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&best.spec.display_name)
-                                            .size(13.0_f32)
-                                            .strong()
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
+                                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    design::pill_tag(ui, "SUGGESTED BEST", p.green, true, false);
+                                    ui.add(
+                                        egui::Label::new(
+                                            design::semibold(&best.spec.display_name, 13.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
                         });
-                    });
-                    ui.add_space(3.0_f32);
-                    let tok_text = if let Some(m) = best.measured_decode_tok_s {
-                        format!("{m:.1} tok/s (measured)")
-                    } else {
-                        format!("~{:.1} tok/s", best.estimate.estimated_decode_tok_s)
-                    };
-                    let provenance = provenance_inline(&best);
-                    let mem_unit = match best.estimate.fit {
-                        ExecutionFit::GpuOptimal => "VRAM",
-                        ExecutionFit::GpuPartial => "VRAM+RAM",
-                        ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => "RAM",
-                        ExecutionFit::TooLarge => {
-                            if self.hw.has_gpu() {
-                                "VRAM/RAM"
-                            } else {
-                                "RAM"
+                        ui.add_space(2.0_f32);
+                        let tok_text = if let Some(m) = best.measured_decode_tok_s {
+                            format!("{m:.1} tok/s (measured)")
+                        } else {
+                            format!("~{:.1} tok/s", best.estimate.estimated_decode_tok_s)
+                        };
+                        let mem_unit = match best.estimate.fit {
+                            ExecutionFit::GpuOptimal => "VRAM",
+                            ExecutionFit::GpuPartial => "VRAM+RAM",
+                            ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => "RAM",
+                            ExecutionFit::TooLarge => {
+                                if self.hw.has_gpu() {
+                                    "VRAM/RAM"
+                                } else {
+                                    "RAM"
+                                }
                             }
-                        }
-                    };
-                    let meta = format!(
-                        "{tok_text} · {:.1} GB weights · {:.1} GB {mem_unit} · {} · {}K ctx · {provenance}",
-                        best.spec.size_gb(),
-                        best.estimate.required_memory_gb,
-                        best.estimate.fit.label(),
-                        best.estimate.recommended_ctx_size / 1024
-                    );
-                    ui.add(
-                        egui::Label::new(RichText::new(meta).size(11.0_f32).color(p.muted)).wrap(),
-                    )
-                    .on_hover_text(benchmark_tooltip(&best));
-                })
-                .response;
-            design::specimen_card_chrome(
-                ui.painter(),
-                best_resp.rect,
-                8.0_f32,
-                Some(p.green),
-                p,
-                dark,
-            );
-            if use_and_start_best {
-                self.select_model_from_user(&best.spec);
-                changed = true;
-                self.trigger_pull_and_start(ctx);
-            } else if select_best_only {
-                self.select_model_from_user(&best.spec);
-                changed = true;
+                        };
+                        let meta = format!(
+                            "{tok_text} · {:.1} GB dl · {:.1} GB {mem_unit} · {} · {}K ctx",
+                            best.spec.size_gb(),
+                            best.estimate.required_memory_gb,
+                            best.estimate.fit.label(),
+                            best.estimate.recommended_ctx_size / 1024
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(meta).size(11.0_f32).color(p.muted))
+                                .wrap(),
+                        )
+                        .on_hover_ui(|ui| show_benchmark_tooltip(ui, &best));
+                    })
+                    .response;
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    best_resp.rect,
+                    8.0_f32,
+                    Some(p.green),
+                    p,
+                    dark,
+                );
+                if use_and_start_best {
+                    self.select_model_from_user(&best.spec);
+                    changed = true;
+                    self.trigger_pull_and_start(ctx);
+                } else if select_best_only {
+                    self.select_model_from_user(&best.spec);
+                    changed = true;
+                }
             }
         }
 
-        // 3. RTL-Anchored Hugging Face Search Row + Segmented Sort Bar
+        // 2. Hugging Face Search Row (`design::search_field`) + Segmented Sort Bar
         ui.add_space(7.0_f32);
         let mut do_search = false;
-        let mut do_clear_search = false;
         let has_query = !self.search_query.trim().is_empty();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                if has_query
-                    && ui
-                        .add_enabled_ui(editable && !self.busy_searching, |ui| {
-                            theme::ghost_btn(ui, "Clear")
-                        })
-                        .inner
-                        .clicked()
-                {
-                    do_clear_search = true;
-                }
-                if self.busy_searching {
-                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
-                }
                 let search_lbl = if self.busy_searching {
                     "Searching…"
                 } else {
@@ -1286,29 +1378,47 @@ impl LocalLlmPanel {
                 {
                     do_search = true;
                 }
-                let edit_w = ui.available_width().max(80.0_f32);
-                let search_resp = ui.add_enabled(
-                    editable && !self.busy_searching,
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("Filter gallery or paste HF owner/repo / URL…")
-                        .desired_width(edit_w),
+                if self.busy_searching {
+                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                }
+                let avail_w = ui.available_width().max(80.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail_w, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(avail_w);
+                        ui.add_enabled_ui(editable && !self.busy_searching, |ui| {
+                            let edit_id = ui
+                                .id()
+                                .with(("studio-search-field", "local-llm-hf-search"));
+                            let had_focus = ui.memory(|m| m.has_focus(edit_id));
+                            if design::search_field(
+                                ui,
+                                &mut self.search_query,
+                                "Filter gallery or paste HF owner/repo / URL…",
+                                "local-llm-hf-search",
+                            ) {
+                                let trimmed = self.search_query.trim();
+                                if trimmed.is_empty() {
+                                    self.last_search_query.clear();
+                                    self.last_search_ids.clear();
+                                } else if trimmed != self.last_search_query {
+                                    self.last_search_ids.clear();
+                                }
+                            }
+                            if had_focus
+                                && !ui.memory(|m| m.has_focus(edit_id))
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.search_query.trim().is_empty()
+                            {
+                                do_search = true;
+                            }
+                        });
+                    },
                 );
-                if search_resp.changed() && self.search_query.trim() != self.last_search_query {
-                    self.last_search_ids.clear();
-                }
-                if search_resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && has_query
-                {
-                    do_search = true;
-                }
             });
         });
-        if do_clear_search {
-            self.search_query.clear();
-            self.last_search_query.clear();
-            self.last_search_ids.clear();
-        } else if do_search {
+        if do_search {
             self.trigger_hf_search(ctx);
         }
 
@@ -1327,7 +1437,7 @@ impl LocalLlmPanel {
                 ],
                 None,
             );
-            if toggle_chip(
+            if toggle_chip_sized(
                 ui,
                 if self.runnable_only {
                     "✓ Runnable only"
@@ -1338,8 +1448,24 @@ impl LocalLlmPanel {
                 editable,
                 p.green,
                 p,
+                12.5_f32,
+                32.0_f32,
+                7,
             )
-            .on_hover_text("Hide models that exceed your detected VRAM / RAM envelope")
+            .on_hover_ui(|ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(280.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Hide models that exceed your detected VRAM / RAM envelope",
+                        )
+                        .size(12.0_f32)
+                        .color(tp.text),
+                    )
+                    .wrap(),
+                );
+            })
             .clicked()
             {
                 self.runnable_only = !self.runnable_only;
@@ -1413,67 +1539,64 @@ impl LocalLlmPanel {
         }
 
         let mut picked_spec: Option<LocalModelSpec> = None;
-        let hw_mem_cap = if self.hw.has_gpu() && self.hw.total_vram_gb > 0.0 {
-            self.hw.total_vram_gb.max(self.hw.ram_available_gb)
-        } else {
-            self.hw.ram_available_gb.max(self.hw.ram_total_gb).max(8.0)
-        };
+        let hw_ref = &self.hw;
         let render_rows = |ui: &mut Ui, picked: &mut Option<LocalModelSpec>| {
-            if !self.hw_ready {
-                design::state_card(
-                    ui,
-                    design::StateKind::Loading,
-                    "Ranking Hugging Face GGUF models for your hardware…",
-                    "Inspecting CPU, RAM, and GPU memory bandwidth in the background.",
-                    |_| {},
-                );
-                return;
-            }
-            if indices.is_empty() {
-                design::state_card(
-                    ui,
-                    design::StateKind::Empty,
-                    "No matching GGUF models in gallery",
-                    "Click 'Search HF Hub' above to inspect any Hugging Face GGUF repository live.",
-                    |_| {},
-                );
-                return;
-            }
-            for &idx in &indices {
+            for (row_idx, &idx) in indices.iter().enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(4.0_f32);
+                }
                 let m = &self.ranked[idx];
                 let selected = self.selected_model_id == m.spec.model_id;
-                if paint_model_specimen_row(ui, m, selected, editable, hw_mem_cap, p, dark) {
+                if paint_model_specimen_row(ui, m, selected, editable, hw_ref, p, dark) {
                     *picked = Some(m.spec.clone());
                 }
-                ui.add_space(4.0_f32);
             }
         };
 
-        egui::Frame::new()
-            .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::same(6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if let Some(max_h) = max_list_height {
-                    let capped_height = max_h.clamp(220.0_f32, 340.0_f32);
-                    egui::ScrollArea::vertical()
-                        .id_salt(ui.id().with("local-llm-model-scroll"))
-                        .min_scrolled_height(capped_height)
-                        .max_height(capped_height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| render_rows(ui, &mut picked_spec));
-                } else {
-                    render_rows(ui, &mut picked_spec);
-                }
-            });
+        if !self.hw_ready {
+            design::state_card(
+                ui,
+                design::StateKind::Loading,
+                "Ranking Hugging Face GGUF models for your hardware…",
+                "Inspecting CPU, RAM, and GPU memory bandwidth in the background.",
+                |_| {},
+            );
+        } else if indices.is_empty() {
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No matching GGUF models in gallery",
+                "Click 'Search HF Hub' above to inspect any Hugging Face GGUF repository live.",
+                |_| {},
+            );
+        } else {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0_f32;
+                    if let Some(max_h) = max_list_height {
+                        let capped_height = max_h.clamp(220.0_f32, 340.0_f32);
+                        egui::ScrollArea::vertical()
+                            .id_salt(ui.id().with("local-llm-model-scroll"))
+                            .min_scrolled_height(capped_height)
+                            .max_height(capped_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| render_rows(ui, &mut picked_spec));
+                    } else {
+                        render_rows(ui, &mut picked_spec);
+                    }
+                });
+        }
         if let Some(spec) = picked_spec {
             self.select_model_from_user(&spec);
             changed = true;
         }
 
-        // 5. TooLarge Advisory Banner
+        // 5. TooLarge Advisory Banner (semantic coral wash + left spine)
         let selected_too_large_note = self
             .ranked
             .iter()
@@ -1482,28 +1605,44 @@ impl LocalLlmPanel {
             .map(|m| m.estimate.fit_note.clone());
         if let Some(note) = &selected_too_large_note {
             ui.add_space(6.0_f32);
-            egui::Frame::new()
-                .fill(p.wash(p.coral))
+            let warn_fill = p.wash(p.coral);
+            let coral_ink = p.ink_on(p.coral, warn_fill);
+            let warn_resp = egui::Frame::new()
+                .fill(warn_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 7))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 10,
+                    top: 7,
+                    bottom: 7,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        design::pill_tag(ui, "EXCEEDS MEMORY", p.coral, true, true);
+                        ui.label(design::mono_bold("EXCEEDS MEMORY", 11.0_f32).color(coral_ink));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "{note}. Loading this model may fail or swap heavily."
+                                    "· {note}. Loading this model may fail or swap heavily."
                                 ))
-                                .size(11.0_f32)
+                                .size(11.5_f32)
                                 .color(p.text),
                             )
                             .wrap(),
                         );
                     });
-                });
+                })
+                .response;
+            let wr = warn_resp.rect;
+            if wr.height() > 14.0_f32 {
+                let spine = Rect::from_min_max(
+                    Pos2::new(wr.left() + 2.0_f32, wr.top() + 5.0_f32),
+                    Pos2::new(wr.left() + 4.5_f32, wr.bottom() - 5.0_f32),
+                );
+                ui.painter().rect_filled(spine, 1.5_f32, coral_ink);
+            }
         }
 
         // 5b. Standalone Pull & Start Action Row (Create Workspace only; Settings uses modal footer)
@@ -1573,17 +1712,25 @@ impl LocalLlmPanel {
             }
         }
 
-        // 5d. Calm Success / Status Notice
+        // 5d. Status Notice Banner (subtle teal semantic wash)
         if let Some(notice) = &self.notice {
-            ui.add_space(5.0_f32);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(notice)
-                        .size(11.5_f32)
-                        .color(p.ink(p.green)),
-                )
-                .wrap(),
-            );
+            ui.add_space(6.0_f32);
+            let notice_fill = p.wash(p.teal);
+            let notice_ink = p.ink_on(p.teal, notice_fill);
+            egui::Frame::new()
+                .fill(notice_fill)
+                .stroke(Stroke::new(0.85_f32, p.border_for(p.teal)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(notice).size(11.5_f32).color(notice_ink),
+                        )
+                        .wrap(),
+                    );
+                });
         }
 
         // 5e. WOW Structured Error Recovery Card
@@ -1702,6 +1849,7 @@ impl LocalLlmPanel {
                             let url_resp = ui.add_enabled(
                                 editable && !self.busy_pulling,
                                 egui::TextEdit::singleline(&mut self.endpoint_base)
+                                    .font(egui::FontId::proportional(13.0_f32))
                                     .hint_text("http://127.0.0.1:18080/v1")
                                     .desired_width(ui.available_width().max(100.0_f32)),
                             );
@@ -1755,6 +1903,7 @@ impl LocalLlmPanel {
                             .add_enabled(
                                 editable,
                                 egui::TextEdit::singleline(&mut ext_model)
+                                    .font(egui::FontId::proportional(13.0_f32))
                                     .hint_text("e.g. qwen3:8b or llama3.2:latest")
                                     .desired_width(ui.available_width().max(100.0_f32)),
                             )
@@ -1772,7 +1921,7 @@ impl LocalLlmPanel {
                         RichText::new(
                             "Must remain on loopback (127.0.0.1 or localhost). Existing llama-server, Ollama, LM Studio, or vLLM endpoints on localhost also work here.",
                         )
-                        .size(10.5_f32)
+                        .size(11.0_f32)
                         .color(p.muted),
                     )
                     .wrap(),
@@ -1866,7 +2015,26 @@ fn paint_accelerator_emblem(
     }
 }
 
-/// 2-track painted VRAM & System RAM Readiness Meter overlaying the selected model's memory footprint.
+fn clean_cpu_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Local CPU".to_owned();
+    }
+    let cleaned = trimmed
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("CPU ", "")
+        .replace("Processor", "");
+    let base = cleaned.split('@').next().unwrap_or(&cleaned);
+    let compact = base.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        trimmed.to_owned()
+    } else {
+        compact
+    }
+}
+
+/// 2-track truthful VRAM & stacked System RAM Readiness Meter (`OS used | Model RAM | Headroom`).
 fn paint_memory_readiness_meter(
     ui: &mut Ui,
     hw: &LocalHardwareProfile,
@@ -1878,19 +2046,18 @@ fn paint_memory_readiness_meter(
     let gpu_pct = selected.map(|m| m.estimate.gpu_offload_pct).unwrap_or(0);
     let fit = selected.map(|m| m.estimate.fit);
 
-    let paint_track = |ui: &mut Ui,
-                       label: &str,
-                       used_gb: f64,
-                       cap_gb: f64,
-                       right_note: &str,
-                       tone: Color32| {
+    let paint_vram_track = |ui: &mut Ui,
+                            used_gb: f64,
+                            cap_gb: f64,
+                            right_note: &str,
+                            tone: Color32| {
         let ratio = if cap_gb > 0.05 {
             (used_gb / cap_gb) as f32
         } else {
             0.0_f32
         };
         let fill_frac = ratio.clamp(0.0_f32, 1.0_f32);
-        let overflow = ratio > 1.0_f32;
+        let overflow = used_gb > 0.0 && used_gb > cap_gb;
         let bar_col = if overflow { p.coral } else { tone };
         let bar_ink = p.ink(bar_col);
 
@@ -1901,17 +2068,11 @@ fn paint_memory_readiness_meter(
                     ui.label(
                         RichText::new(right_note)
                             .monospace()
-                            .size(10.5_f32)
+                            .size(11.0_f32)
                             .color(if overflow { p.ink(p.coral) } else { p.muted }),
                     );
                     ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(label)
-                                .monospace()
-                                .size(10.5_f32)
-                                .strong()
-                                .color(p.text),
-                        );
+                        ui.label(design::mono_bold("VRAM", 11.0_f32).color(p.text));
                     });
                 });
             });
@@ -1923,7 +2084,7 @@ fn paint_memory_readiness_meter(
                 rect,
                 3.5_f32,
                 track_bg,
-                Stroke::new(0.75_f32, p.hairline),
+                Stroke::new(0.75_f32, if overflow { p.border_for(p.coral) } else { p.hairline }),
                 egui::StrokeKind::Inside,
             );
             if fill_frac > 0.005_f32 {
@@ -1932,6 +2093,155 @@ fn paint_memory_readiness_meter(
                     Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
                 painter.rect_filled(fill_rect, 3.5_f32, bar_ink);
             }
+        });
+    };
+
+    let paint_ram_track = |ui: &mut Ui, ram_used: f64, tone: Color32| {
+        let total_gb = hw.ram_total_gb.max(hw.ram_available_gb).max(0.1);
+        let avail_gb = hw.ram_available_gb.clamp(0.0, total_gb);
+        let os_used_gb = (total_gb - avail_gb).max(0.0);
+        let overflow = ram_used > 0.0 && ram_used > hw.ram_available_gb;
+
+        let right_note = if req_gb > 0.0 {
+            format!(
+                "Model: {ram_used:.1} GB · {:.1} GB free / {:.1} GB",
+                hw.ram_available_gb, hw.ram_total_gb
+            )
+        } else {
+            format!("{:.1} GB free / {:.1} GB", hw.ram_available_gb, hw.ram_total_gb)
+        };
+        let model_ink = p.ink(if overflow { p.coral } else { tone });
+        let os_fill = p
+            .muted
+            .gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(&right_note)
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(if overflow { p.ink(p.coral) } else { p.muted }),
+                    );
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(design::mono_bold("SYSTEM RAM", 11.0_f32).color(p.text));
+                    });
+                });
+            });
+            let w = ui.available_width().max(40.0_f32);
+            let (rect, bar_resp) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
+            let painter = ui.painter();
+            let track_bg = if dark { p.plinth } else { p.header };
+            painter.rect_filled(rect, 3.5_f32, track_bg);
+
+            let os_frac = (os_used_gb / total_gb) as f32;
+            let model_frac = (ram_used / total_gb) as f32;
+            let mut os_w = (rect.width() * os_frac.clamp(0.0_f32, 1.0_f32)).min(rect.width());
+            // Keep coral overflow visibly legible even when OS memory is near capacity.
+            if overflow && rect.width() - os_w < 10.0_f32 {
+                os_w = (rect.width() - 10.0_f32).max(0.0_f32);
+            }
+            if os_w > 1.0_f32 {
+                let os_rect = Rect::from_min_size(rect.min, egui::vec2(os_w, rect.height()));
+                let os_corners = egui::CornerRadius {
+                    nw: 3,
+                    sw: 3,
+                    ne: if ram_used > 0.0 { 0 } else { 3 },
+                    se: if ram_used > 0.0 { 0 } else { 3 },
+                };
+                painter.rect_filled(os_rect, os_corners, os_fill);
+            }
+            if ram_used > 0.0 {
+                let model_left = rect.left() + os_w;
+                let max_model_w = (rect.right() - model_left).max(0.0_f32);
+                let model_w = if overflow {
+                    max_model_w
+                } else {
+                    (rect.width() * model_frac.clamp(0.0_f32, 1.0_f32))
+                        .max(4.0_f32)
+                        .min(max_model_w)
+                };
+                if model_w > 0.5_f32 {
+                    let model_rect = Rect::from_min_size(
+                        Pos2::new(model_left, rect.top()),
+                        egui::vec2(model_w, rect.height()),
+                    );
+                    let model_corners = egui::CornerRadius {
+                        nw: if os_w > 1.0_f32 { 0 } else { 3 },
+                        sw: if os_w > 1.0_f32 { 0 } else { 3 },
+                        ne: 3,
+                        se: 3,
+                    };
+                    painter.rect_filled(model_rect, model_corners, model_ink);
+                }
+                if os_w > 2.0_f32 && model_left < rect.right() - 1.0_f32 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(model_left, rect.top() + 0.5_f32),
+                            Pos2::new(model_left, rect.bottom() - 0.5_f32),
+                        ],
+                        Stroke::new(1.0_f32, p.panel),
+                    );
+                }
+            }
+            painter.rect_stroke(
+                rect,
+                3.5_f32,
+                Stroke::new(
+                    0.75_f32,
+                    if overflow {
+                        p.border_for(p.coral)
+                    } else {
+                        p.hairline
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            let headroom_gb = (hw.ram_available_gb - ram_used).max(0.0);
+            let over_gb = (ram_used - hw.ram_available_gb).max(0.0);
+            let avail_display = hw.ram_available_gb;
+            let total_display = hw.ram_total_gb;
+            bar_resp.on_hover_ui(move |ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(300.0_f32);
+                ui.label(design::semibold("System RAM breakdown", 12.0_f32).color(tp.text));
+                ui.label(
+                    RichText::new(format!("OS & apps in use: {os_used_gb:.1} GB"))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(tp.muted),
+                );
+                if ram_used > 0.0 {
+                    ui.label(
+                        RichText::new(format!("Selected model RAM: {ram_used:.1} GB"))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(if overflow { tp.ink(tp.coral) } else { tp.text }),
+                    );
+                }
+                if overflow {
+                    ui.label(
+                        RichText::new(format!(
+                            "Exceeds free RAM by {over_gb:.1} GB ({avail_display:.1} GB free / {total_display:.1} GB)"
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(tp.ink(tp.coral)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Free headroom after load: {headroom_gb:.1} GB ({avail_display:.1} / {total_display:.1} GB)"
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(tp.muted),
+                    );
+                }
+            });
         });
     };
 
@@ -1946,7 +2256,6 @@ fn paint_memory_readiness_meter(
     } else {
         req_gb
     };
-    let ram_cap = hw.ram_available_gb.max(hw.ram_total_gb).max(1.0);
 
     let vram_tone = match fit {
         Some(ExecutionFit::GpuOptimal) => p.green,
@@ -1958,28 +2267,17 @@ fn paint_memory_readiness_meter(
         Some(ExecutionFit::CpuOptimal | ExecutionFit::GpuOptimal) => p.green,
         Some(ExecutionFit::CpuTight | ExecutionFit::GpuPartial) => p.amber,
         Some(ExecutionFit::TooLarge) => p.coral,
-        None => p.teal,
+        None => p.accent,
     };
 
     let vram_note = if req_gb > 0.0 {
-        format!(
-            "{vram_used:.1}/{:.0} GB · {gpu_pct}% GPU",
-            hw.total_vram_gb
-        )
+        format!("{vram_used:.1}/{:.0} GB · {gpu_pct}% GPU", hw.total_vram_gb)
     } else {
         format!("{:.0} GB VRAM", hw.total_vram_gb)
     };
-    let ram_note = if req_gb > 0.0 {
-        format!(
-            "{ram_used:.1}/{:.1} GB free ({:.0} GB)",
-            hw.ram_available_gb, hw.ram_total_gb
-        )
-    } else {
-        format!("{:.1}/{:.0} GB free", hw.ram_available_gb, hw.ram_total_gb)
-    };
 
     let avail_w = ui.available_width();
-    if has_vram && avail_w >= 440.0_f32 {
+    if has_vram && avail_w >= 460.0_f32 {
         let gutter = 22.0_f32;
         let col_w = ((avail_w - gutter) * 0.5_f32).floor().max(120.0_f32);
         let prev_spacing_x = ui.spacing().item_spacing.x;
@@ -1991,14 +2289,7 @@ fn paint_memory_readiness_meter(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = prev_spacing_x;
                     ui.set_width(col_w);
-                    paint_track(
-                        ui,
-                        "VRAM",
-                        vram_used,
-                        hw.total_vram_gb,
-                        &vram_note,
-                        vram_tone,
-                    );
+                    paint_vram_track(ui, vram_used, hw.total_vram_gb, &vram_note, vram_tone);
                 },
             );
             let (gutter_rect, _) =
@@ -2009,14 +2300,7 @@ fn paint_memory_readiness_meter(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = prev_spacing_x;
                     ui.set_width(col_w);
-                    paint_track(
-                        ui,
-                        "SYSTEM RAM",
-                        ram_used,
-                        ram_cap,
-                        &ram_note,
-                        ram_tone,
-                    );
+                    paint_ram_track(ui, ram_used, ram_tone);
                 },
             );
             let top = left_resp
@@ -2041,10 +2325,10 @@ fn paint_memory_readiness_meter(
         });
     } else {
         if has_vram {
-            paint_track(ui, "VRAM", vram_used, hw.total_vram_gb, &vram_note, vram_tone);
+            paint_vram_track(ui, vram_used, hw.total_vram_gb, &vram_note, vram_tone);
             ui.add_space(5.0_f32);
         }
-        paint_track(ui, "SYSTEM RAM", ram_used, ram_cap, &ram_note, ram_tone);
+        paint_ram_track(ui, ram_used, ram_tone);
     }
 }
 
@@ -2095,20 +2379,14 @@ fn paint_server_lifecycle_strip(
         ui.painter()
             .circle_filled(dot_rect.center(), 4.5_f32, dot_ink.gamma_multiply(0.24_f32));
         ui.painter().circle_filled(dot_rect.center(), 2.6_f32, dot_ink);
-        ui.label(
-            RichText::new(label)
-                .monospace()
-                .size(10.5_f32)
-                .strong()
-                .color(dot_ink),
-        );
+        ui.label(design::mono_bold(label, 11.0_f32).color(dot_ink));
         for item in detail_items {
             ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
             ui.add(
                 egui::Label::new(
                     RichText::new(item)
                         .monospace()
-                        .size(10.5_f32)
+                        .size(11.0_f32)
                         .color(p.muted),
                 )
                 .wrap(),
@@ -2117,14 +2395,14 @@ fn paint_server_lifecycle_strip(
     });
 }
 
-/// Structured, pill-free 2-column model specimen row with inline 4px memory-fit bar
-/// and right-aligned tok/s telemetry. Returns `true` when clicked.
+/// Structured, pill-free 2-column model specimen row with constraining-pool 4px memory-fit bar
+/// and right-aligned tok/s + runtime RAM telemetry. Returns `true` when clicked.
 fn paint_model_specimen_row(
     ui: &mut Ui,
     m: &RankedLocalModel,
     selected: bool,
     editable: bool,
-    hw_mem_cap: f64,
+    hw: &LocalHardwareProfile,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
@@ -2135,21 +2413,42 @@ fn paint_model_specimen_row(
         ExecutionFit::GpuPartial | ExecutionFit::CpuTight => p.amber,
         ExecutionFit::TooLarge => p.coral,
     };
-    let fit_short = match m.estimate.fit {
-        ExecutionFit::GpuOptimal => "100% VRAM",
-        ExecutionFit::GpuPartial => "Hybrid GPU",
-        ExecutionFit::CpuOptimal => "CPU RAM",
-        ExecutionFit::CpuTight => "Tight RAM",
-        ExecutionFit::TooLarge => "Too large",
+    let mem_line = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => format!("{:.1} GB VRAM · GPU", m.estimate.required_memory_gb),
+        ExecutionFit::GpuPartial => format!("{:.1} GB Hybrid", m.estimate.required_memory_gb),
+        ExecutionFit::CpuOptimal => format!("{:.1} GB RAM · CPU", m.estimate.required_memory_gb),
+        ExecutionFit::CpuTight => format!("{:.1} GB RAM · Tight", m.estimate.required_memory_gb),
+        ExecutionFit::TooLarge => format!(
+            "{:.1} GB {}",
+            m.estimate.required_memory_gb,
+            if hw.has_gpu() { "VRAM/RAM" } else { "RAM" }
+        ),
+    };
+    let constraining_pool_gb = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => hw.total_vram_gb,
+        ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => hw.ram_available_gb,
+        ExecutionFit::GpuPartial => hw.total_vram_gb + hw.ram_available_gb,
+        ExecutionFit::TooLarge => {
+            if hw.has_gpu() && hw.total_vram_gb > 0.0 {
+                hw.total_vram_gb + hw.ram_available_gb
+            } else {
+                hw.ram_available_gb
+            }
+        }
     };
 
     let base_fill = if selected {
         p.wash(p.teal)
+    } else if m.is_suggested_best {
+        p.field
+            .lerp_to_gamma(p.green, if dark { 0.055_f32 } else { 0.038_f32 })
     } else {
         Color32::TRANSPARENT
     };
     let base_stroke = if selected {
         Stroke::new(1.1_f32, p.border_for(p.teal))
+    } else if m.is_suggested_best {
+        Stroke::new(0.9_f32, p.border_for(p.green))
     } else {
         Stroke::new(0.75_f32, p.hairline)
     };
@@ -2159,15 +2458,20 @@ fn paint_model_specimen_row(
             .fill(base_fill)
             .stroke(base_stroke)
             .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(9, 7))
+            .inner_margin(egui::Margin {
+                left: 11,
+                right: 10,
+                top: 7,
+                bottom: 7,
+            })
             .begin(ui);
         {
             let ui = &mut prepared.content_ui;
             ui.set_min_width(ui.available_width());
             ui.style_mut().interaction.selectable_labels = false;
 
-            let show_two_col = ui.available_width() >= 330.0_f32;
-            let right_col_w = 104.0_f32;
+            let show_two_col = ui.available_width() >= 340.0_f32;
+            let right_col_w = 132.0_f32;
             let draw_telemetry_lane = |ui: &mut Ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;
@@ -2182,26 +2486,20 @@ fn paint_model_specimen_row(
                         )
                     };
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(tps_text)
-                                .monospace()
-                                .size(11.5_f32)
-                                .strong()
-                                .color(tps_col),
-                        );
+                        ui.label(design::mono_bold(tps_text, 11.5_f32).color(tps_col));
                     });
-                    // Inline 4px memory-fit bar
+                    // Inline 4px memory-fit bar scaled against this row's actual constraining memory pool.
                     let bar_w = ui.available_width().max(48.0_f32);
                     let (bar_rect, _) =
                         ui.allocate_exact_size(egui::vec2(bar_w, 4.0_f32), Sense::hover());
                     let track_bg = if dark { p.plinth } else { p.header };
                     ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
-                    let ratio = if hw_mem_cap > 0.1 {
-                        (m.estimate.required_memory_gb / hw_mem_cap) as f32
+                    let ratio = if constraining_pool_gb > 0.05 {
+                        (m.estimate.required_memory_gb / constraining_pool_gb) as f32
                     } else {
-                        0.0_f32
+                        1.0_f32
                     };
-                    let fill_w = (bar_rect.width() * ratio.clamp(0.08_f32, 1.0_f32))
+                    let fill_w = (bar_rect.width() * ratio.clamp(0.06_f32, 1.0_f32))
                         .min(bar_rect.width());
                     ui.painter().rect_filled(
                         Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height())),
@@ -2209,14 +2507,15 @@ fn paint_model_specimen_row(
                         p.ink(fit_tone),
                     );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{fit_short} · {:.1} GB",
-                                m.estimate.required_memory_gb
-                            ))
-                            .monospace()
-                            .size(9.5_f32)
-                            .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&mem_line)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                            )
+                            .truncate()
+                            .selectable(false),
                         );
                     });
                 });
@@ -2229,17 +2528,16 @@ fn paint_model_specimen_row(
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
                         let marker = if selected { "●" } else { "○" };
                         ui.label(
-                            RichText::new(marker)
-                                .strong()
-                                .color(if selected { p.ink(p.teal) } else { p.muted }),
+                            design::semibold(marker, 13.0_f32).color(if selected {
+                                p.ink(if m.is_suggested_best { p.green } else { p.teal })
+                            } else {
+                                p.muted
+                            }),
                         );
                         ui.label(
-                            RichText::new(&m.spec.display_name)
-                                .size(12.5_f32)
-                                .strong()
+                            design::semibold(&m.spec.display_name, 13.0_f32)
                                 .color(if runnable { p.text } else { p.muted }),
                         );
-                        // At most ONE calm inline state micro-label (zero multi-pill clutter)
                         if m.running {
                             design::pill_tag(ui, "LIVE", p.green, true, true);
                         } else if m.is_suggested_best {
@@ -2257,29 +2555,25 @@ fn paint_model_specimen_row(
                         format!("{:.1}B", m.spec.total_params_b)
                     };
                     let mut detail_line = format!(
-                        "{} · {} · {} · {}K ctx",
-                        m.spec.hf_repo,
+                        "{} · {} · {:.1} GB dl · {}K ctx",
                         m.spec.quant,
                         params,
+                        m.spec.size_gb(),
                         m.estimate.recommended_ctx_size / 1024
                     );
                     if !runnable {
                         detail_line.push_str(" · ");
                         detail_line.push_str(&m.estimate.fit_note);
-                    } else {
-                        let prov = provenance_inline(m);
-                        if !prov.is_empty() {
-                            detail_line.push_str(" · ");
-                            detail_line.push_str(&prov);
-                        }
+                    } else if m.measured_decode_tok_s.is_some() {
+                        detail_line.push_str(" · measured");
                     }
                     ui.add(
                         egui::Label::new(
                             RichText::new(detail_line)
-                                .size(10.5_f32)
+                                .size(11.0_f32)
                                 .color(if runnable { p.muted } else { p.ink(p.coral) }),
                         )
-                        .wrap()
+                        .truncate()
                         .selectable(false),
                     );
                 });
@@ -2293,12 +2587,18 @@ fn paint_model_specimen_row(
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_w, 0.0_f32),
                         egui::Layout::top_down(Align::LEFT),
-                        draw_identity_lane,
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            draw_identity_lane(ui);
+                        },
                     );
                     ui.allocate_ui_with_layout(
                         egui::vec2(right_col_w, 0.0_f32),
                         egui::Layout::top_down(Align::RIGHT),
-                        draw_telemetry_lane,
+                        |ui| {
+                            ui.set_min_width(right_col_w);
+                            draw_telemetry_lane(ui);
+                        },
                     );
                 });
             } else {
@@ -2317,7 +2617,7 @@ fn paint_model_specimen_row(
         if editable {
             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
             if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
-                prepared.frame.fill = p.hover;
+                prepared.frame.fill = p.hover.gamma_multiply(if dark { 0.78_f32 } else { 0.68_f32 });
                 prepared.frame.stroke = Stroke::new(
                     1.0_f32,
                     p.border.lerp_to_gamma(p.muted, 0.45_f32),
@@ -2325,7 +2625,22 @@ fn paint_model_specimen_row(
             }
         }
         prepared.paint(ui);
-        interact = interact.on_hover_text(benchmark_tooltip(m));
+        if (m.is_suggested_best || selected) && row_resp.rect.height() > 14.0_f32 {
+            let spine_col = if m.is_suggested_best {
+                p.ink(p.green)
+            } else {
+                p.ink(p.teal)
+            };
+            let spine = Rect::from_min_max(
+                Pos2::new(row_resp.rect.left() + 2.0_f32, row_resp.rect.top() + 6.0_f32),
+                Pos2::new(
+                    row_resp.rect.left() + 4.5_f32,
+                    row_resp.rect.bottom() - 6.0_f32,
+                ),
+            );
+            ui.painter().rect_filled(spine, 1.5_f32, spine_col);
+        }
+        interact = interact.on_hover_ui(|ui| show_benchmark_tooltip(ui, m));
         editable && interact.clicked()
     })
     .inner
@@ -2364,8 +2679,8 @@ fn paint_download_progress_card(
 
     let mut cancel_clicked = false;
     let card_resp = egui::Frame::new()
-        .fill(p.wash(p.accent))
-        .stroke(Stroke::new(1.0_f32, p.border_for(p.accent)))
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -2382,32 +2697,26 @@ fn paint_download_progress_card(
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
                 for (idx, (num, title)) in stages.iter().enumerate() {
                     if idx > 0 {
-                        ui.label(RichText::new("→").size(10.5_f32).color(p.muted));
+                        ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
                     }
                     let done = idx < active_stage;
                     let current = idx == active_stage;
                     if done {
                         ui.label(
-                            RichText::new(format!("✓ {title}"))
-                                .monospace()
-                                .size(10.5_f32)
-                                .strong()
+                            design::mono_bold(format!("✓ {title}"), 11.0_f32)
                                 .color(p.ink(p.green)),
                         );
                     } else if current {
                         design::inline_calm_spinner(ui, 11.0_f32, p.accent);
                         ui.label(
-                            RichText::new(format!("{num} {title}"))
-                                .monospace()
-                                .size(10.5_f32)
-                                .strong()
+                            design::mono_bold(format!("{num} {title}"), 11.0_f32)
                                 .color(p.ink(p.accent)),
                         );
                     } else {
                         ui.label(
                             RichText::new(format!("{num} {title}"))
                                 .monospace()
-                                .size(10.5_f32)
+                                .size(11.0_f32)
                                 .color(p.muted),
                         );
                     }
@@ -2633,35 +2942,11 @@ fn model_matches_tokens(spec: &LocalModelSpec, tokens: &[String]) -> bool {
     })
 }
 
-fn short_profile_label(profile: &str) -> String {
-    let trimmed = profile.trim();
-    const MAX_CHARS: usize = 46;
-    if trimmed.chars().count() <= MAX_CHARS {
-        trimmed.to_owned()
-    } else {
-        let mut out: String = trimmed.chars().take(MAX_CHARS - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn provenance_inline(m: &RankedLocalModel) -> String {
-    if m.measured_decode_tok_s.is_some() {
-        "Measured locally".to_owned()
-    } else if !m.estimate.matched_profile.is_empty() {
-        format!(
-            "community benchmark ({})",
-            short_profile_label(&m.estimate.matched_profile)
-        )
-    } else if !m.estimate.confidence.is_empty() {
-        m.estimate.confidence.clone()
-    } else {
-        String::new()
-    }
-}
-
 fn benchmark_tooltip(m: &RankedLocalModel) -> String {
     let mut lines = Vec::new();
+    if !m.spec.hf_repo.trim().is_empty() {
+        lines.push(format!("Repo: {}", m.spec.hf_repo));
+    }
     if let Some(meas) = m.measured_decode_tok_s {
         lines.push(format!("Measured locally: {meas:.1} tok/s decode"));
         lines.push(format!(
@@ -2690,7 +2975,20 @@ fn benchmark_tooltip(m: &RankedLocalModel) -> String {
     lines.join("\n")
 }
 
-/// High-contrast opaque 1-click toggle chip (for served models, Runnable only, and endpoint presets).
+fn show_benchmark_tooltip(ui: &mut Ui, m: &RankedLocalModel) {
+    let tip_p = theme::palette(ui);
+    ui.set_max_width(340.0_f32);
+    ui.add(
+        egui::Label::new(
+            RichText::new(benchmark_tooltip(m))
+                .size(12.0_f32)
+                .color(tip_p.text),
+        )
+        .wrap(),
+    );
+}
+
+/// High-contrast opaque 1-click toggle chip (for served models and endpoint presets).
 fn toggle_chip(
     ui: &mut Ui,
     label: &str,
@@ -2698,6 +2996,21 @@ fn toggle_chip(
     enabled: bool,
     tone: Color32,
     p: theme::Palette,
+) -> egui::Response {
+    toggle_chip_sized(ui, label, selected, enabled, tone, p, 11.5_f32, 24.0_f32, 5)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_chip_sized(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tone: Color32,
+    p: theme::Palette,
+    font_size: f32,
+    min_h: f32,
+    corner_radius: u8,
 ) -> egui::Response {
     let fill = if selected {
         p.panel
@@ -2716,10 +3029,16 @@ fn toggle_chip(
     } else {
         p.border
     };
-    let btn = egui::Button::new(RichText::new(label).size(11.0).strong().color(ink))
+    let text = if selected {
+        design::semibold(label, font_size).color(ink)
+    } else {
+        design::medium(label, font_size).color(ink)
+    };
+    let btn = egui::Button::new(text)
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(5)
+        .corner_radius(corner_radius)
+        .min_size(egui::vec2(0.0_f32, min_h))
         .wrap_mode(egui::TextWrapMode::Extend);
     let resp = ui.add_enabled(enabled, btn);
     if enabled {

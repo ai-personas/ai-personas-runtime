@@ -324,14 +324,21 @@ impl Form {
     pub(super) fn show_body(&mut self, ui: &mut Ui, app: &App, fresh: bool) -> BodyState {
         let p = theme::palette(ui);
         ui.add(
-            egui::Label::new(RichText::new(&self.title).small().color(p.muted)).truncate(),
+            egui::Label::new(
+                RichText::new(document::excerpt(&self.title, 110))
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted_subtle()),
+            )
+            .truncate(),
         )
         .on_hover_text(&self.title);
         if self.targets.is_empty() {
-            ui.add_space(4.0_f32);
-            modal_plate(ui, None, |ui| {
-                ui.label("No participant has a wait or stop available to resume.");
-            });
+            ui.add_space(8.0_f32);
+            ui.label(
+                RichText::new("No participant has a wait or stop available to resume.")
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            );
             return BodyState {
                 has_target: false,
                 can_submit: false,
@@ -378,8 +385,7 @@ impl Form {
                                 );
                                 let resp = ui.selectable_label(
                                     selected,
-                                    RichText::new(&target.label)
-                                        .strong()
+                                    design::semibold(target.label.as_str(), 13.5_f32)
                                         .color(if selected { pal.text } else { ink }),
                                 );
                                 modal_pill(
@@ -423,10 +429,8 @@ impl Form {
                 );
                 app.paint_persona_sigil(ui, sig_rect, person, Some(work.as_str()));
                 ui.label(
-                    RichText::new(&self.targets[0].label)
-                        .strong()
-                        .size(17.0_f32)
-                        .color(p.ink(hue)),
+                    design::semibold(self.targets[0].label.as_str(), 16.0_f32)
+                        .color(p.ink_on(hue, p.panel)),
                 );
                 modal_pill(
                     ui,
@@ -439,8 +443,8 @@ impl Form {
         let target = &mut self.targets[self.selected];
         let choice = &target.choice;
         let status_tone = if choice.stop { theme::ACCENT } else { TEAL };
-        ui.add_space(6.0_f32);
-        modal_plate(ui, Some(status_tone), |ui| {
+        ui.add_space(8.0_f32);
+        editorial_quote(ui, status_tone, |ui| {
             let pal = theme::palette(ui);
             ui.label(design::caption(
                 if choice.stop {
@@ -448,39 +452,45 @@ impl Form {
                 } else {
                     "Last choice · wait"
                 },
-                pal.ink(status_tone),
+                pal.ink_on(status_tone, pal.panel),
             ));
-            ui.add_space(3.0_f32);
+            ui.add_space(4.0_f32);
             if !target.reason.trim().is_empty() {
-                ui.add(egui::Label::new(RichText::new(&target.reason).color(pal.text)).wrap());
+                document::markdown(ui, &target.reason);
             } else {
                 ui.label(
                     RichText::new("No continuation note recorded.")
                         .size(theme::SMALL_TEXT)
-                        .color(pal.muted),
+                        .color(pal.muted_subtle()),
                 );
             }
             if let Some(wake_summary) = &target.wake_summary {
-                ui.add_space(4.0_f32);
-                ui.label(
-                    RichText::new(wake_summary)
-                        .size(theme::SMALL_TEXT)
-                        .color(pal.muted),
-                );
-                if let Some(wake_at) = &target.wake_at_summary {
-                    ui.label(
-                        RichText::new(wake_at)
+                ui.add_space(5.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(wake_summary)
                             .size(theme::SMALL_TEXT)
                             .color(pal.muted),
+                    )
+                    .wrap(),
+                );
+                if let Some(wake_at) = &target.wake_at_summary {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(wake_at)
+                                .size(theme::SMALL_TEXT)
+                                .color(pal.muted),
+                        )
+                        .wrap(),
                     );
                 }
             }
-            ui.add_space(3.0_f32);
+            ui.add_space(4.0_f32);
             ui.label(
                 RichText::new(&target.participation)
                     .monospace()
-                    .size(10.5_f32)
-                    .color(pal.muted),
+                    .size(11.0_f32)
+                    .color(pal.muted_subtle()),
             );
         });
 
@@ -502,8 +512,10 @@ impl Form {
             );
         }
 
+        ui.add_space(10.0_f32);
+        design::divider_h(ui);
         ui.add_space(8.0_f32);
-        ui.strong("Request another decision");
+        let request_label = form_label(ui, "Request another decision");
         ui.add(
             egui::Label::new(
                 RichText::new(
@@ -514,14 +526,15 @@ impl Form {
             )
             .wrap(),
         );
-        ui.add_space(4.0_f32);
+        ui.add_space(5.0_f32);
         let can_submit_before = current && !deciding && !target.draft.trim().is_empty();
         let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
         let draft_resp = multiline(
             ui,
             &mut target.draft,
             "Your reason for requesting another decision...",
-        );
+        )
+        .labelled_by(request_label.id);
         if fresh {
             draft_resp.request_focus();
         }

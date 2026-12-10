@@ -209,12 +209,7 @@ fn notice_plate(
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;
-                    ui.label(
-                        RichText::new(heading)
-                            .strong()
-                            .size(13.0_f32)
-                            .color(heading_col),
-                    );
+                    ui.label(design::semibold(heading, 13.0_f32).color(heading_col));
                     ui.add(
                         egui::Label::new(
                             RichText::new(detail).size(12.0_f32).color(detail_col),

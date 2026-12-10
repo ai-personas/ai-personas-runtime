@@ -20,8 +20,10 @@ use super::{
     FlowLedger, FlowRelay, FlowRelayKind, HottestHandoff, NextTurnReaction, PairFlowEdge,
     PersonaFlowSummary, RelayTarget, TurnResponseSummary,
 };
+use crate::desktop::fmt::{fnv1a_64, fnv1a_64_mix, format_bytes_iec, truncate_chars};
+use crate::desktop::sqlite_ro::{open_readonly_db, ReadTxGuard};
 use eframe::egui;
-use rusqlite::{params, Connection, InterruptHandle, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, InterruptHandle, OptionalExtension};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -340,47 +342,12 @@ fn worker_loop(
 // WAL-safe SQLite connection & RAII read transaction
 // ---------------------------------------------------------------------------
 
-struct ReadTxGuard<'a> {
-    conn: &'a Connection,
-    active: bool,
-}
-
-impl<'a> ReadTxGuard<'a> {
-    fn begin(conn: &'a Connection) -> rusqlite::Result<Self> {
-        conn.execute_batch("BEGIN DEFERRED")?;
-        Ok(Self { conn, active: true })
-    }
-
-    fn commit(mut self) -> rusqlite::Result<()> {
-        self.active = false;
-        if let Err(err) = self.conn.execute_batch("COMMIT") {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            return Err(err);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ReadTxGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.conn.execute_batch("ROLLBACK");
-        }
-    }
-}
-
 fn open_ro_connection(root: &Path) -> rusqlite::Result<Connection> {
     let db_path = root.join("neural.sqlite");
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = open_readonly_db(&db_path)?;
     conn.busy_timeout(Duration::from_millis(2500))?;
     conn.execute_batch(
-        "PRAGMA query_only = ON;
-         PRAGMA trusted_schema = OFF;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -12000;
+        "PRAGMA cache_size = -12000;
          PRAGMA mmap_size = 2147418112;",
     )?;
     Ok(conn)
@@ -412,11 +379,7 @@ fn read_object_capped(
 // ---------------------------------------------------------------------------
 
 fn stable_id(tag: &str, key: &str) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in tag.as_bytes().iter().chain(b":").chain(key.as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = fnv1a_64_mix(fnv1a_64_mix(fnv1a_64(tag.as_bytes()), b":"), key.as_bytes());
     if hash == 0 { 1 } else { hash }
 }
 
@@ -454,26 +417,6 @@ fn strip_rev_suffix(handle: &str) -> &str {
         .unwrap_or(handle)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut iter = s.char_indices();
-    if let Some((byte_idx, _)) = iter.nth(max_chars) {
-        let mut out = String::with_capacity(byte_idx + 4);
-        let cut = s
-            .char_indices()
-            .nth(max_chars.saturating_sub(1))
-            .map(|(idx, _)| idx)
-            .unwrap_or(byte_idx);
-        out.push_str(s[..cut].trim_end());
-        out.push('\u{2026}');
-        out
-    } else {
-        s.to_owned()
-    }
-}
-
 fn collapse_single_line(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_ws = true;
@@ -500,16 +443,6 @@ fn collapse_single_line(s: &str, max_chars: usize) -> String {
         }
     }
     out.trim_end().to_owned()
-}
-
-fn format_byte_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 fn format_command_line(program: &str, args: &[String], max_chars: Option<usize>) -> String {
@@ -1762,7 +1695,6 @@ struct ProducerInfo {
 
 #[derive(Clone)]
 struct DeliveryMeta {
-    rowid: i64,
     handle: String,
     work_id: String,
     owner: String,
@@ -1776,7 +1708,6 @@ struct DeliveryMeta {
 
 #[derive(Clone)]
 struct PackageReviewMeta {
-    rowid: i64,
     handle: String,
     work_id: String,
     author: String,
@@ -1876,7 +1807,6 @@ struct RawEvent {
     reference: Option<String>,
     references: Vec<String>,
     attachment_paths: Vec<String>,
-    asset_ref: Option<String>,
     asset_path: Option<String>,
     content_author: Option<String>,
     recipient: Option<String>,
@@ -2392,7 +2322,6 @@ impl FlowEngine {
         }
         let handle = format!("delivery:{id}@{rev}");
         let meta = DeliveryMeta {
-            rowid,
             handle: handle.clone(),
             work_id: non_empty_trimmed(body.work.as_deref()).unwrap_or_default(),
             owner: non_empty_trimmed(body.owner.as_deref()).unwrap_or_default(),
@@ -2522,7 +2451,6 @@ impl FlowEngine {
             let _ = self.lookup_asset_producer(conn, art);
         }
         let meta = PackageReviewMeta {
-            rowid,
             handle: handle.clone(),
             work_id: non_empty_trimmed(body.work.as_deref()).unwrap_or_default(),
             author,
@@ -3711,7 +3639,6 @@ impl FlowEngine {
             reference: non_empty_trimmed(body.reference.as_deref()),
             references,
             attachment_paths,
-            asset_ref: non_empty_trimmed(body.asset.as_deref()),
             asset_path: non_empty_trimmed(body.path.as_deref()).map(|p| normalize_path(&p)),
             content_author: non_empty_trimmed(body.content_author.as_deref()),
             recipient: non_empty_trimmed(body.recipient.as_deref()),
@@ -4710,13 +4637,34 @@ impl FlowEngine {
             }
         }
 
-        // Compute hottest_handoff globally and per work (newest non-self-loop passing relay).
+        // Compute hottest_handoff (newest non-self-loop passing relay) and
+        // hottest_peer_handoff (strictly persona -> distinct peer persona)
+        // globally and per work.
         let mut hottest_handoff: Option<HottestHandoff> = None;
         let mut hottest_handoff_by_work: BTreeMap<String, HottestHandoff> = BTreeMap::new();
+        let mut hottest_peer_handoff: Option<HottestHandoff> = None;
+        let mut hottest_peer_handoff_by_work: BTreeMap<String, HottestHandoff> = BTreeMap::new();
         for relay in relays.iter().rev() {
             if relay.is_self_loop || relay.kind == FlowRelayKind::Command {
                 continue;
             }
+            let is_peer_handoff = is_persona_actor(&relay.from_actor, relay.from_is_operator)
+                && relay.to.peer_id().is_some_and(|peer| {
+                    is_persona_actor(peer, false) && peer != relay.from_actor.as_str()
+                });
+
+            let need_any_global = hottest_handoff.is_none();
+            let need_any_work =
+                !relay.work_id.is_empty() && !hottest_handoff_by_work.contains_key(&relay.work_id);
+            let need_peer_global = is_peer_handoff && hottest_peer_handoff.is_none();
+            let need_peer_work = is_peer_handoff
+                && !relay.work_id.is_empty()
+                && !hottest_peer_handoff_by_work.contains_key(&relay.work_id);
+
+            if !(need_any_global || need_any_work || need_peer_global || need_peer_work) {
+                continue;
+            }
+
             let snippet_src = if !relay.body_preview.is_empty() {
                 &relay.body_preview
             } else {
@@ -4734,11 +4682,17 @@ impl FlowEngine {
                 snippet: collapse_single_line(snippet_src, 180),
                 file_path: relay.file_paths.first().cloned(),
             };
-            if hottest_handoff.is_none() {
+            if need_any_global {
                 hottest_handoff = Some(hh.clone());
             }
-            if !relay.work_id.is_empty() && !hottest_handoff_by_work.contains_key(&relay.work_id) {
-                hottest_handoff_by_work.insert(relay.work_id.clone(), hh);
+            if need_any_work {
+                hottest_handoff_by_work.insert(relay.work_id.clone(), hh.clone());
+            }
+            if need_peer_global {
+                hottest_peer_handoff = Some(hh.clone());
+            }
+            if need_peer_work {
+                hottest_peer_handoff_by_work.insert(relay.work_id.clone(), hh);
             }
         }
 
@@ -4755,6 +4709,8 @@ impl FlowEngine {
             relay_indices_by_work,
             hottest_handoff,
             hottest_handoff_by_work,
+            hottest_peer_handoff,
+            hottest_peer_handoff_by_work,
             total_commands,
             total_passing,
             total_responses: self.turns_by_inv.len(),
@@ -5557,7 +5513,7 @@ fn fetch_stream_blob(
             }
             text.push_str(&format!(
                 "[Truncated: full {stream_name} is {} \u{2014} exceeds 1 MiB inline viewer limit]",
-                format_byte_size(total_bytes)
+                format_bytes_iec(total_bytes)
             ));
             return Ok((text, total_bytes, true));
         }
@@ -5643,7 +5599,7 @@ fn fetch_turn_response_detail(
     let Some(raw) = maybe_bytes else {
         let notice = format!(
             "[Truncated: full decision response is {} \u{2014} exceeds 1 MiB inline viewer limit]",
-            format_byte_size(total_bytes)
+            format_bytes_iec(total_bytes)
         );
         let heap_bytes = notice.len() + 64;
         return Ok(FlowDetail::TurnResponse {
@@ -5740,7 +5696,7 @@ fn fetch_peer_exchange_detail(
     let Some(raw) = maybe_bytes else {
         let notice = format!(
             "[Truncated: full exchange payload is {} \u{2014} exceeds 1 MiB inline viewer limit]",
-            format_byte_size(total_bytes)
+            format_bytes_iec(total_bytes)
         );
         let heap_bytes = notice.len() + 64;
         return Ok(FlowDetail::PeerExchange {

@@ -14,7 +14,6 @@ mod stream;
 mod timeline;
 pub(super) use model::{Builder, Node, StageModel};
 
-const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
 const TOOL_SCRIM_ID: &str = "stage-tool-scrim";
 const TOOL_SHEET_ID: &str = "stage-tool-sheet";
 
@@ -292,7 +291,6 @@ impl Stage {
 impl App {
     /// The whole window, every frame.
     pub(super) fn stage_shell(&mut self, ctx: &egui::Context) {
-        self.stage.sync_dock_for_delta_expand(ctx, None);
         let focused_work = self
             .focus
             .work(&self.stage.model)
@@ -320,8 +318,10 @@ impl App {
             && !ctx.wants_keyboard_input()
         {
             if self.tool.is_some() {
-                if !(self.tool == Some(Tool::Artifacts)
+                let find_overlay_open = (self.tool == Some(Tool::Artifacts)
                     && (self.viewer.find_is_open() || self.files.find_is_open()))
+                    || (self.tool == Some(Tool::Delivery) && self.delivery_desk.find_is_open());
+                if !find_overlay_open
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
                     self.close_tool_sheet(ctx);
@@ -432,7 +432,7 @@ impl App {
                     ui.vertical_centered(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0_f32;
                         let expand_btn = egui::Button::new(
-                            RichText::new("‹").size(15.0_f32).strong().color(p.muted),
+                            design::semibold("‹", 15.0_f32).color(p.muted),
                         )
                         .fill(p.field)
                         .stroke(Stroke::new(0.8_f32, p.border))
@@ -518,6 +518,7 @@ impl App {
         }
 
         let dock_size_before = self.stage.stream.size;
+        let mut dock_size_override: Option<stream::DockSize> = None;
         if self.stage.stream.size == stream::DockSize::Expanded {
             needs::show(ctx, &view, &mut focus, &mut actions);
             let dock_out = stream::show_live_dock(
@@ -539,10 +540,9 @@ impl App {
                 &mut self.stage.stream,
                 &mut self.stage.delta_view,
             );
-            self.stage.sync_dock_for_delta_expand(
-                ctx,
-                dock_out.open_delta_on_stage.is_some().then_some(dock_size_before),
-            );
+            if dock_out.open_delta_on_stage.is_some() {
+                dock_size_override = Some(dock_size_before);
+            }
         } else {
             let out = stream::show_live_dock(
                 ctx,
@@ -563,10 +563,9 @@ impl App {
                 &mut self.stage.stream,
                 &mut self.stage.delta_view,
             );
-            self.stage.sync_dock_for_delta_expand(
-                ctx,
-                out.open_delta_on_stage.is_some().then_some(dock_size_before),
-            );
+            if out.open_delta_on_stage.is_some() {
+                dock_size_override = Some(dock_size_before);
+            }
             needs::show(ctx, &view, &mut focus, &mut actions);
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(p.canvas).inner_margin(egui::Margin::symmetric(12, 10)))
@@ -583,10 +582,6 @@ impl App {
                         &mut actions,
                     )
                 });
-            self.stage.sync_dock_for_delta_expand(ctx, None);
-        }
-        if self.stage.stream.size != dock_size_before {
-            ctx.request_repaint();
         }
         let palette_focused =
             palette::show(ctx, &view, &mut self.stage.palette, &mut focus, &mut actions);
@@ -600,6 +595,10 @@ impl App {
             self.close_tool_sheet(ctx);
         }
         self.apply_stage_actions(ctx, actions);
+        self.stage.sync_dock_for_delta_expand(ctx, dock_size_override);
+        if self.stage.stream.size != dock_size_before {
+            ctx.request_repaint();
+        }
         // Single Stage repaint coordinator (active animations only; delta playback schedules its own step timer; strict 0.0 Hz idle).
         let ui_now = ctx.input(|i| i.time);
         if self.stage.stream.is_animating(&self.stage.model, ui_now) {
@@ -646,26 +645,22 @@ impl App {
                             .fill(p.panel)
                             .stroke(Stroke::new(1.0_f32, p.border))
                             .corner_radius(egui::CornerRadius::same(12))
-                            .shadow(widgets::folio_shadow(dark))
+                            .shadow(p.shadow())
                             .inner_margin(egui::Margin::symmetric(24, 22))
                             .show(ui, |ui| {
                                 ui.set_width(inner_w);
                                 if let Some(err) = error.as_deref() {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 8.0_f32;
-                                        ui.label(
-                                            RichText::new("WORKSPACE UNAVAILABLE")
-                                                .monospace()
-                                                .size(10.0_f32)
-                                                .extra_letter_spacing(1.2_f32)
-                                                .color(p.ink(CORAL)),
-                                        );
-                                        ui.label(
-                                            RichText::new("Workspace data unavailable")
-                                                .size(19.0_f32)
-                                                .strong()
-                                                .color(p.text),
-                                        );
+                                        ui.label(design::caption(
+                                            "WORKSPACE UNAVAILABLE",
+                                            p.ink(p.coral),
+                                        ));
+                                        ui.label(design::safe_display(
+                                            "Workspace data unavailable",
+                                            22.0_f32,
+                                            p.text,
+                                        ));
                                         if !ws_name.is_empty() {
                                             ui.label(
                                                 RichText::new(&ws_name)
@@ -700,9 +695,7 @@ impl App {
                                         ui.add_space(4.0_f32);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                            if ui
-                                                .add(theme::primary("Retry"))
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            if theme::primary_btn(ui, "Retry")
                                                 .on_hover_text("Reconnect to workspace data")
                                                 .clicked()
                                             {
@@ -730,12 +723,11 @@ impl App {
                                         );
                                         design::calm_spinner(ui, spin_rect, p.accent);
                                         ui.add_space(2.0_f32);
-                                        ui.label(
-                                            RichText::new("Opening workspace…")
-                                                .size(18.0_f32)
-                                                .strong()
-                                                .color(p.text),
-                                        );
+                                        ui.label(design::safe_display(
+                                            "Opening workspace…",
+                                            22.0_f32,
+                                            p.text,
+                                        ));
                                         if !ws_name.is_empty() {
                                             ui.label(
                                                 RichText::new(&ws_name)
@@ -764,44 +756,98 @@ impl App {
         }
     }
 
-    /// Monogram · Workspace · [Scope] | Ensemble Pulse · Transport · [Route/Tracker] | ⌘K · + Brief · Theme.
+    /// 5-zone studio top bar:
+    /// 1. Left identity (monogram, SemiBold workspace switcher, optional scope, Ensemble Pulse Ribbon, transport, Local LLM / Google Colab route)
+    /// 2. Inline Search / Command Palette trigger (`Ctrl+K` / `⌘K` tactile keycap)
+    /// 3. Focal Studio navigation (borderless Work / Characters / Files / overflow)
+    /// 4. Compact LLM / Token telemetry pill (clickable -> LLM API Tracker)
+    /// 5. Right controls (subtle theme toggle, settings gear, primary `+ Brief ▾` split CTA)
     fn stage_top_bar(&mut self, ctx: &egui::Context, actions: &mut Actions) {
         let dark = self.layout.dark;
         let p = theme::Palette::new(dark);
         let viewport_w = ctx.content_rect().width().max(320.0_f32);
         let ready = !self.snapshot.status.is_null();
+        let busy = self.busy;
+        let running = self.running;
+        let active_tool = self.tool;
+        let can_start_run = self.can_start_run();
+        let has_open_work = ready && self.stage.model.works.iter().any(|w| w.is_open());
+        let ws_name = workspace_name(&self.root);
+        let shortcut = ctx.format_shortcut(&palette::SHORTCUT);
+        let find_shortcut = if cfg!(target_os = "macos") {
+            "⌘F"
+        } else {
+            "Ctrl+F"
+        };
         let disabled_tip = if self.error.is_some() {
             "Workspace data unavailable."
         } else {
             "Waiting for workspace data…"
         };
+        let tracker_summary = &self.llm_tracker.workspace_summary;
+        let has_quota_alert = tracker_summary.active_quota_alert.is_some();
+        let tuck_tracker_in_beacon = viewport_w < 960.0_f32;
+        let model_for_tips = ready.then_some(self.stage.model.as_ref());
+
         let bar = egui::TopBottomPanel::top("stage-top")
-            .exact_height(42.0_f32)
+            .exact_height(44.0_f32)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
-                // Measure & paint right-side controls FIRST so left-side pills stay strictly
-                // inside the exact remaining width budget (mathematically zero collision).
+                // Measure & paint right-anchored zones (Zone 5 + Zone 4) FIRST so left/center
+                // zones stay strictly within the remaining width budget (zero collision).
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+
+                    // ── Zone 5: Right controls (visual L→R: Theme · Settings · + Brief ▾) ──
+                    paint_new_menu_button(
+                        ui,
+                        ready,
+                        has_open_work,
+                        viewport_w,
+                        disabled_tip,
+                        p,
+                        dark,
+                        actions,
+                    );
+                    if paint_topbar_icon_button(
+                        ui,
+                        Icon::Settings,
+                        "Workspace & model settings",
+                        || match model_for_tips.and_then(active_route_summary) {
+                            Some(route) => format!("Workspace & model settings ({route})"),
+                            None => "Workspace & model settings".to_owned(),
+                        },
+                        p,
+                    ) {
+                        actions.push(Action::Settings);
+                    }
                     if paint_theme_icon_button(ui, dark, p) {
                         actions.push(Action::ToggleTheme);
                     }
-                    if ui
-                        .add_enabled(ready, theme::primary("+ Brief"))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Give the personas new work")
-                        .on_disabled_hover_text(disabled_tip)
-                        .clicked()
-                    {
-                        actions.push(Action::NewBrief);
-                    }
-                    let shortcut = ctx.format_shortcut(&palette::SHORTCUT);
-                    if paint_command_pill(ui, &shortcut, viewport_w, ready, disabled_tip, p) {
-                        actions.push(Action::Palette);
+
+                    // ── Zone 4: Compact LLM / Token telemetry pill (exact llm_tracker hook) ──
+                    if ready {
+                        let tracker_min_w = if has_quota_alert { 96.0_f32 } else { 114.0_f32 };
+                        if (!tuck_tracker_in_beacon || has_quota_alert)
+                            && ui.available_width() >= tracker_min_w + 18.0_f32
+                        {
+                            top_bar_divider(ui, p);
+                            let api_compact =
+                                viewport_w < 1480.0_f32 || ui.available_width() < 260.0_f32;
+                            if paint_stage_tracker_pill(
+                                ui,
+                                tracker_summary,
+                                api_compact,
+                                p,
+                                dark,
+                            ) {
+                                actions.push(Action::OpenTool(Tool::Usage));
+                            }
+                        }
                     }
 
-                    let left_w = (ui.available_width() - 4.0_f32).max(0.0_f32);
+                    let left_w = (ui.available_width() - 8.0_f32).max(0.0_f32);
                     if left_w < 16.0_f32 {
                         return;
                     }
@@ -810,342 +856,114 @@ impl App {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                            ui.spacing_mut().item_spacing.x = if viewport_w < 960.0_f32 {
+                            ui.spacing_mut().item_spacing.x = if viewport_w < 1040.0_f32 {
                                 6.0_f32
                             } else {
-                                8.0_f32
+                                7.0_f32
                             };
+
+                            // ── Zone 1: Left identity (Monogram + SemiBold workspace switcher + Ensemble Pulse Ribbon) ──
                             paint_studio_monogram(ui, p);
-                            let name = workspace_name(&self.root);
                             let ws_char_cap = if viewport_w < 860.0_f32 {
-                                10
-                            } else if viewport_w < 1100.0_f32 {
-                                15
+                                12
+                            } else if viewport_w < 1140.0_f32 {
+                                16
+                            } else if viewport_w < 1440.0_f32 {
+                                20
                             } else {
                                 28
                             };
-                            let ws_display = model::clip(&name, ws_char_cap);
-                            let ws_btn = egui::Button::new(
-                                RichText::new(format!("{ws_display} ▾"))
-                                    .strong()
-                                    .size(if viewport_w < 900.0_f32 { 13.0_f32 } else { 14.0_f32 })
-                                    .color(p.text),
-                            )
-                            .frame(false)
-                            .wrap_mode(egui::TextWrapMode::Extend);
-                            if ui
-                                .add(ws_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Switch workspace ({name})"))
-                                .clicked()
-                            {
+                            let ws_display = model::clip(&ws_name, ws_char_cap);
+                            if paint_workspace_switcher(ui, &ws_display, &ws_name, viewport_w, p) {
                                 actions.push(Action::Library);
                             }
 
                             if ready {
                                 let model = &self.stage.model;
-                                // Conditional work scope switcher (only when multiple works exist).
-                                if model.works.len() > 1 && ui.available_width() >= 92.0_f32 {
-                                    let scoped = self.stage.scope_work.as_deref();
-                                    let scope_label = match scoped {
-                                        Some(id) => format!(
-                                            "{} ▾",
-                                            model::clip(
-                                                model.work_title(id),
-                                                if viewport_w < 1100.0_f32 { 11 } else { 22 },
-                                            )
-                                        ),
-                                        None if viewport_w < 1100.0_f32 => {
-                                            format!("All ({}) ▾", model.works.len())
-                                        }
-                                        None => format!("All works ({}) ▾", model.works.len()),
-                                    };
-                                    let (scope_fill, scope_ink, scope_stroke) = if scoped.is_some()
-                                    {
-                                        let fill = p.panel.lerp_to_gamma(
-                                            p.accent,
-                                            if dark { 0.14_f32 } else { 0.09_f32 },
-                                        );
-                                        (fill, p.ink_on(p.accent, fill), p.border_for(p.accent))
-                                    } else {
-                                        (p.field, p.muted, p.border)
-                                    };
-                                    ui.scope(|ui| {
-                                        let v = &mut ui.visuals_mut().widgets;
-                                        v.inactive.weak_bg_fill = scope_fill;
-                                        v.inactive.bg_fill = scope_fill;
-                                        v.inactive.bg_stroke = Stroke::new(0.8_f32, scope_stroke);
-                                        v.inactive.corner_radius = egui::CornerRadius::same(10);
-                                        v.hovered.corner_radius = egui::CornerRadius::same(10);
-                                        v.open.corner_radius = egui::CornerRadius::same(10);
-                                        ui.spacing_mut().button_padding =
-                                            egui::vec2(8.0_f32, 3.0_f32);
-                                        ui.menu_button(
-                                            RichText::new(scope_label)
-                                                .size(11.5_f32)
-                                                .color(scope_ink),
-                                            |ui| {
-                                                ui.set_min_width(220.0_f32);
-                                                let all_prefix =
-                                                    if scoped.is_none() { "✓ " } else { "   " };
-                                                if ui
-                                                    .button(format!(
-                                                        "{all_prefix}All works ({})",
-                                                        model.works.len()
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    actions.push(Action::SetScope(None));
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                                egui::ScrollArea::vertical()
-                                                    .max_height(280.0_f32)
-                                                    .show(ui, |ui| {
-                                                        for w in &model.works {
-                                                            let active =
-                                                                scoped == Some(w.id.as_str());
-                                                            let prefix =
-                                                                if active { "✓ " } else { "   " };
-                                                            let suffix = if w.is_open() {
-                                                                ""
-                                                            } else {
-                                                                " · dissolved"
-                                                            };
-                                                            let title = format!(
-                                                                "{prefix}{}{suffix}",
-                                                                model::clip(&w.title, 38)
-                                                            );
-                                                            if ui
-                                                                .button(title)
-                                                                .on_hover_text(&w.need)
-                                                                .clicked()
-                                                            {
-                                                                actions.push(Action::SetScope(
-                                                                    Some(w.id.clone()),
-                                                                ));
-                                                                ui.close();
-                                                            }
-                                                        }
-                                                    });
-                                            },
-                                        );
-                                    });
+                                // Quiet work scope switcher (only when multiple works exist).
+                                if model.works.len() > 1 && ui.available_width() >= 96.0_f32 {
+                                    paint_scope_switcher(
+                                        ui,
+                                        model,
+                                        self.stage.scope_work.as_deref(),
+                                        viewport_w,
+                                        p,
+                                        dark,
+                                        actions,
+                                    );
                                 }
 
                                 top_bar_divider(ui, p);
 
-                                // Unified sculptural interactive Ensemble Pulse Ribbon
-                                // (merges Pulse status + proportional state bar + live/delta stream toggle).
-                                let tracker_summary = &self.llm_tracker.workspace_summary;
-                                let tuck_tracker_in_pulse = viewport_w < 940.0_f32;
-                                let tucked_tracker_note = tuck_tracker_in_pulse.then(|| {
-                                    if tracker_summary.active_quota_alert.is_some() {
-                                        format!(
-                                            "LLM Tracker: Quota 429 · {} tokens",
-                                            number(tracker_summary.total_tokens)
-                                        )
-                                    } else if tracker_summary.has_data {
-                                        format!(
-                                            "LLM Tracker: {} tokens · {} calls",
-                                            number(tracker_summary.total_tokens),
-                                            number(tracker_summary.calls)
-                                        )
-                                    } else {
-                                        "LLM Tracker: 0 tokens logged".to_owned()
-                                    }
-                                });
-                                let show_ribbon_metrics =
-                                    viewport_w >= 1180.0_f32 && ui.available_width() >= 240.0_f32;
-                                if paint_ensemble_pulse_ribbon(
+                                let show_beacon_whisper =
+                                    viewport_w >= 1140.0_f32 && ui.available_width() >= 220.0_f32;
+                                if paint_live_status_beacon(
                                     ui,
                                     model,
-                                    self.running,
+                                    running,
                                     &self.stage.stream,
-                                    self.delta_ledger.revisions.len(),
-                                    show_ribbon_metrics,
-                                    tucked_tracker_note.as_deref(),
+                                    show_beacon_whisper,
+                                    tuck_tracker_in_beacon.then_some(tracker_summary),
                                     p,
                                     dark,
                                 ) {
                                     actions.push(Action::ToggleMindStream);
                                 }
 
-                                // ONE smart primary transport button next to the Ensemble Pulse ribbon.
-                                let pulse = &model.pulse;
-                                let has_open_work = model.works.iter().any(|w| w.is_open());
-                                if ui.available_width() >= 52.0_f32 {
-                                    if pulse.paused > 0 {
-                                        let scope = model
-                                            .needs
-                                            .iter()
-                                            .find(|n| {
-                                                n.kind == model::NeedKind::Paused
-                                                    && n.reference == "global"
-                                            })
-                                            .or_else(|| {
-                                                model.needs.iter().find(|n| {
-                                                    n.kind == model::NeedKind::Paused
-                                                })
-                                            })
-                                            .map(|n| n.reference.clone())
-                                            .unwrap_or_else(|| "global".to_owned());
-                                        let btn = transport_button("Resume", CORAL, p, dark);
-                                        if ui
-                                            .add_enabled(!self.busy, btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "Re-enable scheduling for {scope}"
-                                            ))
-                                            .clicked()
-                                        {
-                                            actions.push(Action::Enable(scope));
-                                        }
-                                    } else if (pulse.runner || self.running)
-                                        && (pulse.live > 0 || pulse.ready > 0)
-                                    {
-                                        let label = if pulse.finishing {
-                                            "Finishing…"
-                                        } else {
-                                            "Pause"
-                                        };
-                                        let btn = transport_button(
-                                            label,
-                                            if pulse.finishing { p.muted } else { CORAL },
-                                            p,
-                                            dark,
-                                        );
-                                        if ui
-                                            .add_enabled(!self.busy && !pulse.finishing, btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(
-                                                "Pause scheduling. Calls already in flight settle.",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(Action::Pause);
-                                        }
-                                    } else if pulse.ready > 0
-                                        && has_open_work
-                                        && self.can_start_run()
-                                    {
-                                        let btn = transport_button("Run", TEAL, p, dark);
-                                        if ui
-                                            .add(btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Start following the workspace")
-                                            .clicked()
-                                        {
-                                            actions.push(Action::Run);
-                                        }
-                                    } else if pulse.waiting > 0 || pulse.stopped > 0 {
-                                        let wake_lbl = if viewport_w < 1040.0_f32
-                                            || ui.available_width() < 120.0_f32
-                                        {
-                                            "Wake"
-                                        } else {
-                                            "Wake / Resume"
-                                        };
-                                        let btn = transport_button(wake_lbl, p.amber, p, dark);
-                                        if ui
-                                            .add_enabled(!self.busy, btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(
-                                                "Review waiting or stopped personas and request fresh decisions",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(Action::ResumeAll);
-                                        }
-                                    } else if has_open_work && self.can_start_run() {
-                                        let btn = transport_button("Run", TEAL, p, dark);
-                                        if ui
-                                            .add(btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Start following the workspace")
-                                            .clicked()
-                                        {
-                                            actions.push(Action::Run);
-                                        }
-                                    }
-                                }
+                                paint_smart_transport(
+                                    ui,
+                                    model,
+                                    busy,
+                                    running,
+                                    has_open_work,
+                                    can_start_run,
+                                    viewport_w,
+                                    p,
+                                    dark,
+                                    actions,
+                                );
 
-                                // Secondary Local LLM / Google Colab route pill (hidden gracefully when tight).
+                                // Glowing Local LLM / Google Colab route pill (hidden gracefully when tight).
                                 if viewport_w >= 1060.0_f32 && ui.available_width() >= 96.0_f32 {
                                     if let Some(route) = model
                                         .workspace_route_label
                                         .as_deref()
-                                        .filter(|r| {
-                                            matches!(
-                                                *r,
-                                                "Local LLM" | "Google Colab CLI" | "Google Colab"
-                                            )
-                                        })
+                                        .filter(|r| is_featured_route(r))
                                     {
                                         if paint_route_pill(ui, route, model, p, dark) {
                                             actions.push(Action::Settings);
                                         }
                                     }
                                 }
+                            }
 
-                                // LLM API Tracker pill: full >= 1260px, compact 940..1260px,
-                                // cleanly tucked inside Ensemble Pulse tooltip below 940px.
-                                let has_quota_alert =
-                                    tracker_summary.active_quota_alert.is_some();
-                                let tracker_min_w =
-                                    if has_quota_alert { 96.0_f32 } else { 114.0_f32 };
-                                if (!tuck_tracker_in_pulse || has_quota_alert)
-                                    && ui.available_width() >= tracker_min_w
-                                {
-                                    let api_compact = viewport_w < 1260.0_f32
-                                        || ui.available_width() < 215.0_f32;
-                                    if crate::desktop::llm_tracker::ui::paint_topbar_pill(
-                                        ui,
-                                        tracker_summary,
-                                        false,
-                                        api_compact,
-                                        p,
-                                        dark,
-                                    ) {
-                                        actions.push(Action::OpenTool(Tool::Usage));
-                                    }
+                            // ── Zone 2: Inline Search / Command Palette trigger (tactile Ctrl+K / ⌘K keycap) ──
+                            if ui.available_width() >= 68.0_f32 {
+                                top_bar_divider(ui, p);
+                                if paint_command_trigger(
+                                    ui,
+                                    &shortcut,
+                                    viewport_w,
+                                    ui.available_width(),
+                                    ready,
+                                    disabled_tip,
+                                    p,
+                                ) {
+                                    actions.push(Action::Palette);
                                 }
+                            }
 
-                                let hydration = &model.hydration;
-                                if !hydration.events_complete
-                                    && hydration.total_events > hydration.loaded_events
-                                    && ui.available_width() >= 86.0_f32
-                                {
-                                    let label = format!(
-                                        "Syncing {}/{}",
-                                        compact_event_count(hydration.loaded_events),
-                                        compact_event_count(hydration.total_events),
-                                    );
-                                    let tip = format!(
-                                        "Backfilling older timeline history ({} of {} events loaded)",
-                                        number(hydration.loaded_events as u64),
-                                        number(hydration.total_events as u64),
-                                    );
-                                    egui::Frame::new()
-                                        .fill(p.field)
-                                        .stroke(Stroke::new(0.75_f32, p.hairline))
-                                        .corner_radius(9)
-                                        .inner_margin(egui::Margin::symmetric(7, 2))
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(label)
-                                                        .monospace()
-                                                        .size(10.0_f32)
-                                                        .color(p.muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend)
-                                                .selectable(false),
-                                            );
-                                        })
-                                        .response
-                                        .on_hover_text(tip);
-                                }
+                            // ── Zone 3: Focal Studio navigation ──
+                            if ready && ui.available_width() >= 68.0_f32 {
+                                top_bar_divider(ui, p);
+                                paint_focal_studio_nav(
+                                    ui,
+                                    &self.stage.model,
+                                    active_tool,
+                                    find_shortcut,
+                                    p,
+                                    actions,
+                                );
                             }
                         },
                     );
@@ -1212,11 +1030,15 @@ impl App {
 
         if let Some(alert) = alert {
             let (tone, mix_dark, mix_light, tag, dismiss_tip) = match &alert {
-                TopAlert::Error(_) => (CORAL, 0.085_f32, 0.055_f32, "ERROR", "Dismiss"),
-                TopAlert::Quota { .. } => {
-                    (CORAL, 0.13_f32, 0.085_f32, "QUOTA LIMIT", "Dismiss quota banner")
-                }
-                TopAlert::Notice(_) => (TEAL, 0.085_f32, 0.055_f32, "NOTICE", "Dismiss"),
+                TopAlert::Error(_) => (p.coral, 0.085_f32, 0.055_f32, "ERROR", "Dismiss"),
+                TopAlert::Quota { .. } => (
+                    p.coral,
+                    0.13_f32,
+                    0.085_f32,
+                    "QUOTA LIMIT",
+                    "Dismiss quota banner",
+                ),
+                TopAlert::Notice(_) => (p.teal, 0.085_f32, 0.055_f32, "NOTICE", "Dismiss"),
             };
             let strip_bg = p
                 .panel
@@ -1238,19 +1060,7 @@ impl App {
                 .show(ctx, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        let close = egui::Button::new(
-                            RichText::new("×").size(13.0_f32).strong().color(p.muted),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(0.75_f32, p.border))
-                        .corner_radius(5)
-                        .min_size(egui::vec2(20.0_f32, 20.0_f32));
-                        if ui
-                            .add(close)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(dismiss_tip)
-                            .clicked()
-                        {
+                        if paint_close_icon_button(ui, 20.0_f32, dismiss_tip, p) {
                             dismiss = true;
                         }
                         if matches!(alert, TopAlert::Quota { .. }) {
@@ -1258,13 +1068,11 @@ impl App {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Switch provider")
-                                                .size(11.0_f32)
-                                                .strong()
+                                            design::medium("Switch provider", 11.5_f32)
                                                 .color(p.text),
                                         )
                                         .fill(p.panel)
-                                        .stroke(Stroke::new(0.85_f32, p.border))
+                                        .stroke(Stroke::new(0.85_f32, p.hairline))
                                         .corner_radius(6)
                                         .min_size(egui::vec2(0.0_f32, 22.0_f32)),
                                     )
@@ -1274,20 +1082,23 @@ impl App {
                                     actions.push(Action::Settings);
                                 }
                             }
+                            let btn_bg = strip_bg.lerp_to_gamma(p.coral, 0.18_f32);
+                            let btn_ink = p.ink_on(p.coral, btn_bg);
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(if viewport_w < 840.0_f32 {
-                                            "API Tracker"
-                                        } else {
-                                            "Open API Tracker"
-                                        })
-                                        .size(11.0_f32)
-                                        .strong()
-                                        .color(tone_ink),
+                                        design::semibold(
+                                            if viewport_w < 840.0_f32 {
+                                                "API Tracker"
+                                            } else {
+                                                "Open API Tracker"
+                                            },
+                                            11.5_f32,
+                                        )
+                                        .color(btn_ink),
                                     )
-                                    .fill(strip_bg.lerp_to_gamma(CORAL, 0.18_f32))
-                                    .stroke(Stroke::new(0.85_f32, p.border_for(CORAL)))
+                                    .fill(btn_bg)
+                                    .stroke(Stroke::new(0.85_f32, p.border_for(p.coral)))
                                     .corner_radius(6)
                                     .min_size(egui::vec2(0.0_f32, 22.0_f32)),
                                 )
@@ -1299,14 +1110,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 7.0_f32;
-                            ui.label(
-                                RichText::new(tag)
-                                    .monospace()
-                                    .size(9.5_f32)
-                                    .strong()
-                                    .extra_letter_spacing(0.8_f32)
-                                    .color(tone_ink),
-                            );
+                            ui.label(design::caption(tag, tone_ink));
                             match &alert {
                                 TopAlert::Error(message) => {
                                     ui.add(
@@ -1367,7 +1171,7 @@ impl App {
                     egui::pos2(nr.left(), nr.bottom() - 0.5_f32),
                     egui::pos2(nr.right(), nr.bottom() - 0.5_f32),
                 ],
-                Stroke::new(1.0_f32, p.border.lerp_to_gamma(tone_ink, 0.30_f32)),
+                Stroke::new(1.0_f32, p.hairline.lerp_to_gamma(tone_ink, 0.28_f32)),
             );
             if dismiss {
                 match alert {
@@ -1495,6 +1299,9 @@ impl App {
                     self.live_board.show_event(&work, seq, self.cursor);
                 }
             }
+            Tool::Delivery => {
+                self.ensure_delivery_selection();
+            }
             Tool::Profile => {
                 if self.persona.is_empty()
                     || self.stage.model.persona(&self.persona).is_none()
@@ -1538,6 +1345,97 @@ impl App {
             _ => {}
         }
         self.tool = Some(tool);
+    }
+
+    /// Ensure `self.layout.delivery` resolves to an existing delivery edition in
+    /// the workspace snapshot before opening or painting the Delivery desk.
+    fn ensure_delivery_selection(&mut self) {
+        if !self.layout.delivery.is_empty() && self.selected_home_package().is_some() {
+            return;
+        }
+        if let Some((reference, work, owner)) = self.default_delivery_selection() {
+            if !work.is_empty() && work != self.work {
+                self.select_activity(&work);
+            }
+            if !owner.is_empty() && self.stage.model.persona(&owner).is_some() {
+                self.persona = owner;
+            }
+            self.layout.delivery = reference;
+        }
+    }
+
+    /// Pick the latest available delivery from the workspace snapshot, matching
+    /// the top card shown in Stage column `03 Deliverables` (respecting active
+    /// work scope and current focus when available).
+    fn default_delivery_selection(&self) -> Option<(String, String, String)> {
+        let records = self.records("deliveries");
+        if records.is_empty() {
+            return None;
+        }
+        let model = &self.stage.model;
+        let scope_work = self.stage.scope_work.as_deref();
+        let scoped = |d: &&model::DeliveryNode| scope_work.is_none_or(|wid| d.work == wid);
+        let focus_match = match &self.focus {
+            Focus::Delivery(r) => model.delivery(r),
+            Focus::Persona(pid) => model
+                .deliveries
+                .iter()
+                .filter(scoped)
+                .find(|d| d.owner == *pid),
+            Focus::Work(wid) => model
+                .deliveries
+                .iter()
+                .filter(scoped)
+                .find(|d| d.work == *wid),
+            Focus::Outcome(oref) => model.outcome(oref).and_then(|o| {
+                model
+                    .deliveries
+                    .iter()
+                    .filter(scoped)
+                    .find(|d| !o.owner.is_empty() && d.owner == o.owner && d.work == o.work)
+                    .or_else(|| {
+                        model
+                            .deliveries
+                            .iter()
+                            .filter(scoped)
+                            .find(|d| d.work == o.work)
+                    })
+            }),
+            Focus::Event(seq) => model.entry(*seq).and_then(|e| {
+                model
+                    .deliveries
+                    .iter()
+                    .filter(scoped)
+                    .find(|d| d.work == e.work)
+            }),
+            Focus::Request(r) => model.need(r).and_then(|n| n.work.as_deref()).and_then(|wid| {
+                model
+                    .deliveries
+                    .iter()
+                    .filter(scoped)
+                    .find(|d| d.work == wid)
+            }),
+            Focus::None => None,
+        };
+        let picked = focus_match
+            .or_else(|| model.deliveries.iter().find(scoped))
+            .or_else(|| model.deliveries.first());
+        if let Some(d) = picked {
+            if records.iter().any(|rec| inbox::handle(rec) == d.reference) {
+                return Some((d.reference.clone(), d.work.clone(), d.owner.clone()));
+            }
+        }
+        let rec = self
+            .home_index
+            .deliveries
+            .first()
+            .and_then(|&idx| records.get(idx))
+            .or_else(|| records.first())?;
+        Some((
+            inbox::handle(rec),
+            s(&rec["body"], "work").to_owned(),
+            s(&rec["body"], "owner").to_owned(),
+        ))
     }
 
     /// Switch between sibling tools inside an open sheet without snapping
@@ -1935,7 +1833,6 @@ impl App {
                         }
                         self.stage.delta_view.expanded = true;
                     }
-                    self.stage.sync_dock_for_delta_expand(ctx, None);
                     ctx.request_repaint();
                 }
                 Action::InspectFlowRelay { relay_id, expand } => {
@@ -1977,7 +1874,6 @@ impl App {
                 }
             }
         }
-        self.stage.sync_dock_for_delta_expand(ctx, None);
     }
 
     pub(super) fn open_library(&mut self) {
@@ -1993,6 +1889,12 @@ impl App {
     /// The floating frameless Studio deep-tool sheet. The Stage stays underneath.
     fn tool_sheet(&mut self, ctx: &egui::Context) {
         let Some(tool) = self.tool else { return };
+        if tool == Tool::Delivery
+            && (self.layout.delivery.is_empty()
+                || self.stage.model.delivery(&self.layout.delivery).is_none())
+        {
+            self.ensure_delivery_selection();
+        }
         let sheet_id_str = tool_sheet_id(tool);
         if self.stage.last_sheet_tool != Some(tool) {
             if self
@@ -2020,7 +1922,7 @@ impl App {
         let sheet_id = egui::Id::new(sheet_id_str);
         let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
         let sheet_layer = egui::LayerId::new(egui::Order::Middle, sheet_id);
-        let scrim_color = Color32::from_black_alpha(if dark { 115 } else { 72 });
+        let scrim_color = p.backdrop_scrim();
         let scrim_clicked = egui::Area::new(scrim_id)
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
@@ -2040,26 +1942,22 @@ impl App {
         let corner_r: u8 = if maximized { 6 } else { 10 };
         let sheet_frame = egui::Frame::new()
             .fill(p.canvas)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .stroke(Stroke::new(1.0_f32, p.hairline))
             .corner_radius(egui::CornerRadius::same(corner_r))
-            .shadow(egui::Shadow {
-                offset: [0, 10],
-                blur: 28,
-                spread: 0,
-                color: Color32::from_black_alpha(if dark { 145 } else { 52 }),
-            })
+            .shadow(p.elevated_shadow())
             .inner_margin(egui::Margin::ZERO);
         let frame_chrome = sheet_frame.total_margin().sum() + egui::vec2(2.0_f32, 2.0_f32);
         let max_size = (bounds.size() - frame_chrome).max(egui::vec2(1.0_f32, 1.0_f32));
         let is_canvas_tool = matches!(tool, Tool::Artifacts | Tool::Delivery);
-        // Slim 34px header & edge-to-edge canvas for Artifacts/Delivery; 40px + editorial margins otherwise.
-        let header_h = if is_canvas_tool { 34.0_f32 } else { 40.0_f32 };
+        let is_persona_tool = matches!(tool, Tool::Profile | Tool::Character | Tool::Atlas);
+        // Slim 38px header & edge-to-edge canvas for Artifacts/Delivery; 44px editorial header otherwise.
+        let header_h = if is_canvas_tool { 38.0_f32 } else { 44.0_f32 };
         let header_margin = if is_canvas_tool {
-            egui::Margin::symmetric(12, 4)
+            egui::Margin::symmetric(14, 5)
         } else {
-            egui::Margin::symmetric(12, 6)
+            egui::Margin::symmetric(16, 7)
         };
-        let header_btn_sz = if is_canvas_tool { 22.0_f32 } else { 26.0_f32 };
+        let header_btn_sz = if is_canvas_tool { 24.0_f32 } else { 26.0_f32 };
         let body_margin = if is_canvas_tool {
             egui::Margin::ZERO
         } else {
@@ -2075,6 +1973,13 @@ impl App {
             egui::vec2(
                 (bounds.width() * 0.92_f32).clamp(min_size.x, max_size.x),
                 (bounds.height() * 0.92_f32).clamp(min_size.y, max_size.y),
+            )
+        } else if is_persona_tool {
+            egui::vec2(
+                (bounds.width() * 0.945_f32)
+                    .min(1360.0_f32)
+                    .clamp(min_size.x, max_size.x),
+                (bounds.height() * 0.88_f32).clamp(min_size.y, max_size.y),
             )
         } else if tool == Tool::Usage {
             egui::vec2(
@@ -2162,41 +2067,22 @@ impl App {
                     let sheet_w = ui.available_width();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 3.0_f32);
-                        let close_btn = egui::Button::new(
-                            RichText::new("×")
-                                .size(if is_canvas_tool { 14.0_f32 } else { 15.0_f32 })
-                                .strong()
-                                .color(p.text),
-                        )
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.85_f32, p.border))
-                        .corner_radius(6)
-                        .min_size(egui::vec2(header_btn_sz, header_btn_sz));
-                        if ui
-                            .add(close_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Close sheet (Esc)")
-                            .clicked()
-                        {
+                        if paint_close_icon_button(ui, header_btn_sz, "Close (Esc)", p) {
                             open = false;
                         }
                         if sheet_maximize_button(ui, maximized, header_btn_sz, p) {
                             toggle_maximize = true;
                         }
-                        let esc_label = if sheet_w >= 680.0_f32 {
+                        let esc_label = if sheet_w >= 720.0_f32 {
                             "Esc · return to Stage"
                         } else {
                             "Esc"
                         };
                         let esc_pill = egui::Button::new(
-                            RichText::new(esc_label)
-                                .monospace()
-                                .size(10.0_f32)
-                                .color(p.muted),
+                            design::mono_bold(esc_label, 10.0_f32).color(p.muted),
                         )
                         .fill(p.field)
-                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                        .stroke(Stroke::new(0.75_f32, p.border))
                         .corner_radius(10)
                         .min_size(egui::vec2(
                             0.0_f32,
@@ -2212,7 +2098,7 @@ impl App {
                             open = false;
                         }
 
-                        // Left side: active return breadcrumb pills (0px when inactive) + family tabs OR title + clipped subtitle.
+                        // Left side: active return breadcrumb pills (0px when inactive) + anchored family tabs (zero horizontal jitter) or title + subtitle.
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let prev_x = ui.spacing().item_spacing.x;
                             ui.spacing_mut().item_spacing.x = 0.0_f32;
@@ -2228,47 +2114,43 @@ impl App {
                                 top_bar_divider(ui, p);
                             }
                             ui.spacing_mut().item_spacing.x = 7.0_f32;
+
+                            let (dot_r, _) = ui.allocate_exact_size(
+                                egui::vec2(6.5_f32, 6.5_f32),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                3.0_f32,
+                                p.ink_on(sheet_accent, p.header),
+                            );
+
                             if let Some((items, tone)) = self.tool_sheet_family(active, p) {
-                                ui.spacing_mut().button_padding = egui::vec2(9.0_f32, 3.0_f32);
+                                // Anchor family tabs at a fixed left position so switching Profile /
+                                // Character Lab / Character Atlas (or Work tabs) never shifts tabs horizontally.
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
                                 for &(target, label) in items {
                                     let is_active = target == active;
-                                    let (fill, ink, stroke) = if is_active {
-                                        let bg = p.panel.lerp_to_gamma(
-                                            tone,
-                                            if dark { 0.22_f32 } else { 0.13_f32 },
-                                        );
-                                        let fg = p.ink_on(tone, bg);
-                                        (bg, fg, Stroke::new(1.0_f32, fg.gamma_multiply(0.65_f32)))
-                                    } else {
-                                        (p.field, p.muted, Stroke::new(0.8_f32, p.border))
-                                    };
-                                    let mut text = RichText::new(label).size(12.0_f32).color(ink);
-                                    if is_active {
-                                        text = text.strong();
-                                    }
-                                    let btn = egui::Button::new(text)
-                                        .fill(fill)
-                                        .stroke(stroke)
-                                        .corner_radius(7)
-                                        .min_size(egui::vec2(0.0_f32, 24.0_f32))
-                                        .wrap_mode(egui::TextWrapMode::Extend);
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
+                                    if paint_sheet_family_tab(ui, label, is_active, tone, p, dark)
                                         && !is_active
                                     {
                                         switch_to = Some(target);
                                     }
                                 }
                                 if let Some(sub) = sheet_subtitle.as_deref() {
-                                    if ui.available_width() > 48.0_f32 {
-                                        top_bar_divider(ui, p);
+                                    if ui.available_width() > 56.0_f32 {
+                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(sub)
-                                                    .size(12.5_f32)
+                                                RichText::new("·")
+                                                    .size(12.0_f32)
                                                     .color(p.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                design::medium(sub, 12.0_f32).color(p.muted),
                                             )
                                             .truncate()
                                             .selectable(false),
@@ -2277,40 +2159,26 @@ impl App {
                                     }
                                 }
                             } else {
-                                let (dot_r, _) = ui.allocate_exact_size(
-                                    egui::vec2(7.0_f32, 7.0_f32),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    dot_r.center(),
-                                    3.2_f32,
-                                    p.ink_on(sheet_accent, p.header),
-                                );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(sheet_title)
-                                            .size(13.5_f32)
-                                            .strong()
-                                            .color(p.text),
+                                        design::semibold(sheet_title, 14.0_f32).color(p.text),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend)
                                     .selectable(false),
                                 );
                                 if let Some(sub) = sheet_subtitle.as_deref() {
-                                    if ui.available_width() > 42.0_f32 {
+                                    if ui.available_width() > 48.0_f32 {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new("·")
-                                                    .size(12.5_f32)
+                                                    .size(12.0_f32)
                                                     .color(p.muted),
                                             )
                                             .selectable(false),
                                         );
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(sub)
-                                                    .size(12.5_f32)
-                                                    .color(p.muted),
+                                                design::medium(sub, 12.0_f32).color(p.muted),
                                             )
                                             .truncate()
                                             .selectable(false),
@@ -2433,13 +2301,13 @@ impl App {
                     .map(|d| d.title.trim())
                     .filter(|t| !t.is_empty())
                     .map(|name| model::clip(name, 52));
-                (tool.title(), sub, TEAL)
+                (tool.title(), sub, p.teal)
             }
             Tool::Profile | Tool::Character => {
                 let hue = if !self.persona.is_empty() {
                     persona_color(&self.persona)
                 } else {
-                    TEAL
+                    p.teal
                 };
                 let sub = (!self.persona.is_empty())
                     .then(|| model::clip(self.label(&self.persona), 36));
@@ -2449,7 +2317,7 @@ impl App {
                 let hue = if !self.persona.is_empty() {
                     persona_color(&self.persona)
                 } else {
-                    TEAL
+                    p.teal
                 };
                 (tool.title(), None, hue)
             }
@@ -2500,7 +2368,7 @@ impl App {
                 } else {
                     clipped_work()
                 };
-                ("Files", sub, TEAL)
+                ("Files", sub, p.teal)
             }
         }
     }
@@ -2523,7 +2391,7 @@ impl App {
                 let hue = if !self.persona.is_empty() {
                     persona_color(&self.persona)
                 } else {
-                    TEAL
+                    p.teal
                 };
                 Some((
                     &[
@@ -2630,11 +2498,13 @@ impl App {
 }
 
 /// Distinct window ID per tool size tier so opening a standard 74%×82% tool
-/// (e.g. Responsibilities) never shrinks 92%×92% canvas tools (Files / Delivery)
+/// (e.g. Responsibilities) never shrinks 92%×92% canvas tools (Files / Delivery),
+/// the 1360px Persona Observatory family (Profile / Character Lab / Atlas),
 /// or the 88%×88% Usage console via egui's persisted window size.
 fn tool_sheet_id(tool: Tool) -> &'static str {
     match tool {
         Tool::Artifacts | Tool::Delivery => "stage-tool-sheet-canvas",
+        Tool::Profile | Tool::Character | Tool::Atlas => "stage-tool-sheet-persona",
         Tool::Usage => "stage-tool-sheet-usage",
         _ => TOOL_SHEET_ID,
     }
@@ -2644,10 +2514,10 @@ fn tool_sheet_id(tool: Tool) -> &'static str {
 pub(crate) fn state_color(state: model::NowState, p: theme::Palette) -> Color32 {
     use model::NowState::*;
     match state {
-        Thinking | Acting => TEAL,
-        Ready => theme::GREEN,
+        Thinking | Acting => p.teal,
+        Ready => p.green,
         Waiting | Invited => p.amber,
-        Paused => CORAL,
+        Paused => p.coral,
         Stopped | Idle => p.muted,
     }
 }
@@ -2664,9 +2534,7 @@ fn apply_dock_output(
             stream.set_size(stream::DockSize::Docked);
         }
         let persona_for_rev = ledger
-            .revisions
-            .iter()
-            .find(|r| r.id == rev_id)
+            .revision_by_id(rev_id)
             .map(|r| r.persona_id.as_str())
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
@@ -2718,11 +2586,446 @@ fn paint_studio_monogram(ui: &mut Ui, p: theme::Palette) {
 }
 
 fn top_bar_divider(ui: &mut Ui, p: theme::Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0_f32, 18.0_f32), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(4.0_f32, 16.0_f32), egui::Sense::hover());
     ui.painter().line_segment(
         [egui::pos2(rect.center().x, rect.top()), egui::pos2(rect.center().x, rect.bottom())],
         Stroke::new(1.0_f32, p.hairline),
     );
+}
+
+fn format_colab_cu_burned(cu: f64) -> String {
+    if cu >= 0.1_f64 {
+        format!("{cu:.1}")
+    } else {
+        format!("{cu:.2}")
+    }
+}
+
+/// Topbar LLM/Colab pill for Stage: when running on Google Colab without a quota alert,
+/// clearly separates this workspace's estimated CU spend from the remaining account balance
+/// (`Colab · 2.67M · ~3.1 CU · 2455.5 left` / `Colab · 2455.5 CU left`), never rendering a
+/// bare remaining balance right next to consumed tokens.
+fn paint_stage_tracker_pill(
+    ui: &mut Ui,
+    summary: &crate::desktop::llm_tracker::TopBarSummary,
+    compact: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let has_alert = summary.active_quota_alert.is_some();
+    let colab_hint = crate::desktop::llm_tracker::store::topbar_colab_hint(
+        false,
+        summary.calls,
+        summary.total_tokens,
+    );
+    let is_colab_only = colab_hint.as_ref().is_some_and(|h| h.colab_only);
+    let is_colab_empty = colab_hint.as_ref().is_some_and(|h| h.colab_configured_empty);
+    if has_alert || (!is_colab_only && !is_colab_empty) {
+        return crate::desktop::llm_tracker::ui::paint_topbar_pill(
+            ui,
+            summary,
+            false,
+            compact,
+            p,
+            dark,
+        );
+    }
+
+    crate::desktop::llm_tracker::register_repaint_ctx(ui.ctx());
+    let burned = colab_hint
+        .as_ref()
+        .map(|h| h.estimated_cu_burned)
+        .filter(|cu| cu.is_finite() && *cu > 0.005_f64)
+        .map(format_colab_cu_burned);
+    let live_bal = colab_hint
+        .as_ref()
+        .and_then(|h| h.live_balance_cu)
+        .filter(|b| b.is_finite());
+
+    let text = if !summary.has_data {
+        match live_bal {
+            Some(bal) => format!("Colab · {bal:.1} CU left"),
+            None => "Colab · 0 tok".to_owned(),
+        }
+    } else {
+        let tok = crate::desktop::llm_tracker::ui::compact_tokens(summary.total_tokens);
+        let eq = crate::desktop::llm_tracker::ui::fmt_usd_short(summary.market_equiv_usd);
+        if compact {
+            match (burned.as_deref(), live_bal) {
+                (Some(b), Some(bal)) => format!("Colab · {tok} · ~{b} CU · {bal:.1} left"),
+                (None, Some(bal)) => format!("Colab · {tok} · {bal:.1} CU left"),
+                (Some(b), None) => format!("Colab · {tok} · ~{b} CU"),
+                (None, None) => format!("Colab · {tok} · ~{eq}"),
+            }
+        } else {
+            let cache_part = summary
+                .cache_hit_pct
+                .map(|pct| format!(" · {:.0}% cache", pct))
+                .unwrap_or_default();
+            match (burned.as_deref(), live_bal) {
+                (Some(b), Some(bal)) => {
+                    format!("Colab · {tok} tok{cache_part} · ~{b} CU · {bal:.1} left")
+                }
+                (None, Some(bal)) => {
+                    format!("Colab · {tok} tok{cache_part} · {bal:.1} CU left")
+                }
+                (Some(b), None) => {
+                    format!("Colab · {tok} tok{cache_part} · ~{b} CU · ~{eq} eq")
+                }
+                (None, None) => format!("Colab · {tok} tok{cache_part} · ~{eq} eq"),
+            }
+        }
+    };
+
+    let fill = if summary.has_data {
+        p.panel
+            .lerp_to_gamma(p.blue, if dark { 0.14_f32 } else { 0.09_f32 })
+    } else {
+        p.field
+    };
+    let border = if summary.has_data {
+        p.blue.gamma_multiply(0.55_f32)
+    } else {
+        p.border
+    };
+    let label_for_a11y = text.clone();
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        egui::FontId::monospace(11.0_f32),
+        egui::Color32::PLACEHOLDER,
+    );
+    let w = (galley.size().x + 28.0_f32).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            label_for_a11y.clone(),
+        )
+    });
+    let bg = if resp.hovered() {
+        fill.lerp_to_gamma(p.hover, 0.45_f32)
+    } else {
+        fill
+    };
+    let ink = if summary.has_data {
+        p.ink_on(p.text, bg)
+    } else {
+        p.ink_on(p.muted, bg)
+    };
+    let dot_col = p.ink_on(p.blue, bg);
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(11),
+        bg,
+        Stroke::new(0.85_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let dot_c = egui::pos2(rect.left() + 11.0_f32, rect.center().y);
+    ui.painter().circle_filled(dot_c, 3.2_f32, dot_col);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 20.0_f32, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            let mut tip = format!(
+                "Live Google Colab CLI Tracker ({} calls)\nWorkspace tokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
+                crate::desktop::llm_tracker::ui::fmt_int(summary.calls),
+                crate::desktop::llm_tracker::ui::fmt_int(summary.total_tokens),
+                crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd),
+                crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd),
+            );
+            if let Some(h) = &colab_hint {
+                if let Some(accel) = &h.accelerator_label {
+                    tip.push_str(&format!("\nColab runtime: {accel}"));
+                }
+                if h.estimated_cu_burned.is_finite() && h.estimated_cu_burned > 0.001_f64 {
+                    tip.push_str(&format!(
+                        "\nEstimated workspace spend: ~{:.2} CU",
+                        h.estimated_cu_burned
+                    ));
+                }
+                if let Some(bal) = live_bal {
+                    tip.push_str(&format!("\nRemaining Colab CU balance: {bal:.1} CU left"));
+                }
+                if let Some(rate) = h
+                    .live_consumption_rate_hourly
+                    .filter(|r| r.is_finite() && *r > 0.0_f64)
+                {
+                    tip.push_str(&format!("\nLive Colab burn rate: {rate:.2} CU/hr"));
+                }
+                if let Some(tps) = h.colab_tok_s {
+                    tip.push_str(&format!("\nColab throughput: {tps:.1} tok/s"));
+                }
+            }
+            if let Some(pct) = summary.cache_hit_pct {
+                tip.push_str(&format!("\nPrompt cache hit: {pct:.1}%"));
+            }
+            tip.push_str("\nClick to open Live LLM Tracker");
+            ui.label(tip);
+        })
+        .clicked()
+}
+
+fn is_colab_route(route: &str) -> bool {
+    matches!(route, "Google Colab CLI" | "Google Colab")
+}
+
+fn is_featured_route(route: &str) -> bool {
+    route == "Local LLM" || is_colab_route(route)
+}
+
+fn route_display_label(route: &str) -> &str {
+    if is_colab_route(route) {
+        "Google Colab"
+    } else {
+        route
+    }
+}
+
+fn active_route_summary(model: &StageModel) -> Option<String> {
+    let route = model
+        .workspace_route_label
+        .as_deref()
+        .filter(|r| is_featured_route(r))?;
+    let display_label = route_display_label(route);
+    let mut models: Vec<&str> = model
+        .personas
+        .iter()
+        .filter(|pr| pr.provider_route == route)
+        .map(|pr| pr.model.trim())
+        .filter(|m| !m.is_empty())
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    match models.as_slice() {
+        [only] => Some(format!("{display_label} · {only}")),
+        [first, rest @ ..] => Some(format!("{display_label} · {first} (+{})", rest.len())),
+        [] => Some(display_label.to_owned()),
+    }
+}
+
+/// Crisp SemiBold workspace switcher (`14.5pt`, `13.5pt` < 960px) with a subtle clickable
+/// chevron — borderless at rest, revealing a soft hover wash.
+fn paint_workspace_switcher(
+    ui: &mut Ui,
+    display: &str,
+    full_name: &str,
+    viewport_w: f32,
+    p: theme::Palette,
+) -> bool {
+    let title_size = if viewport_w < 960.0_f32 {
+        13.5_f32
+    } else {
+        14.5_f32
+    };
+    let title_galley =
+        egui::WidgetText::from(design::semibold(display, title_size).color(p.text)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+    let gsz = title_galley.size();
+    let pad_l = 6.0_f32;
+    let pad_r = 6.0_f32;
+    let chev_gap = 5.0_f32;
+    let chev_sz = 9.0_f32;
+    let btn_w = (pad_l + gsz.x + chev_gap + chev_sz + pad_r).ceil();
+    let btn_h = 26.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, btn_h), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Switch workspace ({full_name})"),
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let cy = rect.center().y;
+    painter.galley(
+        egui::pos2(rect.left() + pad_l, cy - gsz.y * 0.5_f32),
+        title_galley,
+        p.text,
+    );
+    let chev_col = if hovered { p.text } else { p.muted_subtle() };
+    let chev_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - pad_r - chev_sz * 0.5_f32, cy + 0.5_f32),
+        egui::Vec2::splat(chev_sz),
+    );
+    theme::paint_icon(painter, chev_rect, Icon::ChevronDown, chev_col);
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        resp = resp.on_hover_text(format!("Switch workspace ({full_name})"));
+    }
+    resp.clicked()
+}
+
+/// Quiet breadcrumb work scope switcher (only shown when multiple works exist).
+fn paint_scope_switcher(
+    ui: &mut Ui,
+    model: &StageModel,
+    scoped: Option<&str>,
+    viewport_w: f32,
+    p: theme::Palette,
+    dark: bool,
+    actions: &mut Actions,
+) {
+    ui.add(
+        egui::Label::new(
+            RichText::new("/")
+                .size(12.5_f32)
+                .color(p.muted_subtle()),
+        )
+        .selectable(false),
+    );
+    let popup_id = egui::Id::new("stage-top-scope-menu");
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let scope_label = match scoped {
+        Some(id) => model::clip(
+            model.work_title(id),
+            if viewport_w < 1200.0_f32 { 12 } else { 20 },
+        ),
+        None if viewport_w < 1320.0_f32 => format!("All ({})", model.works.len()),
+        None => format!("All works ({})", model.works.len()),
+    };
+    let galley = egui::WidgetText::from(
+        design::medium(&scope_label, 12.0_f32).color(Color32::PLACEHOLDER),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let gsz = galley.size();
+    let pad_x = 7.0_f32;
+    let chev_gap = 4.0_f32;
+    let chev_sz = 8.5_f32;
+    let btn_w = (pad_x * 2.0_f32 + gsz.x + chev_gap + chev_sz).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 26.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Work scope: {scope_label}"),
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus() || popup_open;
+    let (bg, fg) = if scoped.is_some() {
+        let mix = if hovered {
+            if dark { 0.19_f32 } else { 0.13_f32 }
+        } else if dark {
+            0.13_f32
+        } else {
+            0.08_f32
+        };
+        let fill = p.panel.lerp_to_gamma(p.accent, mix);
+        (fill, p.ink_on(p.accent, fill))
+    } else if hovered {
+        (p.hover, p.text)
+    } else {
+        (Color32::TRANSPARENT, p.muted)
+    };
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), bg);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let cy = rect.center().y;
+    painter.galley(
+        egui::pos2(rect.left() + pad_x, cy - gsz.y * 0.5_f32),
+        galley,
+        fg,
+    );
+    let chev_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - pad_x - chev_sz * 0.5_f32, cy + 0.5_f32),
+        egui::Vec2::splat(chev_sz),
+    );
+    theme::paint_icon(painter, chev_rect, Icon::ChevronDown, fg);
+
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !popup_open {
+        resp = resp.on_hover_text("Filter Stage by work");
+    }
+
+    egui::Popup::menu(&resp)
+        .id(popup_id)
+        .align(egui::RectAlign::BOTTOM_START)
+        .gap(5.0_f32)
+        .frame(top_menu_frame(ui, p))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(248.0_f32);
+            ui.spacing_mut().item_spacing.y = 2.0_f32;
+            let all_label = format!("All works ({})", model.works.len());
+            if paint_top_menu_item(
+                ui,
+                &all_label,
+                None,
+                scoped.is_none().then_some("✓"),
+                scoped.is_none(),
+                Some(p.accent),
+                p,
+            ) {
+                actions.push(Action::SetScope(None));
+                ui.close();
+            }
+            ui.add_space(2.0_f32);
+            design::divider_h(ui);
+            ui.add_space(2.0_f32);
+            egui::ScrollArea::vertical()
+                .id_salt("stage-top-scope-list")
+                .max_height(280.0_f32)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    for w in &model.works {
+                        let active = scoped == Some(w.id.as_str());
+                        let title = model::clip(&w.title, 34);
+                        let sub = if !w.is_open() {
+                            Some("Dissolved")
+                        } else if !w.need.trim().is_empty() {
+                            Some(w.need.trim())
+                        } else {
+                            None
+                        };
+                        if paint_top_menu_item(
+                            ui,
+                            &title,
+                            sub,
+                            active.then_some("✓"),
+                            active,
+                            Some(p.accent),
+                            p,
+                        ) {
+                            actions.push(Action::SetScope(Some(w.id.clone())));
+                            ui.close();
+                        }
+                    }
+                });
+        });
 }
 
 #[derive(Clone, Copy)]
@@ -2733,15 +3036,17 @@ enum PulseMark {
     Hollow,
 }
 
+/// Signature Ensemble Pulse Ribbon: combines live status mark & count, proportional 28×6px
+/// multi-segment Ensemble State Bar (for ensembles of 4+ personas), and live Mind Stream
+/// throughput telemetry in a beveled pill (clicking toggles the Living Mind Stream dock).
 #[allow(clippy::too_many_arguments)]
-fn paint_ensemble_pulse_ribbon(
+fn paint_live_status_beacon(
     ui: &mut Ui,
     model: &StageModel,
     running: bool,
     stream: &stream::StreamMonitorState,
-    delta_count: usize,
-    show_metrics: bool,
-    tucked_tracker_note: Option<&str>,
+    show_whisper: bool,
+    tucked_tracker: Option<&crate::desktop::llm_tracker::TopBarSummary>,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
@@ -2752,6 +3057,8 @@ fn paint_ensemble_pulse_ribbon(
         .personas
         .iter()
         .any(|pr| pr.state.is_live() && (pr.live_draft.is_some() || pr.stream_bytes > 0));
+    let hydration = &model.hydration;
+    let syncing = !hydration.events_complete && hydration.total_events > hydration.loaded_events;
 
     let (mark_kind, status_text, tone, live_pulse) = if pulse.paused > 0 {
         let text = if live_n > 0 {
@@ -2759,15 +3066,15 @@ fn paint_ensemble_pulse_ribbon(
         } else {
             format!("{} paused", pulse.paused)
         };
-        (PulseMark::Paused, text, CORAL, false)
+        (PulseMark::Paused, text, p.coral, false)
     } else if live_n > 0 {
-        (PulseMark::Solid, format!("{live_n} live"), TEAL, true)
+        (PulseMark::Solid, format!("{live_n} live"), p.teal, true)
     } else if pulse.finishing && (pulse.runner || running) {
-        (PulseMark::Solid, "Finishing…".to_owned(), TEAL, false)
+        (PulseMark::Solid, "Finishing…".to_owned(), p.teal, false)
     } else if pulse.ready > 0 && (pulse.runner || running) {
-        (PulseMark::Solid, "Starting…".to_owned(), TEAL, false)
+        (PulseMark::Solid, "Starting…".to_owned(), p.teal, false)
     } else if pulse.ready > 0 {
-        (PulseMark::Solid, format!("{} ready", pulse.ready), theme::GREEN, false)
+        (PulseMark::Solid, format!("{} ready", pulse.ready), p.green, false)
     } else if pulse.waiting > 0 || pulse.stopped > 0 {
         let text = match (pulse.waiting, pulse.stopped) {
             (w, s) if w > 0 && s > 0 => format!("{w} wait · {s} stop"),
@@ -2779,21 +3086,17 @@ fn paint_ensemble_pulse_ribbon(
         (PulseMark::Hollow, format!("{} idle", model.personas.len()), p.muted, false)
     };
 
-    let metrics_text = if show_metrics && (live_n > 0 || delta_count > 0) {
-        if live_n > 0 && bps >= 1.0_f32 {
-            if delta_count > 0 {
-                Some(format!("{} · {delta_count} Δ", stream::format_rate(bps)))
-            } else {
-                Some(stream::format_rate(bps))
-            }
+    let metrics_text = if show_whisper {
+        if syncing {
+            Some(format!(
+                "syncing {}/{}",
+                compact_event_count(hydration.loaded_events),
+                compact_event_count(hydration.total_events),
+            ))
+        } else if live_n > 0 && bps >= 1.0_f32 {
+            Some(stream::format_rate(bps))
         } else if live_n > 0 && any_streaming {
-            if delta_count > 0 {
-                Some(format!("streaming · {delta_count} Δ"))
-            } else {
-                Some("streaming".to_owned())
-            }
-        } else if delta_count > 0 {
-            Some(format!("{delta_count} Δ"))
+            Some("streaming".to_owned())
         } else {
             None
         }
@@ -2802,29 +3105,31 @@ fn paint_ensemble_pulse_ribbon(
     };
 
     let status_galley = egui::WidgetText::from(
-        RichText::new(&status_text)
-            .size(11.5_f32)
-            .strong()
-            .color(p.text),
+        design::semibold(&status_text, 11.5_f32).color(Color32::PLACEHOLDER),
     )
     .into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
-        egui::TextStyle::Small,
+        egui::FontSelection::Default,
     );
     let metrics_galley = metrics_text.as_deref().map(|txt| {
-        egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32).color(p.muted))
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Small,
-            )
+        egui::WidgetText::from(
+            RichText::new(txt)
+                .monospace()
+                .size(10.5_f32)
+                .color(Color32::PLACEHOLDER),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
     });
 
     let total_personas = model.personas.len();
-    let show_state_bar = total_personas > 0;
+    let show_state_bar = total_personas >= 4;
     let bar_w = if show_state_bar { 28.0_f32 } else { 0.0_f32 };
     let bar_gap = if show_state_bar { 7.0_f32 } else { 0.0_f32 };
     let metrics_zone = metrics_galley
@@ -2833,12 +3138,17 @@ fn paint_ensemble_pulse_ribbon(
     let pad_x = 9.0_f32;
     let dot_zone = 9.0_f32;
     let dot_gap = 5.0_f32;
-    let pill_w =
-        (pad_x * 2.0_f32 + dot_zone + dot_gap + status_galley.size().x + bar_gap + bar_w + metrics_zone)
-            .ceil();
-    let pill_h = 26.0_f32;
+    let btn_w = (pad_x * 2.0_f32
+        + dot_zone
+        + dot_gap
+        + status_galley.size().x
+        + bar_gap
+        + bar_w
+        + metrics_zone)
+        .ceil();
+    let btn_h = 26.0_f32;
 
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, btn_h), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Ensemble Pulse")
     });
@@ -2880,16 +3190,32 @@ fn paint_ensemble_pulse_ribbon(
     } else {
         let bg = if hovered { p.hover } else { p.field };
         let fg = if hovered { p.text } else { p.muted };
-        (bg, fg, if hovered { p.border.lerp_to_gamma(p.muted, 0.4_f32) } else { p.border })
+        (
+            bg,
+            fg,
+            if hovered {
+                p.border.lerp_to_gamma(p.muted, 0.4_f32)
+            } else {
+                p.border
+            },
+        )
     };
 
     let painter = ui.painter().with_clip_rect(rect.expand(1.0_f32));
     let corner = egui::CornerRadius::same(13);
     painter.rect_filled(rect, corner, fill);
+    let stroke_w = if resp.has_focus() {
+        1.15_f32
+    } else if open || hovered {
+        1.05_f32
+    } else {
+        0.85_f32
+    };
+    let stroke_col = if resp.has_focus() { p.accent } else { border };
     painter.rect_stroke(
         rect,
         corner,
-        Stroke::new(if open || hovered { 1.05_f32 } else { 0.85_f32 }, border),
+        Stroke::new(stroke_w, stroke_col),
         egui::StrokeKind::Inside,
     );
     if rect.width() > 26.0_f32 {
@@ -2905,11 +3231,11 @@ fn paint_ensemble_pulse_ribbon(
     let cy = rect.center().y;
     let mut x = rect.left() + pad_x;
 
-    // Left: animated status dot / vector pulse mark
+    // Left: animated / crisp vector status beacon mark
     let dot_c = egui::pos2(x + dot_zone * 0.5_f32, cy);
     if live_pulse {
-        let phase =
-            0.45_f32 + 0.55_f32 * (((ui.input(|i| i.time) * 3.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+        let phase = 0.45_f32
+            + 0.55_f32 * (((ui.input(|i| i.time) * 3.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
         painter.circle_filled(dot_c, 4.8_f32, ink.gamma_multiply(0.24_f32 * phase));
         painter.circle_filled(dot_c, 2.7_f32, ink);
     } else {
@@ -2918,7 +3244,7 @@ fn paint_ensemble_pulse_ribbon(
                 painter.circle_filled(dot_c, 3.0_f32, ink);
             }
             PulseMark::Half => {
-                painter.circle_stroke(dot_c, 3.0_f32, Stroke::new(1.05_f32, ink));
+                painter.circle_stroke(dot_c, 3.0_f32, Stroke::new(1.1_f32, ink));
                 painter.circle_filled(dot_c, 1.4_f32, ink);
             }
             PulseMark::Paused => {
@@ -2949,15 +3275,15 @@ fn paint_ensemble_pulse_ribbon(
     }
     x += dot_zone + dot_gap;
 
-    // Concise status count
     let ssz = status_galley.size();
     painter.galley(egui::pos2(x, cy - ssz.y * 0.5_f32), status_galley, ink);
     x += ssz.x;
 
-    // Center: proportional 28×6px Ensemble State Bar
+    // Center: proportional 28×6px multi-segment Ensemble State Bar in recessed `p.plinth` track
     if show_state_bar {
         x += bar_gap;
-        let track = egui::Rect::from_min_size(egui::pos2(x, cy - 3.0_f32), egui::vec2(bar_w, 6.0_f32));
+        let track =
+            egui::Rect::from_min_size(egui::pos2(x, cy - 3.0_f32), egui::vec2(bar_w, 6.0_f32));
         painter.rect_filled(track, egui::CornerRadius::same(3), p.plinth);
         painter.rect_stroke(
             track,
@@ -2973,12 +3299,12 @@ fn paint_ensemble_pulse_ribbon(
             .saturating_add(pulse.waiting)
             .saturating_add(pulse.paused);
         let idle_n = total_personas.saturating_sub(active_sum);
-        let segments: [(usize, Color32); 5] = [
-            (pulse.live, TEAL),
-            (pulse.ready, theme::GREEN),
-            (pulse.waiting, p.amber),
-            (pulse.paused, CORAL),
-            (idle_n, p.muted.gamma_multiply(0.55_f32)),
+        let segments: [(usize, Option<Color32>); 5] = [
+            (pulse.live, Some(p.teal)),
+            (pulse.ready, Some(p.green)),
+            (pulse.waiting, Some(p.amber)),
+            (pulse.paused, Some(p.coral)),
+            (idle_n, None),
         ];
         let mut sx = inner.left();
         let inner_w = inner.width().max(1.0_f32);
@@ -2993,10 +3319,9 @@ fn paint_ensemble_pulse_ribbon(
                 egui::pos2(sx, inner.top()),
                 egui::pos2(sx + seg_w, inner.bottom()),
             );
-            let seg_col = if seg_tone == p.muted.gamma_multiply(0.55_f32) {
-                p.muted.gamma_multiply(if dark { 0.42_f32 } else { 0.48_f32 })
-            } else {
-                p.ink_on(seg_tone, p.plinth)
+            let seg_col = match seg_tone {
+                Some(t) => p.ink_on(t, p.plinth),
+                None => p.muted.gamma_multiply(if dark { 0.42_f32 } else { 0.48_f32 }),
             };
             painter.rect_filled(seg_rect, egui::CornerRadius::same(1), seg_col);
             sx += seg_w;
@@ -3004,7 +3329,7 @@ fn paint_ensemble_pulse_ribbon(
         x += bar_w;
     }
 
-    // Right: hairline separator + live throughput / delta telemetry (viewport >= 1180px)
+    // Right: hairline separator + live Mind Stream throughput readout
     if let Some(mg) = metrics_galley {
         x += 7.0_f32;
         painter.line_segment(
@@ -3013,87 +3338,58 @@ fn paint_ensemble_pulse_ribbon(
         );
         x += 8.0_f32;
         let msz = mg.size();
-        let m_col = if live_n > 0 { ink } else { p.muted };
+        let m_col = if live_n > 0 {
+            ink
+        } else {
+            p.ink_on(p.muted, fill)
+        };
         painter.galley(egui::pos2(x, cy - msz.y * 0.5_f32), mg, m_col);
     }
 
-    let mut tip = format!(
-        "Ensemble Pulse · Live: {} ({} calls, {} tools) · Ready: {} · Waiting: {} · Paused: {} · Stopped: {}",
-        pulse.live, pulse.calls, pulse.tools, pulse.ready, pulse.waiting, pulse.paused, pulse.stopped
-    );
-    if delta_count > 0 {
-        tip.push_str(&format!(
-            "\nVisual changes: {delta_count} {}",
-            if delta_count == 1 { "revision" } else { "revisions" }
-        ));
-    }
-    if let Some(note) = tucked_tracker_note {
-        tip.push('\n');
-        tip.push_str(note);
-    }
-    tip.push_str(if open {
-        "\nClick to collapse Living Mind Stream dock"
-    } else {
-        "\nClick to open Living Mind Stream dock"
-    });
-
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
-}
-
-/// Sleek 26×26px Sun/Moon vector theme switcher button.
-fn paint_theme_icon_button(ui: &mut Ui, dark: bool, p: theme::Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0_f32, 26.0_f32), egui::Sense::click());
-    let tip = if dark {
-        "Switch to Paper Light"
-    } else {
-        "Switch to Graphite Dark"
-    };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    let hovered = resp.hovered() || resp.has_focus();
-    let fill = if hovered { p.hover } else { p.field };
-    let stroke = if resp.has_focus() {
-        Stroke::new(1.2_f32, p.accent)
-    } else if hovered {
-        Stroke::new(0.95_f32, p.border.lerp_to_gamma(p.accent, 0.45_f32))
-    } else {
-        Stroke::new(0.85_f32, p.border)
-    };
-    let fg = if hovered {
-        if dark { p.amber } else { p.text }
-    } else {
-        p.muted
-    };
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        egui::CornerRadius::same(8),
-        fill,
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    let c = rect.center();
-    if dark {
-        // Crisp vector Sun inviting Paper Light
-        painter.circle_stroke(c, 3.1_f32, Stroke::new(1.25_f32, fg));
-        for i in 0..8 {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-            let p0 = c + egui::vec2(a.cos() * 4.9_f32, a.sin() * 4.9_f32);
-            let p1 = c + egui::vec2(a.cos() * 6.8_f32, a.sin() * 6.8_f32);
-            painter.line_segment([p0, p1], Stroke::new(1.15_f32, fg));
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        let mut tip = format!(
+            "Ensemble Pulse · Live: {} ({} calls, {} tools) · Ready: {} · Waiting: {} · Paused: {} · Stopped: {}",
+            pulse.live, pulse.calls, pulse.tools, pulse.ready, pulse.waiting, pulse.paused, pulse.stopped
+        );
+        if syncing {
+            tip.push_str(&format!(
+                "\nHistory backfill: {} of {} events loaded",
+                number(hydration.loaded_events as u64),
+                number(hydration.total_events as u64),
+            ));
         }
-    } else {
-        // Crisp vector crescent Moon inviting Graphite Dark
-        let moon_c = c + egui::vec2(-0.5_f32, 0.2_f32);
-        painter.circle_filled(moon_c, 5.4_f32, fg);
-        painter.circle_filled(moon_c + egui::vec2(2.6_f32, -2.0_f32), 4.6_f32, fill);
+        if let Some(route) = active_route_summary(model) {
+            tip.push_str(&format!("\nRoute: {route}"));
+        }
+        if let Some(ts) = tucked_tracker {
+            if ts.active_quota_alert.is_some() {
+                tip.push_str(&format!(
+                    "\nLLM Tracker: Quota 429 · {} tokens",
+                    number(ts.total_tokens)
+                ));
+            } else if ts.has_data {
+                tip.push_str(&format!(
+                    "\nLLM Tracker: {} tokens · {} calls",
+                    number(ts.total_tokens),
+                    number(ts.calls)
+                ));
+            } else {
+                tip.push_str("\nLLM Tracker: 0 tokens logged");
+            }
+        }
+        tip.push_str(if open {
+            "\nClick to collapse Living Mind Stream dock"
+        } else {
+            "\nClick to open Living Mind Stream dock"
+        });
+        resp = resp.on_hover_text(tip);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
+    resp.clicked()
 }
 
+/// Glowing `● Local LLM` (green) or `● Google Colab` (blue) route pill when the workspace targets
+/// a local LLM or Google Colab CLI endpoint.
 fn paint_route_pill(
     ui: &mut Ui,
     route: &str,
@@ -3101,20 +3397,17 @@ fn paint_route_pill(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let is_colab = matches!(route, "Google Colab CLI" | "Google Colab");
-    let display_label = if is_colab { "Google Colab" } else { route };
-    let tone = if is_colab { p.blue } else { theme::GREEN };
+    let is_colab = is_colab_route(route);
+    let display_label = route_display_label(route);
+    let tone = if is_colab { p.blue } else { p.green };
     let galley = egui::WidgetText::from(
-        RichText::new(display_label)
-            .size(11.5_f32)
-            .strong()
-            .color(p.text),
+        design::semibold(display_label, 11.5_f32).color(Color32::PLACEHOLDER),
     )
     .into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
-        egui::TextStyle::Small,
+        egui::FontSelection::Default,
     );
     let gsz = galley.size();
     let dot_zone = 12.0_f32;
@@ -3132,63 +3425,202 @@ fn paint_route_pill(
     };
     let fill = p.panel.lerp_to_gamma(tone, mix);
     let ink = p.ink_on(tone, fill);
-    let border = ink.gamma_multiply(if hovered { 0.65_f32 } else { 0.42_f32 });
+    let border = if resp.has_focus() {
+        p.accent
+    } else {
+        ink.gamma_multiply(if hovered { 0.65_f32 } else { 0.42_f32 })
+    };
 
     let painter = ui.painter();
     painter.rect(
         rect,
         egui::CornerRadius::same(11),
         fill,
-        Stroke::new(if hovered { 1.0_f32 } else { 0.85_f32 }, border),
+        Stroke::new(
+            if resp.has_focus() {
+                1.15_f32
+            } else if hovered {
+                1.0_f32
+            } else {
+                0.85_f32
+            },
+            border,
+        ),
         egui::StrokeKind::Inside,
     );
     let cy = rect.center().y;
     let dot_c = egui::pos2(rect.left() + 10.0_f32, cy);
-    painter.circle_filled(dot_c, 4.2_f32, ink.gamma_multiply(0.22_f32));
-    painter.circle_filled(dot_c, 2.4_f32, ink);
+    painter.circle_filled(dot_c, 4.4_f32, ink.gamma_multiply(0.24_f32));
+    painter.circle_filled(dot_c, 2.5_f32, ink);
     painter.galley(
         egui::pos2(rect.left() + 7.5_f32 + dot_zone, cy - gsz.y * 0.5_f32),
         galley,
         ink,
     );
 
-    let local_model = {
-        let mut models: Vec<&str> = model
-            .personas
-            .iter()
-            .filter(|pr| pr.provider_route == route)
-            .map(|pr| pr.model.trim())
-            .filter(|m| !m.is_empty())
-            .collect();
-        models.sort_unstable();
-        models.dedup();
-        match models.as_slice() {
-            [only] => Some((*only).to_owned()),
-            [first, rest @ ..] => Some(format!("{first} (+{})", rest.len())),
-            [] => None,
-        }
-    };
-    let tip = match local_model {
-        Some(m) => {
-            format!("Connected to {display_label} ({m}) — click to open Connection Settings")
-        }
-        None => format!("Connected to {display_label} — click to open Connection Settings"),
-    };
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        let local_model = {
+            let mut models: Vec<&str> = model
+                .personas
+                .iter()
+                .filter(|pr| pr.provider_route == route)
+                .map(|pr| pr.model.trim())
+                .filter(|m| !m.is_empty())
+                .collect();
+            models.sort_unstable();
+            models.dedup();
+            match models.as_slice() {
+                [only] => Some((*only).to_owned()),
+                [first, rest @ ..] => Some(format!("{first} (+{})", rest.len())),
+                [] => None,
+            }
+        };
+        let tip = match local_model {
+            Some(m) => {
+                format!("Connected to {display_label} ({m}) — click to open Connection Settings")
+            }
+            None => format!("Connected to {display_label} — click to open Connection Settings"),
+        };
+        resp = resp.on_hover_text(tip);
+    }
+    resp.clicked()
 }
 
-fn paint_command_pill(
+#[allow(clippy::too_many_arguments)]
+fn paint_smart_transport(
+    ui: &mut Ui,
+    model: &StageModel,
+    busy: bool,
+    running: bool,
+    has_open_work: bool,
+    can_start_run: bool,
+    viewport_w: f32,
+    p: theme::Palette,
+    dark: bool,
+    actions: &mut Actions,
+) {
+    if ui.available_width() < 54.0_f32 {
+        return;
+    }
+    let pulse = &model.pulse;
+    if pulse.paused > 0 {
+        let scope = model
+            .needs
+            .iter()
+            .find(|n| n.kind == model::NeedKind::Paused && n.reference == "global")
+            .or_else(|| {
+                model
+                    .needs
+                    .iter()
+                    .find(|n| n.kind == model::NeedKind::Paused)
+            })
+            .map(|n| n.reference.clone())
+            .unwrap_or_else(|| "global".to_owned());
+        let mut resp = transport_button(ui, "Resume", p.coral, !busy, p, dark);
+        if resp.hovered() {
+            resp = resp.on_hover_text(format!("Re-enable scheduling for {scope}"));
+        }
+        if resp.clicked() {
+            actions.push(Action::Enable(scope));
+        }
+    } else if (pulse.runner || running) && (pulse.live > 0 || pulse.ready > 0) {
+        let label = if pulse.finishing {
+            "Finishing…"
+        } else {
+            "Pause"
+        };
+        if transport_button(
+            ui,
+            label,
+            if pulse.finishing { p.muted } else { p.coral },
+            !busy && !pulse.finishing,
+            p,
+            dark,
+        )
+        .on_hover_text("Pause scheduling. Calls already in flight settle.")
+        .clicked()
+        {
+            actions.push(Action::Pause);
+        }
+    } else if pulse.ready > 0 && has_open_work && can_start_run {
+        if transport_button(ui, "Run", p.teal, true, p, dark)
+            .on_hover_text("Start following the workspace")
+            .clicked()
+        {
+            actions.push(Action::Run);
+        }
+    } else if pulse.waiting > 0 || pulse.stopped > 0 {
+        let wake_lbl = if viewport_w < 1180.0_f32 || ui.available_width() < 120.0_f32 {
+            "Wake"
+        } else {
+            "Wake / Resume"
+        };
+        if transport_button(ui, wake_lbl, p.amber, !busy, p, dark)
+            .on_hover_text("Review waiting or stopped personas and request fresh decisions")
+            .clicked()
+        {
+            actions.push(Action::ResumeAll);
+        }
+    } else if has_open_work && can_start_run {
+        if transport_button(ui, "Run", p.teal, true, p, dark)
+            .on_hover_text("Start following the workspace")
+            .clicked()
+        {
+            actions.push(Action::Run);
+        }
+    }
+}
+
+/// Tactile Command Palette trigger with full untruncated `"Search or jump…"` hint
+/// and an inset `Ctrl+K` / `⌘K` keycap box (WCAG AA contrast even while loading).
+fn paint_command_trigger(
     ui: &mut Ui,
     shortcut: &str,
     viewport_w: f32,
+    avail_w: f32,
     ready: bool,
     disabled_tip: &str,
     p: theme::Palette,
 ) -> bool {
-    let tier_full = viewport_w >= 1360.0_f32;
-    let tier_med = !tier_full && viewport_w >= 1080.0_f32;
+    let key_pad = egui::vec2(5.0_f32, 2.0_f32);
+    let key_measure = egui::WidgetText::from(
+        design::mono_bold(shortcut, 10.0_f32).color(Color32::PLACEHOLDER),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let key_box_w = key_measure.size().x + key_pad.x * 2.0_f32;
+    let full_hint_w = egui::WidgetText::from(RichText::new("Search or jump…").size(12.0_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x;
+    let med_hint_w = egui::WidgetText::from(RichText::new("Jump…").size(12.0_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x;
+    let full_pill_w = (22.0_f32 + full_hint_w + 6.0_f32 + key_box_w + 6.0_f32)
+        .ceil()
+        .max(166.0_f32);
+    let med_pill_w = (22.0_f32 + med_hint_w + 6.0_f32 + key_box_w + 6.0_f32)
+        .ceil()
+        .max(118.0_f32);
+
+    let tier_full = viewport_w >= 1260.0_f32 && avail_w >= full_pill_w + 202.0_f32;
+    let tier_med = !tier_full && viewport_w >= 1000.0_f32 && avail_w >= med_pill_w + 84.0_f32;
     let compact_label = if cfg!(target_os = "macos") {
         "⌘K"
     } else {
@@ -3196,30 +3628,23 @@ fn paint_command_pill(
     };
     let compact_galley = (!tier_full && !tier_med).then(|| {
         egui::WidgetText::from(
-            RichText::new(compact_label)
-                .monospace()
-                .size(11.0_f32)
-                .strong(),
+            design::mono_bold(compact_label, 10.5_f32).color(Color32::PLACEHOLDER),
         )
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
             f32::INFINITY,
-            egui::TextStyle::Small,
+            egui::FontSelection::Default,
         )
     });
     let pill_w = if tier_full {
-        200.0_f32
+        full_pill_w
     } else if tier_med {
-        if cfg!(target_os = "macos") {
-            132.0_f32
-        } else {
-            146.0_f32
-        }
+        med_pill_w
     } else {
         compact_galley
             .as_ref()
-            .map_or(48.0_f32, |g| (g.size().x + 14.0_f32).ceil().max(48.0_f32))
+            .map_or(56.0_f32, |g| (g.size().x + 28.0_f32).ceil().max(56.0_f32))
     };
     let pill_h = 26.0_f32;
     let sense = if ready {
@@ -3234,14 +3659,23 @@ fn paint_command_pill(
     let hovered = ready && (resp.hovered() || resp.has_focus());
     let fill = if hovered { p.hover } else { p.field };
     let stroke = if ready && resp.has_focus() {
-        Stroke::new(1.25_f32, p.accent)
+        Stroke::new(1.2_f32, p.accent)
     } else if hovered {
-        Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.45_f32))
+        Stroke::new(0.95_f32, p.border.lerp_to_gamma(p.accent, 0.45_f32))
     } else {
-        Stroke::new(1.0_f32, p.border)
+        Stroke::new(0.85_f32, p.border)
     };
+    // Calibrated WCAG AA (>= 4.55:1) ink across both Graphite Dark and Paper Light,
+    // including disabled/loading states.
     let fg = if !ready {
-        p.muted.gamma_multiply(0.55_f32)
+        p.muted_subtle()
+    } else if hovered {
+        p.text
+    } else {
+        p.muted
+    };
+    let key_fg = if !ready {
+        p.muted_subtle()
     } else if hovered {
         p.text
     } else {
@@ -3250,50 +3684,47 @@ fn paint_command_pill(
     let painter = ui.painter();
     painter.rect(
         rect,
-        egui::CornerRadius::same(8),
+        egui::CornerRadius::same(7),
         fill,
         stroke,
         egui::StrokeKind::Inside,
     );
 
     if let Some(compact_g) = compact_galley {
-        // Ultra-compact platform-correct "⌘K" / "Ctrl+K" keycap pill for narrow widths (< 1080px)
+        let icon_sz = 11.0_f32;
         let sz = compact_g.size();
+        let total_w = icon_sz + 5.0_f32 + sz.x;
+        let start_x = rect.center().x - total_w * 0.5_f32;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(start_x + icon_sz * 0.5_f32, rect.center().y),
+            egui::Vec2::splat(icon_sz),
+        );
+        theme::paint_icon(painter, icon_rect, Icon::Search, fg);
         painter.galley(
-            egui::pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+            egui::pos2(start_x + icon_sz + 5.0_f32, rect.center().y - sz.y * 0.5_f32),
             compact_g,
-            fg,
+            key_fg,
         );
     } else {
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 13.0_f32, rect.center().y),
-            egui::Vec2::splat(12.5_f32),
+            egui::pos2(rect.left() + 12.0_f32, rect.center().y),
+            egui::Vec2::splat(12.0_f32),
         );
         theme::paint_icon(painter, icon_rect, Icon::Search, fg);
 
-        let key_galley = egui::WidgetText::from(
-            RichText::new(shortcut).monospace().size(10.0_f32).color(fg),
-        )
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Small,
-        );
-        let key_sz = key_galley.size();
-        let key_pad = egui::vec2(5.0_f32, 2.0_f32);
+        let key_sz = key_measure.size();
         let key_rect = egui::Rect::from_min_size(
             egui::pos2(
-                rect.right() - 5.0_f32 - key_sz.x - key_pad.x * 2.0_f32,
+                rect.right() - 5.0_f32 - key_box_w,
                 rect.center().y - (key_sz.y + key_pad.y * 2.0_f32) * 0.5_f32,
             ),
-            egui::vec2(key_sz.x + key_pad.x * 2.0_f32, key_sz.y + key_pad.y * 2.0_f32),
+            egui::vec2(key_box_w, key_sz.y + key_pad.y * 2.0_f32),
         );
         painter.rect(
             key_rect,
             egui::CornerRadius::same(4),
             p.panel,
-            Stroke::new(0.7_f32, p.hairline),
+            Stroke::new(0.75_f32, p.border),
             egui::StrokeKind::Inside,
         );
         painter.galley(
@@ -3301,13 +3732,17 @@ fn paint_command_pill(
                 key_rect.center().x - key_sz.x * 0.5_f32,
                 key_rect.center().y - key_sz.y * 0.5_f32,
             ),
-            key_galley,
-            fg,
+            key_measure,
+            key_fg,
         );
 
         let label_x = icon_rect.right() + 6.0_f32;
         let max_label_w = (key_rect.left() - label_x - 5.0_f32).max(16.0_f32);
-        let hint = if tier_full { "Jump or command…" } else { "Command…" };
+        let hint = if tier_full {
+            "Search or jump…"
+        } else {
+            "Jump…"
+        };
         let label_galley = egui::WidgetText::from(
             RichText::new(hint).size(12.0_f32).color(fg),
         )
@@ -3315,7 +3750,7 @@ fn paint_command_pill(
             ui,
             Some(egui::TextWrapMode::Truncate),
             max_label_w,
-            egui::TextStyle::Body,
+            egui::FontSelection::Default,
         );
         let lsz = label_galley.size();
         painter.galley(
@@ -3326,11 +3761,12 @@ fn paint_command_pill(
     }
 
     if ready {
-        resp = resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!(
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            resp = resp.on_hover_text(format!(
                 "Jump to a persona, work, outcome, delivery, or command ({shortcut})"
             ));
+        }
         resp.clicked()
     } else {
         resp.on_hover_text(disabled_tip);
@@ -3338,24 +3774,971 @@ fn paint_command_pill(
     }
 }
 
+/// Borderless focal Studio navigation: clean typographic room triggers on wide viewports,
+/// collapsing gracefully into a single calm `Studio` menu when narrow.
+fn paint_focal_studio_nav(
+    ui: &mut Ui,
+    model: &StageModel,
+    active_tool: Option<Tool>,
+    find_shortcut: &str,
+    p: theme::Palette,
+    actions: &mut Actions,
+) {
+    let needs_count = model.needs.len();
+    let needs_badge = (needs_count > 0).then(|| needs_count.to_string());
+    let work_active = matches!(
+        active_tool,
+        Some(Tool::Activity | Tool::Responsibilities | Tool::Agreements)
+    );
+    let chars_active = matches!(
+        active_tool,
+        Some(Tool::Profile | Tool::Character | Tool::Atlas)
+    );
+    let files_active = active_tool == Some(Tool::Artifacts);
+    let secondary_active = matches!(active_tool, Some(Tool::Delivery | Tool::Inbox));
+
+    if ui.available_width() >= 190.0_f32 {
+        ui.spacing_mut().item_spacing.x = 2.0_f32;
+        if paint_studio_nav_link(
+            ui,
+            "Work",
+            work_active,
+            "Activity board, responsibilities & agreements",
+            p,
+        ) {
+            actions.push(Action::OpenTool(Tool::Activity));
+        }
+        if paint_studio_nav_link(
+            ui,
+            "Characters",
+            chars_active,
+            "Character Atlas, Character Lab & persona profiles",
+            p,
+        ) {
+            actions.push(Action::OpenTool(Tool::Atlas));
+        }
+        if paint_studio_nav_link(
+            ui,
+            "Files",
+            files_active,
+            "Workspace files & artifacts",
+            p,
+        ) {
+            actions.push(Action::OpenTool(Tool::Artifacts));
+        }
+
+        // Calm borderless overflow trigger (`⋯`) for secondary spaces.
+        let popup_id = egui::Id::new("stage-top-studio-more");
+        let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(24.0_f32, 26.0_f32), egui::Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More Studio tools")
+        });
+        let hovered = resp.hovered() || resp.has_focus() || popup_open;
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(7),
+                Stroke::new(1.1_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let dot_fg = if secondary_active {
+            p.ink_on(p.accent, if hovered { p.hover } else { p.panel })
+        } else if hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        let c = rect.center();
+        for dx in [-4.5_f32, 0.0_f32, 4.5_f32] {
+            painter.circle_filled(egui::pos2(c.x + dx, c.y), 1.35_f32, dot_fg);
+        }
+        if needs_count > 0 {
+            painter.circle_filled(
+                egui::pos2(rect.right() - 5.0_f32, rect.top() + 5.5_f32),
+                2.2_f32,
+                p.ink_on(p.amber, p.panel),
+            );
+        }
+        let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !popup_open {
+            resp = resp.on_hover_text("More Studio rooms & tools");
+        }
+        egui::Popup::menu(&resp)
+            .id(popup_id)
+            .align(egui::RectAlign::BOTTOM_START)
+            .gap(5.0_f32)
+            .frame(top_menu_frame(ui, p))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(228.0_f32);
+                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                if paint_top_menu_item(
+                    ui,
+                    "Delivery desk",
+                    None,
+                    None,
+                    active_tool == Some(Tool::Delivery),
+                    None,
+                    p,
+                ) {
+                    actions.push(Action::OpenTool(Tool::Delivery));
+                    ui.close();
+                }
+                if paint_top_menu_item(
+                    ui,
+                    "Needs you",
+                    None,
+                    needs_badge.as_deref(),
+                    active_tool == Some(Tool::Inbox),
+                    Some(p.amber),
+                    p,
+                ) {
+                    actions.push(Action::OpenTool(Tool::Inbox));
+                    ui.close();
+                }
+                if paint_top_menu_item(ui, "Relationships", None, None, false, None, p) {
+                    actions.push(Action::OpenRelationships);
+                    ui.close();
+                }
+                if paint_top_menu_item(ui, "Command bench", None, None, false, None, p) {
+                    actions.push(Action::CommandBench);
+                    ui.close();
+                }
+                ui.add_space(2.0_f32);
+                design::divider_h(ui);
+                ui.add_space(2.0_f32);
+                if paint_top_menu_item(
+                    ui,
+                    "Find in workspace…",
+                    None,
+                    Some(find_shortcut),
+                    false,
+                    None,
+                    p,
+                ) {
+                    actions.push(Action::Find);
+                    ui.close();
+                }
+                if paint_top_menu_item(ui, "Operator desk…", None, None, false, None, p) {
+                    actions.push(Action::OperatorDesk);
+                    ui.close();
+                }
+            });
+    } else {
+        // Compact single borderless `Studio` menu trigger for narrow widths.
+        let popup_id = egui::Id::new("stage-top-studio-compact");
+        let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let any_space_active = work_active || chars_active || files_active || secondary_active;
+        let galley = egui::WidgetText::from(if any_space_active {
+            design::semibold("Studio", 12.0_f32).color(Color32::PLACEHOLDER)
+        } else {
+            design::medium("Studio", 12.0_f32).color(Color32::PLACEHOLDER)
+        })
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        let gsz = galley.size();
+        let pad_x = 8.0_f32;
+        let chev_sz = 8.5_f32;
+        let btn_w = (pad_x * 2.0_f32 + gsz.x + 4.0_f32 + chev_sz).ceil();
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(btn_w, 26.0_f32), egui::Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Studio navigation")
+        });
+        let hovered = resp.hovered() || resp.has_focus() || popup_open;
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(7),
+                Stroke::new(1.1_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let fg = if any_space_active {
+            p.ink_on(p.accent, if hovered { p.hover } else { p.panel })
+        } else if hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        let cy = rect.center().y;
+        painter.galley(
+            egui::pos2(rect.left() + pad_x, cy - gsz.y * 0.5_f32),
+            galley,
+            fg,
+        );
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - pad_x - chev_sz * 0.5_f32, cy + 0.5_f32),
+            egui::Vec2::splat(chev_sz),
+        );
+        theme::paint_icon(painter, chev_rect, Icon::ChevronDown, fg);
+        if needs_count > 0 {
+            painter.circle_filled(
+                egui::pos2(rect.right() - 4.0_f32, rect.top() + 5.0_f32),
+                2.2_f32,
+                p.ink_on(p.amber, p.panel),
+            );
+        }
+        let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !popup_open {
+            resp = resp.on_hover_text("Open Studio rooms & tools");
+        }
+        egui::Popup::menu(&resp)
+            .id(popup_id)
+            .align(egui::RectAlign::BOTTOM_START)
+            .gap(5.0_f32)
+            .frame(top_menu_frame(ui, p))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(232.0_f32);
+                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                ui.add_space(2.0_f32);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0_f32);
+                    ui.label(design::caption("Studio spaces", p.muted_subtle()));
+                });
+                if paint_top_menu_item(ui, "Work & activity", None, None, work_active, None, p) {
+                    actions.push(Action::OpenTool(Tool::Activity));
+                    ui.close();
+                }
+                if paint_top_menu_item(
+                    ui,
+                    "Characters & atlas",
+                    None,
+                    None,
+                    chars_active,
+                    None,
+                    p,
+                ) {
+                    actions.push(Action::OpenTool(Tool::Atlas));
+                    ui.close();
+                }
+                if paint_top_menu_item(ui, "Files & artifacts", None, None, files_active, None, p) {
+                    actions.push(Action::OpenTool(Tool::Artifacts));
+                    ui.close();
+                }
+                if paint_top_menu_item(
+                    ui,
+                    "Delivery desk",
+                    None,
+                    None,
+                    active_tool == Some(Tool::Delivery),
+                    None,
+                    p,
+                ) {
+                    actions.push(Action::OpenTool(Tool::Delivery));
+                    ui.close();
+                }
+                if paint_top_menu_item(
+                    ui,
+                    "Needs you",
+                    None,
+                    needs_badge.as_deref(),
+                    active_tool == Some(Tool::Inbox),
+                    Some(p.amber),
+                    p,
+                ) {
+                    actions.push(Action::OpenTool(Tool::Inbox));
+                    ui.close();
+                }
+                if paint_top_menu_item(ui, "Relationships", None, None, false, None, p) {
+                    actions.push(Action::OpenRelationships);
+                    ui.close();
+                }
+                ui.add_space(2.0_f32);
+                design::divider_h(ui);
+                ui.add_space(2.0_f32);
+                if paint_top_menu_item(ui, "Command bench", None, None, false, None, p) {
+                    actions.push(Action::CommandBench);
+                    ui.close();
+                }
+                if paint_top_menu_item(
+                    ui,
+                    "Find in workspace…",
+                    None,
+                    Some(find_shortcut),
+                    false,
+                    None,
+                    p,
+                ) {
+                    actions.push(Action::Find);
+                    ui.close();
+                }
+                if paint_top_menu_item(ui, "Operator desk…", None, None, false, None, p) {
+                    actions.push(Action::OperatorDesk);
+                    ui.close();
+                }
+            });
+    }
+}
+
+fn paint_studio_nav_link(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+    p: theme::Palette,
+) -> bool {
+    let galley = egui::WidgetText::from(if active {
+        design::semibold(label, 12.5_f32).color(Color32::PLACEHOLDER)
+    } else {
+        design::medium(label, 12.5_f32).color(Color32::PLACEHOLDER)
+    })
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let gsz = galley.size();
+    let pad_x = 6.5_f32;
+    let btn_w = (gsz.x + pad_x * 2.0_f32).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 26.0_f32), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hovered = resp.hovered() || resp.has_focus();
+    let bg = if hovered { p.hover } else { Color32::TRANSPARENT };
+    let fg = if active {
+        p.ink_on(p.accent, if hovered { p.hover } else { p.panel })
+    } else if hovered {
+        p.text
+    } else {
+        p.muted
+    };
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), bg);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(
+        egui::pos2(rect.left() + pad_x, rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        fg,
+    );
+    if active {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + pad_x, rect.bottom() - 1.5_f32),
+                egui::pos2(rect.right() - pad_x, rect.bottom() - 1.5_f32),
+            ],
+            Stroke::new(1.5_f32, fg),
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+/// Borderless-at-rest 26×26px top bar icon button (Settings, etc.) with lazy tooltip formatting.
+fn paint_topbar_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    a11y_label: &str,
+    tooltip_fn: impl FnOnce() -> String,
+    p: theme::Palette,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0_f32, 26.0_f32), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, a11y_label));
+    let hovered = resp.hovered() || resp.has_focus();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let fg = if hovered { p.text } else { p.muted };
+    theme::paint_icon(painter, rect.shrink(5.5_f32), icon, fg);
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        resp = resp.on_hover_text(tooltip_fn());
+    }
+    resp.clicked()
+}
+
+/// Borderless-at-rest 26×26px Sun/Moon vector theme switcher button.
+fn paint_theme_icon_button(ui: &mut Ui, dark: bool, p: theme::Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0_f32, 26.0_f32), egui::Sense::click());
+    let tip = if dark {
+        "Switch to Paper Light"
+    } else {
+        "Switch to Graphite Dark"
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    let hovered = resp.hovered() || resp.has_focus();
+    let surface_behind = if hovered { p.hover } else { p.panel };
+    let fg = if hovered {
+        if dark { p.amber } else { p.text }
+    } else {
+        p.muted
+    };
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(7), p.hover);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let c = rect.center();
+    if dark {
+        // Crisp vector Sun inviting Paper Light
+        painter.circle_stroke(c, 3.1_f32, Stroke::new(1.25_f32, fg));
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let p0 = c + egui::vec2(a.cos() * 4.9_f32, a.sin() * 4.9_f32);
+            let p1 = c + egui::vec2(a.cos() * 6.8_f32, a.sin() * 6.8_f32);
+            painter.line_segment([p0, p1], Stroke::new(1.15_f32, fg));
+        }
+    } else {
+        // Crisp vector crescent Moon inviting Graphite Dark
+        let moon_c = c + egui::vec2(-0.5_f32, 0.2_f32);
+        painter.circle_filled(moon_c, 5.4_f32, fg);
+        painter.circle_filled(
+            moon_c + egui::vec2(2.6_f32, -2.0_f32),
+            4.6_f32,
+            surface_behind,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Primary split CTA: crisp `13.5pt` SemiBold `+ Brief` (one-click new brief) seamlessly
+/// joined with a compact `▾` menu chevron (Persona, Conversation, optional Amend Brief).
+#[allow(clippy::too_many_arguments)]
+fn paint_new_menu_button(
+    ui: &mut Ui,
+    ready: bool,
+    has_open_work: bool,
+    viewport_w: f32,
+    disabled_tip: &str,
+    p: theme::Palette,
+    dark: bool,
+    actions: &mut Actions,
+) {
+    let popup_id = egui::Id::new("stage-top-new-menu");
+    let popup_open = ready && egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let compact = viewport_w < 860.0_f32;
+    let label_galley = (!compact).then(|| {
+        egui::WidgetText::from(design::semibold("Brief", 13.5_f32).color(Color32::PLACEHOLDER))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+    });
+    let chev_w = 20.0_f32;
+    let main_w = label_galley
+        .as_ref()
+        .map_or(28.0_f32, |g| (9.0_f32 + 10.5_f32 + 4.5_f32 + g.size().x + 8.0_f32).ceil());
+    let btn_w = if label_galley.is_some() {
+        main_w + chev_w
+    } else {
+        28.0_f32
+    };
+    let btn_h = 28.0_f32;
+    let sense = if ready {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+
+    let (base_fill, hover_fill, ink, rest_stroke) = if !ready {
+        let bg = if dark { p.field } else { p.header };
+        (bg, bg, p.muted_subtle(), Stroke::new(0.75_f32, p.hairline))
+    } else if dark {
+        (
+            Color32::from_rgb(235, 155, 111),
+            Color32::from_rgb(244, 170, 128),
+            Color32::from_rgb(35, 29, 26),
+            Stroke::NONE,
+        )
+    } else {
+        (
+            Color32::from_rgb(185, 83, 53),
+            Color32::from_rgb(166, 71, 43),
+            Color32::from_rgb(255, 253, 248),
+            Stroke::NONE,
+        )
+    };
+
+    let menu_trigger_resp = if let Some(g) = label_galley {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(btn_w, btn_h), egui::Sense::hover());
+        let split_x = rect.right() - chev_w;
+        let main_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom()));
+        let chev_rect = egui::Rect::from_min_max(egui::pos2(split_x, rect.top()), rect.max);
+
+        let mut main_resp =
+            ui.interact(main_rect, ui.id().with("stage-top-new-brief"), sense);
+        main_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, "New brief")
+        });
+        let mut chev_resp =
+            ui.interact(chev_rect, ui.id().with("stage-top-new-chevron"), sense);
+        chev_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, "More create actions")
+        });
+
+        let main_hov = ready && (main_resp.hovered() || main_resp.has_focus());
+        let chev_hov = ready && (chev_resp.hovered() || chev_resp.has_focus() || popup_open);
+        let any_focus = ready && (main_resp.has_focus() || chev_resp.has_focus());
+        let stroke = if any_focus {
+            Stroke::new(1.25_f32, p.text)
+        } else {
+            rest_stroke
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(7), base_fill);
+        if main_hov {
+            painter.rect_filled(
+                main_rect,
+                egui::CornerRadius {
+                    nw: 7,
+                    sw: 7,
+                    ne: 0,
+                    se: 0,
+                },
+                hover_fill,
+            );
+        }
+        if chev_hov {
+            painter.rect_filled(
+                chev_rect,
+                egui::CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: 7,
+                    se: 7,
+                },
+                hover_fill,
+            );
+        }
+        if stroke != Stroke::NONE {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(7),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        // Subtle vertical split hairline between `+ Brief` and `▾`
+        painter.line_segment(
+            [
+                egui::pos2(split_x, rect.top() + 5.0_f32),
+                egui::pos2(split_x, rect.bottom() - 5.0_f32),
+            ],
+            Stroke::new(0.75_f32, ink.gamma_multiply(0.28_f32)),
+        );
+
+        let cy = rect.center().y;
+        let plus_rect = egui::Rect::from_center_size(
+            egui::pos2(main_rect.left() + 14.0_f32, cy),
+            egui::Vec2::splat(10.5_f32),
+        );
+        theme::paint_icon(painter, plus_rect, Icon::Plus, ink);
+        let gsz = g.size();
+        painter.galley(
+            egui::pos2(plus_rect.right() + 4.5_f32, cy - gsz.y * 0.5_f32),
+            g,
+            ink,
+        );
+        let chev_icon_rect = egui::Rect::from_center_size(
+            egui::pos2(chev_rect.center().x, cy + 0.5_f32),
+            egui::Vec2::splat(8.5_f32),
+        );
+        theme::paint_icon(painter, chev_icon_rect, Icon::ChevronDown, ink);
+
+        if !ready {
+            main_resp.on_hover_text(disabled_tip);
+            chev_resp.on_hover_text(disabled_tip);
+            return;
+        }
+        main_resp = main_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Give the personas new work");
+        if main_resp.clicked() {
+            actions.push(Action::NewBrief);
+        }
+        chev_resp = chev_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !popup_open {
+            chev_resp = chev_resp.on_hover_text("New brief, persona, or conversation");
+        }
+        chev_resp
+    } else {
+        let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(btn_w, btn_h), sense);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, "New"));
+        let hovered = ready && (resp.hovered() || resp.has_focus() || popup_open);
+        let fill = if hovered { hover_fill } else { base_fill };
+        let stroke = if ready && resp.has_focus() {
+            Stroke::new(1.25_f32, p.text)
+        } else {
+            rest_stroke
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(7),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let plus_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(11.5_f32));
+        theme::paint_icon(painter, plus_rect, Icon::Plus, ink);
+
+        if !ready {
+            resp.on_hover_text(disabled_tip);
+            return;
+        }
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !popup_open {
+            resp = resp.on_hover_text("Create a new brief, persona, or conversation");
+        }
+        resp
+    };
+
+    egui::Popup::menu(&menu_trigger_resp)
+        .id(popup_id)
+        .align(egui::RectAlign::BOTTOM_END)
+        .gap(5.0_f32)
+        .frame(top_menu_frame(ui, p))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(232.0_f32);
+            ui.spacing_mut().item_spacing.y = 2.0_f32;
+            if paint_top_menu_item(
+                ui,
+                "New brief",
+                Some("Give the personas new work"),
+                None,
+                false,
+                None,
+                p,
+            ) {
+                actions.push(Action::NewBrief);
+                ui.close();
+            }
+            if paint_top_menu_item(
+                ui,
+                "New persona",
+                Some("Add a persona to the ensemble"),
+                None,
+                false,
+                None,
+                p,
+            ) {
+                actions.push(Action::NewPersona);
+                ui.close();
+            }
+            if paint_top_menu_item(
+                ui,
+                "New conversation",
+                Some("Open a shared social room"),
+                None,
+                false,
+                None,
+                p,
+            ) {
+                actions.push(Action::NewConversation);
+                ui.close();
+            }
+            if has_open_work {
+                ui.add_space(2.0_f32);
+                design::divider_h(ui);
+                ui.add_space(2.0_f32);
+                if paint_top_menu_item(
+                    ui,
+                    "Amend active brief",
+                    Some("Revise the current work brief"),
+                    None,
+                    false,
+                    None,
+                    p,
+                ) {
+                    actions.push(Action::AmendBrief);
+                    ui.close();
+                }
+            }
+        });
+}
+
+fn top_menu_frame(ui: &Ui, p: theme::Palette) -> egui::Frame {
+    egui::Frame::popup(ui.style())
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(6))
+        .shadow(p.elevated_shadow())
+}
+
+fn paint_top_menu_item(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: Option<&str>,
+    active: bool,
+    trailing_accent: Option<Color32>,
+    p: theme::Palette,
+) -> bool {
+    let row_w = ui.available_width().max(196.0_f32);
+    let row_h = if subtitle.is_some() { 38.0_f32 } else { 28.0_f32 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    let hovered = resp.hovered() || resp.has_focus();
+    let bg = if hovered {
+        p.hover
+    } else if active {
+        p.wash(p.accent)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let effective_bg = if bg == Color32::TRANSPARENT {
+        p.panel
+    } else {
+        bg
+    };
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, egui::CornerRadius::same(6), bg);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let pad_x = 9.0_f32;
+    let mut right_edge = rect.right() - pad_x;
+    if let Some(tag) = trailing.filter(|s| !s.is_empty()) {
+        let tag_col = trailing_accent
+            .map(|c| p.ink_on(c, effective_bg))
+            .unwrap_or_else(|| {
+                if hovered || active {
+                    p.ink_on(p.muted, effective_bg)
+                } else {
+                    p.muted_subtle()
+                }
+            });
+        let tag_g = egui::WidgetText::from(design::mono_bold(tag, 10.5_f32).color(tag_col))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            );
+        let tsz = tag_g.size();
+        let ty = if subtitle.is_some() {
+            rect.top() + 7.0_f32
+        } else {
+            rect.center().y - tsz.y * 0.5_f32
+        };
+        painter.galley(egui::pos2(right_edge - tsz.x, ty), tag_g, tag_col);
+        right_edge -= tsz.x + 8.0_f32;
+    }
+    let text_w = (right_edge - (rect.left() + pad_x)).max(24.0_f32);
+    let title_col = if active {
+        p.ink_on(p.accent, effective_bg)
+    } else {
+        p.text
+    };
+    let title_rt = if active {
+        design::semibold(title, 12.5_f32).color(title_col)
+    } else {
+        design::medium(title, 12.5_f32).color(title_col)
+    };
+    let title_g = egui::WidgetText::from(title_rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        text_w,
+        egui::FontSelection::Default,
+    );
+    let tsz = title_g.size();
+    if let Some(sub) = subtitle {
+        painter.galley(
+            egui::pos2(rect.left() + pad_x, rect.top() + 5.0_f32),
+            title_g,
+            title_col,
+        );
+        let sub_col = if hovered || active {
+            p.ink_on(p.muted, effective_bg)
+        } else {
+            p.muted_subtle()
+        };
+        let sub_g = egui::WidgetText::from(RichText::new(sub).size(11.0_f32).color(sub_col))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                (rect.width() - pad_x * 2.0_f32).max(24.0_f32),
+                egui::FontSelection::Default,
+            );
+        painter.galley(
+            egui::pos2(rect.left() + pad_x, rect.top() + 5.0_f32 + tsz.y + 1.0_f32),
+            sub_g,
+            sub_col,
+        );
+    } else {
+        painter.galley(
+            egui::pos2(rect.left() + pad_x, rect.center().y - tsz.y * 0.5_f32),
+            title_g,
+            title_col,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// Calm borderless-at-rest vector close (`×`) button used by tool sheet and alert chrome.
+fn paint_close_icon_button(ui: &mut Ui, size: f32, tooltip: &str, p: theme::Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    let hovered = resp.hovered() || resp.has_focus();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(6), p.hover);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let fg = if hovered { p.text } else { p.muted };
+    let inset = (size * 0.25_f32).clamp(4.5_f32, 6.5_f32);
+    theme::paint_icon(painter, rect.shrink(inset), Icon::Close, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+/// Calm family section tab in the tool sheet header (real SemiBold active / Medium inactive,
+/// borderless at rest when inactive).
+fn paint_sheet_family_tab(
+    ui: &mut Ui,
+    label: &str,
+    is_active: bool,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let galley = egui::WidgetText::from(if is_active {
+        design::semibold(label, 12.0_f32).color(Color32::PLACEHOLDER)
+    } else {
+        design::medium(label, 12.0_f32).color(Color32::PLACEHOLDER)
+    })
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let gsz = galley.size();
+    let pad_x = 9.0_f32;
+    let tab_w = (gsz.x + pad_x * 2.0_f32).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(tab_w, 26.0_f32), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_active, label));
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fill, ink, stroke) = if is_active {
+        let mix = if hovered {
+            if dark { 0.24_f32 } else { 0.15_f32 }
+        } else if dark {
+            0.20_f32
+        } else {
+            0.12_f32
+        };
+        let bg = p.panel.lerp_to_gamma(tone, mix);
+        let fg = p.ink_on(tone, bg);
+        (bg, fg, Stroke::new(0.9_f32, p.border_for(tone)))
+    } else if hovered {
+        (p.hover, p.text, Stroke::NONE)
+    } else {
+        (Color32::TRANSPARENT, p.muted, Stroke::NONE)
+    };
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(7),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(7),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(
+        egui::pos2(rect.left() + pad_x, rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 fn sheet_maximize_button(ui: &mut Ui, maximized: bool, size: f32, p: theme::Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
-    let hovered = resp.hovered() || resp.has_focus();
-    let fill = if hovered { p.hover } else { p.field };
-    let border = if resp.has_focus() {
-        Stroke::new(1.1_f32, p.accent)
+    let tip = if maximized {
+        "Restore sheet size"
     } else {
-        Stroke::new(0.85_f32, p.border)
+        "Maximize sheet"
     };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    let hovered = resp.hovered() || resp.has_focus();
+    let mask_fill = if hovered { p.hover } else { p.header };
     let fg = if hovered { p.text } else { p.muted };
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        egui::CornerRadius::same(6),
-        fill,
-        border,
-        egui::StrokeKind::Inside,
-    );
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(6), p.hover);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.1_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     let c = rect.center();
     if maximized {
         // Restore: overlapping twin window squares.
@@ -3370,10 +4753,10 @@ fn sheet_maximize_button(ui: &mut Ui, maximized: bool, size: f32, p: theme::Pale
         painter.rect_stroke(
             back,
             egui::CornerRadius::same(1),
-            Stroke::new(1.15_f32, fg.gamma_multiply(0.80_f32)),
+            Stroke::new(1.15_f32, p.muted_subtle()),
             egui::StrokeKind::Inside,
         );
-        painter.rect_filled(front, egui::CornerRadius::same(1), fill);
+        painter.rect_filled(front, egui::CornerRadius::same(1), mask_fill);
         painter.rect_stroke(
             front,
             egui::CornerRadius::same(1),
@@ -3398,11 +4781,7 @@ fn sheet_maximize_button(ui: &mut Ui, maximized: bool, size: f32, p: theme::Pale
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if maximized {
-            "Restore sheet size"
-        } else {
-            "Maximize sheet"
-        })
+        .on_hover_text(tip)
         .clicked()
 }
 
@@ -3422,7 +4801,7 @@ pub(super) fn paint_return_pill(
     let resp = ui
         .scope(|ui| {
             ui.visuals_mut().hyperlink_color = ink;
-            ui.style_mut().override_font_id = Some(FontId::proportional(11.5_f32));
+            ui.style_mut().override_font_id = Some(FontId::new(11.5_f32, theme::font_medium()));
             render(ui);
         })
         .response;
@@ -3436,7 +4815,7 @@ pub(super) fn paint_return_pill(
                 egui::epaint::RectShape::stroke(
                     pill,
                     egui::CornerRadius::same(10),
-                    Stroke::new(0.8_f32, ink.gamma_multiply(0.45_f32)),
+                    Stroke::new(0.75_f32, p.border_for(p.accent)),
                     egui::StrokeKind::Inside,
                 )
                 .into(),
@@ -3449,36 +4828,103 @@ pub(super) fn paint_return_pill(
     }
 }
 
-fn transport_button(label: &str, tone: Color32, p: theme::Palette, dark: bool) -> egui::Button<'_> {
-    let neutral = tone == p.muted;
-    let fill = if neutral {
-        p.field
-    } else {
-        p.panel.lerp_to_gamma(tone, if dark { 0.16_f32 } else { 0.11_f32 })
-    };
-    let ink = if neutral { p.muted } else { p.ink_on(tone, fill) };
-    let border = if neutral {
-        p.border
-    } else {
-        p.ink(tone).gamma_multiply(0.50_f32)
-    };
-    egui::Button::new(RichText::new(label).size(12.0_f32).strong().color(ink))
-        .fill(fill)
-        .stroke(Stroke::new(0.9_f32, border))
-        .corner_radius(7)
-        .min_size(egui::vec2(0.0_f32, 24.0_f32))
-        .wrap_mode(egui::TextWrapMode::Extend)
+fn transport_button(
+    ui: &mut Ui,
+    label: &str,
+    tone: Color32,
+    enabled: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        if !ui.is_enabled() {
+            let fill = if dark { p.field } else { p.header };
+            let stroke = Stroke::new(0.75_f32, p.hairline);
+            let ink = p.muted_subtle();
+            return ui
+                .scope(|ui| {
+                    // Keep interaction/AccessKit disabled while painting the calibrated neutral
+                    // disabled surface at full opacity so ink stays >= 4.55:1 on Paper Light
+                    // and Graphite Dark instead of washing out under `disabled_alpha`.
+                    if ui.is_visible() {
+                        ui.set_opacity(1.0_f32);
+                    }
+                    let w = &mut ui.visuals_mut().widgets;
+                    for widget in [
+                        &mut w.noninteractive,
+                        &mut w.inactive,
+                        &mut w.hovered,
+                        &mut w.active,
+                    ] {
+                        widget.weak_bg_fill = fill;
+                        widget.bg_fill = fill;
+                        widget.bg_stroke = stroke;
+                        widget.fg_stroke = Stroke::new(1.0_f32, ink);
+                    }
+                    ui.add(
+                        egui::Button::new(design::medium(label, 12.0_f32).color(ink))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(7)
+                            .min_size(egui::vec2(0.0_f32, 24.0_f32))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                })
+                .inner;
+        }
+        let neutral = tone == p.muted;
+        let fill = if neutral {
+            p.field
+        } else {
+            p.panel
+                .lerp_to_gamma(tone, if dark { 0.16_f32 } else { 0.11_f32 })
+        };
+        let ink = if neutral { p.muted } else { p.ink_on(tone, fill) };
+        let border = if neutral {
+            p.border
+        } else {
+            p.ink(tone).gamma_multiply(0.50_f32)
+        };
+        let text = if neutral {
+            design::medium(label, 12.0_f32).color(ink)
+        } else {
+            design::semibold(label, 12.0_f32).color(ink)
+        };
+        ui.add(
+            egui::Button::new(text)
+                .fill(fill)
+                .stroke(Stroke::new(0.9_f32, border))
+                .corner_radius(7)
+                .min_size(egui::vec2(0.0_f32, 24.0_f32))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 /// Small rounded, clickable pill used by every region for nodes and states.
 pub(crate) fn chip(ui: &mut Ui, text: &str, tone: Color32, selected: bool) -> egui::Response {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let fill = if selected { p.selection } else { p.panel.lerp_to_gamma(tone, if dark { 0.10_f32 } else { 0.07_f32 }) };
+    let fill = if selected {
+        p.selection
+    } else {
+        p.panel
+            .lerp_to_gamma(tone, if dark { 0.10_f32 } else { 0.07_f32 })
+    };
     let ink = p.ink_on(tone, fill);
-    let button = egui::Button::new(RichText::new(text).size(12.0_f32).color(if selected { p.text } else { ink }))
+    let label = if selected {
+        design::semibold(text, 12.0_f32).color(p.text)
+    } else {
+        design::medium(text, 12.0_f32).color(ink)
+    };
+    let button = egui::Button::new(label)
         .fill(fill)
-        .stroke(Stroke::new(if selected { 1.4_f32 } else { 0.8_f32 }, ink.gamma_multiply(if selected { 0.9 } else { 0.45 })))
+        .stroke(Stroke::new(
+            if selected { 1.4_f32 } else { 0.8_f32 },
+            ink.gamma_multiply(if selected { 0.9 } else { 0.45 }),
+        ))
         .corner_radius(10)
         .wrap_mode(egui::TextWrapMode::Truncate);
     ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand)

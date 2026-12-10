@@ -88,12 +88,12 @@ const HARDWARE_CHOICES: [HardwareChoice; 9] = [
     HardwareChoice {
         accelerator: ColabAccelerator::TpuV5e1,
         high_mem: false,
-        label: "TPU v5e1 (16G)",
+        label: "TPU v5e-1 (16G)",
     },
     HardwareChoice {
         accelerator: ColabAccelerator::TpuV6e1,
         high_mem: false,
-        label: "TPU v6e1 (32G)",
+        label: "TPU v6e-1 (31G)",
     },
     HardwareChoice {
         accelerator: ColabAccelerator::Cpu,
@@ -205,6 +205,8 @@ pub struct ColabPanel {
     user_edited: bool,
     auth_seq: u64,
     probe_seq: u64,
+    in_flight_probe: bool,
+    pending_probe: bool,
     login_seq: u64,
 
     cancel: Arc<AtomicBool>,
@@ -279,6 +281,8 @@ impl ColabPanel {
             user_edited: false,
             auth_seq: 0,
             probe_seq: 0,
+            in_flight_probe: false,
+            pending_probe: false,
             login_seq: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
@@ -562,6 +566,79 @@ impl ColabPanel {
 
     pub fn auth_probed(&self) -> bool {
         self.auth_status.is_some()
+    }
+
+    /// True while initial hydration or an auth / loopback-bridge probe is still
+    /// in-flight (or queued to run), preventing premature Start clicks before
+    /// auth and active session discovery resolve.
+    pub fn is_probing(&self) -> bool {
+        !self.hydrate_started
+            || self.busy_auth
+            || self.auth_needs_refresh
+            || self.auth_status.is_none()
+            || self.in_flight_probe
+            || self.pending_probe
+            || !self.probed_once
+    }
+
+    fn active_managed_state(&self) -> Option<&ManagedColabState> {
+        self.server_status
+            .as_ref()
+            .filter(|st| st.healthy)
+            .and_then(|st| st.managed_state.as_ref())
+            .or_else(|| {
+                self.cached_live_state
+                    .as_ref()
+                    .filter(|_| self.server_status.as_ref().is_none_or(|st| st.healthy))
+            })
+    }
+
+    /// Resolve the effective hourly Compute Unit burn rate `(cu_per_hour, is_live)`
+    /// for `(accelerator, high_mem)`, preferring the live observed burn rate for an
+    /// active matching Colab session over the static reference rate.
+    fn effective_cu_rate_per_hour(
+        &self,
+        accelerator: ColabAccelerator,
+        high_mem: bool,
+    ) -> (f64, bool) {
+        let eff_high_mem = high_mem && accelerator.supports_high_mem();
+        let active_ms = self.active_managed_state();
+        let ms_matches = active_ms
+            .is_some_and(|ms| ms.accelerator == accelerator && ms.high_mem == eff_high_mem);
+        let single_session_matches = self.sessions.len() == 1
+            && parse_session_accelerator(&self.sessions[0])
+                .is_some_and(|(a, hm)| a == accelerator && hm == eff_high_mem);
+
+        if ms_matches || single_session_matches {
+            if let Some(usage) = self.usage_info.as_ref() {
+                if usage.active_assignments <= 1
+                    && usage.consumption_rate_hourly.is_finite()
+                    && usage.consumption_rate_hourly > 0.0
+                {
+                    return (usage.consumption_rate_hourly, true);
+                }
+            }
+            if let Some(ms) = active_ms.filter(|_| ms_matches) {
+                if ms.cu_rate_is_live {
+                    if let Some(rate) = ms.cu_rate_hourly.filter(|r| r.is_finite() && *r > 0.0) {
+                        return (rate, true);
+                    }
+                }
+            }
+        }
+        (accelerator.ref_cu_per_hour(eff_high_mem), false)
+    }
+
+    fn observed_vram_gb_for(
+        &self,
+        accelerator: ColabAccelerator,
+        high_mem: bool,
+    ) -> Option<f64> {
+        let eff_high_mem = high_mem && accelerator.supports_high_mem();
+        self.active_managed_state()
+            .filter(|ms| ms.accelerator == accelerator && ms.high_mem == eff_high_mem)
+            .and_then(|ms| ms.remote_vram_gb)
+            .filter(|v| v.is_finite() && *v > 0.5)
     }
 
     pub fn cli_missing(&self) -> bool {
@@ -1303,6 +1380,8 @@ impl ColabPanel {
         }
         self.hydrate_started = true;
         self.probed_once = true;
+        self.in_flight_probe = true;
+        self.pending_probe = false;
         self.busy_auth = true;
         self.probe_seq = self.probe_seq.wrapping_add(1);
         self.auth_seq = self.auth_seq.wrapping_add(1);
@@ -1399,6 +1478,12 @@ impl ColabPanel {
     pub fn trigger_probe(&mut self, ctx: &egui::Context) {
         self.probed_once = true;
         self.probe_seq = self.probe_seq.wrapping_add(1);
+        if self.in_flight_probe {
+            self.pending_probe = true;
+            return;
+        }
+        self.in_flight_probe = true;
+        self.pending_probe = false;
         let seq = self.probe_seq;
         let endpoint = self.endpoint_base.clone();
         let tx = self.tx.clone();
@@ -1583,6 +1668,9 @@ impl ColabPanel {
     }
 
     fn trigger_hf_search(&mut self, ctx: &egui::Context) {
+        if self.busy_searching {
+            return;
+        }
         let query = self.search_query.trim().to_owned();
         if query.is_empty() {
             return;
@@ -1846,6 +1934,7 @@ impl ColabPanel {
                     status,
                     live_state,
                 } => {
+                    self.in_flight_probe = false;
                     if auth_seq == self.auth_seq {
                         self.busy_auth = false;
                         self.auth_status = Some(auth);
@@ -1930,6 +2019,7 @@ impl ColabPanel {
                     status,
                     live_state,
                 } => {
+                    self.in_flight_probe = false;
                     if seq != self.probe_seq {
                         continue;
                     }
@@ -2223,6 +2313,9 @@ impl ColabPanel {
                 }
             }
         }
+        if !self.in_flight_probe && std::mem::take(&mut self.pending_probe) {
+            self.trigger_probe(ctx);
+        }
         selection_changed
     }
 
@@ -2279,10 +2372,7 @@ impl ColabPanel {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                             ui.label(
-                                RichText::new("Google Colab CLI")
-                                    .size(13.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold("Google Colab CLI", 13.0_f32).color(p.text),
                             );
                             match &self.auth_status {
                                 Some(ColabAuthStatus::SignedIn { email, .. }) => {
@@ -2320,13 +2410,48 @@ impl ColabPanel {
                                 } else {
                                     p.teal
                                 };
-                                design::pill_tag(ui, &cu_text, cu_tone, true, false).on_hover_text(
-                                    format!(
-                                        "Live Google Colab Compute Units balance: {:.2} CU\nCurrent burn rate: {:.2} CU/hr\nActive Colab assignments: {}",
-                                        usage.balance_compute_units,
-                                        usage.consumption_rate_hourly,
-                                        usage.active_assignments
-                                    ),
+                                let bal = usage.balance_compute_units;
+                                let rate = usage.consumption_rate_hourly;
+                                let active_n = usage.active_assignments;
+                                design::pill_tag(ui, &cu_text, cu_tone, true, false).on_hover_ui(
+                                    move |ui| {
+                                        let tp = theme::palette(ui);
+                                        ui.set_max_width(300.0_f32);
+                                        ui.label(
+                                            design::semibold(
+                                                "Google Colab Compute Units",
+                                                12.0_f32,
+                                            )
+                                            .color(tp.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Live balance: {bal:.2} CU · Burn rate: {rate:.2} CU/hr"
+                                            ))
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(tp.muted),
+                                        );
+                                        if rate > 0.01 && bal > 0.0 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Est. remaining at current burn: ~{:.1} hr",
+                                                    bal / rate
+                                                ))
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(tp.muted),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Active Colab assignments: {active_n}"
+                                            ))
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(tp.muted),
+                                        );
+                                    },
                                 );
                             }
                             if self.busy_auth || self.busy_installing || self.busy_login_start {
@@ -2593,18 +2718,26 @@ impl ColabPanel {
                             | ColabAccelerator::H100
                     );
                 if let Some(usage) = &self.usage_info {
-                    let accel_cu_hr = self.accelerator.ref_cu_per_hour(self.high_mem);
+                    let (accel_cu_hr, accel_cu_live) =
+                        self.effective_cu_rate_per_hour(self.accelerator, self.high_mem);
+                    let accel_rate_lbl = format_cu_rate_label(accel_cu_hr, accel_cu_live);
                     let low_cu_threshold = 2.0_f64.max(accel_cu_hr * 0.5);
                     if self.is_signed_in()
                         && is_paid_accel
                         && usage.balance_compute_units < low_cu_threshold
                     {
                         ui.add_space(7.0_f32);
-                        egui::Frame::new()
-                            .fill(p.wash(p.coral))
+                        let low_cu_fill = p.wash(p.coral);
+                        let low_cu_resp = egui::Frame::new()
+                            .fill(low_cu_fill)
                             .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
                             .corner_radius(7)
-                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .inner_margin(egui::Margin {
+                                left: 13,
+                                right: 10,
+                                top: 7,
+                                bottom: 7,
+                            })
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
@@ -2613,10 +2746,9 @@ impl ColabPanel {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
-                                                "Remaining Colab balance is {:.2} CU ({} uses ~{:.2} CU/hr). Add Compute Units or switch to T4 / CPU.",
+                                                "Remaining Colab balance is {:.2} CU ({} uses {accel_rate_lbl}). Add Compute Units or switch to T4 / CPU.",
                                                 usage.balance_compute_units,
                                                 self.accelerator.short_label(self.high_mem),
-                                                accel_cu_hr
                                             ))
                                             .size(11.0_f32)
                                             .color(p.text),
@@ -2651,7 +2783,13 @@ impl ColabPanel {
                                         low_cu_switch_cpu = true;
                                     }
                                 });
-                            });
+                            })
+                            .response;
+                        paint_left_accent_spine(
+                            ui,
+                            low_cu_resp.rect,
+                            p.ink_on(p.coral, low_cu_fill),
+                        );
                     }
                 }
 
@@ -2667,6 +2805,7 @@ impl ColabPanel {
                     &self.endpoint_base,
                     self.busy_starting,
                     self.busy_stopping,
+                    self.auto_stop_on_exit,
                     can_edit,
                     p,
                 ) {
@@ -2734,21 +2873,28 @@ impl ColabPanel {
                 let mut keyring_copy_adc = false;
                 let mut keyring_retry = false;
                 ui.add_space(7.0_f32);
-                egui::Frame::new()
-                    .fill(p.wash(p.coral))
+                let kr_fill = p.wash(p.coral);
+                let kr_resp = egui::Frame::new()
+                    .fill(kr_fill)
                     .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
                     .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(11, 9))
+                    .inner_margin(egui::Margin {
+                        left: 13,
+                        right: 11,
+                        top: 9,
+                        bottom: 9,
+                    })
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                             design::pill_tag(ui, "ACTION REQUIRED", p.coral, true, true);
                             ui.label(
-                                RichText::new("OS keyring is locked — unlock or switch to ADC")
-                                    .size(12.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(
+                                    "OS keyring is locked — unlock or switch to ADC",
+                                    12.5_f32,
+                                )
+                                .color(p.text),
                             );
                         });
                         ui.add_space(3.0_f32);
@@ -2794,7 +2940,9 @@ impl ColabPanel {
                                 keyring_retry = true;
                             }
                         });
-                    });
+                    })
+                    .response;
+                paint_left_accent_spine(ui, kr_resp.rect, p.ink_on(p.coral, kr_fill));
                 if keyring_switch_adc {
                     self.auth_mode = ColabAuthMode::Adc;
                     self.cancel_login();
@@ -2870,11 +3018,17 @@ impl ColabPanel {
         if !orphan_sessions.is_empty() {
             let mut adopt_target: Option<(ColabAccelerator, bool)> = None;
             ui.add_space(7.0_f32);
-            egui::Frame::new()
-                .fill(p.wash(p.amber))
+            let orphan_fill = p.wash(p.amber);
+            let orphan_resp = egui::Frame::new()
+                .fill(orphan_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
                 .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(11, 8))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 11,
+                    top: 8,
+                    bottom: 8,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     for (idx, orphan) in orphan_sessions.iter().enumerate() {
@@ -2919,17 +3073,30 @@ impl ColabPanel {
                                     .wrap(),
                                 );
                                 if let Some((accel, high_mem)) = parsed {
-                                    let adopt_enabled =
-                                        can_edit && self.is_signed_in() && endpoint_ok;
+                                    let adopt_enabled = can_edit
+                                        && !self.is_probing()
+                                        && self.is_signed_in()
+                                        && endpoint_ok;
                                     if ui
                                         .add_enabled_ui(adopt_enabled, |ui| {
                                             theme::tinted_btn(ui, "Adopt & Use", p.blue)
                                         })
                                         .inner
-                                        .on_hover_text(format!(
-                                            "Switch hardware to {} and adopt this active Colab runtime.",
-                                            accel.short_label(high_mem)
-                                        ))
+                                        .on_hover_ui(move |ui| {
+                                            let tp = theme::palette(ui);
+                                            ui.set_max_width(280.0_f32);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Switch hardware to {} and adopt this active Colab runtime.",
+                                                        accel.short_label(high_mem)
+                                                    ))
+                                                    .size(12.0_f32)
+                                                    .color(tp.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        })
                                         .clicked()
                                     {
                                         adopt_target = Some((accel, high_mem));
@@ -2948,7 +3115,9 @@ impl ColabPanel {
                             });
                         });
                     }
-                });
+                })
+                .response;
+            paint_left_accent_spine(ui, orphan_resp.rect, p.ink_on(p.amber, orphan_fill));
             if let Some((accel, high_mem)) = adopt_target {
                 self.error = None;
                 self.on_accelerator_changed(accel, high_mem);
@@ -2995,18 +3164,23 @@ impl ColabPanel {
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let selected_obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                     ui.label(design::caption("Colab Hardware Accelerator", p.muted));
-                    let mem_gb = self.accelerator.accelerator_memory_gb(self.high_mem);
                     let ram_gb = self.accelerator.system_ram_gb(self.high_mem);
-                    let cu_hr = self.accelerator.ref_cu_per_hour(self.high_mem);
-                    let mem_note = if self.accelerator.is_tpu() {
-                        format!("{mem_gb:.0} GB HBM · {ram_gb:.0} GB RAM · ~{cu_hr:.2} CU/hr")
-                    } else if self.accelerator.is_gpu() {
-                        format!("{mem_gb:.0} GB VRAM · {ram_gb:.0} GB RAM · ~{cu_hr:.2} CU/hr")
+                    let (cu_hr, cu_is_live) =
+                        self.effective_cu_rate_per_hour(self.accelerator, self.high_mem);
+                    let rate_str = format_cu_rate_label(cu_hr, cu_is_live);
+                    let mem_summary = colab_accel_memory_summary(
+                        self.accelerator,
+                        self.high_mem,
+                        selected_obs_vram,
+                    );
+                    let mem_note = if mem_summary.is_empty() {
+                        format!("{} GB RAM · {rate_str}", fmt_gb(ram_gb))
                     } else {
-                        format!("{ram_gb:.0} GB RAM · ~{cu_hr:.2} CU/hr")
+                        format!("{mem_summary} · {} GB RAM · {rate_str}", fmt_gb(ram_gb))
                     };
                     ui.label(
                         RichText::new(mem_note)
@@ -3030,21 +3204,53 @@ impl ColabPanel {
                         } else {
                             p.teal
                         };
-                        let tip = format!(
-                            "{} · {:.0} GB {} · {:.0} GB system RAM · ~{:.2} CU/hr ({})",
-                            choice.accelerator.display_label(choice.high_mem),
-                            choice.accelerator.accelerator_memory_gb(choice.high_mem),
-                            if choice.accelerator.is_tpu() {
-                                "HBM"
-                            } else {
-                                "VRAM"
-                            },
-                            choice.accelerator.system_ram_gb(choice.high_mem),
-                            choice.accelerator.ref_cu_per_hour(choice.high_mem),
-                            choice.accelerator.capability_tier(choice.high_mem),
-                        );
+                        let choice_obs_vram =
+                            self.observed_vram_gb_for(choice.accelerator, choice.high_mem);
+                        let (choice_rate, choice_rate_live) =
+                            self.effective_cu_rate_per_hour(choice.accelerator, choice.high_mem);
                         if toggle_chip(ui, choice.label, active, can_edit, tone, p)
-                            .on_hover_text(tip)
+                            .on_hover_ui(move |ui| {
+                                let tp = theme::palette(ui);
+                                ui.set_max_width(340.0_f32);
+                                let title = if choice.accelerator == ColabAccelerator::T4 {
+                                    if choice.high_mem {
+                                        "NVIDIA T4 GPU (16 GB GPU · 15 GB usable VRAM · High-RAM 51 GB)"
+                                    } else {
+                                        "NVIDIA T4 GPU (16 GB GPU · 15 GB usable VRAM · 12.7 GB RAM)"
+                                    }
+                                } else {
+                                    choice.accelerator.display_label(choice.high_mem)
+                                };
+                                ui.label(design::semibold(title, 12.0_f32).color(tp.text));
+                                let ram = choice.accelerator.system_ram_gb(choice.high_mem);
+                                let rate_str = format_cu_rate_label(choice_rate, choice_rate_live);
+                                let mem_summary = colab_accel_memory_summary(
+                                    choice.accelerator,
+                                    choice.high_mem,
+                                    choice_obs_vram,
+                                );
+                                let spec_line = if mem_summary.is_empty() {
+                                    format!("{} GB host RAM · {rate_str}", fmt_gb(ram))
+                                } else {
+                                    format!(
+                                        "{mem_summary} · {} GB host RAM · {rate_str}",
+                                        fmt_gb(ram)
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(spec_line)
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(tp.muted),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        choice.accelerator.capability_tier(choice.high_mem),
+                                    )
+                                    .size(11.0_f32)
+                                    .color(tp.muted),
+                                );
+                            })
                             .clicked()
                         {
                             self.on_accelerator_changed(choice.accelerator, choice.high_mem);
@@ -3079,16 +3285,15 @@ impl ColabPanel {
 
                 ui.add_space(8.0_f32);
                 let resolved_engine = self.resolved_engine();
+                let current_accel = self.accelerator;
+                let current_high_mem = self.high_mem;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                     ui.label(
-                        RichText::new("Serving engine:")
-                            .size(11.5_f32)
-                            .strong()
-                            .color(p.muted),
+                        design::semibold("Serving engine:", 11.5_f32).color(p.muted),
                     );
                     for eng in ColabServingEngine::ALL {
-                        let supported = eng.supports_accelerator(self.accelerator);
+                        let supported = eng.supports_accelerator(current_accel);
                         let active = self.engine == eng;
                         let eng_resp = toggle_chip(
                             ui,
@@ -3098,14 +3303,28 @@ impl ColabPanel {
                             p.teal,
                             p,
                         )
-                        .on_hover_text(if supported {
-                            format!("Use {} on {}", eng.label(), self.accelerator.short_label(self.high_mem))
-                        } else {
-                            format!(
-                                "{} is not supported on {}",
-                                eng.label(),
-                                self.accelerator.short_label(self.high_mem)
-                            )
+                        .on_hover_ui(move |ui| {
+                            let tp = theme::palette(ui);
+                            ui.set_max_width(280.0_f32);
+                            let msg = if supported {
+                                format!(
+                                    "Use {} on {}",
+                                    eng.label(),
+                                    current_accel.short_label(current_high_mem)
+                                )
+                            } else {
+                                format!(
+                                    "{} is not supported on {}",
+                                    eng.label(),
+                                    current_accel.short_label(current_high_mem)
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg).size(12.0_f32).color(tp.text),
+                                )
+                                .wrap(),
+                            );
                         });
                         if eng_resp.clicked() && supported {
                             self.engine = eng;
@@ -3172,16 +3391,23 @@ impl ColabPanel {
                     }
                 });
 
-                // Accelerator VRAM / TPU HBM / Host RAM readiness meter for selected model
-                let selected_req_gb = self.selected_required_memory_gb();
-                let (mem_label, mem_cap) = self.selected_memory_budget();
-                if mem_cap > 0.5 && selected_req_gb > 0.0 {
-                    ui.add_space(6.0_f32);
-                    paint_accelerator_memory_bar(
+                // 2-Track Truthful Accelerator VRAM/HBM & Stacked Host RAM Readiness Meter
+                {
+                    let resolved_after = self.resolved_engine();
+                    let sel_id = self.selected_model_id.trim();
+                    let sel_preset = self.selected_preset();
+                    let sel_ranked = (!sel_id.is_empty())
+                        .then(|| self.ranked.iter().find(|m| m.spec.model_id == sel_id))
+                        .flatten();
+                    ui.add_space(7.0_f32);
+                    paint_colab_memory_readiness_meter(
                         ui,
-                        mem_label,
-                        selected_req_gb,
-                        mem_cap,
+                        self.accelerator,
+                        self.high_mem,
+                        selected_obs_vram,
+                        resolved_after,
+                        sel_preset,
+                        sel_ranked,
                         accel_tone,
                         p,
                         dark,
@@ -3201,11 +3427,17 @@ impl ColabPanel {
                         "NVIDIA T4 (Turing sm_75) does not support native FP8 models. Pick an open BF16/GGUF model or switch to L4 (24G) / TPU."
                     };
                     ui.add_space(7.0_f32);
-                    egui::Frame::new()
-                        .fill(p.wash(p.coral))
+                    let fp8_fill = p.wash(p.coral);
+                    let fp8_resp = egui::Frame::new()
+                        .fill(fp8_fill)
                         .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
                         .corner_radius(7)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .inner_margin(egui::Margin {
+                            left: 13,
+                            right: 10,
+                            top: 7,
+                            bottom: 7,
+                        })
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -3236,7 +3468,9 @@ impl ColabPanel {
                                     fp8_switch_l4 = true;
                                 }
                             });
-                        });
+                        })
+                        .response;
+                    paint_left_accent_spine(ui, fp8_resp.rect, p.ink_on(p.coral, fp8_fill));
                     if fp8_switch_bf16 {
                         if let Some(preset) = accelerators::default_preset_for_accelerator(
                             self.accelerator,
@@ -3261,6 +3495,8 @@ impl ColabPanel {
                     && self.selected_model_exceeds_memory()
                 {
                     let mut pick_fitting = false;
+                    let selected_req_gb = self.selected_required_memory_gb();
+                    let (mem_label, mem_cap) = self.selected_memory_budget();
                     let accel_lbl = self.accelerator.short_label(self.high_mem);
                     let mem_msg = if let Some(fit_note) = self
                         .ranked
@@ -3273,16 +3509,31 @@ impl ColabPanel {
                             "Selected model exceeds {accel_lbl} memory: {fit_note}. Pick a smaller model or upgrade your Colab hardware."
                         )
                     } else {
+                        let budget_desc = if mem_label == "GPU VRAM" {
+                            colab_accel_memory_summary(
+                                self.accelerator,
+                                self.high_mem,
+                                self.observed_vram_gb_for(self.accelerator, self.high_mem),
+                            )
+                        } else {
+                            format!("{} GB {mem_label}", fmt_gb(mem_cap))
+                        };
                         format!(
-                            "Selected model requires ~{selected_req_gb:.1} GB, exceeding {accel_lbl} ({mem_cap:.1} GB {mem_label}). Pick a smaller model or upgrade your Colab hardware."
+                            "Selected model requires ~{selected_req_gb:.1} GB, exceeding {accel_lbl} ({budget_desc}). Pick a smaller model or upgrade your Colab hardware."
                         )
                     };
                     ui.add_space(7.0_f32);
-                    egui::Frame::new()
-                        .fill(p.wash(p.coral))
+                    let mem_fill = p.wash(p.coral);
+                    let mem_resp = egui::Frame::new()
+                        .fill(mem_fill)
                         .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
                         .corner_radius(7)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .inner_margin(egui::Margin {
+                            left: 13,
+                            right: 10,
+                            top: 7,
+                            bottom: 7,
+                        })
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -3306,7 +3557,9 @@ impl ColabPanel {
                                     pick_fitting = true;
                                 }
                             });
-                        });
+                        })
+                        .response;
+                    paint_left_accent_spine(ui, mem_resp.rect, p.ink_on(p.coral, mem_fill));
                     if pick_fitting {
                         self.pick_fitting_model_for_accelerator();
                         changed = true;
@@ -3333,11 +3586,17 @@ impl ColabPanel {
                         _ => String::new(),
                     };
                     ui.add_space(7.0_f32);
-                    egui::Frame::new()
-                        .fill(p.wash(p.amber))
+                    let tos_fill = p.wash(p.amber);
+                    let tos_resp = egui::Frame::new()
+                        .fill(tos_fill)
                         .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
                         .corner_radius(7)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .inner_margin(egui::Margin {
+                            left: 13,
+                            right: 10,
+                            top: 7,
+                            bottom: 7,
+                        })
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -3364,7 +3623,9 @@ impl ColabPanel {
                                     ));
                                 }
                             });
-                        });
+                        })
+                        .response;
+                    paint_left_accent_spine(ui, tos_resp.rect, p.ink_on(p.amber, tos_fill));
                 }
 
                 // Proactive gated Hugging Face model license / HF_TOKEN alert (presets + custom repos)
@@ -3395,11 +3656,17 @@ impl ColabPanel {
                         let mut switch_to_open_model = false;
                         let mut hf_token_action = HfTokenAction::None;
                         ui.add_space(6.0_f32);
-                        egui::Frame::new()
-                            .fill(p.wash(p.amber))
+                        let gate_fill = p.wash(p.amber);
+                        let gate_resp = egui::Frame::new()
+                            .fill(gate_fill)
                             .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
                             .corner_radius(7)
-                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .inner_margin(egui::Margin {
+                                left: 13,
+                                right: 10,
+                                top: 7,
+                                bottom: 7,
+                            })
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
@@ -3447,7 +3714,9 @@ impl ColabPanel {
                                         p,
                                     );
                                 });
-                            });
+                            })
+                            .response;
+                        paint_left_accent_spine(ui, gate_resp.rect, p.ink_on(p.amber, gate_fill));
                         if self.apply_hf_token_action(hf_token_action) {
                             changed = true;
                         }
@@ -3512,11 +3781,17 @@ impl ColabPanel {
             .unwrap_or_default();
         if !live_served.is_empty() {
             ui.add_space(7.0_f32);
-            egui::Frame::new()
-                .fill(p.wash(p.green))
+            let live_fill = p.wash(p.green);
+            let live_resp = egui::Frame::new()
+                .fill(live_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 10,
+                    top: 8,
+                    bottom: 8,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -3543,10 +3818,21 @@ impl ColabPanel {
                                 live_is_ollama,
                             );
                             if toggle_chip(ui, served_id, active, can_edit, p.green, p)
-                                .on_hover_text(format!(
-                                    "Use live served model '{served_id}' on {}",
-                                    self.endpoint_base
-                                ))
+                                .on_hover_ui(|ui| {
+                                    let tp = theme::palette(ui);
+                                    ui.set_max_width(300.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Use live served model '{served_id}' on {}",
+                                                self.endpoint_base
+                                            ))
+                                            .size(12.0_f32)
+                                            .color(tp.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                })
                                 .clicked()
                             {
                                 self.select_served_model(served_id.clone(), true);
@@ -3554,15 +3840,19 @@ impl ColabPanel {
                             }
                         }
                     });
-                });
+                })
+                .response;
+            paint_left_accent_spine(ui, live_resp.rect, p.ink_on(p.green, live_fill));
         }
 
         // 4. Accelerator-Ranked Model Picker (Curated TPU/vLLM Presets + Ranked GGUF + Live HF Search + Custom ID)
         let search_toks = search_tokens(&self.search_query);
+        let preset_mem_cap = self.accelerator.accelerator_memory_gb(self.high_mem);
         let presets_for_accel: Vec<ColabPresetModel> = self
             .compatible_presets()
             .into_iter()
             .filter(|pr| preset_matches_tokens(pr, &search_toks))
+            .filter(|pr| !self.runnable_only || pr.min_memory_gb <= preset_mem_cap + 0.5)
             .cloned()
             .collect();
         if !presets_for_accel.is_empty() {
@@ -3572,9 +3862,19 @@ impl ColabPanel {
             } else {
                 p.teal
             };
-            let mem_cap = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let default_preset_id = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                if self.accelerator.is_tpu() {
+                    ColabServingEngine::VllmTpu
+                } else {
+                    ColabServingEngine::Vllm
+                },
+            )
+            .map(|pr| pr.model_id);
+            let has_hf_token = runtime::has_effective_hf_token();
             let mut picked_preset: Option<ColabPresetModel> = None;
-            egui::Frame::new()
+            let presets_card = egui::Frame::new()
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(8)
@@ -3598,29 +3898,53 @@ impl ColabPanel {
                             .color(p.muted),
                         );
                     });
-                    ui.add_space(5.0_f32);
-                    for preset in &presets_for_accel {
-                        let fits = preset.min_memory_gb <= mem_cap + 0.5;
-                        if self.runnable_only && !fits {
-                            continue;
+                    ui.add_space(6.0_f32);
+                    for (row_idx, preset) in presets_for_accel.iter().enumerate() {
+                        if row_idx > 0 {
+                            ui.add_space(4.0_f32);
                         }
+                        let fits = preset.min_memory_gb <= preset_mem_cap + 0.5;
                         let selected = self.selected_model_id == preset.model_id;
+                        let is_recommended =
+                            default_preset_id.as_deref() == Some(preset.model_id.as_str());
+                        let is_live = self.server_status.as_ref().is_some_and(|st| {
+                            if !(st.healthy
+                                && st.active_model.as_deref() == Some(preset.model_id.as_str()))
+                            {
+                                return false;
+                            }
+                            if st.managed {
+                                if let Some(ms) = st.managed_state.as_ref() {
+                                    return self.managed_state_matches_target(
+                                        ms,
+                                        Some(preset.hf_repo.as_str()),
+                                        preset.hf_file.as_deref(),
+                                    );
+                                }
+                            }
+                            true
+                        });
                         if paint_preset_model_row(
                             ui,
                             preset,
                             self.accelerator,
                             selected,
+                            is_live,
+                            is_recommended,
+                            has_hf_token,
                             can_edit,
                             fits,
-                            mem_cap,
+                            preset_mem_cap,
                             preset_tone,
                             p,
+                            dark,
                         ) {
                             picked_preset = Some(preset.clone());
                         }
-                        ui.add_space(4.0_f32);
                     }
-                });
+                })
+                .response;
+            design::specimen_card_chrome(ui.painter(), presets_card.rect, 8.0_f32, None, p, dark);
             if let Some(preset) = picked_preset {
                 self.select_preset(&preset, true);
                 changed = true;
@@ -3663,13 +3987,22 @@ impl ColabPanel {
                                 if best_running {
                                     design::pill_tag(ui, "LIVE NOW", p.green, true, true);
                                 } else if self.is_signed_in() && endpoint_ok {
+                                    let probing = self.is_probing();
+                                    let best_btn_lbl = if probing {
+                                        "Checking Colab…"
+                                    } else {
+                                        "Use & Start"
+                                    };
                                     if ui
-                                        .add_enabled_ui(can_edit, |ui| {
-                                            theme::tinted_btn(ui, "Use & Start", p.green)
+                                        .add_enabled_ui(can_edit && !probing, |ui| {
+                                            theme::tinted_btn(ui, best_btn_lbl, p.green)
                                         })
                                         .inner
                                         .on_hover_text(
                                             "Select this accelerator-matched model and immediately provision & start on Google Colab.",
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Checking Google Colab CLI authentication and loopback bridge status…",
                                         )
                                         .clicked()
                                     {
@@ -3691,9 +4024,7 @@ impl ColabPanel {
                                     design::pill_tag(ui, "SUGGESTED BEST", p.green, true, false);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&best.spec.display_name)
-                                                .size(12.5_f32)
-                                                .strong()
+                                            design::semibold(&best.spec.display_name, 13.0_f32)
                                                 .color(p.text),
                                         )
                                         .truncate(),
@@ -3707,8 +4038,20 @@ impl ColabPanel {
                         } else {
                             format!("~{:.1} tok/s", best.estimate.estimated_decode_tok_s)
                         };
+                        let mem_unit = match best.estimate.fit {
+                            ExecutionFit::GpuOptimal => "VRAM",
+                            ExecutionFit::GpuPartial => "VRAM+RAM",
+                            ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => "RAM",
+                            ExecutionFit::TooLarge => {
+                                if self.accelerator.is_gpu() {
+                                    "VRAM/RAM"
+                                } else {
+                                    "RAM"
+                                }
+                            }
+                        };
                         let meta = format!(
-                            "{tok_text} · {:.1} GB weights · {:.1} GB mem · {} · {}K ctx",
+                            "{tok_text} · {:.1} GB weights · {:.1} GB {mem_unit} · {} · {}K ctx",
                             best.spec.size_gb(),
                             best.estimate.required_memory_gb,
                             best.estimate.fit.label(),
@@ -3717,7 +4060,10 @@ impl ColabPanel {
                         ui.add(
                             egui::Label::new(RichText::new(meta).size(11.0_f32).color(p.muted))
                                 .wrap(),
-                        );
+                        )
+                        .on_hover_ui(|ui| {
+                            show_colab_benchmark_tooltip(ui, &best, self.accelerator, self.high_mem)
+                        });
                     })
                     .response;
                 design::specimen_card_chrome(
@@ -3739,27 +4085,13 @@ impl ColabPanel {
             }
         }
 
-        // Live HF GGUF Search + Sort Tabs + Runnable-only toggle
+        // Live HF GGUF Search (`design::search_field`) + Sort Tabs + Runnable-only toggle
         ui.add_space(7.0_f32);
         let mut do_search = false;
-        let mut do_clear_search = false;
         let has_query = !self.search_query.trim().is_empty();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                if has_query
-                    && ui
-                        .add_enabled_ui(can_edit && !self.busy_searching, |ui| {
-                            theme::ghost_btn(ui, "Clear")
-                        })
-                        .inner
-                        .clicked()
-                {
-                    do_clear_search = true;
-                }
-                if self.busy_searching {
-                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
-                }
                 let search_lbl = if self.busy_searching {
                     "Searching…"
                 } else {
@@ -3774,29 +4106,47 @@ impl ColabPanel {
                 {
                     do_search = true;
                 }
-                let edit_w = ui.available_width().max(80.0_f32);
-                let search_resp = ui.add_enabled(
-                    can_edit && !self.busy_searching,
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("Filter gallery or search HF owner/repo / GGUF…")
-                        .desired_width(edit_w),
+                if self.busy_searching {
+                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                }
+                let avail_w = ui.available_width().max(80.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail_w, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(avail_w);
+                        ui.add_enabled_ui(can_edit && !self.busy_searching, |ui| {
+                            let edit_id = ui
+                                .id()
+                                .with(("studio-search-field", "colab-hf-search"));
+                            let had_focus = ui.memory(|m| m.has_focus(edit_id));
+                            if design::search_field(
+                                ui,
+                                &mut self.search_query,
+                                "Filter gallery or search HF owner/repo / GGUF…",
+                                "colab-hf-search",
+                            ) {
+                                let trimmed = self.search_query.trim();
+                                if trimmed.is_empty() {
+                                    self.last_search_query.clear();
+                                    self.last_search_ids.clear();
+                                } else if trimmed != self.last_search_query {
+                                    self.last_search_ids.clear();
+                                }
+                            }
+                            if had_focus
+                                && !ui.memory(|m| m.has_focus(edit_id))
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.search_query.trim().is_empty()
+                            {
+                                do_search = true;
+                            }
+                        });
+                    },
                 );
-                if search_resp.changed() && self.search_query.trim() != self.last_search_query {
-                    self.last_search_ids.clear();
-                }
-                if search_resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && has_query
-                {
-                    do_search = true;
-                }
             });
         });
-        if do_clear_search {
-            self.search_query.clear();
-            self.last_search_query.clear();
-            self.last_search_ids.clear();
-        } else if do_search {
+        if do_search {
             self.trigger_hf_search(ctx);
         }
 
@@ -3815,7 +4165,7 @@ impl ColabPanel {
                 ],
                 None,
             );
-            if toggle_chip(
+            if toggle_chip_sized(
                 ui,
                 if self.runnable_only {
                     "✓ Runnable only"
@@ -3826,8 +4176,11 @@ impl ColabPanel {
                 can_edit,
                 p.green,
                 p,
+                12.5_f32,
+                32.0_f32,
+                7,
             )
-            .on_hover_text("Hide models that exceed the chosen Colab accelerator's VRAM / HBM")
+            .on_hover_text("Hide models that exceed the chosen Colab accelerator's VRAM / HBM / RAM")
             .clicked()
             {
                 self.runnable_only = !self.runnable_only;
@@ -3869,11 +4222,17 @@ impl ColabPanel {
             && (searched_empty_gguf || indices.is_empty())
         {
             let mut use_safetensors_repo = false;
-            egui::Frame::new()
-                .fill(p.wash(p.teal))
+            let st_fill = p.wash(p.teal);
+            let st_resp = egui::Frame::new()
+                .fill(st_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 7))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 10,
+                    top: 7,
+                    bottom: 7,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -3905,7 +4264,9 @@ impl ColabPanel {
                             use_safetensors_repo = true;
                         }
                     });
-                });
+                })
+                .response;
+            paint_left_accent_spine(ui, st_resp.rect, p.ink_on(p.teal, st_fill));
             ui.add_space(6.0_f32);
             if use_safetensors_repo {
                 self.select_custom_model(cleaned_search_repo.clone());
@@ -3964,52 +4325,61 @@ impl ColabPanel {
             }
         }
 
-        let hw_mem_cap = self
-            .accelerator
-            .accelerator_memory_gb(self.high_mem)
-            .max(self.accelerator.system_ram_gb(self.high_mem))
-            .max(12.0);
+        let cur_accel = self.accelerator;
+        let cur_high_mem = self.high_mem;
         let mut picked_spec: Option<LocalModelSpec> = None;
         let render_rows = |ui: &mut Ui, picked: &mut Option<LocalModelSpec>| {
-            if indices.is_empty() {
-                design::state_card(
-                    ui,
-                    design::StateKind::Empty,
-                    "No matching GGUF models in gallery",
-                    "Click 'Search HF Hub' above to inspect any Hugging Face repository, or enter a custom model ID below.",
-                    |_| {},
-                );
-                return;
-            }
-            for &idx in &indices {
+            for (row_idx, &idx) in indices.iter().enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(4.0_f32);
+                }
                 let m = &self.ranked[idx];
                 let selected = self.selected_model_id == m.spec.model_id;
-                if paint_gguf_specimen_row(ui, m, selected, can_edit, hw_mem_cap, p, dark) {
+                if paint_gguf_specimen_row(
+                    ui,
+                    m,
+                    selected,
+                    can_edit,
+                    cur_accel,
+                    cur_high_mem,
+                    p,
+                    dark,
+                ) {
                     *picked = Some(m.spec.clone());
                 }
-                ui.add_space(4.0_f32);
             }
         };
 
-        egui::Frame::new()
-            .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::same(6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if let Some(max_h) = max_list_height {
-                    let capped_height = max_h.clamp(190.0_f32, 300.0_f32);
-                    egui::ScrollArea::vertical()
-                        .id_salt(ui.id().with("colab-gguf-model-scroll"))
-                        .min_scrolled_height(capped_height)
-                        .max_height(capped_height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| render_rows(ui, &mut picked_spec));
-                } else {
-                    render_rows(ui, &mut picked_spec);
-                }
-            });
+        if indices.is_empty() {
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No matching GGUF models in gallery",
+                "Click 'Search HF Hub' above to inspect any Hugging Face repository, or enter a custom model ID below.",
+                |_| {},
+            );
+        } else {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0_f32;
+                    if let Some(max_h) = max_list_height {
+                        let capped_height = max_h.clamp(190.0_f32, 300.0_f32);
+                        egui::ScrollArea::vertical()
+                            .id_salt(ui.id().with("colab-gguf-model-scroll"))
+                            .min_scrolled_height(capped_height)
+                            .max_height(capped_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| render_rows(ui, &mut picked_spec));
+                    } else {
+                        render_rows(ui, &mut picked_spec);
+                    }
+                });
+        }
         if let Some(spec) = picked_spec {
             self.select_gguf_spec(&spec, true);
             changed = true;
@@ -4053,23 +4423,31 @@ impl ColabPanel {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
                 let already_running = self.is_selected_running();
+                let probing = self.is_probing();
                 let btn_label = if self.busy_starting {
                     if self.cancel.load(Ordering::Acquire) {
                         "Cancelling…"
                     } else {
                         "Provisioning Colab…"
                     }
+                } else if self.busy_stopping {
+                    "Stopping Colab…"
+                } else if probing {
+                    "Checking Colab…"
                 } else if already_running {
                     "Running on Colab ✓"
                 } else {
                     "Start Colab Runtime"
                 };
                 let start_enabled = can_edit
+                    && !probing
                     && self.is_signed_in()
                     && !self.selected_model_id.trim().is_empty()
                     && !already_running
                     && endpoint_ok;
-                let hover_hint = if !self.is_signed_in() {
+                let hover_hint = if probing {
+                    "Checking Google Colab CLI authentication and loopback bridge status…"
+                } else if !self.is_signed_in() {
                     "Sign in with Google Colab CLI above before provisioning a remote runtime."
                 } else if !endpoint_ok {
                     "Enter a valid loopback URL (127.0.0.1 or localhost) under Advanced settings."
@@ -4138,7 +4516,7 @@ impl ColabPanel {
 
         // 5e. Collapsible Advanced Colab Runtime Settings
         ui.add_space(7.0_f32);
-        ui.collapsing(
+        let adv_resp = ui.collapsing(
             "Advanced Colab settings (loopback port, session name, CLI binary, exit policy)",
             |ui| {
                 ui.add_space(3.0_f32);
@@ -4258,8 +4636,20 @@ impl ColabPanel {
                     self.user_edited = true;
                     changed = true;
                 }
+                if !self.auto_stop_on_exit {
+                    ui.add_space(5.0_f32);
+                    let _ = paint_auto_stop_warning(ui, false, can_edit, p);
+                }
             },
         );
+        if !self.auto_stop_on_exit && adv_resp.body_returned.is_none() {
+            ui.add_space(5.0_f32);
+            if paint_auto_stop_warning(ui, true, can_edit, p) {
+                self.auto_stop_on_exit = true;
+                self.user_edited = true;
+                changed = true;
+            }
+        }
 
         changed
     }
@@ -4303,6 +4693,7 @@ impl ColabPanel {
         let mut hf_token_action = HfTokenAction::None;
 
         let can_retry = can_edit
+            && !self.is_probing()
             && self.is_signed_in()
             && endpoint_ok
             && !self.selected_model_id.trim().is_empty();
@@ -4712,6 +5103,146 @@ fn paint_colab_emblem(ui: &mut Ui, tone: Color32, p: theme::Palette, dark: bool)
     painter.circle_filled(c, 1.8_f32, ink);
 }
 
+fn paint_left_accent_spine(ui: &Ui, rect: Rect, color: Color32) {
+    if rect.height() > 14.0_f32 {
+        let spine = Rect::from_min_max(
+            Pos2::new(rect.left() + 2.0_f32, rect.top() + 5.0_f32),
+            Pos2::new(rect.left() + 4.5_f32, rect.bottom() - 5.0_f32),
+        );
+        ui.painter().rect_filled(spine, 1.5_f32, color);
+    }
+}
+
+fn fmt_gb(gb: f64) -> String {
+    if !gb.is_finite() {
+        return "0".to_owned();
+    }
+    if (gb - gb.round()).abs() < 0.05 {
+        format!("{:.0}", gb.round())
+    } else if ((gb * 10.0) - (gb * 10.0).round()).abs() < 0.05 {
+        format!("{gb:.1}")
+    } else {
+        format!("{gb:.2}")
+    }
+}
+
+fn colab_usable_ram_gb(accelerator: ColabAccelerator, high_mem: bool) -> f64 {
+    let total = accelerator.system_ram_gb(high_mem);
+    ((total * 0.86) * 10.0).round() / 10.0
+}
+
+fn colab_usable_accel_memory_gb(
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    observed_vram_gb: Option<f64>,
+) -> f64 {
+    let cap = accelerator.accelerator_memory_gb(high_mem);
+    if cap <= 0.5 {
+        return 0.0;
+    }
+    if let Some(obs) = observed_vram_gb.filter(|v| v.is_finite() && *v > 0.5) {
+        return obs.min(cap);
+    }
+    if accelerator == ColabAccelerator::T4 {
+        // NVIDIA Tesla T4 has 16 GB physical GPU memory (~15360 MiB = 15 GB usable VRAM).
+        15.0
+    } else {
+        cap
+    }
+}
+
+fn colab_accel_memory_summary(
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    observed_vram_gb: Option<f64>,
+) -> String {
+    let cap_gb = accelerator.accelerator_memory_gb(high_mem);
+    if accelerator.is_tpu() {
+        format!("{} GB HBM", fmt_gb(cap_gb))
+    } else if accelerator.is_gpu() {
+        let pool = if matches!(accelerator, ColabAccelerator::A100 | ColabAccelerator::H100) {
+            "HBM"
+        } else {
+            "VRAM"
+        };
+        let usable_gb = colab_usable_accel_memory_gb(accelerator, high_mem, observed_vram_gb);
+        if (cap_gb - usable_gb).abs() >= 0.4 {
+            format!(
+                "{} GB GPU · {} GB usable {pool}",
+                fmt_gb(cap_gb),
+                fmt_gb(usable_gb)
+            )
+        } else {
+            format!("{} GB {pool}", fmt_gb(cap_gb))
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn format_cu_rate_label(cu_hr: f64, is_live: bool) -> String {
+    if is_live {
+        format!("~{cu_hr:.2} CU/hr live")
+    } else {
+        format!("~{cu_hr:.2} CU/hr ref")
+    }
+}
+
+/// Unmistakable amber inline warning displayed whenever `auto_stop_on_exit` is disabled.
+/// Returns `true` when the optional one-click "Enable auto-stop" button is clicked.
+fn paint_auto_stop_warning(
+    ui: &mut Ui,
+    show_enable_btn: bool,
+    can_edit: bool,
+    p: theme::Palette,
+) -> bool {
+    let mut enable_clicked = false;
+    let fill = p.wash(p.amber);
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+        .corner_radius(7)
+        .inner_margin(egui::Margin {
+            left: 13,
+            right: 10,
+            top: 7,
+            bottom: 7,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "VM stays running & billing CU after Studio closes — remember to stop when idle",
+                        )
+                        .size(11.0_f32)
+                        .color(p.ink_on(p.amber, fill)),
+                    )
+                    .wrap(),
+                );
+                if show_enable_btn
+                    && ui
+                        .add_enabled_ui(can_edit, |ui| {
+                            theme::tinted_btn(ui, "Enable auto-stop", p.amber)
+                        })
+                        .inner
+                        .on_hover_text(
+                            "Re-enable automatic Colab VM shutdown when Persona Studio closes.",
+                        )
+                        .clicked()
+                {
+                    enable_clicked = true;
+                }
+            });
+        })
+        .response;
+    paint_left_accent_spine(ui, resp.rect, p.ink_on(p.amber, fill));
+    enable_clicked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_session_status_strip(
     ui: &mut Ui,
@@ -4721,6 +5252,7 @@ fn paint_session_status_strip(
     endpoint_base: &str,
     busy_starting: bool,
     busy_stopping: bool,
+    auto_stop_on_exit: bool,
     can_edit: bool,
     p: theme::Palette,
 ) -> bool {
@@ -4782,47 +5314,61 @@ fn paint_session_status_strip(
         ui.painter()
             .circle_filled(dot_rect.center(), 4.5_f32, dot_ink.gamma_multiply(0.24_f32));
         ui.painter().circle_filled(dot_rect.center(), 2.6_f32, dot_ink);
-        ui.label(
-            RichText::new(label)
-                .monospace()
-                .size(10.5_f32)
-                .strong()
-                .color(dot_ink),
-        );
+        ui.label(design::mono_bold(label, 11.0_f32).color(dot_ink));
         for item in items {
             ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
             ui.add(
                 egui::Label::new(
                     RichText::new(item)
                         .monospace()
-                        .size(10.5_f32)
+                        .size(11.0_f32)
                         .color(p.muted),
                 )
                 .wrap(),
             );
         }
         if !sessions.is_empty() {
-            let hover = sessions
-                .iter()
-                .map(|s| {
+            let tag = format!(
+                "{} VM{}",
+                sessions.len(),
+                if sessions.len() == 1 { "" } else { "s" }
+            );
+            design::pill_tag(ui, &tag, p.teal, true, false).on_hover_ui(|ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(340.0_f32);
+                ui.label(
+                    design::semibold("Active Google Colab Runtimes", 12.0_f32).color(tp.text),
+                );
+                for s in sessions {
                     let orphan = if s.is_orphan { " [orphan]" } else { "" };
-                    format!(
+                    let line = format!(
                         "{} · {} ({}){} — {}",
                         s.name,
                         s.hardware,
                         s.variant,
                         orphan,
                         s.status.as_deref().unwrap_or("active")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tag = format!(
-                "{} VM{}",
-                sessions.len(),
-                if sessions.len() == 1 { "" } else { "s" }
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(if s.is_orphan {
+                                    tp.ink(tp.amber)
+                                } else {
+                                    tp.muted
+                                }),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        }
+        if !auto_stop_on_exit {
+            design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true).on_hover_text(
+                "VM stays running & billing CU after Studio closes — remember to stop when idle",
             );
-            design::pill_tag(ui, &tag, p.teal, true, false).on_hover_text(hover);
         }
         if has_stoppable {
             let stop_lbl = if busy_stopping {
@@ -4847,65 +5393,551 @@ fn paint_session_status_strip(
     stop_clicked
 }
 
-fn paint_accelerator_memory_bar(
+/// 2-track truthful Colab Accelerator (VRAM / HBM) & stacked Host RAM Readiness Meter
+/// (`VM OS reserve | Model RAM | Headroom`), matching `local_llm_ui`'s pool-truthful standard.
+#[allow(clippy::too_many_arguments)]
+fn paint_colab_memory_readiness_meter(
     ui: &mut Ui,
-    label: &str,
-    req_gb: f64,
-    cap_gb: f64,
-    tone: Color32,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    observed_vram_gb: Option<f64>,
+    resolved_engine: ColabServingEngine,
+    selected_preset: Option<&ColabPresetModel>,
+    selected_ranked: Option<&RankedLocalModel>,
+    accel_tone: Color32,
     p: theme::Palette,
     dark: bool,
 ) {
-    let ratio = if cap_gb > 0.05 {
-        (req_gb / cap_gb) as f32
+    let accel_cap_gb = accelerator.accelerator_memory_gb(high_mem);
+    let accel_usable_gb =
+        colab_usable_accel_memory_gb(accelerator, high_mem, observed_vram_gb);
+    let has_distinct_usable = (accel_cap_gb - accel_usable_gb).abs() >= 0.4;
+    let accel_meter_cap_gb = if has_distinct_usable {
+        accel_usable_gb
     } else {
-        0.0_f32
+        accel_cap_gb
     };
-    let overflow = ratio > 1.0_f32;
-    let bar_col = if overflow { p.coral } else { tone };
-    let note = format!("{req_gb:.1} / {cap_gb:.0} GB");
+    let accel_cap_unit = if has_distinct_usable {
+        format!("{} GB usable", fmt_gb(accel_usable_gb))
+    } else {
+        format!("{} GB", fmt_gb(accel_cap_gb))
+    };
+    let accel_capacity_desc = colab_accel_memory_summary(accelerator, high_mem, observed_vram_gb);
+    let ram_total_gb = accelerator.system_ram_gb(high_mem).max(0.1);
+    let ram_avail_gb = colab_usable_ram_gb(accelerator, high_mem).clamp(0.0, ram_total_gb);
+    let os_used_gb = (ram_total_gb - ram_avail_gb).max(0.0);
+    let has_accel_mem = !accelerator.is_cpu() && accel_cap_gb > 0.5;
+    let accel_mem_title: &'static str = if accelerator.is_tpu() {
+        "TPU HBM"
+    } else if matches!(accelerator, ColabAccelerator::A100 | ColabAccelerator::H100) {
+        "GPU HBM"
+    } else {
+        "GPU VRAM"
+    };
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0_f32;
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(note)
-                        .monospace()
-                        .size(10.5_f32)
-                        .color(if overflow { p.ink(p.coral) } else { p.muted }),
-                );
-                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(label)
-                            .monospace()
-                            .size(10.5_f32)
-                            .strong()
-                            .color(p.text),
+    let (
+        accel_used_gb,
+        accel_overflow,
+        accel_bar_tone,
+        accel_note,
+        accel_idle_for_gguf,
+        ram_used_gb,
+        ram_overflow,
+        ram_bar_tone,
+    ): (f64, bool, Color32, String, bool, f64, bool, Color32) =
+        if let Some(preset) = selected_preset {
+            let req = preset.min_memory_gb;
+            if has_accel_mem {
+                let overflow = req > accel_cap_gb + 0.5;
+                let bar_tone = if overflow {
+                    p.coral
+                } else if req > accel_meter_cap_gb * 0.88 {
+                    p.amber
+                } else {
+                    accel_tone
+                };
+                let eng_tag = if accelerator.is_tpu() {
+                    "vLLM-TPU"
+                } else {
+                    "vLLM"
+                };
+                let note = if overflow {
+                    format!("{req:.1} / {accel_cap_unit} · exceeds")
+                } else {
+                    format!("{req:.1} / {accel_cap_unit} · {eng_tag}")
+                };
+                (req, overflow, bar_tone, note, false, 0.0, false, p.green)
+            } else {
+                let overflow = req > ram_avail_gb;
+                let tone = if overflow { p.coral } else { p.amber };
+                (
+                    0.0,
+                    false,
+                    accel_tone,
+                    String::new(),
+                    false,
+                    req,
+                    overflow,
+                    tone,
+                )
+            }
+        } else if let Some(m) = selected_ranked {
+            let req = m.estimate.required_memory_gb;
+            let fit = m.estimate.fit;
+            let gpu_pct = m.estimate.gpu_offload_pct;
+            if accelerator.is_tpu() {
+                let overflow = !fit.runnable() || req > ram_avail_gb;
+                let tone = match fit {
+                    ExecutionFit::CpuOptimal => p.teal,
+                    ExecutionFit::CpuTight => p.amber,
+                    _ => p.coral,
+                };
+                (
+                    0.0,
+                    false,
+                    p.muted,
+                    format!("Idle (Host CPU GGUF) · {} GB", fmt_gb(accel_cap_gb)),
+                    true,
+                    req,
+                    overflow,
+                    tone,
+                )
+            } else if has_accel_mem {
+                match fit {
+                    ExecutionFit::GpuOptimal => (
+                        req,
+                        false,
+                        p.green,
+                        format!("{req:.1} / {accel_cap_unit} · 100% GPU"),
+                        false,
+                        0.0,
+                        false,
+                        p.green,
+                    ),
+                    ExecutionFit::GpuPartial => {
+                        let v_used = (req * (f64::from(gpu_pct) / 100.0)).min(accel_meter_cap_gb);
+                        let r_used = (req - v_used).max(0.0);
+                        let r_over = r_used > ram_avail_gb;
+                        (
+                            v_used,
+                            false,
+                            p.amber,
+                            format!("{v_used:.1} / {accel_cap_unit} · {gpu_pct}% GPU"),
+                            false,
+                            r_used,
+                            r_over,
+                            if r_over { p.coral } else { p.amber },
+                        )
+                    }
+                    ExecutionFit::TooLarge => {
+                        let r_spill = (req - accel_meter_cap_gb).max(0.0);
+                        (
+                            req,
+                            true,
+                            p.coral,
+                            format!("{req:.1} GB · exceeds {accel_cap_unit}"),
+                            false,
+                            r_spill,
+                            true,
+                            p.coral,
+                        )
+                    }
+                    ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => {
+                        let r_over = req > ram_avail_gb;
+                        (
+                            0.0,
+                            false,
+                            p.muted,
+                            format!("0.0 / {accel_cap_unit} · CPU"),
+                            false,
+                            req,
+                            r_over,
+                            if r_over {
+                                p.coral
+                            } else if fit == ExecutionFit::CpuOptimal {
+                                p.teal
+                            } else {
+                                p.amber
+                            },
+                        )
+                    }
+                }
+            } else {
+                let overflow = !fit.runnable() || req > ram_avail_gb;
+                let tone = match fit {
+                    ExecutionFit::CpuOptimal => p.green,
+                    ExecutionFit::CpuTight => p.amber,
+                    _ => p.coral,
+                };
+                (
+                    0.0,
+                    false,
+                    accel_tone,
+                    String::new(),
+                    false,
+                    req,
+                    overflow,
+                    tone,
+                )
+            }
+        } else {
+            let idle_gguf =
+                accelerator.is_tpu() && resolved_engine == ColabServingEngine::LlamaServer;
+            let note = if idle_gguf {
+                format!("Idle (Host CPU GGUF) · {} GB", fmt_gb(accel_cap_gb))
+            } else if has_accel_mem {
+                if has_distinct_usable {
+                    format!(
+                        "{} GB usable / {} GB",
+                        fmt_gb(accel_usable_gb),
+                        fmt_gb(accel_cap_gb)
+                    )
+                } else {
+                    format!("{} GB available", fmt_gb(accel_cap_gb))
+                }
+            } else {
+                String::new()
+            };
+            (
+                0.0,
+                false,
+                accel_tone,
+                note,
+                idle_gguf,
+                0.0,
+                false,
+                p.accent,
+            )
+        };
+
+    let paint_accel_track = |ui: &mut Ui| {
+        let ratio = if accel_meter_cap_gb > 0.05 {
+            (accel_used_gb / accel_meter_cap_gb) as f32
+        } else {
+            0.0_f32
+        };
+        let fill_frac = ratio.clamp(0.0_f32, 1.0_f32);
+        let bar_ink = p.ink(if accel_overflow { p.coral } else { accel_bar_tone });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&accel_note)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(if accel_overflow {
+                                    p.ink(p.coral)
+                                } else {
+                                    p.muted
+                                }),
+                        )
+                        .truncate(),
                     );
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(design::mono_bold(accel_mem_title, 11.0_f32).color(p.text));
+                    });
                 });
             });
-        });
-        let w = ui.available_width().max(40.0_f32);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0_f32), Sense::hover());
-        let track_bg = if dark { p.plinth } else { p.header };
-        ui.painter().rect(
-            rect,
-            3.0_f32,
-            track_bg,
-            Stroke::new(0.75_f32, p.hairline),
-            egui::StrokeKind::Inside,
-        );
-        let fill_frac = ratio.clamp(0.0_f32, 1.0_f32);
-        if fill_frac > 0.005_f32 {
-            let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
-            ui.painter().rect_filled(
-                Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height())),
-                3.0_f32,
-                p.ink(bar_col),
+            let w = ui.available_width().max(40.0_f32);
+            let (rect, bar_resp) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
+            let painter = ui.painter();
+            let track_bg = if dark { p.plinth } else { p.header };
+            painter.rect(
+                rect,
+                3.5_f32,
+                track_bg,
+                Stroke::new(
+                    0.75_f32,
+                    if accel_overflow {
+                        p.border_for(p.coral)
+                    } else {
+                        p.hairline
+                    },
+                ),
+                egui::StrokeKind::Inside,
             );
+            if fill_frac > 0.005_f32 {
+                let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
+                let fill_rect =
+                    Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+                painter.rect_filled(fill_rect, 3.5_f32, bar_ink);
+            }
+            let engine_lbl = resolved_engine.label();
+            let cap_desc_hover = accel_capacity_desc.clone();
+            bar_resp.on_hover_ui(move |ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(330.0_f32);
+                ui.label(
+                    design::semibold(format!("{accel_mem_title} pool breakdown"), 12.0_f32)
+                        .color(tp.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Accelerator capacity: {cap_desc_hover} · Engine: {engine_lbl}"
+                    ))
+                    .monospace()
+                    .size(11.0_f32)
+                    .color(tp.muted),
+                );
+                if accel_idle_for_gguf {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "GGUF models execute via llama-server on the TPU VM's host CPU RAM. Pick a curated vLLM-TPU preset to run directly on TPU HBM.",
+                            )
+                            .size(11.5_f32)
+                            .color(tp.muted),
+                        )
+                        .wrap(),
+                    );
+                } else if accel_used_gb > 0.0 {
+                    ui.label(
+                        RichText::new(format!("Estimated model footprint: {accel_used_gb:.1} GB"))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(if accel_overflow {
+                                tp.ink(tp.coral)
+                            } else {
+                                tp.text
+                            }),
+                    );
+                    if accel_overflow {
+                        let over = (accel_used_gb - accel_meter_cap_gb).max(0.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Exceeds {accel_mem_title} by {over:.1} GB"
+                            ))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(tp.ink(tp.coral)),
+                        );
+                    } else {
+                        let headroom = (accel_meter_cap_gb - accel_used_gb).max(0.0);
+                        ui.label(
+                            RichText::new(format!("KV & runtime headroom: {headroom:.1} GB"))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(tp.muted),
+                        );
+                    }
+                }
+            });
+        });
+    };
+
+    let paint_ram_track = |ui: &mut Ui| {
+        let right_note = if ram_used_gb > 0.0 {
+            format!(
+                "Model: {ram_used_gb:.1} GB · {ram_avail_gb:.1} GB usable / {} GB",
+                fmt_gb(ram_total_gb)
+            )
+        } else {
+            format!("{ram_avail_gb:.1} GB usable / {} GB", fmt_gb(ram_total_gb))
+        };
+        let model_ink = p.ink(if ram_overflow { p.coral } else { ram_bar_tone });
+        let os_fill = p
+            .muted
+            .gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&right_note)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(if ram_overflow {
+                                    p.ink(p.coral)
+                                } else {
+                                    p.muted
+                                }),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(design::mono_bold("HOST RAM", 11.0_f32).color(p.text));
+                    });
+                });
+            });
+            let w = ui.available_width().max(40.0_f32);
+            let (rect, bar_resp) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
+            let painter = ui.painter();
+            let track_bg = if dark { p.plinth } else { p.header };
+            painter.rect_filled(rect, 3.5_f32, track_bg);
+
+            let os_frac = (os_used_gb / ram_total_gb) as f32;
+            let model_frac = (ram_used_gb / ram_total_gb) as f32;
+            let mut os_w = (rect.width() * os_frac.clamp(0.0_f32, 1.0_f32)).min(rect.width());
+            if ram_overflow && rect.width() - os_w < 10.0_f32 {
+                os_w = (rect.width() - 10.0_f32).max(0.0_f32);
+            }
+            if os_w > 1.0_f32 {
+                let os_rect = Rect::from_min_size(rect.min, egui::vec2(os_w, rect.height()));
+                let os_corners = egui::CornerRadius {
+                    nw: 3,
+                    sw: 3,
+                    ne: if ram_used_gb > 0.0 { 0 } else { 3 },
+                    se: if ram_used_gb > 0.0 { 0 } else { 3 },
+                };
+                painter.rect_filled(os_rect, os_corners, os_fill);
+            }
+            if ram_used_gb > 0.0 {
+                let model_left = rect.left() + os_w;
+                let max_model_w = (rect.right() - model_left).max(0.0_f32);
+                let model_w = if ram_overflow {
+                    max_model_w
+                } else {
+                    (rect.width() * model_frac.clamp(0.0_f32, 1.0_f32))
+                        .max(4.0_f32)
+                        .min(max_model_w)
+                };
+                if model_w > 0.5_f32 {
+                    let model_rect = Rect::from_min_size(
+                        Pos2::new(model_left, rect.top()),
+                        egui::vec2(model_w, rect.height()),
+                    );
+                    let model_corners = egui::CornerRadius {
+                        nw: if os_w > 1.0_f32 { 0 } else { 3 },
+                        sw: if os_w > 1.0_f32 { 0 } else { 3 },
+                        ne: 3,
+                        se: 3,
+                    };
+                    painter.rect_filled(model_rect, model_corners, model_ink);
+                }
+                if os_w > 2.0_f32 && model_left < rect.right() - 1.0_f32 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(model_left, rect.top() + 0.5_f32),
+                            Pos2::new(model_left, rect.bottom() - 0.5_f32),
+                        ],
+                        Stroke::new(1.0_f32, p.panel),
+                    );
+                }
+            }
+            painter.rect_stroke(
+                rect,
+                3.5_f32,
+                Stroke::new(
+                    0.75_f32,
+                    if ram_overflow {
+                        p.border_for(p.coral)
+                    } else {
+                        p.hairline
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            let headroom_gb = (ram_avail_gb - ram_used_gb).max(0.0);
+            let over_gb = (ram_used_gb - ram_avail_gb).max(0.0);
+            bar_resp.on_hover_ui(move |ui| {
+                let tp = theme::palette(ui);
+                ui.set_max_width(310.0_f32);
+                ui.label(
+                    design::semibold("Colab VM Host RAM breakdown", 12.0_f32).color(tp.text),
+                );
+                ui.label(
+                    RichText::new(format!("VM OS & Jupyter reserve: ~{os_used_gb:.1} GB"))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(tp.muted),
+                );
+                if ram_used_gb > 0.0 {
+                    ui.label(
+                        RichText::new(format!("Model host RAM placement: {ram_used_gb:.1} GB"))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(if ram_overflow {
+                                tp.ink(tp.coral)
+                            } else {
+                                tp.text
+                            }),
+                    );
+                }
+                if ram_overflow {
+                    ui.label(
+                        RichText::new(format!(
+                            "Exceeds usable RAM by {over_gb:.1} GB ({ram_avail_gb:.1} usable / {} GB)",
+                            fmt_gb(ram_total_gb)
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(tp.ink(tp.coral)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Free headroom after load: {headroom_gb:.1} GB ({ram_avail_gb:.1} / {} GB)",
+                            fmt_gb(ram_total_gb)
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(tp.muted),
+                    );
+                }
+            });
+        });
+    };
+
+    let avail_w = ui.available_width();
+    if has_accel_mem && avail_w >= 460.0_f32 {
+        let gutter = 22.0_f32;
+        let col_w = ((avail_w - gutter) * 0.5_f32).floor().max(120.0_f32);
+        let prev_spacing_x = ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0_f32;
+            let left_resp = ui.allocate_ui_with_layout(
+                egui::vec2(col_w, 0.0_f32),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = prev_spacing_x;
+                    ui.set_width(col_w);
+                    paint_accel_track(ui);
+                },
+            );
+            let (gutter_rect, _) =
+                ui.allocate_exact_size(egui::vec2(gutter, 1.0_f32), Sense::hover());
+            let right_resp = ui.allocate_ui_with_layout(
+                egui::vec2(col_w, 0.0_f32),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = prev_spacing_x;
+                    ui.set_width(col_w);
+                    paint_ram_track(ui);
+                },
+            );
+            let top = left_resp
+                .response
+                .rect
+                .top()
+                .min(right_resp.response.rect.top())
+                + 1.0_f32;
+            let bottom = left_resp
+                .response
+                .rect
+                .bottom()
+                .max(right_resp.response.rect.bottom())
+                - 1.0_f32;
+            if bottom > top {
+                let div_x = gutter_rect.center().x.round() + 0.5_f32;
+                ui.painter().line_segment(
+                    [Pos2::new(div_x, top), Pos2::new(div_x, bottom)],
+                    Stroke::new(1.0_f32, p.hairline),
+                );
+            }
+        });
+    } else {
+        if has_accel_mem {
+            paint_accel_track(ui);
+            ui.add_space(5.0_f32);
         }
-    });
+        paint_ram_track(ui);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4914,19 +5946,54 @@ fn paint_preset_model_row(
     preset: &ColabPresetModel,
     accelerator: ColabAccelerator,
     selected: bool,
+    is_live: bool,
+    is_recommended: bool,
+    has_hf_token: bool,
     editable: bool,
     fits: bool,
     mem_cap: f64,
     tone: Color32,
     p: theme::Palette,
+    dark: bool,
 ) -> bool {
+    let accel_compat = accelerators::preset_compatible_with_accelerator(preset, accelerator);
+    let usable = fits && accel_compat;
+    let is_gated = accelerators::model_looks_likely_gated(&preset.hf_repo, Some(&preset.notes))
+        || accelerators::model_looks_likely_gated(&preset.model_id, None);
+    let pool_unit = if accelerator.is_tpu()
+        || matches!(accelerator, ColabAccelerator::A100 | ColabAccelerator::H100)
+    {
+        "HBM"
+    } else {
+        "VRAM"
+    };
+    let bar_tone = if !usable {
+        p.coral
+    } else if mem_cap > 0.5 && preset.min_memory_gb > mem_cap * 0.88 {
+        p.amber
+    } else if is_recommended {
+        p.green
+    } else {
+        tone
+    };
+    let resolved_engine = preset.recommended_engine.resolve(
+        accelerator,
+        preset.hf_file.is_some(),
+        &preset.model_id,
+    );
+
     let base_fill = if selected {
         p.wash(tone)
+    } else if is_recommended && usable {
+        p.field
+            .lerp_to_gamma(p.green, if dark { 0.055_f32 } else { 0.038_f32 })
     } else {
         Color32::TRANSPARENT
     };
     let base_stroke = if selected {
         Stroke::new(1.1_f32, p.border_for(tone))
+    } else if is_recommended && usable {
+        Stroke::new(0.9_f32, p.border_for(p.green))
     } else {
         Stroke::new(0.75_f32, p.hairline)
     };
@@ -4936,70 +6003,167 @@ fn paint_preset_model_row(
             .fill(base_fill)
             .stroke(base_stroke)
             .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(9, 6))
+            .inner_margin(egui::Margin {
+                left: 11,
+                right: 10,
+                top: 7,
+                bottom: 7,
+            })
             .begin(ui);
         {
             let ui = &mut prepared.content_ui;
             ui.set_min_width(ui.available_width());
             ui.style_mut().interaction.selectable_labels = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
-                ui.label(
-                    RichText::new(if selected { "●" } else { "○" })
-                        .strong()
-                        .color(if selected { p.ink(tone) } else { p.muted }),
-                );
-                let accel_compat =
-                    accelerators::preset_compatible_with_accelerator(preset, accelerator);
-                let usable = fits && accel_compat;
-                ui.label(
-                    RichText::new(&preset.display_name)
-                        .size(12.0_f32)
-                        .strong()
-                        .color(if usable { p.text } else { p.muted }),
-                );
-                let resolved_engine = preset.recommended_engine.resolve(
-                    accelerator,
-                    preset.hf_file.is_some(),
-                    &preset.model_id,
-                );
-                design::pill_tag(
-                    ui,
-                    resolved_engine.label(),
-                    if usable { tone } else { p.coral },
-                    true,
-                    false,
-                );
-                if !accel_compat {
-                    let badge = if !accelerator.supports_fp8()
-                        && accelerators::model_looks_fp8(&preset.model_id, Some(&preset.quant))
-                    {
-                        "NO FP8"
+
+            let show_two_col = ui.available_width() >= 340.0_f32;
+            let right_col_w = 132.0_f32;
+
+            let draw_telemetry_lane = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                    let (top_text, top_col) = if !accel_compat {
+                        let lbl = if !accelerator.supports_fp8()
+                            && accelerators::model_looks_fp8(&preset.model_id, Some(&preset.quant))
+                        {
+                            "No FP8 on HW"
+                        } else {
+                            "Incompatible"
+                        };
+                        (lbl.to_owned(), p.ink(p.coral))
+                    } else if !fits {
+                        (format!("Exceeds {pool_unit}"), p.ink(p.coral))
                     } else {
-                        "INCOMPATIBLE"
+                        (
+                            format!("{:.1}B · {}", preset.params_b, preset.quant),
+                            p.text,
+                        )
                     };
-                    design::pill_tag(ui, badge, p.coral, true, true);
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "{:.1}B · {} · ~{:.1} GB (min {:.0}G/{:.0}G)",
-                        preset.params_b, preset.quant, preset.size_gb, preset.min_memory_gb, mem_cap
-                    ))
-                    .monospace()
-                    .size(10.0_f32)
-                    .color(if usable { p.muted } else { p.ink(p.coral) }),
-                );
-            });
-            if !preset.notes.trim().is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&preset.notes)
-                            .size(10.5_f32)
-                            .color(p.muted),
-                    )
-                    .wrap()
-                    .selectable(false),
-                );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(design::mono_bold(top_text, 11.5_f32).color(top_col));
+                    });
+                    // 4px truthful accelerator HBM/VRAM fit bar scaled against the actual pool capacity.
+                    let bar_w = ui.available_width().max(48.0_f32);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 4.0_f32), Sense::hover());
+                    let track_bg = if dark { p.plinth } else { p.header };
+                    ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
+                    let ratio = if mem_cap > 0.05 {
+                        (preset.min_memory_gb / mem_cap) as f32
+                    } else {
+                        1.0_f32
+                    };
+                    let fill_w = (bar_rect.width() * ratio.clamp(0.06_f32, 1.0_f32))
+                        .min(bar_rect.width());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height())),
+                        2.0_f32,
+                        p.ink(bar_tone),
+                    );
+                    let mem_line = format!(
+                        "{} / {} GB {pool_unit}",
+                        fmt_gb(preset.min_memory_gb),
+                        fmt_gb(mem_cap)
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(mem_line)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(if usable { p.muted } else { p.ink(p.coral) }),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    });
+                });
+            };
+
+            let draw_identity_lane = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
+                        let marker = if selected { "●" } else { "○" };
+                        ui.label(
+                            design::semibold(marker, 13.0_f32).color(if selected {
+                                p.ink(if is_recommended { p.green } else { tone })
+                            } else {
+                                p.muted
+                            }),
+                        );
+                        ui.label(
+                            design::semibold(&preset.display_name, 13.0_f32)
+                                .color(if usable { p.text } else { p.muted }),
+                        );
+                        if is_live {
+                            design::pill_tag(ui, "LIVE", p.green, true, true);
+                        } else if is_recommended && usable {
+                            design::pill_tag(ui, "BEST", p.green, true, false);
+                        }
+                        design::pill_tag(
+                            ui,
+                            engine_chip_label(resolved_engine),
+                            if usable { tone } else { p.coral },
+                            true,
+                            false,
+                        );
+                        if !accel_compat {
+                            let badge = if !accelerator.supports_fp8()
+                                && accelerators::model_looks_fp8(
+                                    &preset.model_id,
+                                    Some(&preset.quant),
+                                )
+                            {
+                                "NO FP8"
+                            } else {
+                                "INCOMPATIBLE"
+                            };
+                            design::pill_tag(ui, badge, p.coral, true, true);
+                        } else if is_gated && !has_hf_token {
+                            design::pill_tag(ui, "HF TOKEN", p.amber, true, false);
+                        }
+                    });
+                    if !preset.notes.trim().is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(preset.notes.trim())
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    }
+                });
+            };
+
+            if show_two_col {
+                let avail = ui.available_width();
+                let left_w = (avail - right_col_w - 10.0_f32).max(120.0_f32);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 0.0_f32),
+                        egui::Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            draw_identity_lane(ui);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_col_w, 0.0_f32),
+                        egui::Layout::top_down(Align::RIGHT),
+                        |ui| {
+                            ui.set_min_width(right_col_w);
+                            draw_telemetry_lane(ui);
+                        },
+                    );
+                });
+            } else {
+                draw_identity_lane(ui);
+                ui.add_space(4.0_f32);
+                draw_telemetry_lane(ui);
             }
         }
         let row_resp = prepared.allocate_space(ui);
@@ -5011,7 +6175,8 @@ fn paint_preset_model_row(
         if editable {
             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
             if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
-                prepared.frame.fill = p.hover;
+                prepared.frame.fill =
+                    p.hover.gamma_multiply(if dark { 0.78_f32 } else { 0.68_f32 });
                 prepared.frame.stroke = Stroke::new(
                     1.0_f32,
                     p.border.lerp_to_gamma(p.muted, 0.45_f32),
@@ -5019,17 +6184,41 @@ fn paint_preset_model_row(
             }
         }
         prepared.paint(ui);
+        if (is_recommended && usable) || selected {
+            let spine_col = if is_recommended && usable {
+                p.ink(p.green)
+            } else {
+                p.ink(tone)
+            };
+            paint_left_accent_spine(ui, row_resp.rect, spine_col);
+        }
+        interact = interact.on_hover_ui(|ui| {
+            show_preset_tooltip(
+                ui,
+                preset,
+                resolved_engine,
+                pool_unit,
+                mem_cap,
+                fits,
+                accel_compat,
+                is_gated,
+            )
+        });
         editable && interact.clicked()
     })
     .inner
 }
 
+/// Structured 2-column GGUF model specimen row with constraining-pool 4px memory-fit bar
+/// and aligned right tok/s + runtime memory telemetry. Returns `true` when clicked.
+#[allow(clippy::too_many_arguments)]
 fn paint_gguf_specimen_row(
     ui: &mut Ui,
     m: &RankedLocalModel,
     selected: bool,
     editable: bool,
-    hw_mem_cap: f64,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
@@ -5040,21 +6229,69 @@ fn paint_gguf_specimen_row(
         ExecutionFit::GpuPartial | ExecutionFit::CpuTight => p.amber,
         ExecutionFit::TooLarge => p.coral,
     };
-    let fit_short = match m.estimate.fit {
-        ExecutionFit::GpuOptimal => "100% GPU",
-        ExecutionFit::GpuPartial => "Hybrid GPU",
-        ExecutionFit::CpuOptimal => "CPU RAM",
-        ExecutionFit::CpuTight => "Tight RAM",
-        ExecutionFit::TooLarge => "Too large",
+    // On Cloud TPU, GGUF executes via llama-server on the VM's host CPU RAM (matching rank_models_for_colab_with_running).
+    let has_gpu_for_gguf = accelerator.is_gpu();
+    let vram_gb = if has_gpu_for_gguf {
+        accelerator.accelerator_memory_gb(high_mem)
+    } else {
+        0.0
+    };
+    let usable_ram_gb = colab_usable_ram_gb(accelerator, high_mem);
+
+    let mem_line = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => format!("{:.1} GB VRAM · GPU", m.estimate.required_memory_gb),
+        ExecutionFit::GpuPartial => format!("{:.1} GB Hybrid", m.estimate.required_memory_gb),
+        ExecutionFit::CpuOptimal => {
+            if accelerator.is_tpu() {
+                format!("{:.1} GB Host RAM", m.estimate.required_memory_gb)
+            } else {
+                format!("{:.1} GB RAM · CPU", m.estimate.required_memory_gb)
+            }
+        }
+        ExecutionFit::CpuTight => {
+            if accelerator.is_tpu() {
+                format!("{:.1} GB Host · Tight", m.estimate.required_memory_gb)
+            } else {
+                format!("{:.1} GB RAM · Tight", m.estimate.required_memory_gb)
+            }
+        }
+        ExecutionFit::TooLarge => format!(
+            "{:.1} GB {}",
+            m.estimate.required_memory_gb,
+            if has_gpu_for_gguf {
+                "VRAM/RAM"
+            } else if accelerator.is_tpu() {
+                "Host RAM"
+            } else {
+                "RAM"
+            }
+        ),
+    };
+    let constraining_pool_gb = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => vram_gb,
+        ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => usable_ram_gb,
+        ExecutionFit::GpuPartial => vram_gb + usable_ram_gb,
+        ExecutionFit::TooLarge => {
+            if has_gpu_for_gguf && vram_gb > 0.0 {
+                vram_gb + usable_ram_gb
+            } else {
+                usable_ram_gb
+            }
+        }
     };
 
     let base_fill = if selected {
         p.wash(p.teal)
+    } else if m.is_suggested_best {
+        p.field
+            .lerp_to_gamma(p.green, if dark { 0.055_f32 } else { 0.038_f32 })
     } else {
         Color32::TRANSPARENT
     };
     let base_stroke = if selected {
         Stroke::new(1.1_f32, p.border_for(p.teal))
+    } else if m.is_suggested_best {
+        Stroke::new(0.9_f32, p.border_for(p.green))
     } else {
         Stroke::new(0.75_f32, p.hairline)
     };
@@ -5064,15 +6301,20 @@ fn paint_gguf_specimen_row(
             .fill(base_fill)
             .stroke(base_stroke)
             .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(9, 7))
+            .inner_margin(egui::Margin {
+                left: 11,
+                right: 10,
+                top: 7,
+                bottom: 7,
+            })
             .begin(ui);
         {
             let ui = &mut prepared.content_ui;
             ui.set_min_width(ui.available_width());
             ui.style_mut().interaction.selectable_labels = false;
 
-            let show_two_col = ui.available_width() >= 330.0_f32;
-            let right_col_w = 104.0_f32;
+            let show_two_col = ui.available_width() >= 340.0_f32;
+            let right_col_w = 132.0_f32;
             let draw_telemetry_lane = |ui: &mut Ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;
@@ -5087,25 +6329,20 @@ fn paint_gguf_specimen_row(
                         )
                     };
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(tps_text)
-                                .monospace()
-                                .size(11.5_f32)
-                                .strong()
-                                .color(tps_col),
-                        );
+                        ui.label(design::mono_bold(tps_text, 11.5_f32).color(tps_col));
                     });
+                    // Inline 4px memory-fit bar scaled against this row's actual constraining memory pool.
                     let bar_w = ui.available_width().max(48.0_f32);
                     let (bar_rect, _) =
                         ui.allocate_exact_size(egui::vec2(bar_w, 4.0_f32), Sense::hover());
                     let track_bg = if dark { p.plinth } else { p.header };
                     ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
-                    let ratio = if hw_mem_cap > 0.1 {
-                        (m.estimate.required_memory_gb / hw_mem_cap) as f32
+                    let ratio = if constraining_pool_gb > 0.05 {
+                        (m.estimate.required_memory_gb / constraining_pool_gb) as f32
                     } else {
-                        0.0_f32
+                        1.0_f32
                     };
-                    let fill_w = (bar_rect.width() * ratio.clamp(0.08_f32, 1.0_f32))
+                    let fill_w = (bar_rect.width() * ratio.clamp(0.06_f32, 1.0_f32))
                         .min(bar_rect.width());
                     ui.painter().rect_filled(
                         Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height())),
@@ -5113,14 +6350,15 @@ fn paint_gguf_specimen_row(
                         p.ink(fit_tone),
                     );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{fit_short} · {:.1} GB",
-                                m.estimate.required_memory_gb
-                            ))
-                            .monospace()
-                            .size(9.5_f32)
-                            .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&mem_line)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                            )
+                            .truncate()
+                            .selectable(false),
                         );
                     });
                 });
@@ -5131,15 +6369,16 @@ fn paint_gguf_specimen_row(
                     ui.spacing_mut().item_spacing.y = 2.0_f32;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                        let marker = if selected { "●" } else { "○" };
                         ui.label(
-                            RichText::new(if selected { "●" } else { "○" })
-                                .strong()
-                                .color(if selected { p.ink(p.teal) } else { p.muted }),
+                            design::semibold(marker, 13.0_f32).color(if selected {
+                                p.ink(if m.is_suggested_best { p.green } else { p.teal })
+                            } else {
+                                p.muted
+                            }),
                         );
                         ui.label(
-                            RichText::new(&m.spec.display_name)
-                                .size(12.5_f32)
-                                .strong()
+                            design::semibold(&m.spec.display_name, 13.0_f32)
                                 .color(if runnable { p.text } else { p.muted }),
                         );
                         if m.running {
@@ -5157,8 +6396,7 @@ fn paint_gguf_specimen_row(
                         format!("{:.1}B", m.spec.total_params_b)
                     };
                     let mut detail = format!(
-                        "{} · {} · {} · {:.1} GB · {}K ctx",
-                        m.spec.hf_repo,
+                        "{} · {} · {:.1} GB dl · {}K ctx",
                         m.spec.quant,
                         params,
                         m.spec.size_gb(),
@@ -5167,14 +6405,18 @@ fn paint_gguf_specimen_row(
                     if !runnable && !m.estimate.fit_note.is_empty() {
                         detail.push_str(" · ");
                         detail.push_str(&m.estimate.fit_note);
+                    } else if m.measured_decode_tok_s.is_some() {
+                        detail.push_str(" · measured");
+                    } else if accelerator.is_tpu() {
+                        detail.push_str(" · Host-CPU fallback");
                     }
                     ui.add(
                         egui::Label::new(
                             RichText::new(detail)
-                                .size(10.5_f32)
+                                .size(11.0_f32)
                                 .color(if runnable { p.muted } else { p.ink(p.coral) }),
                         )
-                        .wrap()
+                        .truncate()
                         .selectable(false),
                     );
                 });
@@ -5188,12 +6430,18 @@ fn paint_gguf_specimen_row(
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_w, 0.0_f32),
                         egui::Layout::top_down(Align::LEFT),
-                        draw_identity_lane,
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            draw_identity_lane(ui);
+                        },
                     );
                     ui.allocate_ui_with_layout(
                         egui::vec2(right_col_w, 0.0_f32),
                         egui::Layout::top_down(Align::RIGHT),
-                        draw_telemetry_lane,
+                        |ui| {
+                            ui.set_min_width(right_col_w);
+                            draw_telemetry_lane(ui);
+                        },
                     );
                 });
             } else {
@@ -5211,7 +6459,8 @@ fn paint_gguf_specimen_row(
         if editable {
             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
             if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
-                prepared.frame.fill = p.hover;
+                prepared.frame.fill =
+                    p.hover.gamma_multiply(if dark { 0.78_f32 } else { 0.68_f32 });
                 prepared.frame.stroke = Stroke::new(
                     1.0_f32,
                     p.border.lerp_to_gamma(p.muted, 0.45_f32),
@@ -5219,9 +6468,137 @@ fn paint_gguf_specimen_row(
             }
         }
         prepared.paint(ui);
+        if m.is_suggested_best || selected {
+            let spine_col = if m.is_suggested_best {
+                p.ink(p.green)
+            } else {
+                p.ink(p.teal)
+            };
+            paint_left_accent_spine(ui, row_resp.rect, spine_col);
+        }
+        interact = interact.on_hover_ui(|ui| {
+            show_colab_benchmark_tooltip(ui, m, accelerator, high_mem)
+        });
         editable && interact.clicked()
     })
     .inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_preset_tooltip(
+    ui: &mut Ui,
+    preset: &ColabPresetModel,
+    resolved_engine: ColabServingEngine,
+    pool_unit: &str,
+    mem_cap: f64,
+    fits: bool,
+    accel_compat: bool,
+    is_gated: bool,
+) {
+    let tp = theme::palette(ui);
+    ui.set_max_width(340.0_f32);
+    ui.label(design::semibold(&preset.display_name, 12.0_f32).color(tp.text));
+    ui.label(
+        RichText::new(format!("Repo: {}", preset.hf_repo))
+            .monospace()
+            .size(11.0_f32)
+            .color(tp.muted),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Weights: ~{:.1} GB ({:.1}B · {}) · Engine: {}",
+            preset.size_gb,
+            preset.params_b,
+            preset.quant,
+            resolved_engine.label()
+        ))
+        .monospace()
+        .size(11.0_f32)
+        .color(tp.muted),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Memory requirement: min {} GB / {} GB {pool_unit}",
+            fmt_gb(preset.min_memory_gb),
+            fmt_gb(mem_cap)
+        ))
+        .monospace()
+        .size(11.0_f32)
+        .color(if fits && accel_compat {
+            tp.muted
+        } else {
+            tp.ink(tp.coral)
+        }),
+    );
+    if is_gated {
+        ui.label(
+            RichText::new("Gated Hugging Face repository — requires license acceptance & HF_TOKEN.")
+                .size(11.0_f32)
+                .color(tp.ink(tp.amber)),
+        );
+    }
+    if !preset.notes.trim().is_empty() {
+        ui.add_space(3.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(preset.notes.trim())
+                    .size(11.5_f32)
+                    .color(tp.text),
+            )
+            .wrap(),
+        );
+    }
+}
+
+fn show_colab_benchmark_tooltip(
+    ui: &mut Ui,
+    m: &RankedLocalModel,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+) {
+    let tp = theme::palette(ui);
+    ui.set_max_width(340.0_f32);
+    let mut lines = Vec::new();
+    if !m.spec.hf_repo.trim().is_empty() {
+        lines.push(format!("Repo: {}", m.spec.hf_repo));
+    }
+    lines.push(format!("Target VM: {}", accelerator.short_label(high_mem)));
+    if let Some(meas) = m.measured_decode_tok_s {
+        lines.push(format!("Measured on Colab: {meas:.1} tok/s decode"));
+        lines.push(format!(
+            "Estimated baseline: ~{:.1} tok/s decode · ~{:.0} tok/s prefill",
+            m.estimate.estimated_decode_tok_s, m.estimate.estimated_prefill_tok_s
+        ));
+    } else if m.estimate.fit.runnable() {
+        lines.push(format!(
+            "Estimated throughput: ~{:.1} tok/s decode · ~{:.0} tok/s prefill",
+            m.estimate.estimated_decode_tok_s, m.estimate.estimated_prefill_tok_s
+        ));
+    }
+    if !m.estimate.fit_note.is_empty() {
+        lines.push(format!("Fit: {}", m.estimate.fit_note));
+    }
+    if !m.estimate.matched_profile.is_empty() {
+        lines.push(format!("Matched profile: {}", m.estimate.matched_profile));
+    }
+    if !m.estimate.benchmark_source.is_empty() {
+        lines.push(format!("Source: {}", m.estimate.benchmark_source));
+    }
+    if !m.estimate.confidence.is_empty() {
+        lines.push(format!("Confidence: {}", m.estimate.confidence));
+    }
+    if !m.spec.notes.trim().is_empty() {
+        lines.push(String::new());
+        lines.push(m.spec.notes.trim().to_owned());
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(lines.join("\n"))
+                .size(12.0_f32)
+                .color(tp.text),
+        )
+        .wrap(),
+    );
 }
 
 /// 4-stage live Colab provisioning progress card (`01 Auth & CLI -> 02 Allocate GPU/TPU -> 03 Load Model -> 04 Bridge Live`).
@@ -5269,8 +6646,8 @@ fn paint_provisioning_progress_card(
 
     let mut cancel_clicked = false;
     let card_resp = egui::Frame::new()
-        .fill(p.wash(p.accent))
-        .stroke(Stroke::new(1.0_f32, p.border_for(p.accent)))
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -5286,30 +6663,24 @@ fn paint_provisioning_progress_card(
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                 for (idx, (num, title)) in stages.iter().enumerate() {
                     if idx > 0 {
-                        ui.label(RichText::new("→").size(10.5_f32).color(p.muted));
+                        ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
                     }
                     if idx < active_stage {
                         ui.label(
-                            RichText::new(format!("✓ {title}"))
-                                .monospace()
-                                .size(10.5_f32)
-                                .strong()
+                            design::mono_bold(format!("✓ {title}"), 11.0_f32)
                                 .color(p.ink(p.green)),
                         );
                     } else if idx == active_stage {
                         design::inline_calm_spinner(ui, 11.0_f32, p.accent);
                         ui.label(
-                            RichText::new(format!("{num} {title}"))
-                                .monospace()
-                                .size(10.5_f32)
-                                .strong()
+                            design::mono_bold(format!("{num} {title}"), 11.0_f32)
                                 .color(p.ink(p.accent)),
                         );
                     } else {
                         ui.label(
                             RichText::new(format!("{num} {title}"))
                                 .monospace()
-                                .size(10.5_f32)
+                                .size(11.0_f32)
                                 .color(p.muted),
                         );
                     }
@@ -5322,7 +6693,7 @@ fn paint_provisioning_progress_card(
             let (track_rect, _) =
                 ui.allocate_exact_size(egui::vec2(track_w, 8.0_f32), Sense::hover());
             let painter = ui.painter();
-            let track_bg = if dark { p.plinth } else { p.panel };
+            let track_bg = if dark { p.plinth } else { p.header };
             painter.rect(
                 track_rect,
                 4.0_f32,
@@ -5345,6 +6716,15 @@ fn paint_provisioning_progress_card(
                 let fill_rect =
                     Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
                 painter.rect_filled(fill_rect, 4.0_f32, fill_col);
+                if fill_rect.width() > 8.0_f32 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(fill_rect.left() + 3.0_f32, fill_rect.top() + 1.2_f32),
+                            Pos2::new(fill_rect.right() - 3.0_f32, fill_rect.top() + 1.2_f32),
+                        ],
+                        Stroke::new(1.0_f32, p.specular),
+                    );
+                }
             } else {
                 let stage_frac = ((active_stage as f32) + 0.5_f32) / 4.0_f32;
                 let fill_w = (track_rect.width() * stage_frac).clamp(16.0_f32, track_rect.width());
@@ -5946,6 +7326,21 @@ fn toggle_chip(
     tone: Color32,
     p: theme::Palette,
 ) -> egui::Response {
+    toggle_chip_sized(ui, label, selected, enabled, tone, p, 11.5_f32, 24.0_f32, 5)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_chip_sized(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tone: Color32,
+    p: theme::Palette,
+    font_size: f32,
+    min_h: f32,
+    corner_radius: u8,
+) -> egui::Response {
     let fill = if selected {
         p.panel
             .lerp_to_gamma(tone, if p.dark { 0.28 } else { 0.18 })
@@ -5963,10 +7358,16 @@ fn toggle_chip(
     } else {
         p.border
     };
-    let btn = egui::Button::new(RichText::new(label).size(11.0).strong().color(ink))
+    let text = if selected {
+        design::semibold(label, font_size).color(ink)
+    } else {
+        design::medium(label, font_size).color(ink)
+    };
+    let btn = egui::Button::new(text)
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(5)
+        .corner_radius(corner_radius)
+        .min_size(egui::vec2(0.0_f32, min_h))
         .wrap_mode(egui::TextWrapMode::Extend);
     let resp = ui.add_enabled(enabled, btn);
     if enabled {

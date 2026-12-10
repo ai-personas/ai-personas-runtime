@@ -82,31 +82,53 @@ impl Draft {
         let fill = p.wash(theme::ACCENT);
         let warn = p.ink_on(theme::ACCENT, fill);
         let body_ink = p.ink_on(p.text, fill);
+        let muted_ink = p.ink_on(p.muted, fill);
         egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(0.85_f32, p.border_for(theme::ACCENT)))
             .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(9, 7))
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.brief != now.brief {
-                    ui.colored_label(
-                        warn,
-                        format!(
-                            "Brief {} is current. Your draft still uses brief {}.",
-                            brief_terms::revision(now.brief),
-                            brief_terms::revision(&self.brief)
-                        ),
+                    ui.add(
+                        egui::Label::new(
+                            design::semibold(
+                                format!(
+                                    "Brief {} is current. Your draft still uses brief {}.",
+                                    brief_terms::revision(now.brief),
+                                    brief_terms::revision(&self.brief)
+                                ),
+                                13.0_f32,
+                            )
+                            .color(warn),
+                        )
+                        .wrap(),
                     );
                     if let Some(last) = now.body["amendments"].as_array().and_then(|a| a.last()) {
+                        let amend_text = s(last, "text");
+                        ui.add_space(3.0_f32);
                         ui.label(
-                            RichText::new(format!(
-                                "Latest amendment · {}: {}",
-                                s(last, "author"),
-                                widgets::short_text(s(last, "text"), 220)
-                            ))
-                            .color(body_ink),
+                            design::medium(
+                                format!("Latest amendment · {}", s(last, "author")),
+                                12.0_f32,
+                            )
+                            .color(muted_ink),
                         );
+                        if !amend_text.trim().is_empty() {
+                            if amend_text.chars().count() > 220 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(document::excerpt(amend_text, 220))
+                                            .size(13.0_f32)
+                                            .color(body_ink),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                document::message_markdown(ui, amend_text);
+                            }
+                        }
                     }
                     let mut link = None;
                     brief_terms::show(ui, now.brief, now.body, "Read current terms", &mut link);
@@ -116,11 +138,19 @@ impl Draft {
                 }
                 if self.base.as_deref() != now.base() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Your recorded part changed.").color(body_ink));
+                        ui.label(
+                            RichText::new("Your recorded part changed.")
+                                .size(13.0_f32)
+                                .color(body_ink),
+                        );
                         if let Some(base) = now.base() {
                             edition_link(ui, "Current role", base, action);
                         } else {
-                            ui.weak("No current declaration found.");
+                            ui.label(
+                                RichText::new("No current declaration found.")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(muted_ink),
+                            );
                         }
                     });
                 }
@@ -133,8 +163,15 @@ impl Draft {
                     return;
                 }
                 if !forward {
-                    ui.weak(
-                        "The board does not show a successor to this draft’s basis. Refresh before choosing new terms.",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "The board does not show a successor to this draft’s basis. Refresh before choosing new terms.",
+                            )
+                            .size(theme::SMALL_TEXT)
+                            .color(muted_ink),
+                        )
+                        .wrap(),
                     );
                 } else if ui
                     .add_enabled_ui(writable, |ui| {
@@ -166,139 +203,184 @@ impl Draft {
             Role::Leave => theme::ACCENT,
         };
         ui.add_space(6.0_f32);
-        egui::Frame::new()
-            .fill(p.field)
-            .stroke(Stroke::new(0.9_f32, p.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(11, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let (crest_r, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(20.0_f32), egui::Sense::hover());
-                    paint_human_crest(ui, crest_r, role_color, true);
-                    ui.strong(format!("My part · {}", self.operator));
-                    meta_chip(ui, "Operator draft", role_color, None);
-                });
-                ui.add_space(3.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Draft basis").small().color(p.muted));
-                    edition_link(ui, "Brief", &self.brief, action);
-                    if let Some(base) = &self.base {
-                        edition_link(ui, "Role edition", base, action);
-                    } else {
-                        ui.weak("No prior role");
-                    }
-                });
-                let current = self.brief == now.brief && self.base.as_deref() == now.base();
-                let open = now.body["phase"] == "open";
-                if !current {
-                    ui.add_space(4.0_f32);
-                    self.review(ui, now, !busy, action);
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let (crest_r, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(20.0_f32), egui::Sense::hover());
+                paint_human_crest(ui, crest_r, role_color, true);
+                ui.label(
+                    design::semibold(format!("My part · {}", self.operator), 14.5_f32)
+                        .color(p.text),
+                );
+                meta_chip(ui, "Operator draft", role_color, None);
+            });
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(design::caption("Draft basis", p.muted_subtle()));
+                edition_link(ui, "Brief", &self.brief, action);
+                if let Some(base) = &self.base {
+                    edition_link(ui, "Role edition", base, action);
+                } else {
+                    ui.label(
+                        RichText::new("No prior role")
+                            .size(12.0_f32)
+                            .color(p.muted_subtle()),
+                    );
                 }
-                if !open {
-                    ui.weak("The activity is not open. You can copy or discard this note, but not file it.");
-                } else if self.role == Role::Owner && now.other_owner {
-                    ui.label("Another person owns the task. You can contribute without taking it over.");
-                } else if self.role == Role::Leave && !now.joined() {
-                    ui.label("You no longer have an active role to leave.");
-                }
-                ui.add_space(6.0_f32);
-                let rail_fill = if p.dark { p.plinth } else { p.header };
-                egui::Frame::new()
-                    .fill(rail_fill)
-                    .stroke(Stroke::new(1.0_f32, p.hairline))
-                    .corner_radius(7)
-                    .inner_margin(egui::Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+            });
+            let current = self.brief == now.brief && self.base.as_deref() == now.base();
+            let open = now.body["phase"] == "open";
+            if !current {
+                ui.add_space(4.0_f32);
+                self.review(ui, now, !busy, action);
+            }
+            if !open {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "The activity is not open. You can copy or discard this note, but not file it.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted_subtle()),
+                    )
+                    .wrap(),
+                );
+            } else if self.role == Role::Owner && now.other_owner {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Another person owns the task. You can contribute without taking it over.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(p.ink(theme::ACCENT)),
+                    )
+                    .wrap(),
+                );
+            } else if self.role == Role::Leave && !now.joined() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("You no longer have an active role to leave.")
+                            .size(theme::SMALL_TEXT)
+                            .color(p.ink(theme::ACCENT)),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(6.0_f32);
+            let rail_fill = if p.dark { p.plinth } else { p.header };
+            egui::Frame::new()
+                .fill(rail_fill)
+                .stroke(Stroke::new(1.0_f32, p.hairline))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                        role_segment_pill(
+                            ui,
+                            &mut self.role,
+                            Role::Contributor,
+                            "Contribute",
+                            theme::BLUE,
+                            open && !busy,
+                        );
+                        role_segment_pill(
+                            ui,
+                            &mut self.role,
+                            Role::Owner,
+                            "Own task",
+                            TEAL,
+                            open && !busy && !now.other_owner,
+                        );
+                        if now.joined() || self.role == Role::Leave {
                             role_segment_pill(
                                 ui,
                                 &mut self.role,
-                                Role::Contributor,
-                                "Contribute",
-                                theme::BLUE,
+                                Role::Leave,
+                                "Leave role",
+                                theme::ACCENT,
                                 open && !busy,
                             );
-                            role_segment_pill(
-                                ui,
-                                &mut self.role,
-                                Role::Owner,
-                                "Own task",
-                                TEAL,
-                                open && !busy && !now.other_owner,
-                            );
-                            if now.joined() || self.role == Role::Leave {
-                                role_segment_pill(
-                                    ui,
-                                    &mut self.role,
-                                    Role::Leave,
-                                    "Leave role",
-                                    theme::ACCENT,
-                                    open && !busy,
-                                );
-                            }
-                        });
+                        }
                     });
-                ui.add_space(6.0_f32);
-                ui.label(match self.role {
-                    Role::Owner => "What follow-through are you taking on for the task?",
-                    Role::Contributor => {
-                        "What are you contributing? You don’t have to own the task."
-                    }
-                    Role::Leave => "What are you leaving unfinished or handing back?",
                 });
-                let note_hint = match self.role {
-                    Role::Owner => "Describe the task follow-through you are taking on…",
-                    Role::Contributor => "Describe what you are contributing to this activity…",
-                    Role::Leave => "Explain what you are handing back or leaving unfinished…",
-                };
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.note)
-                        .id_salt(("role-note", &self.work, &self.operator))
-                        .hint_text(note_hint)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2),
-                );
-                if saving {
-                    ui.small("Saving the submitted wording… Any further edits stay in this window.");
-                } else {
-                    ui.small("Only in this window until saved. Saving declares your part; it does not take an outside step or accept a delivery.");
-                }
-                ui.add_space(6.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
-                    let valid = open
-                        && current
-                        && !busy
-                        && !self.note.trim().is_empty()
-                        && (self.role != Role::Owner || !now.other_owner)
-                        && (self.role != Role::Leave || now.joined());
-                    let submit_label = if self.role == Role::Leave {
-                        "Leave this role"
+            ui.add_space(6.0_f32);
+            ui.add(
+                egui::Label::new(
+                    design::medium(
+                        match self.role {
+                            Role::Owner => "What follow-through are you taking on for the task?",
+                            Role::Contributor => {
+                                "What are you contributing? You don’t have to own the task."
+                            }
+                            Role::Leave => "What are you leaving unfinished or handing back?",
+                        },
+                        13.5_f32,
+                    )
+                    .color(p.text),
+                )
+                .wrap(),
+            );
+            let note_hint = match self.role {
+                Role::Owner => "Describe the task follow-through you are taking on…",
+                Role::Contributor => "Describe what you are contributing to this activity…",
+                Role::Leave => "Explain what you are handing back or leaving unfinished…",
+            };
+            ui.add(
+                egui::TextEdit::multiline(&mut self.note)
+                    .id_salt(("role-note", &self.work, &self.operator))
+                    .hint_text(note_hint)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if saving {
+                        "Saving the submitted wording… Any further edits stay in this window."
                     } else {
-                        "Save my part"
-                    };
-                    if ui
-                        .add_enabled_ui(valid, |ui| theme::primary_btn(ui, submit_label))
-                        .inner
-                        .clicked()
-                    {
-                        *action = Some(Action::SetRole(self.clone()));
-                    }
-                    let mut discard = ui.add_enabled(
-                        !busy,
-                        egui::Button::new("Discard draft").wrap_mode(egui::TextWrapMode::Extend),
-                    );
-                    if !busy {
-                        discard = discard.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    }
-                    discard.clicked()
-                })
-                .inner
+                        "Only in this window until saved. Saving declares your part; it does not take an outside step or accept a delivery."
+                    })
+                    .size(11.5_f32)
+                    .color(p.muted_subtle()),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+                let valid = open
+                    && current
+                    && !busy
+                    && !self.note.trim().is_empty()
+                    && (self.role != Role::Owner || !now.other_owner)
+                    && (self.role != Role::Leave || now.joined());
+                let submit_label = if self.role == Role::Leave {
+                    "Leave this role"
+                } else {
+                    "Save my part"
+                };
+                if ui
+                    .add_enabled_ui(valid, |ui| theme::primary_btn(ui, submit_label))
+                    .inner
+                    .clicked()
+                {
+                    *action = Some(Action::SetRole(self.clone()));
+                }
+                let mut discard = ui.add_enabled(
+                    !busy,
+                    egui::Button::new("Discard draft").wrap_mode(egui::TextWrapMode::Extend),
+                );
+                if !busy {
+                    discard = discard.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                discard.clicked()
             })
             .inner
+        })
+        .inner
     }
 }
 
@@ -323,12 +405,12 @@ fn role_segment_pill(
     } else if enabled {
         p.muted
     } else {
-        p.muted.gamma_multiply(0.55_f32)
+        p.muted_subtle()
     };
     let label_rich = if active {
-        RichText::new(label).size(13.0_f32).strong()
+        design::semibold(label, 13.0_f32)
     } else {
-        RichText::new(label).size(13.0_f32)
+        design::medium(label, 13.0_f32)
     };
     let galley = egui::WidgetText::from(label_rich).into_galley(
         ui,

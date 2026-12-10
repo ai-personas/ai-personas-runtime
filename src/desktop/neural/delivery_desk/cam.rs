@@ -982,25 +982,43 @@ impl Overlay {
             } else {
                 "Fit plotted extent to viewport"
             };
-            if ui.small_button("Fit").on_hover_text(fit_tip).clicked() {
+            if ui
+                .small_button("Fit")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(fit_tip)
+                .clicked()
+            {
                 self.fit();
             }
-            if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+            if ui
+                .small_button("−")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Zoom out")
+                .clicked()
+            {
                 self.zoom_by(1.0_f32 / 1.5_f32);
             }
-            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+            if ui
+                .small_button("+")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Zoom in")
+                .clicked()
+            {
                 self.zoom_by(1.5_f32);
             }
             cam_pill(ui, &format!("{:.1}×", self.zoom), theme::BLUE, true);
+            let (coord_text, coord_col) = match cursor {
+                Some(coord) => (coord, p.text),
+                None => (
+                    "Drag to pan · Ctrl+scroll to zoom · double-click to fit".into(),
+                    p.muted_subtle(),
+                ),
+            };
             ui.label(
-                RichText::new(
-                    cursor.unwrap_or_else(|| {
-                        "Drag to pan · Ctrl+scroll to zoom · double-click to fit".into()
-                    }),
-                )
-                .monospace()
-                .size(12.0_f32)
-                .color(p.muted),
+                RichText::new(coord_text)
+                    .monospace()
+                    .size(12.0_f32)
+                    .color(coord_col),
             );
         });
         let caption = if let Some((ow, oh)) = outline_dims {
@@ -1021,7 +1039,14 @@ impl Overlay {
                 self.renderer
             )
         };
-        ui.small(caption);
+        ui.add(
+            egui::Label::new(
+                RichText::new(caption)
+                    .size(11.5_f32)
+                    .color(p.muted_subtle()),
+            )
+            .wrap(),
+        );
     }
 
     fn controls(&mut self, ui: &mut Ui, list_max_height: f32) {
@@ -1037,13 +1062,13 @@ impl Overlay {
 
         egui::Frame::new()
             .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .stroke(Stroke::new(0.75_f32, p.hairline))
             .corner_radius(7)
-            .inner_margin(7)
+            .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Layers").strong().color(p.text));
+                    ui.label(design::semibold("Layers", 13.5_f32).color(p.text));
                     active_layers_badge(ui, visible, total);
                 });
                 ui.add_space(3.0_f32);
@@ -1061,9 +1086,9 @@ impl Overlay {
                         }
                     }
                 }
-                ui.add_space(3.0_f32);
-                ui.separator();
-                ui.add_space(3.0_f32);
+                ui.add_space(4.0_f32);
+                design::divider_h(ui);
+                ui.add_space(4.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt("cam-legend")
                     .max_height(list_max_height.max(160.0_f32))
@@ -1148,11 +1173,19 @@ impl Overlay {
             .map(|l| l.info.warnings.len())
             .sum::<usize>();
         if notes > 0 {
+            let p = theme::palette(ui);
             ui.add_space(4.0_f32);
             egui::CollapsingHeader::new(format!("Parser notes · {notes}")).show(ui, |ui| {
                 for l in &self.layers {
                     for note in &l.info.warnings {
-                        ui.label(format!("{}: {note}", l.info.path));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{}: {note}", l.info.path))
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
                     }
                 }
             });
@@ -1274,22 +1307,40 @@ impl Window {
 
     fn picker(&mut self, ui: &mut Ui) {
         let Some(a) = self.archive.clone() else {
-            if ui.button("Retry reading this issue").clicked() {
+            if ui
+                .button("Retry reading this issue")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 self.open_archive(ui.ctx());
             }
             return;
         };
+        let p = theme::palette(ui);
         if a.paths.is_empty() {
-            ui.label("No regular files with recognized Gerber or Excellon extensions in this ZIP. Its original files remain available in the delivery.");
+            ui.add(
+                egui::Label::new(
+                    RichText::new("No regular files with recognized Gerber or Excellon extensions in this ZIP. Its original files remain available in the delivery.")
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
             return;
         }
-        let p = theme::palette(ui);
         let kinds: Vec<LayerKind> = a.paths.iter().map(|path| classify_layer(path, "")).collect();
         let selected_n = self.chosen.iter().filter(|on| **on).count();
-        ui.label("Select files for one board. Artwork and drills keep their original coordinates. Job files and nested archives are not plotted.");
+        ui.add(
+            egui::Label::new(
+                RichText::new("Select files for one board. Artwork and drills keep their original coordinates. Job files and nested archives are not plotted.")
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
         ui.add_space(5.0_f32);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Layers").strong().color(p.text));
+            ui.label(design::semibold("Layers", 13.5_f32).color(p.text));
             active_layers_badge(ui, selected_n, a.paths.len());
         });
         ui.add_space(4.0_f32);
@@ -1306,7 +1357,7 @@ impl Window {
         ui.add_space(5.0_f32);
         egui::Frame::new()
             .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .stroke(Stroke::new(0.75_f32, p.hairline))
             .corner_radius(6)
             .inner_margin(7)
             .show(ui, |ui| {
@@ -1329,7 +1380,10 @@ impl Window {
         ui.add_space(6.0_f32);
         let n = self.chosen.iter().filter(|on| **on).count();
         if ui
-            .add_enabled(n > 0, theme::primary(&format!("Plot selected files · {n}")))
+            .add_enabled_ui(n > 0, |ui| {
+                theme::primary_btn(ui, &format!("Plot selected files · {n}"))
+            })
+            .inner
             .clicked()
         {
             self.plot(ui.ctx());
@@ -1351,18 +1405,20 @@ impl Window {
         let mut actions = HeaderActions::default();
         let wide_header = ui.available_width() >= 850.0_f32;
 
-        let header_resp = egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(10, 7))
+        let header_resp = egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 2,
+                right: 2,
+                top: 6,
+                bottom: 7,
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if wide_header {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            if cam_close_button(ui, p) {
+                            if cam_close_button(ui) {
                                 *open = false;
                             }
                             if self.overlay.is_some() {
@@ -1382,16 +1438,19 @@ impl Window {
                                 }
                                 actions.feedback = ui
                                     .small_button(format!("Feedback to {issuer}…"))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(
                                         "Open an unsent message about this exact edition",
                                     )
                                     .clicked();
                                 actions.copy_details = ui
                                     .small_button("Copy details")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text("Copy layer hashes, bounds, and view metadata")
                                     .clicked();
                                 actions.choose = ui
                                     .small_button("Choose files…")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(
                                         "Select the layers for one board within this ZIP",
                                     )
@@ -1405,10 +1464,7 @@ impl Window {
                                     cam_pill(ui, "Local inspection", TEAL, false);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&self.name)
-                                                .monospace()
-                                                .size(12.5_f32)
-                                                .strong()
+                                            design::mono_bold(self.name.as_str(), 12.5_f32)
                                                 .color(p.text),
                                         )
                                         .truncate(),
@@ -1423,7 +1479,7 @@ impl Window {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            if cam_close_button(ui, p) {
+                            if cam_close_button(ui) {
                                 *open = false;
                             }
                             ui.with_layout(
@@ -1433,10 +1489,7 @@ impl Window {
                                     cam_pill(ui, "CAM OVERLAY", TOP_COPPER_HUE, true);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&self.name)
-                                                .monospace()
-                                                .size(12.5_f32)
-                                                .strong()
+                                            design::mono_bold(self.name.as_str(), 12.5_f32)
                                                 .color(p.text),
                                         )
                                         .truncate(),
@@ -1452,16 +1505,19 @@ impl Window {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                             actions.choose = ui
                                 .small_button("Choose files…")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(
                                     "Select the layers for one board within this ZIP",
                                 )
                                 .clicked();
                             actions.copy_details = ui
                                 .small_button("Copy details")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Copy layer hashes, bounds, and view metadata")
                                 .clicked();
                             actions.feedback = ui
                                 .small_button(format!("Feedback to {issuer}…"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(
                                     "Open an unsent message about this exact edition",
                                 )
@@ -1493,18 +1549,27 @@ impl Window {
                         );
                         design::persona_sigil(ui, av, issuer, owner_color, &spec);
                     }
-                    ui.label(RichText::new("Issued by").small().color(p.muted));
-                    ui.label(RichText::new(issuer).small().strong().color(issuer_ink));
-                    ui.label(RichText::new("·").small().color(p.muted));
+                    ui.label(
+                        RichText::new("Issued by")
+                            .size(12.0_f32)
+                            .color(p.muted_subtle()),
+                    );
+                    ui.label(design::semibold(issuer, 12.5_f32).color(issuer_ink));
+                    ui.label(RichText::new("·").size(12.0_f32).color(p.muted_subtle()));
                     ui.add(
-                        egui::Label::new(RichText::new(title).small().color(p.text)).truncate(),
+                        egui::Label::new(
+                            RichText::new(document::excerpt(title, 120))
+                                .size(12.5_f32)
+                                .color(p.text),
+                        )
+                        .truncate(),
                     )
                     .on_hover_text(format!("{title}\n{}", self.edition));
                 });
             })
             .response;
 
-        // Subtle CAD copper-to-teal accent hairline along the top edge of the precision header.
+        // Subtle CAD copper-to-teal accent hairline along the top edge and calm hairline beneath.
         let hr = header_resp.rect;
         if hr.width() > 36.0_f32 {
             let mid_x = hr.left() + hr.width() * 0.42_f32;
@@ -1516,14 +1581,15 @@ impl Window {
                 .ink(TEAL)
                 .gamma_multiply(if dark { 0.68_f32 } else { 0.58_f32 });
             ui.painter().line_segment(
-                [egui::pos2(hr.left() + 8.0_f32, y), egui::pos2(mid_x, y)],
+                [egui::pos2(hr.left() + 2.0_f32, y), egui::pos2(mid_x, y)],
                 Stroke::new(1.75_f32, copper),
             );
             ui.painter().line_segment(
-                [egui::pos2(mid_x, y), egui::pos2(hr.right() - 8.0_f32, y)],
+                [egui::pos2(mid_x, y), egui::pos2(hr.right() - 2.0_f32, y)],
                 Stroke::new(1.75_f32, teal),
             );
         }
+        design::divider_h(ui);
         actions
     }
 
@@ -1545,7 +1611,9 @@ impl Window {
             return false;
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.add(
+                egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color)).wrap(),
+            );
         }
         let (Some(a), Some(overlay)) = (&self.archive, &mut self.overlay) else {
             self.picker(ui);
@@ -1570,14 +1638,8 @@ struct HeaderActions {
     copy_details: bool,
 }
 
-fn cam_close_button(ui: &mut Ui, p: theme::Palette) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new("×").size(15.0_f32).strong().color(p.text))
-            .small()
-            .min_size(egui::vec2(24.0_f32, 22.0_f32)),
-    )
-    .on_hover_text("Close CAM layer overlay (Esc)")
-    .clicked()
+fn cam_close_button(ui: &mut Ui) -> bool {
+    theme::icon_button(ui, Icon::Close, "Close CAM layer overlay (Esc)").clicked()
 }
 
 fn active_layers_badge(ui: &mut Ui, visible: usize, total: usize) {
@@ -1726,10 +1788,11 @@ fn preset_chip(
     } else {
         p.text
     };
-    let mut text = RichText::new(label).size(11.0_f32).color(text_color);
-    if active {
-        text = text.strong();
-    }
+    let text = if active {
+        design::semibold(label, 11.5_f32).color(text_color)
+    } else {
+        design::medium(label, 11.5_f32).color(text_color)
+    };
     let button = egui::Button::new(text)
         .fill(fill)
         .stroke(stroke)
@@ -1991,13 +2054,17 @@ fn cam_drawer_layer_toggle(
     let detail_indent = box_d + gap;
     let detail_max_w = (avail_w - pad_x * 2.0_f32 - detail_indent).max(40.0_f32);
 
-    let name_galley = egui::WidgetText::from(RichText::new(short_name).monospace().size(11.5_f32))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            name_max_w,
-            egui::TextStyle::Monospace,
-        );
+    let name_rich = if *visible {
+        design::mono_bold(short_name, 11.5_f32)
+    } else {
+        RichText::new(short_name).monospace().size(11.5_f32)
+    };
+    let name_galley = egui::WidgetText::from(name_rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        name_max_w,
+        egui::TextStyle::Monospace,
+    );
     let detail_galley = egui::WidgetText::from(RichText::new(detail_line).size(10.5_f32))
         .into_galley(
             ui,
@@ -2013,7 +2080,7 @@ fn cam_drawer_layer_toggle(
     if resp.clicked() {
         *visible = !*visible;
     }
-    let name_color = if *visible { p.text } else { p.muted };
+    let name_color = if *visible { p.text } else { p.muted_subtle() };
     let accessible_name = format!("{short_name} — {desc}");
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -2034,9 +2101,9 @@ fn cam_drawer_layer_toggle(
     let stroke = if resp.has_focus() {
         Stroke::new(1.5_f32, p.accent)
     } else if *visible {
-        Stroke::new(0.85_f32, hue_ink.gamma_multiply(0.45_f32))
+        Stroke::new(0.75_f32, hue_ink.gamma_multiply(0.36_f32))
     } else {
-        Stroke::new(0.5_f32, p.border.gamma_multiply(0.55_f32))
+        Stroke::NONE
     };
     let painter = ui.painter();
     painter.rect(rect, 5, fill, stroke, egui::StrokeKind::Inside);
@@ -2071,7 +2138,7 @@ fn cam_drawer_layer_toggle(
             rect.top() + pad_y + line1_h + 1.5_f32,
         ),
         detail_galley,
-        p.muted,
+        p.muted_subtle(),
     );
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2108,20 +2175,24 @@ fn cam_picker_layer_toggle(
 
     let path_max_w =
         (avail_w - pad_x * 2.0_f32 - box_d - gap - sw_d - gap - pill_w - gap).max(40.0_f32);
-    let path_galley = egui::WidgetText::from(RichText::new(path).monospace().size(12.5_f32))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            path_max_w,
-            egui::TextStyle::Monospace,
-        );
+    let path_rich = if *selected {
+        design::mono_bold(path, 12.0_f32)
+    } else {
+        RichText::new(path).monospace().size(12.0_f32)
+    };
+    let path_galley = egui::WidgetText::from(path_rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        path_max_w,
+        egui::TextStyle::Monospace,
+    );
 
     let row_h = pad_y * 2.0_f32 + box_d.max(pill_h).max(path_galley.size().y);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w, row_h), egui::Sense::click());
     if resp.clicked() {
         *selected = !*selected;
     }
-    let path_color = if *selected { p.text } else { p.muted };
+    let path_color = if *selected { p.text } else { p.muted_subtle() };
     let accessible_name = format!("{path} ({role_label})");
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -2142,9 +2213,9 @@ fn cam_picker_layer_toggle(
     let stroke = if resp.has_focus() {
         Stroke::new(1.5_f32, p.accent)
     } else if *selected {
-        Stroke::new(0.85_f32, hue_ink.gamma_multiply(0.45_f32))
+        Stroke::new(0.75_f32, hue_ink.gamma_multiply(0.42_f32))
     } else {
-        Stroke::new(0.5_f32, p.border.gamma_multiply(0.60_f32))
+        Stroke::NONE
     };
     let painter = ui.painter();
     painter.rect(rect, 5, row_bg, stroke, egui::StrokeKind::Inside);
@@ -2202,11 +2273,10 @@ fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) -> egui::Respon
     let dark = ui.visuals().dark_mode;
     let fill = widgets::dual_wash(p, dark, color);
     let ink = p.ink_on(color, fill);
-    let mut rt = RichText::new(text).color(ink);
-    rt = if mono {
-        rt.monospace().size(10.5_f32)
+    let rt = if mono {
+        design::mono_bold(text, 10.5_f32).color(ink)
     } else {
-        rt.size(theme::SMALL_TEXT)
+        design::medium(text, 11.5_f32).color(ink)
     };
     egui::Frame::new()
         .fill(fill)
@@ -2250,15 +2320,10 @@ impl App {
         let default_size = egui::vec2(1180.0_f32, 760.0_f32).min(bounds);
         let modal_frame = egui::Frame::new()
             .fill(pal.panel)
-            .stroke(Stroke::new(1.0_f32, pal.border.lerp_to_gamma(pal.muted, 0.25_f32)))
+            .stroke(Stroke::new(1.0_f32, pal.border))
             .corner_radius(egui::CornerRadius::same(9))
             .inner_margin(egui::Margin::same(10))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode { 140 } else { 48 }),
-            });
+            .shadow(pal.elevated_shadow());
         let popup_open_before = egui::Popup::is_any_open(ctx);
         let win_resp = egui::Window::new("CAM layer overlay")
             .id(egui::Id::new(("issued-cam", &w.edition, &w.file)))

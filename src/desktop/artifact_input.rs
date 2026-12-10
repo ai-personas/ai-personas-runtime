@@ -7,6 +7,10 @@ use std::{
     io::{self, Read, Seek, Write},
 };
 
+const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+const RATIO_GUARD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: u64 = 200;
+
 pub(super) fn copy(
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -76,13 +80,45 @@ impl Source {
                             );
                         }
                         let size = member.size();
-                        let mut out = tempfile::tempfile().map_err(|e| e.to_string())?;
-                        copy(&mut (&mut member).take(size), &mut out, cancel)?;
-                        if out.stream_position().map_err(|e| e.to_string())? != size
-                            || member.read(&mut [0]).map_err(|e| e.to_string())? != 0
+                        if size > MAX_MEMBER_BYTES {
+                            return Err(format!(
+                                "Archive member exceeds the {} MiB preview extraction limit.",
+                                MAX_MEMBER_BYTES / (1024 * 1024)
+                            ));
+                        }
+                        let compressed_size = member.compressed_size();
+                        if compressed_size > 0
+                            && size > RATIO_GUARD_THRESHOLD_BYTES
+                            && size > compressed_size.saturating_mul(MAX_COMPRESSION_RATIO)
                         {
+                            return Err(format!(
+                                "ZIP member `{name}` exceeds the safe compression ratio limit ({size} bytes from {compressed_size} compressed bytes)."
+                            ));
+                        }
+                        let mut out = tempfile::tempfile().map_err(|e| e.to_string())?;
+                        copy(
+                            &mut (&mut member).take(MAX_MEMBER_BYTES + 1),
+                            &mut out,
+                            cancel,
+                        )?;
+                        let copied = out.stream_position().map_err(|e| e.to_string())?;
+                        if copied > MAX_MEMBER_BYTES {
+                            return Err(format!(
+                                "Archive member exceeds the {} MiB preview extraction limit.",
+                                MAX_MEMBER_BYTES / (1024 * 1024)
+                            ));
+                        }
+                        if compressed_size > 0
+                            && copied > RATIO_GUARD_THRESHOLD_BYTES
+                            && copied > compressed_size.saturating_mul(MAX_COMPRESSION_RATIO)
+                        {
+                            return Err(format!(
+                                "ZIP member `{name}` exceeds the safe compression ratio limit ({copied} bytes from {compressed_size} compressed bytes)."
+                            ));
+                        }
+                        if copied != size {
                             return Err(
-                                "The ZIP member size differs from its directory entry.".into()
+                                "The ZIP member size differs from its directory entry.".into(),
                             );
                         }
                         out.rewind().map_err(|e| e.to_string())?;

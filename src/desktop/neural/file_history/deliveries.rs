@@ -1,7 +1,8 @@
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const PACKAGES: usize = 4;
+const MAX_CACHED_USES: usize = 64;
 
 #[derive(Clone)]
 struct CachedUses {
@@ -18,9 +19,59 @@ pub(super) struct Uses {
     serial: u64,
     pending: Option<(u64, mpsc::Receiver<(u64, Result<Value, String>)>)>,
     cache: HashMap<String, CachedUses>,
+    cache_order: VecDeque<String>,
 }
 
 impl Uses {
+    fn get_cached(&mut self, reference: &str) -> Option<CachedUses> {
+        let entry = self.cache.get(reference).cloned()?;
+        if self.cache_order.back().map(String::as_str) != Some(reference) {
+            if let Some(pos) = self
+                .cache_order
+                .iter()
+                .position(|k| k.as_str() == reference)
+            {
+                if let Some(key) = self.cache_order.remove(pos) {
+                    self.cache_order.push_back(key);
+                }
+            }
+        }
+        Some(entry)
+    }
+
+    fn insert_cache(&mut self, subject: String, entry: CachedUses) {
+        if let Some(pos) = self
+            .cache_order
+            .iter()
+            .position(|k| k.as_str() == subject.as_str())
+        {
+            self.cache_order.remove(pos);
+        }
+        if !self.cache.contains_key(&subject) {
+            while self.cache.len() >= MAX_CACHED_USES {
+                if let Some(oldest) = self.cache_order.pop_front() {
+                    self.cache.remove(&oldest);
+                } else {
+                    self.cache.clear();
+                    break;
+                }
+            }
+        }
+        self.cache_order.push_back(subject.clone());
+        self.cache.insert(subject, entry);
+    }
+
+    fn remove_cache(&mut self, reference: &str) {
+        self.cache.remove(reference);
+        if let Some(pos) = self
+            .cache_order
+            .iter()
+            .position(|k| k.as_str() == reference)
+        {
+            self.cache_order.remove(pos);
+        }
+    }
+
     fn is_pending_for(&self, reference: &str) -> bool {
         self.pending.is_some() && self.pending_subject == reference
     }
@@ -46,11 +97,13 @@ impl Uses {
         };
         let subject = std::mem::take(&mut self.pending_subject);
         if !subject.is_empty() {
-            self.cache.insert(
+            let issue = std::mem::take(&mut self.pending_issue);
+            let offset = self.pending_offset;
+            self.insert_cache(
                 subject,
                 CachedUses {
-                    issue: std::mem::take(&mut self.pending_issue),
-                    offset: self.pending_offset,
+                    issue,
+                    offset,
                     result: received.map(Arc::new),
                 },
             );
@@ -102,7 +155,7 @@ impl App {
         let stamp = (issues.len(), newest);
         let uses = &mut self.file_history.uses;
         uses.poll();
-        let cached = uses.cache.get(reference).cloned();
+        let cached = uses.get_cached(reference);
         let pending_here = uses.is_pending_for(reference);
         let result = cached.as_ref().map(|entry| entry.result.clone());
         let ready = !pending_here;
@@ -175,7 +228,7 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             if ui
-                                .link(RichText::new(s(package, "title")).strong())
+                                .link(design::semibold(s(package, "title"), 15.0_f32))
                                 .on_hover_text(handle)
                                 .clicked()
                             {
@@ -247,7 +300,7 @@ impl App {
             });
 
         if retry {
-            self.file_history.uses.cache.remove(reference);
+            self.file_history.uses.remove_cache(reference);
             self.file_history
                 .uses
                 .load(ui.ctx(), &self.root, reference, stamp, current_offset);

@@ -219,19 +219,11 @@ pub(super) const ROUTES: &[Route] = &[
     },
 ];
 
-/// Inner copper / plane Gerber layer extensions (`g1`, `g2`, `gp1`, `gl2`, …).
-fn is_inner_copper(extension: &str) -> bool {
-    let rest = extension
-        .strip_prefix("gp")
-        .or_else(|| extension.strip_prefix("gl"))
-        .or_else(|| extension.strip_prefix('g'));
-    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-}
-
 pub(super) fn route(extension: &str) -> Option<&'static Route> {
     ROUTES.iter().find(|route| {
         route.extensions.contains(&extension)
-            || (matches!(route.kind, Kind::Gerber) && is_inner_copper(extension))
+            || (matches!(route.kind, Kind::Gerber)
+                && crate::desktop::renderers::probe::is_numbered_gerber_ext(extension))
     })
 }
 
@@ -954,24 +946,48 @@ pub(in crate::desktop) struct Cancellation {
 
 impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        let mut process = self
+        self.cancelled.store(true, Ordering::Release);
+        let child = self
             .process
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        Self::stop(&mut process);
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(child) = child {
+            Self::reap_async(child);
+        }
     }
 
-    fn stop(process: &mut Option<Child>) {
-        if let Some(mut child) = process.take() {
-            // Retain the unreaped child while signalling its owned process group.
-            // The mutex also prevents a concurrent spawn or reap from reusing its ID.
-            ai_personas::platform::kill_process_tree(&mut child);
-            let _ = child.wait();
+    fn reap_async(child: Child) {
+        // Detach process-tree termination and wait() onto a dedicated reaper thread
+        // so calling cancel() from the egui UI thread never blocks on taskkill or wait().
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let worker_slot = Arc::clone(&slot);
+        if std::thread::Builder::new()
+            .name("preview-reaper".into())
+            .spawn(move || {
+                if let Some(mut child) = worker_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+                {
+                    ai_personas::platform::kill_process_tree(&mut child);
+                    let _ = child.wait();
+                }
+            })
+            .is_err()
+        {
+            if let Some(mut child) = slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                ai_personas::platform::kill_process_tree(&mut child);
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -999,11 +1015,8 @@ fn run(
     let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
     let started = Instant::now();
     {
-        let mut process = cancel
-            .process
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Closing the viewer must not race a converter starting after cancellation.
+        // Check cancellation before spawning and never hold `cancel.process.lock()`
+        // across `cmd.spawn()` so UI cancellation never blocks on process creation.
         cancelled(cancel)?;
         let mut cmd = Command::new(&exe);
         ai_personas::platform::apply_clean_env(&mut cmd, folder, true);
@@ -1038,44 +1051,86 @@ fn run(
         }
         #[cfg(target_os = "linux")]
         deny_network(&mut cmd);
-        *process = Some(
-            cmd.spawn()
-                .map_err(|e| format!("Could not start {name}: {e}"))?,
-        );
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not start {name}: {e}"))?;
+        let mut stale_child = None;
+        let raced_child = {
+            let mut process = cancel
+                .process
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // Closing the viewer must not race a converter starting after cancellation.
+            if cancel.is_cancelled() {
+                Some(child)
+            } else {
+                stale_child = process.replace(child);
+                None
+            }
+        };
+        if let Some(prev) = stale_child {
+            Cancellation::reap_async(prev);
+        }
+        if let Some(child) = raced_child {
+            Cancellation::reap_async(child);
+            return Err("Preview request cancelled.".into());
+        }
     }
     let status = loop {
-        {
+        enum PollOutcome {
+            Running,
+            Exited(std::process::ExitStatus),
+            Cancelled(Option<Child>),
+            TimedOut(Option<Child>),
+            WaitError(Option<Child>, std::io::Error),
+        }
+        let outcome = {
             let mut process = cancel
                 .process
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if cancel.is_cancelled() {
-                Cancellation::stop(&mut process);
+                PollOutcome::Cancelled(process.take())
+            } else if started.elapsed() >= JOB_TIMEOUT {
+                PollOutcome::TimedOut(process.take())
+            } else if let Some(child) = process.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *process = None;
+                        PollOutcome::Exited(status)
+                    }
+                    Ok(None) => PollOutcome::Running,
+                    Err(error) => PollOutcome::WaitError(process.take(), error),
+                }
+            } else {
+                PollOutcome::Cancelled(None)
+            }
+        };
+        match outcome {
+            PollOutcome::Running => std::thread::sleep(Duration::from_millis(40)),
+            PollOutcome::Exited(status) => break status,
+            PollOutcome::Cancelled(child) => {
+                if let Some(child) = child {
+                    Cancellation::reap_async(child);
+                }
                 return Err("Preview request cancelled.".into());
             }
-            if started.elapsed() >= JOB_TIMEOUT {
-                Cancellation::stop(&mut process);
+            PollOutcome::TimedOut(child) => {
+                if let Some(child) = child {
+                    Cancellation::reap_async(child);
+                }
                 return Err(format!(
                     "{name} timed out after {} seconds and was terminated.",
                     JOB_TIMEOUT.as_secs()
                 ));
             }
-            let Some(child) = process.as_mut() else {
-                return Err("Preview request cancelled.".into());
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    *process = None;
-                    break status;
+            PollOutcome::WaitError(child, error) => {
+                if let Some(child) = child {
+                    Cancellation::reap_async(child);
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    Cancellation::stop(&mut process);
-                    return Err(format!("Could not observe {name}: {error}"));
-                }
+                return Err(format!("Could not observe {name}: {error}"));
             }
         }
-        std::thread::sleep(Duration::from_millis(40));
     };
     log.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();

@@ -64,36 +64,20 @@ impl App {
                     if !pkg_title.is_empty() && pkg_title != request_title {
                         ui.add_space(3.0_f32);
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(pkg_title)
-                                    .size(15.0_f32)
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .wrap(),
+                            egui::Label::new(design::semibold(pkg_title, 15.0_f32).color(p.text))
+                                .wrap(),
                         );
                     }
                     let supported = s(summary, "supported_use").trim();
                     if !supported.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(supported)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.muted),
-                            )
-                            .wrap(),
-                        );
+                        document::message_markdown(ui, supported);
                     }
                 }
                 let instructions = s(packet, "instructions").trim();
                 if !instructions.is_empty() {
                     ui.add_space(5.0_f32);
                     ui.label(design::caption("Instructions for this issue", p.muted));
-                    ui.add(
-                        egui::Label::new(instructions)
-                            .wrap()
-                            .selectable(true),
-                    );
+                    document::message_markdown(ui, instructions);
                 }
                 ui.add_space(6.0_f32);
                 ui.horizontal_wrapped(|ui| {

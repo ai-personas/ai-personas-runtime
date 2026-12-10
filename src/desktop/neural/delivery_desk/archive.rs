@@ -5,6 +5,8 @@ use ai_personas::neural::issued_zip::directory;
 use crate::desktop::renderers::probe_path;
 use std::io::{self, Read, Write};
 
+const MAX_ARCHIVE_LIST_ENTRIES: usize = 100_000;
+
 #[derive(Clone)]
 pub(in crate::desktop::neural) struct Member {
     pub index: usize,
@@ -112,8 +114,14 @@ pub(super) struct Listing {
 impl Listing {
     pub(super) fn read(bytes: &[u8]) -> ai_personas::neural::Result<Self> {
         let mut zip = directory(bytes)?;
+        let entry_count = zip.len();
+        if entry_count > MAX_ARCHIVE_LIST_ENTRIES {
+            return Err(ai_personas::neural::failure(format!(
+                "Archive has {entry_count} entries, exceeding the {MAX_ARCHIVE_LIST_ENTRIES} entry safety cap."
+            )));
+        }
         let mut entries = Vec::new();
-        for index in 0..zip.len() {
+        for index in 0..entry_count {
             let member = zip.by_index_raw(index)?;
             if member.is_dir() {
                 continue;
@@ -218,30 +226,23 @@ impl Listing {
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let mut selected = None;
-        egui::Frame::new()
-            .fill(palette.canvas)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(6)
-            .inner_margin(10)
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(0.0_f32));
                 ui.horizontal(|ui| {
-                    eyebrow(ui, "Inside this archive");
+                    design::quiet_section_label(ui, "Inside this archive");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(&self.summary_label)
                                 .monospace()
-                                .small()
-                                .color(palette.muted),
+                                .size(11.5_f32)
+                                .color(palette.muted_subtle()),
                         );
                     });
                 });
                 ui.add_space(4.0_f32);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Find a member…")
-                        .desired_width(f32::INFINITY),
-                );
+                design::search_field(ui, &mut self.query, "Find a member…", "zip-archive-search");
                 ui.add_space(4.0_f32);
                 use ai_personas::library_folders::{self, Entry};
                 let query_changed = !self.cache_valid || self.query != self.cached_raw_query;
@@ -286,348 +287,432 @@ impl Listing {
                 let total_bytes = *total_bytes;
                 let max_bytes = *max_bytes;
                 let searching = !cached_needle.is_empty();
+                let row_h = if searching { 48.0_f32 } else { 34.0_f32 };
                 egui::ScrollArea::vertical()
                     .id_salt(("zip-archive-members", entries.len()))
                     .max_height(list_max_h)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for row in cached_rows.iter() {
-                            match row {
-                                Entry::Folder { name, files } => {
-                                    folders.open_button(ui, name, *files);
-                                    ui.add_space(3.0_f32);
-                                }
-                                Entry::File(i) => match &entries[*i] {
-                                    ListingItem::Regular(member) => {
-                                        let (parent, basename) =
-                                            library_folders::split(&member.path);
-                                        let meta = regular_meta[*i].unwrap_or(RegularMeta {
-                                            pill_label: "FILE",
-                                            pill_color: Color32::from_rgb(160, 166, 172),
-                                            format_desc: "FILE",
-                                        });
-                                        let (pill_label, pill_color, format_desc) = (
-                                            meta.pill_label,
-                                            meta.pill_color,
-                                            meta.format_desc,
-                                        );
-                                        let tag_ink = palette.ink(pill_color);
-                                        let pct_of_archive = if total_bytes > 0 {
-                                            ((member.bytes as f64 / total_bytes as f64) * 100.0_f64)
-                                                .round() as u64
-                                        } else {
-                                            0
-                                        };
-                                        let rel_frac = (member.bytes as f32 / max_bytes as f32)
-                                            .clamp(0.0_f32, 1.0_f32);
-                                        ui.push_id(("zip-row", member.index), |ui| {
-                                            let bg_slot = ui.painter().add(egui::Shape::Noop);
-                                            let inner_resp = egui::Frame::NONE
-                                                .inner_margin(egui::Margin {
-                                                    left: 10,
-                                                    right: 8,
-                                                    top: 5,
-                                                    bottom: 5,
-                                                })
-                                                .show(ui, |ui| {
-                                                    let row_w = ui.available_width().max(0.0_f32);
-                                                    ui.set_width(row_w);
-                                                    let show_bar = row_w >= 260.0_f32;
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(size(
-                                                                            member.bytes,
-                                                                        ))
-                                                                        .monospace()
-                                                                        .small()
-                                                                        .color(palette.muted),
-                                                                    )
-                                                                    .truncate()
-                                                                    .selectable(false),
-                                                                );
-                                                                if show_bar {
-                                                                    let bar_w = 52.0_f32;
-                                                                    let bar_h = 5.0_f32;
-                                                                    let (bar_r, _) = ui
-                                                                        .allocate_exact_size(
-                                                                            egui::vec2(
-                                                                                bar_w, bar_h,
-                                                                            ),
-                                                                            egui::Sense::hover(),
-                                                                        );
-                                                                    let bp = ui.painter();
-                                                                    bp.rect_filled(
-                                                                        bar_r,
-                                                                        egui::CornerRadius::same(2),
-                                                                        palette.field,
-                                                                    );
-                                                                    let fill_w = if member.bytes > 0
-                                                                    {
-                                                                        (bar_w * rel_frac)
-                                                                            .max(4.0_f32)
-                                                                    } else {
-                                                                        0.0_f32
-                                                                    };
-                                                                    if fill_w > 0.0_f32 {
-                                                                        let fill_r =
-                                                                            egui::Rect::from_min_size(
-                                                                                bar_r.min,
-                                                                                egui::vec2(
-                                                                                    fill_w, bar_h,
-                                                                                ),
-                                                                            );
-                                                                        bp.rect_filled(
-                                                                            fill_r,
-                                                                            egui::CornerRadius::same(
-                                                                                2,
-                                                                            ),
-                                                                            tag_ink.gamma_multiply(
-                                                                                if dark {
-                                                                                    0.86_f32
-                                                                                } else {
-                                                                                    0.78_f32
-                                                                                },
-                                                                            ),
-                                                                        );
-                                                                    }
-                                                                    bp.rect_stroke(
-                                                                        bar_r,
-                                                                        egui::CornerRadius::same(2),
-                                                                        Stroke::new(
-                                                                            0.6_f32,
-                                                                            palette.border,
+                    .show_rows(ui, row_h, cached_rows.len(), |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                        let end = row_range.end.min(cached_rows.len());
+                        let start = row_range.start.min(end);
+                        let row_w_full = ui.available_width().max(1.0_f32);
+                        for (offset, row) in cached_rows[start..end].iter().enumerate() {
+                            let row_idx = start + offset;
+                            let slot_resp = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(row_w_full, row_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(row_w_full);
+                                        ui.set_min_height(row_h);
+                                        ui.set_max_height(row_h);
+                                        match row {
+                                            Entry::Folder { name, files } => {
+                                                let pad_top = ((row_h - 30.0_f32) * 0.5_f32).max(0.0_f32);
+                                                if pad_top > 0.0_f32 {
+                                                    ui.add_space(pad_top);
+                                                }
+                                                folders.open_button(ui, name, *files);
+                                            }
+                                            Entry::File(i) => match &entries[*i] {
+                                                ListingItem::Regular(member) => {
+                                                    let (parent, basename) =
+                                                        library_folders::split(&member.path);
+                                                    let meta = regular_meta[*i].unwrap_or(RegularMeta {
+                                                        pill_label: "FILE",
+                                                        pill_color: Color32::from_rgb(160, 166, 172),
+                                                        format_desc: "FILE",
+                                                    });
+                                                    let (pill_label, pill_color, format_desc) = (
+                                                        meta.pill_label,
+                                                        meta.pill_color,
+                                                        meta.format_desc,
+                                                    );
+                                                    let tag_ink = palette.ink(pill_color);
+                                                    let pct_of_archive = if total_bytes > 0 {
+                                                        ((member.bytes as f64 / total_bytes as f64)
+                                                            * 100.0_f64)
+                                                            .round()
+                                                            as u64
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let rel_frac = (member.bytes as f32
+                                                        / max_bytes as f32)
+                                                        .clamp(0.0_f32, 1.0_f32);
+                                                    ui.push_id(("zip-row", member.index), |ui| {
+                                                        let bg_slot =
+                                                            ui.painter().add(egui::Shape::Noop);
+                                                        let inner_resp = egui::Frame::NONE
+                                                            .inner_margin(egui::Margin {
+                                                                left: 8,
+                                                                right: 8,
+                                                                top: 5,
+                                                                bottom: 5,
+                                                            })
+                                                            .show(ui, |ui| {
+                                                                let row_w = ui
+                                                                    .available_width()
+                                                                    .max(0.0_f32);
+                                                                ui.set_width(row_w);
+                                                                let show_bar = row_w >= 260.0_f32;
+                                                                ui.horizontal(|ui| {
+                                                                    ui.set_height(22.0_f32);
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        7.0_f32;
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
                                                                         ),
-                                                                        egui::StrokeKind::Inside,
+                                                                        |ui| {
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(size(
+                                                                                        member.bytes,
+                                                                                    ))
+                                                                                    .monospace()
+                                                                                    .size(11.5_f32)
+                                                                                    .color(
+                                                                                        palette
+                                                                                            .muted_subtle(),
+                                                                                    ),
+                                                                                )
+                                                                                .truncate()
+                                                                                .selectable(false),
+                                                                            );
+                                                                            if show_bar {
+                                                                                if pct_of_archive >= 5 {
+                                                                                    ui.add(
+                                                                                        egui::Label::new(
+                                                                                            RichText::new(
+                                                                                                format!(
+                                                                                                    "{pct_of_archive}%"
+                                                                                                ),
+                                                                                            )
+                                                                                            .monospace()
+                                                                                            .size(10.5_f32)
+                                                                                            .color(
+                                                                                                palette
+                                                                                                    .muted_subtle(),
+                                                                                            ),
+                                                                                        )
+                                                                                        .selectable(false),
+                                                                                    );
+                                                                                }
+                                                                                let bar_w = 54.0_f32;
+                                                                                let bar_h = 6.0_f32;
+                                                                                let (bar_r, _) = ui
+                                                                                    .allocate_exact_size(
+                                                                                        egui::vec2(
+                                                                                            bar_w,
+                                                                                            bar_h,
+                                                                                        ),
+                                                                                        egui::Sense::hover(),
+                                                                                    );
+                                                                                let bp = ui.painter();
+                                                                                bp.rect_filled(
+                                                                                    bar_r,
+                                                                                    egui::CornerRadius::same(3),
+                                                                                    palette
+                                                                                        .border
+                                                                                        .gamma_multiply(
+                                                                                            0.35_f32,
+                                                                                        ),
+                                                                                );
+                                                                                let fill_w =
+                                                                                    if member.bytes > 0
+                                                                                    {
+                                                                                        (bar_w
+                                                                                            * rel_frac)
+                                                                                            .max(4.0_f32)
+                                                                                    } else {
+                                                                                        0.0_f32
+                                                                                    };
+                                                                                if fill_w > 0.0_f32 {
+                                                                                    let fill_r = egui::Rect::from_min_size(
+                                                                                        bar_r.min,
+                                                                                        egui::vec2(
+                                                                                            fill_w,
+                                                                                            bar_h,
+                                                                                        ),
+                                                                                    );
+                                                                                    bp.rect_filled(
+                                                                                        fill_r,
+                                                                                        egui::CornerRadius::same(3),
+                                                                                        tag_ink.gamma_multiply(
+                                                                                            if dark {
+                                                                                                0.88_f32
+                                                                                            } else {
+                                                                                                0.80_f32
+                                                                                            },
+                                                                                        ),
+                                                                                    );
+                                                                                }
+                                                                                bp.rect_stroke(
+                                                                                    bar_r,
+                                                                                    egui::CornerRadius::same(3),
+                                                                                    Stroke::new(
+                                                                                        0.7_f32,
+                                                                                        palette
+                                                                                            .border
+                                                                                            .gamma_multiply(
+                                                                                                0.55_f32,
+                                                                                            ),
+                                                                                    ),
+                                                                                    egui::StrokeKind::Inside,
+                                                                                );
+                                                                            }
+                                                                            ui.with_layout(
+                                                                                egui::Layout::left_to_right(
+                                                                                    egui::Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.spacing_mut()
+                                                                                        .item_spacing
+                                                                                        .x = 6.0_f32;
+                                                                                    super::super::file_tag_pill(
+                                                                                        ui,
+                                                                                        pill_label,
+                                                                                        pill_color,
+                                                                                        "",
+                                                                                    );
+                                                                                    ui.add(
+                                                                                        egui::Label::new(
+                                                                                            design::mono_bold(
+                                                                                                basename,
+                                                                                                12.5_f32,
+                                                                                            )
+                                                                                            .color(
+                                                                                                palette
+                                                                                                    .text,
+                                                                                            ),
+                                                                                        )
+                                                                                        .truncate()
+                                                                                        .selectable(false),
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                });
+                                                                if searching && !parent.is_empty() {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(format!(
+                                                                                "{parent}/"
+                                                                            ))
+                                                                            .monospace()
+                                                                            .size(10.5_f32)
+                                                                            .color(
+                                                                                palette
+                                                                                    .muted_subtle(),
+                                                                            ),
+                                                                        )
+                                                                        .truncate()
+                                                                        .selectable(false),
                                                                     );
                                                                 }
-                                                                ui.with_layout(
-                                                                    egui::Layout::left_to_right(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.spacing_mut()
-                                                                            .item_spacing
-                                                                            .x = 6.0_f32;
-                                                                        super::super::file_tag_pill(
-                                                                            ui,
-                                                                            pill_label,
-                                                                            pill_color,
-                                                                            "",
-                                                                        );
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(
-                                                                                    basename,
-                                                                                )
-                                                                                .monospace()
-                                                                                .small()
-                                                                                .strong()
-                                                                                .color(
-                                                                                    palette.text,
-                                                                                ),
-                                                                            )
-                                                                            .truncate()
-                                                                            .selectable(false),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
-                                                    });
-                                                    if searching && !parent.is_empty() {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!("{parent}/"))
-                                                                    .monospace()
-                                                                    .size(10.5_f32)
-                                                                    .color(palette.muted),
+                                                            })
+                                                            .response;
+                                                        let row_rect = inner_resp.rect;
+                                                        let row_resp = ui
+                                                            .interact(
+                                                                row_rect,
+                                                                ui.id().with("hit"),
+                                                                egui::Sense::click(),
                                                             )
-                                                            .truncate()
-                                                            .selectable(false),
-                                                        );
-                                                    }
-                                                })
-                                                .response;
-                                            let row_rect = inner_resp.rect;
-                                            let row_resp = ui
-                                                .interact(
-                                                    row_rect,
-                                                    ui.id().with("hit"),
-                                                    egui::Sense::click(),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_ui(|ui| {
-                                                    ui.label(format!(
-                                                        "{}\n{} · {} ({} bytes, {pct_of_archive}% of archive)\nClick anywhere on this row to preview",
-                                                        member.path,
-                                                        format_desc,
-                                                        size(member.bytes),
-                                                        member.bytes
-                                                    ));
-                                                });
-                                            row_resp.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::WidgetType::Button,
-                                                    true,
-                                                    &member.path,
-                                                )
-                                            });
-                                            let hovered =
-                                                row_resp.hovered() || row_resp.has_focus();
-                                            let fill = if hovered {
-                                                palette.hover
-                                            } else {
-                                                palette.panel
-                                            };
-                                            let stroke = if row_resp.has_focus() {
-                                                Stroke::new(1.2_f32, palette.accent)
-                                            } else if hovered {
-                                                Stroke::new(
-                                                    1.0_f32,
-                                                    palette
-                                                        .border
-                                                        .lerp_to_gamma(tag_ink, 0.55_f32),
-                                                )
-                                            } else {
-                                                Stroke::new(0.75_f32, palette.border)
-                                            };
-                                            let corners = egui::CornerRadius::same(5);
-                                            ui.painter().set(
-                                                bg_slot,
-                                                egui::Shape::Vec(vec![
-                                                    egui::epaint::RectShape::filled(
-                                                        row_rect, corners, fill,
-                                                    )
-                                                    .into(),
-                                                    egui::epaint::RectShape::stroke(
-                                                        row_rect,
-                                                        corners,
-                                                        stroke,
-                                                        egui::StrokeKind::Inside,
-                                                    )
-                                                    .into(),
-                                                ]),
-                                            );
-                                            let stripe_col = if hovered {
-                                                tag_ink
-                                            } else {
-                                                tag_ink.gamma_multiply(0.45_f32)
-                                            };
-                                            super::super::paint_left_stripe(
-                                                ui, row_rect, 2.5_f32, 2.5_f32, 4.0_f32, stripe_col,
-                                            );
-                                            if row_resp.clicked() {
-                                                selected = Some(member.clone());
-                                            }
-                                        });
-                                        ui.add_space(3.0_f32);
-                                    }
-                                    ListingItem::NonRegular {
-                                        index,
-                                        path,
-                                        bytes,
-                                        kind_label,
-                                    } => {
-                                        let (parent, basename) = library_folders::split(path);
-                                        ui.push_id(("zip-nonreg", *index), |ui| {
-                                            let resp = egui::Frame::new()
-                                                .fill(palette.field)
-                                                .stroke(Stroke::new(
-                                                    0.75_f32,
-                                                    palette.border.gamma_multiply(0.75_f32),
-                                                ))
-                                                .corner_radius(5)
-                                                .inner_margin(egui::Margin {
-                                                    left: 10,
-                                                    right: 8,
-                                                    top: 5,
-                                                    bottom: 5,
-                                                })
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width().max(0.0_f32));
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.label(
-                                                                    RichText::new("not previewable")
-                                                                        .small()
-                                                                        .italics()
-                                                                        .color(palette.muted),
-                                                                );
-                                                                ui.with_layout(
-                                                                    egui::Layout::left_to_right(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.spacing_mut()
-                                                                            .item_spacing
-                                                                            .x = 6.0_f32;
-                                                                        super::super::file_tag_pill(
-                                                                            ui,
-                                                                            kind_label,
-                                                                            theme::ACCENT,
-                                                                            "",
-                                                                        );
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(
-                                                                                    basename,
-                                                                                )
-                                                                                .monospace()
-                                                                                .small()
-                                                                                .color(
-                                                                                    palette.muted,
-                                                                                ),
-                                                                            )
-                                                                            .truncate()
-                                                                            .selectable(false),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
-                                                    });
-                                                    if searching && !parent.is_empty() {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!("{parent}/"))
-                                                                    .monospace()
-                                                                    .size(10.5_f32)
-                                                                    .color(palette.muted),
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
                                                             )
-                                                            .truncate()
-                                                            .selectable(false),
-                                                        );
-                                                    }
-                                                })
-                                                .response;
-                                            resp.on_hover_ui(|ui| {
-                                                ui.label(format!(
-                                                    "{path}\n{kind_label} entry ({} bytes)\nNon-regular archive entries cannot be previewed or exported inline for safety.",
-                                                    bytes
-                                                ));
-                                            });
-                                        });
-                                        ui.add_space(3.0_f32);
-                                    }
-                                },
+                                                            .on_hover_ui(|ui| {
+                                                                ui.label(format!(
+                                                                    "{}\n{} · {} ({} bytes, {pct_of_archive}% of archive)\nClick anywhere on this row to preview",
+                                                                    member.path,
+                                                                    format_desc,
+                                                                    size(member.bytes),
+                                                                    member.bytes
+                                                                ));
+                                                            });
+                                                        row_resp.widget_info(|| {
+                                                            egui::WidgetInfo::labeled(
+                                                                egui::WidgetType::Button,
+                                                                true,
+                                                                &member.path,
+                                                            )
+                                                        });
+                                                        let hovered = row_resp.hovered()
+                                                            || row_resp.has_focus();
+                                                        let fill = if hovered {
+                                                            palette.hover
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        };
+                                                        let stroke = if row_resp.has_focus() {
+                                                            Stroke::new(1.2_f32, palette.accent)
+                                                        } else {
+                                                            Stroke::NONE
+                                                        };
+                                                        if fill != Color32::TRANSPARENT
+                                                            || stroke != Stroke::NONE
+                                                        {
+                                                            let corners =
+                                                                egui::CornerRadius::same(5);
+                                                            let mut shapes = Vec::with_capacity(2);
+                                                            if fill != Color32::TRANSPARENT {
+                                                                shapes.push(
+                                                                    egui::epaint::RectShape::filled(
+                                                                        row_rect, corners, fill,
+                                                                    )
+                                                                    .into(),
+                                                                );
+                                                            }
+                                                            if stroke != Stroke::NONE {
+                                                                shapes.push(
+                                                                    egui::epaint::RectShape::stroke(
+                                                                        row_rect,
+                                                                        corners,
+                                                                        stroke,
+                                                                        egui::StrokeKind::Inside,
+                                                                    )
+                                                                    .into(),
+                                                                );
+                                                            }
+                                                            ui.painter().set(
+                                                                bg_slot,
+                                                                egui::Shape::Vec(shapes),
+                                                            );
+                                                        }
+                                                        if row_resp.clicked() {
+                                                            selected = Some(member.clone());
+                                                        }
+                                                    });
+                                                }
+                                                ListingItem::NonRegular {
+                                                    index,
+                                                    path,
+                                                    bytes,
+                                                    kind_label,
+                                                } => {
+                                                    let (parent, basename) =
+                                                        library_folders::split(path);
+                                                    ui.push_id(("zip-nonreg", *index), |ui| {
+                                                        let resp = egui::Frame::NONE
+                                                            .inner_margin(egui::Margin {
+                                                                left: 8,
+                                                                right: 8,
+                                                                top: 5,
+                                                                bottom: 5,
+                                                            })
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(
+                                                                    ui.available_width()
+                                                                        .max(0.0_f32),
+                                                                );
+                                                                ui.horizontal(|ui| {
+                                                                    ui.set_height(22.0_f32);
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        6.0_f32;
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.label(
+                                                                                design::italic(
+                                                                                    "not previewable",
+                                                                                    11.5_f32,
+                                                                                )
+                                                                                .color(
+                                                                                    palette
+                                                                                        .muted_subtle(),
+                                                                                ),
+                                                                            );
+                                                                            ui.with_layout(
+                                                                                egui::Layout::left_to_right(
+                                                                                    egui::Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.spacing_mut()
+                                                                                        .item_spacing
+                                                                                        .x = 6.0_f32;
+                                                                                    super::super::file_tag_pill(
+                                                                                        ui,
+                                                                                        kind_label,
+                                                                                        theme::ACCENT,
+                                                                                        "",
+                                                                                    );
+                                                                                    ui.add(
+                                                                                        egui::Label::new(
+                                                                                            RichText::new(
+                                                                                                basename,
+                                                                                            )
+                                                                                            .monospace()
+                                                                                            .size(12.5_f32)
+                                                                                            .color(
+                                                                                                palette
+                                                                                                    .muted,
+                                                                                            ),
+                                                                                        )
+                                                                                        .truncate()
+                                                                                        .selectable(false),
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                });
+                                                                if searching && !parent.is_empty() {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(format!(
+                                                                                "{parent}/"
+                                                                            ))
+                                                                            .monospace()
+                                                                            .size(10.5_f32)
+                                                                            .color(
+                                                                                palette
+                                                                                    .muted_subtle(),
+                                                                            ),
+                                                                        )
+                                                                        .truncate()
+                                                                        .selectable(false),
+                                                                    );
+                                                                }
+                                                            })
+                                                            .response;
+                                                        resp.on_hover_ui(|ui| {
+                                                            ui.label(format!(
+                                                                "{path}\n{kind_label} entry ({} bytes)\nNon-regular archive entries cannot be previewed or exported inline for safety.",
+                                                                bytes
+                                                            ));
+                                                        });
+                                                    });
+                                                }
+                                            },
+                                        }
+                                    },
+                                )
+                                .response;
+                            if row_idx > 0 {
+                                let y = slot_resp.rect.top();
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(slot_resp.rect.left(), y),
+                                        egui::pos2(slot_resp.rect.right(), y),
+                                    ],
+                                    Stroke::new(0.75_f32, palette.hairline),
+                                );
                             }
                         }
                     });
                 if found == 0 {
-                    ui.add_space(2.0_f32);
-                    ui.weak("No matching file entries.");
+                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new("No matching file entries.")
+                            .size(theme::SMALL_TEXT)
+                            .color(palette.muted_subtle()),
+                    );
                 }
             });
         selected

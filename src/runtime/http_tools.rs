@@ -594,12 +594,28 @@ impl Runtime {
             "result":outcome,"terminal_evidence":evidence_ref,
             "server_build":"unknown","remote_effects":"not assessed; GET may be logged or processed even on failure",
             "execution_is_not_correctness_or_acceptance":true,"automatic_retry":false});
-        let result_source = retain_result(&mut state, id, &job, &payload)?;
+        let observation_id = observation_id(&job.invocation, "http_fetch_result", &job.operation);
+        let (existing_observation, existing_result_source) = {
+            let marker = state
+                .http_fetch_jobs
+                .get(id)
+                .ok_or_else(|| held("http_fetch admission absent after reload"))?;
+            (marker.observation.clone(), marker.result_source.clone())
+        };
+        let result_source = if let Some(existing) = existing_result_source {
+            let reference = file_reference(&existing)?;
+            let expected_source = format!("http_fetch-result:{}", s::sha256_bytes(id.as_bytes()));
+            require(
+                reference.source == expected_source && record(&state, &reference).is_ok(),
+                "retained http_fetch result source unavailable",
+            )?;
+            existing
+        } else {
+            retain_result(&mut state, id, &job, &payload)?
+        };
         // Supply metadata now; the persona chooses a later exact read/selection.
         // A large remote page must not become an unavoidable mandatory prompt.
-        let qualifications = tools::qualifications(&state, job.qualification_sources.as_deref().unwrap_or(&job.exposure.sources));
-        let observation_id = observation_id(&job.invocation, "http_fetch_result", &job.operation);
-        let observation = json!({"intent":id,"operation":job.operation,
+        let observation_payload = json!({"intent":id,"operation":job.operation,
             "url":job.url,
             "state":retained.state,"result_source":result_source,"body_supplied":false,
             "status":outcome.as_ref().and_then(|r| r.status),
@@ -608,26 +624,43 @@ impl Runtime {
             "failure":outcome.as_ref().and_then(|r| r.failure.as_ref()),
             "terminal_evidence":evidence_ref,"automatic_retry":false,
             "meaning":"Host retrieval evidence only. Select or read the exact result source for untrusted remote text and its qualifications. HTTP success is not correctness or acceptance; failure does not prove absence of remote processing."});
-        add_observation(
-            &mut state,
-            &prepared,
-            &job.operation,
-            "http_fetch_result",
-            observation,
-            job.exposure.sources.clone(),
-            qualifications,
-            now,
-        )?;
-        let observation = state
-            .observations
-            .get_mut(&observation_id)
-            .ok_or_else(|| held("http_fetch observation absent after recording"))?;
-        observation.qualification_sources = job.qualification_sources.clone();
-        let exposure = observation
-            .exposure
-            .as_mut()
-            .ok_or_else(|| held("http_fetch observation exposure absent"))?;
-        extend_exposure(exposure, &job.exposure);
+        if let Some(existing) = existing_observation.as_ref() {
+            let observation = state
+                .observations
+                .get(existing)
+                .ok_or_else(|| held("retained http_fetch observation absent"))?;
+            require(
+                existing == &observation_id && observation.payload == observation_payload,
+                "retained http_fetch observation changed",
+            )?;
+        } else {
+            let qualifications = tools::qualifications(
+                &state,
+                job.qualification_sources
+                    .as_deref()
+                    .unwrap_or(&job.exposure.sources),
+            );
+            add_observation(
+                &mut state,
+                &prepared,
+                &job.operation,
+                "http_fetch_result",
+                observation_payload,
+                job.exposure.sources.clone(),
+                qualifications,
+                now,
+            )?;
+            let observation = state
+                .observations
+                .get_mut(&observation_id)
+                .ok_or_else(|| held("http_fetch observation absent after recording"))?;
+            observation.qualification_sources = job.qualification_sources.clone();
+            let exposure = observation
+                .exposure
+                .as_mut()
+                .ok_or_else(|| held("http_fetch observation exposure absent"))?;
+            extend_exposure(exposure, &job.exposure);
+        }
         let marker = state
             .http_fetch_jobs
             .get_mut(id)

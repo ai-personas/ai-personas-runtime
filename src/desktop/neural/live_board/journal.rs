@@ -3,7 +3,7 @@
 use super::*;
 use crate::desktop::design::safe_display;
 use ai_personas::neural::store;
-use std::{path::Path, sync::OnceLock};
+use std::{collections::HashMap, path::Path, sync::OnceLock};
 
 #[derive(Clone, Debug)]
 struct CharacterStance {
@@ -14,12 +14,24 @@ struct CharacterStance {
 
 const MAX_STANCES_CACHE: usize = 512;
 
+struct JournalWorkCache {
+    root: PathBuf,
+    work: String,
+    decisions_len: usize,
+    first_inv: String,
+    last_inv: String,
+    all_work_indices: Vec<usize>,
+    indices_by_person: BTreeMap<String, Vec<usize>>,
+    inv_positions: HashMap<String, (usize, usize)>,
+}
+
 #[derive(Default)]
 pub(super) struct Journal {
     person: Option<String>,
     pinned: Option<String>,
     stances: BTreeMap<(PathBuf, String), Arc<OnceLock<Option<CharacterStance>>>>,
     stance_order: VecDeque<(PathBuf, String)>,
+    work_cache: Option<Arc<JournalWorkCache>>,
 }
 
 impl Journal {
@@ -137,7 +149,7 @@ fn load_character_stance(
     parse_character_stance(&decision["character_stance"])
 }
 
-fn clean_axis_label(raw: &str) -> String {
+pub(super) fn clean_axis_label(raw: &str) -> String {
     raw.trim()
         .trim_start_matches(['↑', '↓'])
         .trim()
@@ -145,8 +157,7 @@ fn clean_axis_label(raw: &str) -> String {
 }
 
 fn axis_meaning(raw: &str) -> Option<&'static str> {
-    static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
-    let contract = CONTRACT.get_or_init(FeatureContract::standard);
+    let contract = super::super::radar::standard_contract();
     let token = raw
         .trim()
         .trim_start_matches(['↑', '↓', '+', '-'])
@@ -172,10 +183,11 @@ fn stance_pill(ui: &mut Ui, text: &str, color: Color32, emphasized: bool, hover:
     };
     let ink = p.ink_on(color, fill);
     let stroke_width = if emphasized { 0.9_f32 } else { 0.75_f32 };
-    let mut rich = RichText::new(text).size(theme::SMALL_TEXT).color(ink);
-    if emphasized {
-        rich = rich.strong();
-    }
+    let rich = if emphasized {
+        design::semibold(text, theme::SMALL_TEXT).color(ink)
+    } else {
+        design::medium(text, theme::SMALL_TEXT).color(ink)
+    };
     let frame = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(stroke_width, p.border_for(color)))
@@ -212,7 +224,7 @@ fn mini_stance_pill(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
     let p = theme::palette(ui);
     let fill = p.wash(color);
     let ink = p.ink_on(color, fill);
-    let rich = RichText::new(text).size(10.5_f32).strong().color(ink);
+    let rich = design::semibold(text, 10.5_f32).color(ink);
     let frame = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(0.75_f32, p.border_for(color)))
@@ -259,10 +271,7 @@ fn continuation_badge(ui: &mut Ui, label: &str, color: Color32) {
     let p = theme::palette(ui);
     let fill = p.wash(color);
     let ink = p.ink_on(color, fill);
-    let rich = RichText::new(label)
-        .monospace()
-        .strong()
-        .size(11.0_f32)
+    let rich = design::mono_bold(label, 11.0_f32)
         .extra_letter_spacing(1.0_f32)
         .color(ink);
     let frame = egui::Frame::new()
@@ -355,7 +364,11 @@ fn render_character_stance(
                     })
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(safe_display(&format!("“{effect}”"), 18.0_f32, p.text))
+                            egui::Label::new(design::safe_display_italic(
+                                &format!("“{effect}”"),
+                                18.0_f32,
+                                p.text,
+                            ))
                                 .wrap(),
                         );
                     });
@@ -491,6 +504,66 @@ impl App {
         }
     }
 
+    fn journal_work_cache(&mut self) -> Arc<JournalWorkCache> {
+        let decisions_len = self.character_decisions.len();
+        let first_inv = self
+            .character_decisions
+            .first()
+            .map_or("", |d| s(d, "invocation"));
+        let last_inv = self
+            .character_decisions
+            .last()
+            .map_or("", |d| s(d, "invocation"));
+        if let Some(cached) = self.live_board.journal.work_cache.as_ref() {
+            if cached.root == self.root
+                && cached.work == self.work
+                && cached.decisions_len == decisions_len
+                && cached.first_inv == first_inv
+                && cached.last_inv == last_inv
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let mut all_work_indices = Vec::new();
+        let mut indices_by_person: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut inv_positions: HashMap<String, (usize, usize)> = HashMap::new();
+        for (idx, d) in self.character_decisions.iter().enumerate().rev() {
+            if d["work"] == self.work && d["character_use"].is_string() {
+                let all_pos = all_work_indices.len();
+                all_work_indices.push(idx);
+                let person_pos = if let Some(actor) = d["actor"].as_str() {
+                    if let Some(list) = indices_by_person.get_mut(actor) {
+                        let pos = list.len();
+                        list.push(idx);
+                        pos
+                    } else {
+                        indices_by_person.insert(actor.to_owned(), vec![idx]);
+                        0
+                    }
+                } else {
+                    usize::MAX
+                };
+                if let Some(inv) = d["invocation"].as_str() {
+                    if !inv_positions.contains_key(inv) {
+                        inv_positions.insert(inv.to_owned(), (all_pos, person_pos));
+                    }
+                }
+            }
+        }
+        let built = Arc::new(JournalWorkCache {
+            root: self.root.clone(),
+            work: self.work.clone(),
+            decisions_len,
+            first_inv: first_inv.to_owned(),
+            last_inv: last_inv.to_owned(),
+            all_work_indices,
+            indices_by_person,
+            inv_positions,
+        });
+        self.live_board.journal.work_cache = Some(Arc::clone(&built));
+        built
+    }
+
     pub(super) fn decision_journal(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical()
             .id_salt(("decision-journal", &self.work))
@@ -498,21 +571,17 @@ impl App {
             .show(ui, |ui| {
                 let p = theme::palette(ui);
                 self.finding_return_link(ui);
-                eyebrow(ui, "Activity  /  Decision journal");
-                ui.heading("The work in their own words");
-                ui.label("Read what each persona judged sufficient, what was still open, and why they chose to continue, wait or stop.");
+                ui.label(
+                    RichText::new(
+                        "Read what each persona judged sufficient, what was still open, and why they chose to continue, wait or stop.",
+                    )
+                    .size(12.5_f32)
+                    .color(p.muted),
+                );
                 ui.add_space(7.0_f32);
+                let cache = self.journal_work_cache();
                 let mut person = self.live_board.journal.person.clone();
-                let mut counts_by_person: BTreeMap<String, usize> = BTreeMap::new();
-                let mut total_work_choices = 0usize;
-                for d in &self.character_decisions {
-                    if d["work"] == self.work && d["character_use"].is_string() {
-                        total_work_choices += 1;
-                        *counts_by_person
-                            .entry(s(d, "actor").to_owned())
-                            .or_insert(0) += 1;
-                    }
-                }
+                let total_work_choices = cache.all_work_indices.len();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     let everyone_active = person.is_none();
@@ -545,17 +614,12 @@ impl App {
                                     Icon::People,
                                     if everyone_active { ev_ink } else { p.muted },
                                 );
-                                let lbl = RichText::new("Everyone")
-                                    .size(12.0_f32)
-                                    .color(if everyone_active { ev_ink } else { p.text });
-                                ui.add(
-                                    egui::Label::new(if everyone_active {
-                                        lbl.strong()
-                                    } else {
-                                        lbl
-                                    })
-                                    .selectable(false),
-                                );
+                                let lbl = if everyone_active {
+                                    design::semibold("Everyone", 12.0_f32).color(ev_ink)
+                                } else {
+                                    design::medium("Everyone", 12.0_f32).color(p.text)
+                                };
+                                ui.add(egui::Label::new(lbl).selectable(false));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(total_work_choices.to_string())
@@ -619,7 +683,7 @@ impl App {
                         .filter(|m| m["work"] == self.work)
                     {
                         let id = s(member, "persona");
-                        let n = counts_by_person.get(id).copied().unwrap_or(0);
+                        let n = cache.indices_by_person.get(id).map_or(0, Vec::len);
                         let active = person.as_deref() == Some(id);
                         let hue = self.color(id);
                         let chip_fill = if active { p.wash(hue) } else { p.panel };
@@ -652,13 +716,12 @@ impl App {
                                         id,
                                         Some(self.work.as_str()),
                                     );
-                                    let lbl = RichText::new(self.label(id))
-                                        .size(12.0_f32)
-                                        .color(if active { ink } else { p.text });
-                                    ui.add(
-                                        egui::Label::new(if active { lbl.strong() } else { lbl })
-                                            .selectable(false),
-                                    );
+                                    let lbl = if active {
+                                        design::semibold(self.label(id), 12.0_f32).color(ink)
+                                    } else {
+                                        design::medium(self.label(id), 12.0_f32).color(p.text)
+                                    };
+                                    ui.add(egui::Label::new(lbl).selectable(false));
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(n.to_string())
@@ -725,28 +788,38 @@ impl App {
                 }
                 let pinned_id = self.live_board.journal.pinned.clone();
                 let filter_person = self.live_board.journal.person.clone();
-                let all_choices: Vec<&Value> = self
-                    .character_decisions
-                    .iter()
-                    .rev()
-                    .filter(|d| {
-                        d["work"] == self.work
-                            && d["character_use"].is_string()
-                            && filter_person
-                                .as_deref()
-                                .is_none_or(|id| d["actor"] == id)
-                    })
-                    .collect();
-                let Some(&latest) = all_choices.first() else {
+                let choice_indices: &[usize] = match filter_person.as_deref() {
+                    None => &cache.all_work_indices,
+                    Some(id) => cache
+                        .indices_by_person
+                        .get(id)
+                        .map_or(&[], Vec::as_slice),
+                };
+                let Some(&latest_idx) = choice_indices.first() else {
                     ui.separator();
                     ui.weak("No accepted work decision under an active character in this selection yet.");
                     return;
                 };
+                let latest = &self.character_decisions[latest_idx];
                 // Store the selected decision's identity rather than list offset
                 // so a new arrival cannot replace the open record.
                 let Some(sel_idx) = (match pinned_id.as_deref() {
                     None => Some(0),
-                    Some(id) => all_choices.iter().position(|item| item["invocation"] == id),
+                    Some(id) => cache
+                        .inv_positions
+                        .get(id)
+                        .and_then(|&(all_pos, person_pos)| {
+                            let pos = if filter_person.is_none() {
+                                all_pos
+                            } else {
+                                person_pos
+                            };
+                            choice_indices
+                                .get(pos)
+                                .and_then(|&idx| self.character_decisions.get(idx))
+                                .is_some_and(|d| d["invocation"] == id)
+                                .then_some(pos)
+                        }),
                 }) else {
                     ui.weak("The selected decision is unavailable.");
                     if ui.button("Show latest").clicked() {
@@ -754,14 +827,16 @@ impl App {
                     }
                     return;
                 };
-                let selected = all_choices[sel_idx];
+                let selected = &self.character_decisions[choice_indices[sel_idx]];
                 let newer_id = sel_idx
                     .checked_sub(1)
-                    .and_then(|i| all_choices.get(i))
+                    .and_then(|i| choice_indices.get(i))
+                    .and_then(|&idx| self.character_decisions.get(idx))
                     .and_then(|d| d["invocation"].as_str())
                     .map(str::to_owned);
-                let older_id = all_choices
+                let older_id = choice_indices
                     .get(sel_idx + 1)
+                    .and_then(|&idx| self.character_decisions.get(idx))
                     .and_then(|d| d["invocation"].as_str())
                     .map(str::to_owned);
                 let latest_inv = s(latest, "invocation").to_owned();
@@ -774,7 +849,7 @@ impl App {
                         action = Some(Action::Newer);
                     }
                     ui.label(
-                        RichText::new(format!("{} / {}", sel_idx + 1, all_choices.len()))
+                        RichText::new(format!("{} / {}", sel_idx + 1, choice_indices.len()))
                             .monospace()
                             .size(11.0_f32)
                             .color(p.muted),
@@ -859,7 +934,10 @@ impl App {
                             render_character_stance(ui, p, tint, stance);
                         }
                         ui.add_space(if stance.is_some() { 9.0_f32 } else { 5.0_f32 });
-                        ui.add(egui::Label::new(s(assessment, "reason")).wrap());
+                        let reason = s(assessment, "reason");
+                        if !reason.is_empty() {
+                            document::message_markdown(ui, reason);
+                        }
                     });
                 let rect = panel.response.rect.shrink(1.0_f32);
                 let bar_bottom = (rect.bottom() - 8.0_f32).max(rect.top() + 12.0_f32);
@@ -903,7 +981,14 @@ impl App {
                                 );
                             }
                             for text in items.iter().filter_map(Value::as_str) {
-                                ui.add(egui::Label::new(format!("•  {text}")).wrap());
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(RichText::new("•").color(p.muted));
+                                    ui.vertical(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        document::message_markdown(ui, text);
+                                    });
+                                });
                             }
                         });
                 };
@@ -941,7 +1026,7 @@ impl App {
                             });
                             if !text.is_empty() {
                                 ui.add_space(6.0_f32);
-                                ui.add(egui::Label::new(text).wrap());
+                                document::message_markdown(ui, text);
                             }
                             if step["kind"] == "wait" {
                                 ui.add_space(5.0_f32);
@@ -1049,13 +1134,13 @@ impl App {
                             }
                         });
                 }
-                if all_choices.len() > 1 {
+                if choice_indices.len() > 1 {
                     ui.add_space(12.0_f32);
                     let window = 8usize;
                     let win_start = sel_idx
                         .saturating_sub(2)
-                        .min(all_choices.len().saturating_sub(window));
-                    let win_end = (win_start + window).min(all_choices.len());
+                        .min(choice_indices.len().saturating_sub(window));
+                    let win_end = (win_start + window).min(choice_indices.len());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         eyebrow(ui, "Recent decisions");
@@ -1064,7 +1149,7 @@ impl App {
                                 "· {}–{} of {}",
                                 win_start + 1,
                                 win_end,
-                                all_choices.len()
+                                choice_indices.len()
                             ))
                             .monospace()
                             .size(10.5_f32)
@@ -1073,7 +1158,8 @@ impl App {
                     });
                     ui.add_space(4.0_f32);
                     let sel_inv = s(selected, "invocation");
-                    for row in &all_choices[win_start..win_end] {
+                    for &row_idx in &choice_indices[win_start..win_end] {
+                        let row = &self.character_decisions[row_idx];
                         let row_inv = s(row, "invocation");
                         let is_selected = row_inv == sel_inv;
                         let row_actor = s(row, "actor");
@@ -1138,19 +1224,13 @@ impl App {
                                         );
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(row_name)
-                                                    .size(12.5_f32)
-                                                    .strong()
-                                                    .color(row_ink),
+                                                design::semibold(row_name, 12.5_f32).color(row_ink),
                                             )
                                             .selectable(false),
                                         );
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(step_tag)
-                                                    .monospace()
-                                                    .size(10.0_f32)
-                                                    .strong()
+                                                design::mono_bold(step_tag, 10.0_f32)
                                                     .color(step_ink),
                                             )
                                             .selectable(false),

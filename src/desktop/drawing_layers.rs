@@ -133,24 +133,24 @@ fn paint_hud_pill(
     p: theme::Palette,
     dark: bool,
 ) {
-    let fg = if dark {
-        Color32::from_rgb(220, 222, 224)
-    } else {
-        Color32::from_rgb(42, 44, 40)
-    };
-    let (bg, border) = if dark {
-        (
-            Color32::from_rgba_unmultiplied(20, 22, 26, 224),
-            Color32::from_rgba_unmultiplied(84, 88, 94, 185),
-        )
-    } else {
-        (
-            Color32::from_rgba_unmultiplied(250, 248, 242, 234),
-            Color32::from_rgba_unmultiplied(156, 152, 142, 185),
-        )
-    };
-    let _ = p;
-    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(11.0_f32), fg);
+    let bg = Color32::from_rgba_unmultiplied(
+        p.header.r(),
+        p.header.g(),
+        p.header.b(),
+        if dark { 228 } else { 236 },
+    );
+    let border = Color32::from_rgba_unmultiplied(
+        p.border.r(),
+        p.border.g(),
+        p.border.b(),
+        if dark { 200 } else { 210 },
+    );
+    let fg = p.ink_on(p.text, bg);
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0_f32, theme::font_mono_bold()),
+        fg,
+    );
     let size = galley.size() + egui::vec2(12.0_f32, 6.0_f32);
     let min = Pos2::new(
         match align.x() {
@@ -189,15 +189,16 @@ fn stat_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
         .corner_radius(5)
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
+            let ink = p.ink_on(color, p.plinth);
+            let rt = if color != p.muted {
+                design::mono_bold(text, 11.5_f32).color(ink)
+            } else {
+                RichText::new(text).monospace().size(11.5_f32).color(ink)
+            };
             ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(color),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false),
+                egui::Label::new(rt)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             );
         });
 }
@@ -216,7 +217,10 @@ impl View {
                 layers,
             } => (sha256, units, layers),
             Register::Unavailable { error } => {
-                ui.strong("Layer register unavailable");
+                let p = theme::palette(ui);
+                ui.label(
+                    design::semibold("Layer register unavailable", theme::BODY_TEXT).color(p.text),
+                );
                 ui.label(error);
                 return;
             }
@@ -263,7 +267,9 @@ impl View {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("Modelspace layers");
+                    ui.label(
+                        design::semibold("Modelspace layers", theme::BODY_TEXT).color(p.text),
+                    );
                     stat_pill(ui, &format!("{} layers · {units}", layers.len()), p.muted, p);
                     ui.small(format!("SHA {}", sha256.get(..10).unwrap_or(sha256)))
                         .on_hover_text(format!("{source}\nSHA-256 {sha256}"));
@@ -301,7 +307,7 @@ impl View {
                                         ui.spacing_mut().item_spacing.x = 4.0_f32;
                                         let vis_dot = if is_hidden { "○" } else { "●" };
                                         let vis_col = if is_hidden {
-                                            p.muted.gamma_multiply(0.5_f32)
+                                            p.muted
                                         } else if is_active {
                                             p.ink_on(Color32::from_rgb(52, 184, 160), chip_fill)
                                         } else {
@@ -336,15 +342,18 @@ impl View {
                                         } else {
                                             p.text.gamma_multiply(0.88_f32)
                                         };
+                                        let chip_text = format!("{} · {}", l.name, l.count());
+                                        let chip_rt = if is_active {
+                                            design::semibold(chip_text, 12.0_f32).color(label_col)
+                                        } else if !is_hidden {
+                                            design::medium(chip_text, 12.0_f32).color(label_col)
+                                        } else {
+                                            RichText::new(chip_text)
+                                                .size(12.0_f32)
+                                                .color(label_col)
+                                        };
                                         if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(format!("{} · {}", l.name, l.count()))
-                                                        .size(12.0_f32)
-                                                        .color(label_col),
-                                                )
-                                                .frame(false),
-                                            )
+                                            .add(egui::Button::new(chip_rt).frame(false))
                                             .on_hover_text(format!(
                                                 "{} ({}) · {} entities, {} circles",
                                                 l.name,
@@ -419,7 +428,7 @@ impl View {
             .collect::<Vec<_>>()
             .join("  ·  ");
         ui.horizontal_wrapped(|ui| {
-            ui.strong(&active.name);
+            ui.label(design::semibold(&active.name, theme::BODY_TEXT).color(p.text));
             ui.weak(&active.state);
             if kinds.is_empty() {
                 ui.label("No direct modelspace entities on this layer.");
@@ -484,18 +493,15 @@ impl View {
 
         // Vector plan toolbar
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Circle plan");
+            ui.label(design::semibold("Circle plan", theme::BODY_TEXT).color(p.text));
             let is_fit = (self.zoom - 1.0_f32).abs() < 0.02_f32 && self.pan.length_sq() < 4.0_f32;
+            let fit_rt = if is_fit {
+                design::semibold("Fit", theme::SMALL_TEXT).color(p.accent)
+            } else {
+                design::medium("Fit", theme::SMALL_TEXT).color(p.text)
+            };
             if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Fit")
-                            .size(theme::SMALL_TEXT)
-                            .color(if is_fit { p.accent } else { p.text }),
-                    )
-                    .small()
-                    .selected(is_fit),
-                )
+                .add(egui::Button::new(fit_rt).small().selected(is_fit))
                 .on_hover_text("Reset zoom and pan to fit all rings")
                 .clicked()
             {
@@ -514,16 +520,13 @@ impl View {
                 p,
             );
             let show_grid = !self.grid_hidden;
+            let grid_rt = if show_grid {
+                design::semibold("Grid", theme::SMALL_TEXT).color(p.accent)
+            } else {
+                design::medium("Grid", theme::SMALL_TEXT).color(p.text)
+            };
             if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Grid")
-                            .size(theme::SMALL_TEXT)
-                            .color(if show_grid { p.accent } else { p.text }),
-                    )
-                    .small()
-                    .selected(show_grid),
-                )
+                .add(egui::Button::new(grid_rt).small().selected(show_grid))
                 .on_hover_text("Toggle metric coordinate grid and origin axes")
                 .clicked()
             {
@@ -632,20 +635,18 @@ impl View {
 
             // Origin axes X=0 and Y=0
             let zero = to_screen(0.0, 0.0);
-            let axis_x_col = p
-                .ink_on(Color32::from_rgb(206, 98, 92), p.canvas)
-                .gamma_multiply(0.45_f32);
-            let axis_y_col = p
-                .ink_on(Color32::from_rgb(92, 178, 108), p.canvas)
-                .gamma_multiply(0.45_f32);
+            let axis_x_ink = p.ink_on(Color32::from_rgb(206, 98, 92), p.canvas);
+            let axis_y_ink = p.ink_on(Color32::from_rgb(92, 178, 108), p.canvas);
+            let axis_x_col = axis_x_ink.gamma_multiply(0.45_f32);
+            let axis_y_col = axis_y_ink.gamma_multiply(0.45_f32);
             if zero.y >= rect.top() && zero.y <= rect.bottom() {
                 painter.hline(rect.x_range(), zero.y, Stroke::new(1.1_f32, axis_x_col));
                 painter.text(
                     Pos2::new(rect.right() - 16.0_f32, (zero.y - 8.0_f32).clamp(rect.top() + 10.0_f32, rect.bottom() - 10.0_f32)),
                     egui::Align2::CENTER_CENTER,
                     "+X",
-                    FontId::monospace(10.0_f32),
-                    axis_x_col.gamma_multiply(1.7_f32),
+                    FontId::new(10.0_f32, theme::font_mono_bold()),
+                    axis_x_ink,
                 );
             }
             if zero.x >= rect.left() && zero.x <= rect.right() {
@@ -654,8 +655,8 @@ impl View {
                     Pos2::new((zero.x + 12.0_f32).clamp(rect.left() + 12.0_f32, rect.right() - 12.0_f32), rect.top() + 12.0_f32),
                     egui::Align2::CENTER_CENTER,
                     "+Y",
-                    FontId::monospace(10.0_f32),
-                    axis_y_col.gamma_multiply(1.7_f32),
+                    FontId::new(10.0_f32, theme::font_mono_bold()),
+                    axis_y_ink,
                 );
             }
             if rect.contains(zero) {
@@ -796,7 +797,7 @@ impl View {
 
         // Schedule toolbar: Search + Copy layer CSV
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Circle schedule");
+            ui.label(design::semibold("Circle schedule", theme::BODY_TEXT).color(p.text));
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Filter handle, X, Y, Ø…")
@@ -889,13 +890,15 @@ impl View {
             } else {
                 title.to_owned()
             };
-            let btn = egui::Button::new(
+            let hdr_rt = if active {
+                design::mono_bold(label, 11.0_f32).color(p.accent)
+            } else {
                 RichText::new(label)
                     .monospace()
                     .size(11.0_f32)
-                    .color(if active { p.accent } else { p.muted }),
-            )
-            .frame(false);
+                    .color(p.muted)
+            };
+            let btn = egui::Button::new(hdr_rt).frame(false);
             if ui.add_sized([w, 18.0_f32], btn).clicked() {
                 if self.sort_col == col {
                     self.sort_desc = !self.sort_desc;
@@ -983,7 +986,11 @@ impl View {
                                 Pos2::new(x0, cy),
                                 egui::Align2::LEFT_CENTER,
                                 format!("#{}", c.handle),
-                                FontId::monospace(11.5_f32),
+                                if is_sel {
+                                    FontId::new(11.5_f32, theme::font_mono_bold())
+                                } else {
+                                    FontId::monospace(11.5_f32)
+                                },
                                 handle_col,
                             );
                             let vals = [
@@ -1043,13 +1050,15 @@ impl View {
                     ui.set_width(ui.available_width().max(1.0_f32));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "Selected #{} ({}/{})",
-                                c.handle,
-                                self.circle + 1,
-                                layer.circles.len()
-                            ))
-                            .strong()
+                            design::semibold(
+                                format!(
+                                    "Selected #{} ({}/{})",
+                                    c.handle,
+                                    self.circle + 1,
+                                    layer.circles.len()
+                                ),
+                                theme::BODY_TEXT,
+                            )
                             .color(p.accent),
                         );
                         stat_pill(ui, &format!("R {}", format_coord(c.radius)), p.text, p);

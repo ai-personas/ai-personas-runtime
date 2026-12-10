@@ -1028,23 +1028,6 @@ impl LedgerTracker {
         self.is_complete
     }
 
-    /// Synchronous convenience entry point: completes Phase 1 + any needed Phase 2
-    /// backfill on first call, then performs fast incremental tail updates.
-    pub fn refresh(&mut self, conn: &Connection) -> Result<Option<Arc<FileRevisionLedger>>, String> {
-        if !self.initialized {
-            let mut published = self.load_phase1(conn)?;
-            while !self.is_complete {
-                if let Some(final_ledger) =
-                    self.step_backfill_slice(conn, Duration::from_millis(PHASE2_SLICE_BUDGET_MS))?
-                {
-                    published = Some(final_ledger);
-                }
-            }
-            return Ok(published);
-        }
-        self.refresh_live(conn)
-    }
-
     /// Phase 1 (`< 40ms` target): reverse-scans newest `<= 180` asset versions (with exact
     /// PK-joined `previous` snapshot) and bounded newest `<= 180` workspace edits, publishing
     /// up to the newest 150 revisions immediately (`is_complete = false` unless the whole DB fit).
@@ -2281,8 +2264,6 @@ impl LedgerTracker {
             persona_id,
             content_author,
             work_id,
-            invocation_id: row.invocation_id,
-            event_seq: None,
             source: RevisionSource::Asset {
                 asset_id: row.asset_id.clone(),
                 revision: row.revision,
@@ -2405,8 +2386,6 @@ impl LedgerTracker {
             persona_id: persona_id.clone(),
             content_author: persona_id,
             work_id: row.work_id,
-            invocation_id: row.invocation_id,
-            event_seq: Some(row.seq),
             source: RevisionSource::Workspace {
                 tool: row.tool,
                 path_rev,
@@ -2462,9 +2441,6 @@ impl LedgerTracker {
 
         Arc::new(FileRevisionLedger {
             generation: self.generation,
-            max_version_rowid: self.max_version_rowid,
-            max_event_seq: self.max_event_seq,
-            is_complete: self.is_complete,
             revisions: Arc::clone(&self.revisions),
             by_persona: self.by_persona.clone(),
             by_path: self.by_path.clone(),
@@ -2494,21 +2470,6 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
-/// Lightweight cloneable handle for nudging `LedgerWorker` immediately on DB commit
-/// (e.g. from the background workspace `Monitor` thread).
-#[derive(Clone, Default)]
-pub struct LedgerNudge {
-    tx: Option<mpsc::Sender<WorkerCommand>>,
-}
-
-impl LedgerNudge {
-    pub fn nudge(&self) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(WorkerCommand::Nudge);
-        }
-    }
-}
-
 /// Persistent single-thread background worker for `LedgerTracker`.
 ///
 /// Owns a single persistent read-only SQLite connection (`PRAGMA query_only=ON`,
@@ -2518,8 +2479,6 @@ impl LedgerNudge {
 pub struct LedgerWorker {
     cmd_tx: Option<mpsc::Sender<WorkerCommand>>,
     out_rx: mpsc::Receiver<Result<Arc<FileRevisionLedger>, String>>,
-    latest: Option<Arc<FileRevisionLedger>>,
-    last_error: Option<String>,
     handle: Option<JoinHandle<()>>,
     shutdown_flag: Arc<AtomicBool>,
     interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
@@ -2547,24 +2506,18 @@ impl LedgerWorker {
                 )
             });
 
-        let (cmd_tx, handle, last_error) = match spawned {
+        let (cmd_tx, handle) = match spawned {
             Ok(handle) => {
                 // Phase 1 takes < 25ms, so kick it off immediately to populate Frame 1.
                 let _ = cmd_tx.send(WorkerCommand::Nudge);
-                (Some(cmd_tx), Some(handle), None)
+                (Some(cmd_tx), Some(handle))
             }
-            Err(err) => (
-                None,
-                None,
-                Some(format!("failed spawning delta ledger worker: {err}")),
-            ),
+            Err(_) => (None, None),
         };
 
         Self {
             cmd_tx,
             out_rx,
-            latest: None,
-            last_error,
             handle,
             shutdown_flag,
             interrupt_slot,
@@ -2577,38 +2530,18 @@ impl LedgerWorker {
         }
     }
 
-    /// Returns a cloneable `LedgerNudge` handle so other background threads
-    /// (such as the workspace `Monitor`) can nudge the ledger immediately on DB commit.
-    pub fn nudge_handle(&self) -> LedgerNudge {
-        LedgerNudge {
-            tx: self.cmd_tx.clone(),
-        }
-    }
-
     pub fn poll(&mut self) -> Option<Arc<FileRevisionLedger>> {
         let mut updated = None;
         loop {
             match self.out_rx.try_recv() {
                 Ok(Ok(ledger)) => {
-                    self.last_error = None;
-                    self.latest = Some(Arc::clone(&ledger));
                     updated = Some(ledger);
                 }
-                Ok(Err(err)) => {
-                    self.last_error = Some(err);
-                }
+                Ok(Err(_)) => {}
                 Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
             }
         }
         updated
-    }
-
-    pub fn latest(&self) -> Option<&Arc<FileRevisionLedger>> {
-        self.latest.as_ref()
-    }
-
-    pub fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
     }
 
     pub fn shutdown(&mut self) {

@@ -125,7 +125,12 @@ fn files(ui: &mut Ui, r: &PacketChanges, open: &mut Option<Open>) {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                         format_badge(ui, path);
-                        ui.add(egui::Label::new(RichText::new(path).strong()).wrap());
+                        ui.add(
+                            egui::Label::new(
+                                design::mono_bold(path, 13.0_f32).color(theme::palette(ui).text),
+                            )
+                            .wrap(),
+                        );
                     });
                     ui.horizontal_wrapped(|ui| {
                         file_link(
@@ -168,20 +173,19 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
     let before = r.removed.len() + shared_paths;
     let at_issue = r.added.len() + shared_paths;
     ui.horizontal_wrapped(|ui| {
-        theme::glyph(ui, Icon::Files, p.accent);
-        ui.label(design::caption(
-            &format!("Packet issue · #{}", r.event),
-            p.accent,
-        ));
         ui.small(format!("Issued by {issuer}"));
-    });
-    ui.add(egui::Label::new(safe_display(&r.delivery_title, 22.0_f32, p.text)).wrap());
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(format!(
-            "Request editions {} → {}",
-            version(&r.base),
-            version(&r.edition)
-        ))
+        ui.separator();
+        ui.label(
+            design::semibold(
+                format!(
+                    "Request editions {} → {}",
+                    version(&r.base),
+                    version(&r.edition)
+                ),
+                13.5_f32,
+            )
+            .color(p.text),
+        )
         .on_hover_text(format!("{}\n{}", r.base, r.edition));
         ui.separator();
         ui.small(format!("Attachments: {before} → {at_issue}"));
@@ -209,14 +213,15 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
     ui.add_space(6.0_f32);
     if *instructions {
         ui.label(design::caption("With this packet", p.muted));
-        ui.add(egui::Label::new(&r.instructions).wrap().selectable(true));
+        document::message_markdown(ui, &r.instructions);
         ui.add_space(8.0_f32);
         ui.label(design::caption("Original outside step", p.muted));
-        ui.strong(&r.request_title);
-        ui.add(egui::Label::new(&r.action).wrap().selectable(true));
+        ui.label(design::semibold(&r.request_title, 15.0_f32).color(p.text));
+        document::message_markdown(ui, &r.action);
         if let Some(text) = &r.return_requested {
+            ui.add_space(6.0_f32);
             ui.label(design::caption("Requested return", p.muted));
-            ui.add(egui::Label::new(text).wrap().selectable(true));
+            document::message_markdown(ui, text);
         }
     } else {
         ui.small("Files are compared by path and revision, not by ZIP contents. Removing an attachment does not change the earlier delivery.");
@@ -286,95 +291,59 @@ impl App {
         let mut visible = true;
         let mut retry = false;
         let mut open = None;
-        let dark = ctx.style().visuals.dark_mode;
-        let p = theme::Palette::new(dark);
-        let viewport = ctx.content_rect().shrink(14.0_f32);
-        let available = viewport.size().max(egui::vec2(260.0_f32, 180.0_f32));
-        let size = egui::vec2(610.0_f32, 520.0_f32).min(available);
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let scrim_id = egui::Id::new(("field-packet-changes-scrim", r.event));
-        let win_id = egui::Id::new(("field-packet-changes", r.event));
-        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-        let window_frame = egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(16, 14))
-            .shadow(p.elevated_shadow());
-        let subtitle = format!("Issue #{}", r.event);
-        let win = egui::Window::new("Field packet changes")
-            .id(win_id)
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .frame(window_frame)
-            .default_size(size)
-            .default_pos(viewport.center() - size * 0.5_f32)
-            .min_size(egui::vec2(260.0_f32, 160.0_f32).min(available))
-            .max_size(available)
-            .constrain_to(viewport)
-            .resizable(true)
-            .show(ctx, |ui| {
-                if design::sheet_header_bar(ui, "Field packet changes", Some(&subtitle), true) {
-                    visible = false;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt(("field-packet-changes-scroll", r.event))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match &r.report {
-                        Some(Ok(report)) => {
-                            open = contents(
-                                ui,
-                                report,
-                                self.label(&report.requester),
-                                &mut r.instructions,
-                            );
-                        }
-                        Some(Err(e)) => {
-                            ui.strong("Packet comparison unavailable");
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(e).color(ui.visuals().error_fg_color),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0_f32);
-                            retry = theme::tinted_btn(ui, "Check again", theme::ACCENT).clicked();
-                        }
-                        None => {
-                            ui.horizontal(|ui| {
-                                design::inline_calm_spinner(ui, 14.0_f32, p.accent);
-                                ui.weak("Checking the two request editions…");
-                            });
-                        }
-                    });
-            });
-        if let Some(resp) = win {
-            let layer_painter = ctx.layer_painter(resp.response.layer_id);
-            design::specimen_card_chrome(
-                &layer_painter,
-                resp.response.rect,
-                10.0_f32,
-                Some(theme::ACCENT),
-                p,
-                dark,
-            );
-        }
-        if visible
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && !self.workspace_find.open
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim_resp.clicked()
-                || (!ctx.wants_keyboard_input()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
-        {
-            visible = false;
-        }
+        let subtitle = match &r.report {
+            Some(Ok(report)) if !report.delivery_title.trim().is_empty() => {
+                format!("Issue #{} · {}", r.event, report.delivery_title.trim())
+            }
+            _ => format!("Issue #{}", r.event),
+        };
+        let allow_dismiss = !self.workspace_find.open;
+        let spec =
+            design::ModalSheetSpec::new(("field-packet-changes", r.event), "Field packet changes")
+                .subtitle(&subtitle)
+                .surface(design::ModalSurface::Panel)
+                .accent(theme::ACCENT)
+                .default_size(egui::vec2(610.0_f32, 520.0_f32))
+                .min_size(egui::vec2(260.0_f32, 160.0_f32))
+                .close_on_scrim(allow_dismiss)
+                .close_on_escape(allow_dismiss)
+                .show_esc_hint(true);
+        design::modal_sheet(ctx, &mut visible, spec, |ui| {
+            let p = theme::palette(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(("field-packet-changes-scroll", r.event))
+                .auto_shrink([false, false])
+                .show(ui, |ui| match &r.report {
+                    Some(Ok(report)) => {
+                        open = contents(
+                            ui,
+                            report,
+                            self.label(&report.requester),
+                            &mut r.instructions,
+                        );
+                    }
+                    Some(Err(e)) => {
+                        ui.label(
+                            design::semibold("Packet comparison unavailable", 15.0_f32)
+                                .color(p.text),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(e).color(ui.visuals().error_fg_color),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0_f32);
+                        retry = theme::tinted_btn(ui, "Check again", theme::ACCENT).clicked();
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            design::inline_calm_spinner(ui, 14.0_f32, p.accent);
+                            ui.weak("Checking the two request editions…");
+                        });
+                    }
+                });
+        });
         if !visible {
             return;
         }

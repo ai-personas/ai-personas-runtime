@@ -68,7 +68,7 @@ Comment=Create personas, work together, and follow their results
 Exec=/opt/ai-personas/bin/personas-desktop %F
 Icon=org.ai-personas.desktop
 Terminal=false
-Categories=Office;Utility;Development;
+Categories=Office;Utility;
 StartupWMClass=org.ai-personas.desktop
 DESKTOP
 chmod 644 "$pkg/usr/share/applications/org.ai-personas.desktop.desktop"
@@ -88,7 +88,7 @@ Architecture: $deb_arch
 Installed-Size: $installed_kb
 Maintainer: AI Personas <5106694+ai-personas@users.noreply.github.com>
 Homepage: https://github.com/ai-personas/ai-personas-runtime
-Depends: libc6, libgtk-3-0t64 | libgtk-3-0, libxkbcommon0, libwayland-client0, libgl1, libpango-1.0-0, libpangoft2-1.0-0, libharfbuzz0b, libfontconfig1, libglib2.0-0t64 | libglib2.0-0
+Depends: libc6, libxkbcommon0, libwayland-client0 | libx11-6, libgl1, libpango-1.0-0, libpangoft2-1.0-0, libharfbuzz0b, libfontconfig1, libglib2.0-0t64 | libglib2.0-0
 Recommends: poppler-utils
 Description: Persona Studio and AI Personas local runtime
  Open-source desktop studio and runtime for continuing AI personas that

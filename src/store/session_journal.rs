@@ -36,7 +36,6 @@ impl Store {
             {
                 return Err(StoreError::Invalid("launch session claim".into()));
             }
-            encode(&claim.object, CLAIM_BYTES)?;
             let candidates = work.validate_changes(std::slice::from_ref(&claim))?;
             work.dependencies(&claim.depends_on, &candidates)?;
             if work.cell("object", terminal_id)?.is_some()
@@ -114,7 +113,6 @@ impl Store {
                 return Err(StoreError::Conflict(terminal_id.into()));
             }
             let retained: StoredObject = work.required("object", &claim.id)?;
-            encode(&retained, CLAIM_BYTES)?;
             if retained.exact_ref()? != *claim
                 || retained.kind != CLAIM_KIND
                 || retained.revision != 1
@@ -123,7 +121,6 @@ impl Store {
                 return Err(StoreError::Conflict(claim.id.clone()));
             }
             let launch: StoredObject = work.required("object", LAUNCH_ID)?;
-            encode(&launch, slot.max_launch_bytes)?;
             if launch.id != LAUNCH_ID || launch.kind != "foreground-launch" {
                 return Err(StoreError::Corrupt("session closeout launch".into()));
             }
@@ -153,7 +150,6 @@ impl Store {
 }
 
 fn validate_terminal(object: &StoredObject, id: &str, claim: &ObjectRef) -> Result<()> {
-    encode(object, END_BYTES)?;
     if object.id != id
         || object.revision != 1
         || object.kind != END_KIND

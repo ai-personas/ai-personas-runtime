@@ -121,11 +121,10 @@ impl Form {
                         theme::glyph(ui, Icon::Alert, warn_ink);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(
+                                design::semibold(
                                     "This draft requires its original operator and an open activity.",
+                                    12.5_f32,
                                 )
-                                .size(12.5_f32)
-                                .strong()
                                 .color(warn_ink),
                             )
                             .wrap(),
@@ -185,35 +184,35 @@ impl Form {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 theme::glyph(ui, Icon::Alert, warn_ink);
                                 ui.label(
-                                    RichText::new("The activity brief has changed")
-                                        .size(13.0_f32)
-                                        .strong()
+                                    design::semibold("The activity brief has changed", 13.0_f32)
                                         .color(warn_ink),
                                 );
                             });
                             ui.add_space(4.0_f32);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(s(&activity["body"], "original_need"))
-                                        .size(12.5_f32)
-                                        .color(body_ink),
-                                )
-                                .wrap(),
-                            );
+                            let need = s(&activity["body"], "original_need");
+                            if !need.trim().is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(need).size(13.0_f32).color(body_ink),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             for amendment in activity["body"]["amendments"]
                                 .as_array()
                                 .into_iter()
                                 .flatten()
                             {
-                                ui.add_space(2.0_f32);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(s(amendment, "text"))
-                                            .size(12.5_f32)
-                                            .color(body_ink),
-                                    )
-                                    .wrap(),
-                                );
+                                let text = s(amendment, "text");
+                                if !text.trim().is_empty() {
+                                    ui.add_space(2.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text).size(13.0_f32).color(body_ink),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             }
                             ui.add_space(6.0_f32);
                             if theme::tinted_btn(ui, "Use this brief for my draft", theme::ACCENT)
@@ -228,31 +227,43 @@ impl Form {
                     .any(|field| field.trim().is_empty());
                 let ready = open && proposal.brief == current && !missing_fields;
                 ui.add_space(10.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 4.0_f32);
-                    let submitted = ui
-                        .add_enabled_ui(ready, |ui| theme::primary_btn(ui, "Publish terms"))
-                        .inner
-                        .clicked();
-                    if !ready {
-                        let hint = if !open {
-                            "Switch to the original operator on an open activity to publish."
-                        } else if proposal.brief != current {
-                            "Accept the updated brief above before publishing."
-                        } else {
-                            "Complete Title, Scope, and Terms to publish."
-                        };
-                        ui.label(RichText::new(hint).size(12.0_f32).color(p.muted));
-                    }
-                    if submitted {
-                        return Some(Command::ProposeAgreement {
-                            work: self.work.clone(),
-                            proposal: proposal.clone(),
-                        });
-                    }
-                    None
-                })
-                .inner
+                let mut command = None;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0_f32;
+                        let submitted = ui
+                            .add_enabled_ui(ready, |ui| theme::primary_btn(ui, "Publish terms"))
+                            .inner
+                            .clicked();
+                        if submitted {
+                            command = Some(Command::ProposeAgreement {
+                                work: self.work.clone(),
+                                proposal: proposal.clone(),
+                            });
+                        }
+                        if !ready {
+                            let hint = if !open {
+                                "Switch to the original operator on an open activity to publish."
+                            } else if proposal.brief != current {
+                                "Accept the updated brief above before publishing."
+                            } else {
+                                "Complete Title, Scope, and Terms to publish."
+                            };
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(hint).size(12.0_f32).color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                });
+                command
             }
             Draft::Position {
                 edition,
@@ -267,13 +278,8 @@ impl Form {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.subject)
-                                .size(16.0_f32)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap(),
+                        egui::Label::new(design::semibold(&self.subject, 16.0_f32).color(p.text))
+                            .wrap(),
                     );
                     design::pill_tag(
                         ui,
@@ -285,10 +291,7 @@ impl Form {
                 });
                 ui.add_space(6.0_f32);
                 egui::CollapsingHeader::new(
-                    RichText::new("Read the terms")
-                        .size(13.0_f32)
-                        .strong()
-                        .color(p.text),
+                    design::semibold("Read the terms", 13.0_f32).color(p.text),
                 )
                 .default_open(false)
                 .show(ui, |ui| {
@@ -314,14 +317,17 @@ impl Form {
                             ui.add_space(6.0_f32);
                             ui.label(design::caption("Terms", p.muted));
                             ui.add_space(2.0_f32);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(terms.as_str())
-                                        .size(13.5_f32)
-                                        .color(p.text),
-                                )
-                                .wrap(),
-                            );
+                            ui.scope(|ui| {
+                                ui.style_mut().text_styles.insert(
+                                    egui::TextStyle::Body,
+                                    egui::FontId::proportional(14.0_f32),
+                                );
+                                ui.style_mut().text_styles.insert(
+                                    egui::TextStyle::Monospace,
+                                    egui::FontId::monospace(13.0_f32),
+                                );
+                                document::message_markdown(ui, terms.as_str());
+                            });
                         });
                 });
                 ui.add_space(8.0_f32);
@@ -373,35 +379,49 @@ impl Form {
                 let ready = open && choice.is_some() && !reason.trim().is_empty();
                 ui.add_space(10.0_f32);
                 let mut command = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 4.0_f32);
-                    if ui
-                        .add_enabled_ui(ready, |ui| theme::primary_btn(ui, "Sign this position"))
-                        .inner
-                        .clicked()
-                    {
-                        if let Some(position) = *choice {
-                            command = Some(Command::AgreementPosition {
-                                work: self.work.clone(),
-                                response: Response {
-                                    agreement: edition.clone(),
-                                    previous: previous.clone(),
-                                    position,
-                                    reason: reason.clone(),
-                                },
-                            });
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0_f32;
+                        if ui
+                            .add_enabled_ui(ready, |ui| {
+                                theme::primary_btn(ui, "Sign this position")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            if let Some(position) = *choice {
+                                command = Some(Command::AgreementPosition {
+                                    work: self.work.clone(),
+                                    response: Response {
+                                        agreement: edition.clone(),
+                                        previous: previous.clone(),
+                                        position,
+                                        reason: reason.clone(),
+                                    },
+                                });
+                            }
                         }
-                    }
-                    if !ready {
-                        let hint = if !open {
-                            "Switch to the original operator on an open activity to sign."
-                        } else if choice.is_none() {
-                            "Choose a position and enter your reason to sign."
-                        } else {
-                            "Enter your reason before signing."
-                        };
-                        ui.label(RichText::new(hint).size(12.0_f32).color(p.muted));
-                    }
+                        if !ready {
+                            let hint = if !open {
+                                "Switch to the original operator on an open activity to sign."
+                            } else if choice.is_none() {
+                                "Choose a position and enter your reason to sign."
+                            } else {
+                                "Enter your reason before signing."
+                            };
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(hint).size(12.0_f32).color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                        }
+                    });
                 });
                 command
             }
@@ -451,10 +471,8 @@ fn position_card(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0_f32;
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(title).size(13.0_f32).strong().color(title_col),
-                        )
-                        .selectable(false),
+                        egui::Label::new(design::semibold(title, 13.0_f32).color(title_col))
+                            .selectable(false),
                     );
                     ui.add(
                         egui::Label::new(RichText::new(subtitle).size(11.0_f32).color(sub_col))

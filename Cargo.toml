@@ -45,7 +45,7 @@ regex = "1"
 thiserror = "2"
 rusqlite = { version = "0.39", features = ["bundled", "backup", "limits"] }
 schemars = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
 libc = "0.2"
 tempfile = "3"
 clap = { version = "4", features = ["derive"] }

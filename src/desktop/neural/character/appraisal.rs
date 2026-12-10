@@ -27,7 +27,7 @@ impl Basis {
 fn statement(ui: &mut Ui, label: &'static str, text: &str, compact: bool) {
     let limit = if compact { 145 } else { 350 };
     // Long authored explanations stay readable in a narrow inspector. The expanded
-    // view always retains the exact text, including the original line breaks.
+    // view renders the full formatted prose with original markdown structure.
     let cut = text
         .char_indices()
         .nth(limit)
@@ -42,24 +42,20 @@ fn statement(ui: &mut Ui, label: &'static str, text: &str, compact: bool) {
     let id = ui.make_persistent_id(("authored-appraisal-text", label));
     let expanded = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     let p = theme::palette(ui);
-    let font = egui::FontId::proportional(if compact { theme::SMALL_TEXT } else { 14.0_f32 });
-    let mut line = egui::text::LayoutJob::default();
-    let caption = egui::TextFormat::simple(font.clone(), p.muted);
-    let body = egui::TextFormat::simple(font, p.text);
-    line.append(label, 0.0_f32, caption.clone());
-    line.append(" · ", 0.0_f32, caption);
-    if let Some(end) = cut.filter(|_| !expanded) {
-        let head = &text[..end];
-        let truncated = crate::desktop::document::truncate_head(
-            head.to_owned(),
-            text[end..].chars().next(),
-            head.chars().count(),
-        );
-        line.append(&truncated, 0.0_f32, body);
+    if cut.is_some() && !expanded {
+        let font = egui::FontId::proportional(if compact { theme::SMALL_TEXT } else { 14.0_f32 });
+        let mut line = egui::text::LayoutJob::default();
+        let caption = egui::TextFormat::simple(font.clone(), p.muted);
+        let body = egui::TextFormat::simple(font, p.text);
+        line.append(label, 0.0_f32, caption.clone());
+        line.append(" · ", 0.0_f32, caption);
+        let preview = crate::desktop::document::excerpt(text, limit);
+        line.append(&preview, 0.0_f32, body);
+        ui.add(egui::Label::new(line).wrap());
     } else {
-        line.append(text, 0.0_f32, body);
+        ui.label(RichText::new(label).size(theme::SMALL_TEXT).color(p.muted));
+        crate::desktop::document::message_markdown(ui, text);
     }
-    ui.add(egui::Label::new(line).wrap());
     if cut.is_some() {
         let toggle = if expanded {
             "Show less"
@@ -196,11 +192,17 @@ pub(super) fn panel(
             };
             let narrow = ui.available_width() < 425.0_f32;
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if narrow {
-                    "Next input"
-                } else {
-                    "Next decision input"
-                });
+                ui.label(
+                    design::semibold(
+                        if narrow {
+                            "Next input"
+                        } else {
+                            "Next decision input"
+                        },
+                        14.0_f32,
+                    )
+                    .color(p.text),
+                );
                 if narrow {
                     design::pill_tag(ui, text, color, false, false);
                     if reconsider["due"] == true {

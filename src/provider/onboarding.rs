@@ -240,8 +240,11 @@ pub(crate) async fn probe(
     guard: Arc<IntakeLaunchGuard>,
     cancellation: Cancellation,
 ) -> Observation {
+    const PROBE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    const PROBE_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
     let mut collector = sse::Collector::new(model).with_mode(AccessMode::SiwcOAuth);
     let started = tokio::time::Instant::now();
+    let total_deadline = started + PROBE_TOTAL_TIMEOUT;
     let mut http_status = None;
     let mut eof = false;
     let mut hash = Sha256::new();
@@ -250,8 +253,11 @@ pub(crate) async fn probe(
             if cancellation.is_cancelled() {
                 return Err(Failure::Cancelled);
             }
-            let response = transport
-                .post_with_intake_guard(
+            let header_deadline =
+                (tokio::time::Instant::now() + PROBE_IDLE_TIMEOUT).min(total_deadline);
+            let response = tokio::time::timeout_at(
+                header_deadline,
+                transport.post_with_intake_guard(
                     HttpRequest {
                         mode: AccessMode::SiwcOAuth,
                         body,
@@ -260,8 +266,10 @@ pub(crate) async fn probe(
                         endpoint_override: None,
                     },
                     guard.clone(),
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| Failure::Timeout)??;
             http_status = Some(response.status);
             if response.status != 200 {
                 return Err(Failure::HttpStatus);
@@ -270,17 +278,32 @@ pub(crate) async fn probe(
                 return Err(Failure::ContentType);
             }
             let mut stream = response.body;
+            let mut idle_deadline = tokio::time::Instant::now() + PROBE_IDLE_TIMEOUT;
+            let mut last_progress = collector.substantive_progress();
             loop {
                 tokio::task::yield_now().await;
-                match stream.read().await? {
-                    Some(bytes) => {
+                let step_deadline = idle_deadline.min(total_deadline);
+                if tokio::time::Instant::now() >= step_deadline {
+                    return Err(Failure::Timeout);
+                }
+                match tokio::time::timeout_at(step_deadline, stream.read()).await {
+                    Ok(Ok(Some(bytes))) => {
                         hash.update(&bytes);
                         collector.push(&bytes)?;
+                        let progress = collector.substantive_progress();
+                        if progress > last_progress {
+                            last_progress = progress;
+                            idle_deadline = tokio::time::Instant::now() + PROBE_IDLE_TIMEOUT;
+                        } else if tokio::time::Instant::now() >= idle_deadline.min(total_deadline) {
+                            return Err(Failure::Timeout);
+                        }
                     }
-                    None => {
+                    Ok(Ok(None)) => {
                         eof = true;
                         return collector.finish();
                     }
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => return Err(Failure::Timeout),
                 }
             }
         };

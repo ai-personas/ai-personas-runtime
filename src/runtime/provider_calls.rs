@@ -102,13 +102,30 @@ impl Drop for CancelOnDrop {
     }
 }
 
+fn monitor_unavailable_receipt() -> Value {
+    json!({"kind":"runtime_control_monitor_unavailable",
+        "local_cancellation_requested":true,"remote_stop_confirmed":false})
+}
+
+fn spawn_control_probe(
+    mut monitor: s::RuntimeControlMonitor,
+    mut event_cursor: usize,
+    request: PrepareRequest,
+) -> tokio::task::JoinHandle<(s::RuntimeControlMonitor, usize, Option<Value>)> {
+    tokio::task::spawn_blocking(move || {
+        let observation = observe_stop(&mut monitor, &mut event_cursor, &request)
+            .unwrap_or_else(|_| Some(monitor_unavailable_receipt()));
+        (monitor, event_cursor, observation)
+    })
+}
+
 pub(super) fn pending(
     prepared: Prepared,
     audit: provider::RequestAudit,
     intent: provider::ProviderIntent,
     cancellation: provider::Cancellation,
-    mut monitor: s::RuntimeControlMonitor,
-    mut event_cursor: usize,
+    monitor: s::RuntimeControlMonitor,
+    event_cursor: usize,
     mut transport: BoxFuture<
         'static,
         std::result::Result<provider::ProviderOutput, provider::ProviderError>,
@@ -122,29 +139,98 @@ pub(super) fn pending(
         request,
         completion: Box::pin(async move {
             let mut runtime_control_observation = None;
+            let mut monitor_state = Some((monitor, event_cursor));
+            let mut probe: Option<
+                tokio::task::JoinHandle<(s::RuntimeControlMonitor, usize, Option<Value>)>,
+            > = None;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut check = || {
-                let observation = observe_stop(&mut monitor, &mut event_cursor, &prepared.request)
-                    .unwrap_or_else(|_| {
-                        Some(json!({"kind":"runtime_control_monitor_unavailable",
-                        "local_cancellation_requested":true,"remote_stop_confirmed":false}))
-                    });
-                if observation.is_some() {
-                    cancellation.cancel();
-                }
-                observation
-            };
             let outcome = loop {
+                let has_probe = probe.is_some();
+                let should_tick = runtime_control_observation.is_none() && !has_probe;
                 tokio::select! {
                     outcome = &mut transport => {
                         if runtime_control_observation.is_none() {
-                            runtime_control_observation = check();
+                            if let Some(observation) = process_stop(&prepared.request) {
+                                cancellation.cancel();
+                                runtime_control_observation = Some(observation);
+                            } else {
+                                let current_state = if let Some(handle) = probe.take() {
+                                    match handle.await {
+                                        Ok((_, _, Some(obs))) => {
+                                            cancellation.cancel();
+                                            runtime_control_observation = Some(obs);
+                                            None
+                                        }
+                                        Ok((mon, cursor, None)) => Some((mon, cursor)),
+                                        Err(_) => {
+                                            cancellation.cancel();
+                                            runtime_control_observation =
+                                                Some(monitor_unavailable_receipt());
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    monitor_state.take()
+                                };
+                                if let Some((mon, cursor)) = current_state {
+                                    match spawn_control_probe(
+                                        mon,
+                                        cursor,
+                                        prepared.request.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok((_, _, obs)) => {
+                                            if obs.is_some() {
+                                                cancellation.cancel();
+                                            }
+                                            runtime_control_observation = obs;
+                                        }
+                                        Err(_) => {
+                                            cancellation.cancel();
+                                            runtime_control_observation =
+                                                Some(monitor_unavailable_receipt());
+                                        }
+                                    }
+                                }
+                            }
                         }
                         break outcome;
                     }
-                    _ = interval.tick(), if runtime_control_observation.is_none() => {
-                        runtime_control_observation = check();
+                    res = async {
+                        match probe.as_mut() {
+                            Some(handle) => handle.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if has_probe => {
+                        probe = None;
+                        match res {
+                            Ok((mon, cursor, obs)) => {
+                                monitor_state = Some((mon, cursor));
+                                if obs.is_some() {
+                                    cancellation.cancel();
+                                    runtime_control_observation = obs;
+                                }
+                            }
+                            Err(_) => {
+                                cancellation.cancel();
+                                runtime_control_observation =
+                                    Some(monitor_unavailable_receipt());
+                            }
+                        }
+                    }
+                    _ = interval.tick(), if should_tick => {
+                        if let Some(observation) = process_stop(&prepared.request) {
+                            cancellation.cancel();
+                            runtime_control_observation = Some(observation);
+                        } else if let Some((mon, cursor)) = monitor_state.take() {
+                            probe = Some(spawn_control_probe(
+                                mon,
+                                cursor,
+                                prepared.request.clone(),
+                            ));
+                        }
                     }
                 }
             };

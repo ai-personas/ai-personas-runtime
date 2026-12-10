@@ -644,46 +644,23 @@ impl App {
         let mut cancel = false;
         let mut browse_folder = false;
         let mut reopen = None;
-        let viewport = ctx.content_rect().shrink(8.0_f32);
-        let available = (viewport.size() - egui::vec2(16.0_f32, 16.0_f32))
-            .max(egui::vec2(220.0_f32, 180.0_f32));
-        let scrim = design::backdrop_scrim(
+        let mut open = true;
+        design::modal_sheet(
             ctx,
-            egui::Id::new("studio-export-scrim"),
-            egui::Order::Middle,
-        );
-        let p = theme::Palette::new(self.layout.dark);
-        let dark = self.layout.dark;
-        let default_sz = egui::vec2(580.0_f32, 460.0_f32).min(available);
-
-        egui::Window::new(heading)
-            .id(egui::Id::new("studio-export"))
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.canvas)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(10)
-                    .shadow(p.elevated_shadow())
-                    .inner_margin(16),
-            )
-            .default_size(default_sz)
-            .default_pos(viewport.center() - default_sz * 0.5_f32)
-            .min_size(egui::vec2(260.0_f32, 180.0_f32).min(available))
-            .max_size(available)
-            .constrain_to(viewport)
-            .vscroll(true)
-            .collapsible(false)
-            .show(ctx, |ui| {
+            &mut open,
+            design::ModalSheetSpec::new("studio-export", heading)
+                .chrome(design::ModalChrome::None)
+                .inner_margin(egui::Margin::same(16))
+                .viewport_margin(8.0_f32)
+                .default_size(egui::vec2(580.0_f32, 460.0_f32))
+                .vscroll(true)
+                .dismissible(!dialog.busy)
+                .escape_while_typing(true),
+            |ui| {
                 let p = theme::palette(ui);
-                let header_closed = design::sheet_header_bar(ui, heading, None, true);
-                if header_closed && !dialog.busy {
-                    cancel = true;
-                }
 
                 // Unified structured `p.panel` summary card across every `Contents` variant.
-                render_contents_card(ui, dialog, description, p, dark);
+                render_contents_card(ui, dialog, description, p, p.dark);
 
                 let is_file = !matches!(
                     dialog.contents,
@@ -700,12 +677,7 @@ impl App {
 
                 ui.add_space(12.0_f32);
                 ui.add_enabled_ui(!dialog.busy, |ui| {
-                    ui.label(
-                        RichText::new("Destination folder")
-                            .size(13.0_f32)
-                            .strong()
-                            .color(p.text),
-                    );
+                    ui.label(design::semibold("Destination folder", 13.0_f32).color(p.text));
                     ui.add_space(2.0_f32);
                     let dir_enter = ui
                         .allocate_ui_with_layout(
@@ -743,13 +715,14 @@ impl App {
 
                     ui.add_space(8.0_f32);
                     ui.label(
-                        RichText::new(if is_file {
-                            "File name"
-                        } else {
-                            "New folder name"
-                        })
-                        .size(13.0_f32)
-                        .strong()
+                        design::semibold(
+                            if is_file {
+                                "File name"
+                            } else {
+                                "New folder name"
+                            },
+                            13.0_f32,
+                        )
                         .color(p.text),
                     );
                     ui.add_space(2.0_f32);
@@ -847,25 +820,26 @@ impl App {
                         err_resp.scroll_to_me(Some(egui::Align::Max));
                     }
                 }
-            });
+            },
+        );
 
+        if !open {
+            cancel = true;
+        }
         if browse_folder {
             dialog.pick_folder(ctx);
         }
 
-        if !dialog.busy && !egui::Popup::is_any_open(ctx) {
-            if scrim.clicked()
-                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                cancel = true;
-            } else if !save
-                && dialog.folder_picker.is_none()
-                && !dialog.directory.trim().is_empty()
-                && !dialog.name.trim().is_empty()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-            {
-                save = true;
-            }
+        if !cancel
+            && !save
+            && !dialog.busy
+            && !egui::Popup::is_any_open(ctx)
+            && dialog.folder_picker.is_none()
+            && !dialog.directory.trim().is_empty()
+            && !dialog.name.trim().is_empty()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            save = true;
         }
 
         if let Some(id) = reopen {
@@ -1078,10 +1052,7 @@ fn render_contents_card(
                         }
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&heading_title)
-                                    .size(16.5_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(&heading_title, 16.5_f32).color(p.text),
                             )
                             .wrap(),
                         )
@@ -1114,11 +1085,17 @@ fn render_contents_card(
                     ui.add_space(2.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         theme::glyph(ui, Icon::Files, p.muted);
-                        ui.strong(if delivery {
-                            "Delivery.html"
-                        } else {
-                            "Request.html"
-                        });
+                        ui.label(
+                            design::mono_bold(
+                                if delivery {
+                                    "Delivery.html"
+                                } else {
+                                    "Request.html"
+                                },
+                                12.5_f32,
+                            )
+                            .color(p.text),
+                        );
                         ui.label(
                             RichText::new(if delivery {
                                 "Issued terms, findings and later editions to look up"
@@ -1132,7 +1109,7 @@ fn render_contents_card(
                     if *files > 0 {
                         ui.horizontal_wrapped(|ui| {
                             theme::glyph(ui, Icon::Files, p.muted);
-                            ui.strong("Files.zip");
+                            ui.label(design::mono_bold("Files.zip", 12.5_f32).color(p.text));
                             ui.label(
                                 RichText::new(format!(
                                     "{} with original paths and bytes",
@@ -1147,7 +1124,7 @@ fn render_contents_card(
                     let previous = *format;
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Save as").size(12.5_f32).strong().color(p.text));
+                            ui.label(design::semibold("Save as", 12.5_f32).color(p.text));
                             design::segmented_tabs(
                                 ui,
                                 ("export-handoff-format", serial),
@@ -1185,10 +1162,7 @@ fn render_contents_card(
                         design::pill_tag(ui, fmt.tag, fmt.color, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(recipient.as_str())
-                                    .size(16.5_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(recipient.as_str(), 16.5_f32).color(p.text),
                             )
                             .wrap(),
                         )
@@ -1232,9 +1206,7 @@ fn render_contents_card(
                         design::pill_tag(ui, "FOLDER", theme::ACCENT, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(widgets::short_text(label, 110))
-                                    .size(15.5_f32)
-                                    .strong()
+                                design::semibold(widgets::short_text(label, 110), 15.5_f32)
                                     .color(p.text),
                             )
                             .wrap(),
@@ -1286,10 +1258,7 @@ fn render_contents_card(
                         design::pill_tag(ui, zip_p.tag, zip_p.color, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&display_title)
-                                    .size(16.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(&display_title, 16.0_f32).color(p.text),
                             )
                             .wrap(),
                         )
@@ -1343,10 +1312,7 @@ fn render_contents_card(
                         design::pill_tag(ui, probed.tag, probed.color, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(basename(target_path))
-                                    .size(16.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(basename(target_path), 16.0_f32).color(p.text),
                             )
                             .wrap(),
                         )
@@ -1405,10 +1371,7 @@ fn render_contents_card(
                         design::pill_tag(ui, probed.tag, probed.color, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(basename(target_path))
-                                    .size(16.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(basename(target_path), 16.0_f32).color(p.text),
                             )
                             .wrap(),
                         )
@@ -1479,10 +1442,7 @@ fn render_contents_card(
                         design::pill_tag(ui, probed.tag, probed.color, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&selected.name)
-                                    .size(16.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(&selected.name, 16.0_f32).color(p.text),
                             )
                             .wrap(),
                         )
@@ -1511,10 +1471,7 @@ fn render_contents_card(
                         design::pill_tag(ui, pdf_p.tag, pdf_p.color, true, false);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(basename(&source.path))
-                                    .size(16.0_f32)
-                                    .strong()
-                                    .color(p.text),
+                                design::semibold(basename(&source.path), 16.0_f32).color(p.text),
                             )
                             .wrap(),
                         )

@@ -1,4 +1,9 @@
 use super::*;
+use super::geom::paint_dashed_circle;
+use super::radar::{
+    paint_radar_polygon_mesh, radar_dir, radar_val_radius, standard_contract, RADAR_MIN_RATIO,
+    RADAR_ZERO_RATIO,
+};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -74,45 +79,37 @@ impl Encounter {
             }
         }
         let mut open = true;
-        let popup_open_before = egui::Popup::is_any_open(ctx);
         let mut inspect = None;
         let mut refresh = false;
         let preview = matches!(basis, Basis::Preview { .. });
-        let scrim_id = egui::Id::new("comparison-encounter-scrim");
-        let win_id = egui::Id::new("comparison-encounter-window");
-        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
-        if scrim.clicked() && !popup_open_before && !egui::Popup::is_any_open(ctx) {
-            open = false;
-        }
-        ctx.set_sublayer(
-            egui::LayerId::new(egui::Order::Foreground, scrim_id),
-            egui::LayerId::new(egui::Order::Foreground, win_id),
-        );
-        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let viewport = ctx.content_rect().shrink(12.0_f32);
-        let room = (viewport.size() - theme::titled_window_chrome(ctx))
-            .max(egui::vec2(240.0_f32, 160.0_f32));
-        let win_frame = egui::Frame::window(&ctx.style())
-            .fill(pal.canvas)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(14))
-            .shadow(pal.elevated_shadow());
-        egui::Window::new(if preview {
+        let heading = if preview {
             "Comparison preview"
         } else {
             "Encounter record"
-        })
-        .id(win_id)
-        .order(egui::Order::Foreground)
-        .frame(win_frame)
-        .open(&mut open)
-        .default_size(egui::vec2(660.0_f32, 480.0_f32).min(room))
-        .min_size(egui::vec2(240.0_f32, 160.0_f32).min(room))
-        .max_size(room)
-        .constrain_to(viewport)
-        .collapsible(false)
-        .show(ctx, |ui| {
+        };
+        let subtitle = match basis {
+            Basis::Preview {
+                owner, accepted, ..
+            } => {
+                let who = persona_label(status, owner);
+                if accepted.is_empty() {
+                    format!("{who}’s encounter")
+                } else {
+                    format!("{who}’s encounter · {accepted}")
+                }
+            }
+            Basis::Matched(_) => match self.result.as_ref() {
+                Some(Ok(report)) if !s(report, "actor").is_empty() => {
+                    format!("{} · {decision}", persona_label(status, s(report, "actor")))
+                }
+                _ => decision.clone(),
+            },
+        };
+        let spec = design::ModalSheetSpec::new("comparison-encounter-window", heading)
+            .subtitle(&subtitle)
+            .default_size(egui::vec2(660.0_f32, 480.0_f32))
+            .min_size(egui::vec2(240.0_f32, 160.0_f32));
+        design::modal_sheet(ctx, &mut open, spec, |ui| {
             let Some(result) = &self.result else {
                 design::state_card(
                     ui,
@@ -123,10 +120,11 @@ impl Encounter {
                 );
                 return;
             };
+            let p = theme::palette(ui);
             let report = match result {
                 Ok(report) => report,
                 Err(error) => {
-                    ui.strong("Encounter unavailable");
+                    ui.label(design::semibold("Encounter unavailable", 14.5_f32).color(p.text));
                     ui.add_space(4.0_f32);
                     ui.add(
                         egui::Label::new(
@@ -142,57 +140,11 @@ impl Encounter {
                     return;
                 }
             };
-            let p = theme::palette(ui);
-            if let Basis::Preview {
-                owner, accepted, ..
-            } = basis
-            {
+            if matches!(basis, Basis::Preview { .. }) {
                 egui::ScrollArea::vertical()
                     .id_salt(("preview", decision))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        eyebrow(ui, "Decision journal  /  Comparison preview");
-                        ui.add_space(2.0_f32);
-                        let hdr_resp = ui
-                            .horizontal_wrapped(|ui| {
-                                let who = persona_label(status, owner);
-                                let (sig_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(26.0_f32, 26.0_f32),
-                                    egui::Sense::hover(),
-                                );
-                                let mut spec = design::PersonaSigilSpec::seeded(owner);
-                                spec.epoch = status["personas"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .find(|p| p["body"]["id"] == *owner)
-                                    .and_then(|p| p["body"]["epoch"].as_u64())
-                                    .unwrap_or(0);
-                                design::persona_sigil(
-                                    ui,
-                                    sig_rect,
-                                    who,
-                                    persona_color(owner),
-                                    &spec,
-                                );
-                                ui.label(
-                                    RichText::new(format!("{who}’s encounter"))
-                                        .size(17.0_f32)
-                                        .strong()
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    RichText::new(accepted)
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(p.muted),
-                                );
-                            })
-                            .response;
-                        if let Some(proj) = replay_projection_of(report) {
-                            hdr_resp.on_hover_text(format!("Replay projection v{proj}"));
-                        }
-                        ui.add_space(3.0_f32);
                         ui.add(
                             egui::Label::new(
                                 "Default input for a new comparison of this decision. No model is called and no command is run.",
@@ -201,7 +153,7 @@ impl Encounter {
                         );
                         let count = report["available_resources"].as_array().map_or(0, Vec::len);
                         let carried = report["resources"].as_array().map_or(0, Vec::len);
-                        ui.label(
+                        let meta_resp = ui.label(
                             RichText::new(format!(
                                 "Recorded appraisal · {} carried from the pause · {} in the selection index",
                                 counted(carried as u64, "resource view", "resource views"),
@@ -210,6 +162,9 @@ impl Encounter {
                             .size(theme::SMALL_TEXT)
                             .color(p.muted),
                         );
+                        if let Some(proj) = replay_projection_of(report) {
+                            meta_resp.on_hover_text(format!("Replay projection v{proj}"));
+                        }
                         ui.add_space(6.0_f32);
                         design::divider_h(ui);
                         ui.add_space(6.0_f32);
@@ -231,7 +186,13 @@ impl Encounter {
                                     .color(p.muted),
                             );
                             if count > 0 {
-                                ui.strong("Recorded views available for explicit selection");
+                                ui.label(
+                                    design::semibold(
+                                        "Recorded views available for explicit selection",
+                                        13.5_f32,
+                                    )
+                                    .color(p.text),
+                                );
                             }
                             for r in report["available_resources"].as_array().into_iter().flatten() {
                                 let range = r
@@ -326,14 +287,6 @@ impl Encounter {
                     }
                 });
         });
-        if open
-            && !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            open = false;
-        }
         if !open {
             self.selection = None;
             self.pending = None;
@@ -364,9 +317,6 @@ fn participant_label<'a>(status: &'a Value, id: &'a str) -> &'a str {
 }
 
 const REVERSAL: Color32 = Color32::from_rgb(228, 114, 157);
-const COMPASS_MIN_RATIO: f32 = 0.14_f32;
-const COMPASS_SPAN_RATIO: f32 = 0.86_f32;
-const COMPASS_ZERO_RATIO: f32 = 0.57_f32;
 
 fn palette_is_dark(p: theme::Palette) -> bool {
     p.panel.r() < 128
@@ -513,9 +463,9 @@ fn axis_shift_pill(ui: &mut Ui, shift: &AxisShift<'_>, meaning: Option<&str>, p:
         )
     };
     let label = if reversed {
-        RichText::new(text).size(theme::SMALL_TEXT).strong().color(ink)
+        design::semibold(text, theme::SMALL_TEXT).color(ink)
     } else {
-        RichText::new(text).size(theme::SMALL_TEXT).color(ink)
+        design::medium(text, theme::SMALL_TEXT).color(ink)
     };
     let mut tip = if reversed {
         format!(
@@ -609,27 +559,6 @@ impl SpokeGeometry {
     }
 }
 
-fn paint_dashed_circle(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    radius: f32,
-    stroke: Stroke,
-    dashes: usize,
-) {
-    let dashes = dashes.max(8);
-    let step = std::f32::consts::TAU / dashes as f32;
-    let dash_span = step * 0.54_f32;
-    for i in 0..dashes {
-        let mid = std::f32::consts::TAU * i as f32 / dashes as f32 - std::f32::consts::FRAC_PI_2;
-        let a0 = mid - dash_span * 0.5_f32;
-        let a1 = mid + dash_span * 0.5_f32;
-        let p0 = center + egui::vec2(a0.cos() * radius, a0.sin() * radius);
-        let pm = center + egui::vec2(mid.cos() * radius, mid.sin() * radius);
-        let p1 = center + egui::vec2(a1.cos() * radius, a1.sin() * radius);
-        painter.add(egui::Shape::line(vec![p0, pm, p1], stroke));
-    }
-}
-
 fn anchored_label_pos(
     anchor: egui::Pos2,
     size: egui::Vec2,
@@ -681,7 +610,7 @@ fn paint_compass_well_and_grid(painter: &egui::Painter, frame: &CompassFrame, sp
     painter.circle_filled(center, radius, dial_bg);
     painter.circle_filled(
         center,
-        radius * COMPASS_ZERO_RATIO,
+        radius * RADAR_ZERO_RATIO,
         p.muted.gamma_multiply(if dark { 0.03_f32 } else { 0.035_f32 }),
     );
 
@@ -694,13 +623,13 @@ fn paint_compass_well_and_grid(painter: &egui::Painter, frame: &CompassFrame, sp
         0.55_f32,
         p.border.gamma_multiply(if dark { 0.42_f32 } else { 0.52_f32 }),
     );
-    painter.circle_stroke(center, radius * COMPASS_MIN_RATIO, inner_floor);
+    painter.circle_stroke(center, radius * RADAR_MIN_RATIO, inner_floor);
     painter.circle_stroke(center, radius * 0.355_f32, mid_ring);
     let zero_stroke = Stroke::new(
         if dark { 1.0_f32 } else { 1.1_f32 },
         p.muted.gamma_multiply(if dark { 0.58_f32 } else { 0.72_f32 }),
     );
-    paint_dashed_circle(painter, center, radius * COMPASS_ZERO_RATIO, zero_stroke, 24);
+    paint_dashed_circle(painter, center, radius * RADAR_ZERO_RATIO, zero_stroke, 24);
     painter.circle_stroke(center, radius * 0.785_f32, mid_ring);
     let rim_color = if dark {
         p.border.lerp_to_gamma(p.muted, 0.22_f32)
@@ -747,12 +676,10 @@ fn paint_compass_well_and_grid(painter: &egui::Painter, frame: &CompassFrame, sp
         Stroke::new(0.7_f32, p.muted.gamma_multiply(0.30_f32))
     };
     for i in 0..spokes {
-        let angle =
-            std::f32::consts::TAU * i as f32 / spokes as f32 - std::f32::consts::FRAC_PI_2;
-        let dir = egui::vec2(angle.cos(), angle.sin());
+        let dir = radar_dir(i, spokes);
         painter.line_segment(
             [
-                center + dir * (radius * COMPASS_MIN_RATIO),
+                center + dir * (radius * RADAR_MIN_RATIO),
                 center + dir * radius,
             ],
             spoke_stroke,
@@ -790,7 +717,7 @@ fn paint_compass_polygons(
             };
             painter.line_segment(
                 [
-                    center + dir * (frame.radius * COMPASS_MIN_RATIO),
+                    center + dir * (frame.radius * RADAR_MIN_RATIO),
                     center + dir * frame.radius,
                 ],
                 Stroke::new(
@@ -802,19 +729,17 @@ fn paint_compass_polygons(
     }
 
     // Before polygon: translucent fill (0.07) + dashed contour (1.5, dash 5.0, gap 3.0)
-    let mut left_mesh = egui::Mesh::default();
     let left_fill = left_ink.gamma_multiply(0.07_f32);
-    left_mesh.colored_vertex(center, left_fill);
+    paint_radar_polygon_mesh(
+        painter,
+        center,
+        left_fill,
+        spokes.iter().map(|sp| Some((sp.pt_left, left_fill))),
+    );
     let mut closed_left = Vec::with_capacity(n + 1);
     for sp in spokes {
-        left_mesh.colored_vertex(sp.pt_left, left_fill);
         closed_left.push(sp.pt_left);
     }
-    for i in 0..n {
-        let next = (i + 1) % n;
-        left_mesh.add_triangle(0, (i + 1) as u32, (next + 1) as u32);
-    }
-    painter.add(left_mesh);
     closed_left.push(spokes[0].pt_left);
     painter.extend(egui::Shape::dashed_line(
         &closed_left,
@@ -824,19 +749,14 @@ fn paint_compass_polygons(
     ));
 
     // After polygon: 13-vertex GPU radial-gradient star mesh + outer aura + crisp solid contour
-    let mut right_mesh = egui::Mesh::default();
-    right_mesh.colored_vertex(center, right_ink.gamma_multiply(0.04_f32));
     let rim_fill = right_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.18_f32 });
-    let mut right_pts = Vec::with_capacity(n);
-    for sp in spokes {
-        right_mesh.colored_vertex(sp.pt_right, rim_fill);
-        right_pts.push(sp.pt_right);
-    }
-    for i in 0..n {
-        let next = (i + 1) % n;
-        right_mesh.add_triangle(0, (i + 1) as u32, (next + 1) as u32);
-    }
-    painter.add(right_mesh);
+    paint_radar_polygon_mesh(
+        painter,
+        center,
+        right_ink.gamma_multiply(0.04_f32),
+        spokes.iter().map(|sp| Some((sp.pt_right, rim_fill))),
+    );
+    let right_pts: Vec<egui::Pos2> = spokes.iter().map(|sp| sp.pt_right).collect();
     painter.add(egui::Shape::closed_line(
         right_pts.clone(),
         Stroke::new(
@@ -893,7 +813,7 @@ fn paint_compass_shift_vectors(
         painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(2.2_f32, rev_ink));
 
         // Crisp zero-crossing ring right where the spoke intersects the 0.0 dashed circle
-        let zero_pt = frame.center + dir * (frame.radius * COMPASS_ZERO_RATIO);
+        let zero_pt = frame.center + dir * (frame.radius * RADAR_ZERO_RATIO);
         painter.circle_filled(zero_pt, 3.5_f32, dial_bg);
         painter.circle_stroke(zero_pt, 3.5_f32, Stroke::new(1.4_f32, rev_ink));
 
@@ -954,38 +874,12 @@ fn paint_compass_labels(
         let abbr = compass_axis_abbr(axis.id.as_str());
         let is_rev = sp.reversed();
         let is_hovered = frame.hovered == Some(i);
-        let color = if is_rev {
-            rev_ink
-        } else if is_hovered {
-            p.text
-        } else {
-            p.muted
-        };
         let font_size = if is_rev || is_hovered {
             label_size + 0.4_f32
         } else {
             label_size
         };
-        let mut rich = RichText::new(abbr).monospace().size(font_size).color(color);
-        if is_rev || is_hovered {
-            rich = rich.strong();
-        }
-        let galley = egui::WidgetText::from(rich).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Small,
-        );
-        let anchor = frame.center
-            + egui::vec2(
-                sp.cos_a * (frame.radius + label_pad),
-                sp.sin_a * (frame.radius + label_pad),
-            );
-        let pos = anchored_label_pos(anchor, galley.size(), sp.cos_a, sp.sin_a, bounds);
-        if is_rev || is_hovered {
-            let pill_rect = egui::Rect::from_min_size(pos, galley.size())
-                .expand2(egui::vec2(2.0_f32, 0.5_f32))
-                .intersect(frame.well.shrink(1.0_f32));
+        let pill_style = if is_rev || is_hovered {
             let pill_fill = if is_rev {
                 rev_ink.gamma_multiply(if is_hovered {
                     if dark { 0.18_f32 } else { 0.14_f32 }
@@ -1002,10 +896,35 @@ fn paint_compass_labels(
             } else {
                 p.ink_on(p.text, pill_fill)
             };
+            Some((pill_fill, pill_ink))
+        } else {
+            None
+        };
+        let rich = if let Some((_, pill_ink)) = pill_style {
+            design::mono_bold(abbr, font_size).color(pill_ink)
+        } else {
+            RichText::new(abbr).monospace().size(font_size).color(p.muted)
+        };
+        let galley = egui::WidgetText::from(rich).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+        let anchor = frame.center
+            + egui::vec2(
+                sp.cos_a * (frame.radius + label_pad),
+                sp.sin_a * (frame.radius + label_pad),
+            );
+        let pos = anchored_label_pos(anchor, galley.size(), sp.cos_a, sp.sin_a, bounds);
+        if let Some((pill_fill, pill_ink)) = pill_style {
+            let pill_rect = egui::Rect::from_min_size(pos, galley.size())
+                .expand2(egui::vec2(2.0_f32, 0.5_f32))
+                .intersect(frame.well.shrink(1.0_f32));
             painter.rect_filled(pill_rect, 3, pill_fill);
             painter.galley(pos, galley, pill_ink);
         } else {
-            painter.galley(pos, galley, color);
+            painter.galley(pos, galley, p.muted);
         }
     }
 }
@@ -1114,9 +1033,7 @@ fn paint_comparison_compass(
             .iter()
             .enumerate()
             .map(|(i, axis)| {
-                let angle =
-                    std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
-                let (cos_a, sin_a) = (angle.cos(), angle.sin());
+                let dir = radar_dir(i, n);
                 let left_val = compass
                     .left_values
                     .get(&axis.id)
@@ -1127,18 +1044,13 @@ fn paint_comparison_compass(
                     .get(&axis.id)
                     .copied()
                     .unwrap_or(0.0_f64);
-                let map_pt = |val: f64| -> egui::Pos2 {
-                    let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
-                    let r = radius * (COMPASS_MIN_RATIO + COMPASS_SPAN_RATIO * norm);
-                    center + egui::vec2(cos_a * r, sin_a * r)
-                };
                 SpokeGeometry {
                     left_val,
                     right_val,
-                    pt_left: map_pt(left_val),
-                    pt_right: map_pt(right_val),
-                    cos_a,
-                    sin_a,
+                    pt_left: center + dir * radar_val_radius(radius, left_val),
+                    pt_right: center + dir * radar_val_radius(radius, right_val),
+                    cos_a: dir.x,
+                    sin_a: dir.y,
                 }
             })
             .collect();
@@ -1709,9 +1621,9 @@ fn adoption_badge(ui: &mut Ui, outcome: &ProposalAdoption, p: theme::Palette) {
     let stroke_color = tint.gamma_multiply(if strong { 0.45_f32 } else { 0.28_f32 });
     let stroke_width = if strong { 0.9_f32 } else { 0.75_f32 };
     let label = if strong {
-        RichText::new(text).size(theme::SMALL_TEXT).strong().color(ink)
+        design::semibold(text, theme::SMALL_TEXT).color(ink)
     } else {
-        RichText::new(text).size(theme::SMALL_TEXT).color(ink)
+        design::medium(text, theme::SMALL_TEXT).color(ink)
     };
     let pad = egui::vec2(6.0_f32, 2.0_f32);
     let max_pill_w = ui.max_rect().width().max(40.0_f32);
@@ -1820,15 +1732,16 @@ fn arm_meta(
 }
 
 fn attributed_text(ui: &mut Ui, heading: String, text: Option<&str>, time: Option<i64>) {
-    if let Some(text) = text {
+    if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+        let p = theme::palette(ui);
         ui.add_space(5.0_f32);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(heading);
+            ui.label(design::semibold(heading, 14.0_f32).color(p.text));
             if let Some(time) = time {
                 ui.weak(time_label(time));
             }
         });
-        ui.label(text);
+        document::message_markdown(ui, text);
     }
 }
 
@@ -1898,7 +1811,7 @@ fn before_choice(
             .shadow(p.shadow())
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                egui::CollapsingHeader::new(RichText::new(label).strong().size(13.0_f32))
+                egui::CollapsingHeader::new(design::semibold(label, 13.0_f32).color(p.text))
                     .id_salt(("encounter-detail", label))
                     .show(ui, |ui| {
                         let pretty = serde_json::to_string_pretty(value)
@@ -1935,9 +1848,7 @@ fn before_choice(
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 egui::CollapsingHeader::new(
-                    RichText::new("Owner’s questions at this choice")
-                        .strong()
-                        .size(13.0_f32),
+                    design::semibold("Owner’s questions at this choice", 13.0_f32).color(p.text),
                 )
                 .id_salt("owner-questions-then")
                 .show(ui, |ui| {
@@ -1952,14 +1863,22 @@ fn before_choice(
                         .chain(view["revisit_cues"].as_array().into_iter().flatten())
                     {
                         ui.push_id(cue["reference"].as_str(), |ui| {
-                            if let Some(text) = cue["question"].as_str() {
-                                ui.strong(text);
+                            if let Some(text) = cue["question"]
+                                .as_str()
+                                .filter(|t| !t.trim().is_empty())
+                            {
+                                document::message_markdown(ui, text);
                             }
                             if let Some(condition) = cue["condition"]
                                 .as_str()
                                 .or(cue["revisit"]["condition"].as_str())
+                                .filter(|t| !t.trim().is_empty())
                             {
-                                ui.add(egui::Label::new(condition).wrap());
+                                ui.label(
+                                    design::semibold("Revisit when", theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                );
+                                document::message_markdown(ui, condition);
                             }
                             details(ui, "Cue as supplied", cue);
                         });
@@ -1986,17 +1905,37 @@ fn before_choice(
             .shadow(p.shadow())
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.strong(
-                    if pause["alternatives"].as_array().is_some_and(Vec::is_empty) {
-                        "Appraisal before naming any options"
-                    } else {
-                        "Options the participant had already considered"
-                    },
+                ui.label(
+                    design::semibold(
+                        if pause["alternatives"].as_array().is_some_and(Vec::is_empty) {
+                            "Appraisal before naming any options"
+                        } else {
+                            "Options the participant had already considered"
+                        },
+                        14.0_f32,
+                    )
+                    .color(p.text),
                 );
-                for (i, option) in pause["alternatives"].as_array().into_iter().flatten().enumerate()
+                for (i, option) in pause["alternatives"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
                 {
-                    if let Some(text) = option.as_str() {
-                        ui.add(egui::Label::new(format!("{}. {text}", i + 1)).wrap());
+                    if let Some(text) = option
+                        .as_str()
+                        .or(option["action"].as_str())
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        ui.horizontal_top(|ui| {
+                            ui.label(
+                                design::mono_bold(format!("{}.", i + 1), 12.5_f32).color(p.muted),
+                            );
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width().max(1.0_f32));
+                                document::message_markdown(ui, text);
+                            });
+                        });
                     }
                 }
                 ui.weak("Not a ranking or a required choice. Conditional inclinations, if any, are calculated separately for each numerical arm.");
@@ -2069,8 +2008,11 @@ fn actual_response(
     inspect: &mut Option<String>,
 ) {
     section(ui, "Accepted decision", persona_label(status, s(report, "actor")));
-    if let Some(reason) = report["work"]["reason"].as_str() {
-        ui.label(reason);
+    if let Some(reason) = report["work"]["reason"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+    {
+        document::message_markdown(ui, reason);
     }
     let outgoing = report["outgoing"]
         .as_array()
@@ -2138,17 +2080,13 @@ fn exchange(ui: &mut Ui, status: &Value, event: &Value, inspect: &mut Option<Str
     let target = participant_label(status, s(event, "target"));
     ui.add_space(6.0_f32);
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(actor)
-                .strong()
-                .color(p.ink(persona_color(actor_id))),
-        );
-        ui.label(RichText::new(format!("→ {target}")).strong());
+        ui.label(design::semibold(actor, 14.0_f32).color(p.ink(persona_color(actor_id))));
+        ui.label(design::semibold(format!("→ {target}"), 14.0_f32).color(p.text));
         theme::badge(ui, &title(s(event, "kind")), p.muted);
     });
     let body = &event["body"];
-    if let Some(text) = exchange_text(body) {
-        ui.add(egui::Label::new(text).wrap());
+    if let Some(text) = exchange_text(body).filter(|t| !t.trim().is_empty()) {
+        document::message_markdown(ui, text);
     }
     if let Some(reference) = event["reference"].as_str() {
         if ui.small_button("Open record ↗").clicked() {
@@ -2222,7 +2160,13 @@ impl App {
             ui.set_min_width(ui.available_width());
             eyebrow(ui, "Matched comparisons");
             ui.add_space(4.0_f32);
-            ui.strong("This persona has no recorded behavioral comparison yet.");
+            ui.label(
+                design::semibold(
+                    "This persona has no recorded behavioral comparison yet.",
+                    14.5_f32,
+                )
+                .color(p.text),
+            );
             ui.add_space(4.0_f32);
             ui.add(
                 egui::Label::new(
@@ -2243,7 +2187,7 @@ impl App {
         ignore_filter: bool,
         limit: Option<usize>,
     ) {
-        let contract = FeatureContract::standard();
+        let contract = standard_contract();
         let adoptions = collect_adoptions(&self.events, &self.persona);
         let mut index = 0usize;
         for record in records {
@@ -2344,9 +2288,10 @@ impl App {
                                 - ui.spacing().indent
                                 - 2.0_f32 * ui.spacing().button_padding.x)
                                 .max(1.0_f32);
-                            let header_text =
-                                egui::WidgetText::from(RichText::new(&concise_heading).strong())
-                                    .into_galley(
+                            let header_text = egui::WidgetText::from(
+                                design::semibold(&concise_heading, 14.5_f32).color(p.text),
+                            )
+                            .into_galley(
                                         ui,
                                         Some(egui::TextWrapMode::Wrap),
                                         wrap,
@@ -2469,9 +2414,12 @@ impl App {
                                             });
                                             if let Some(text) = case["situation"]
                                                 .as_str()
-                                                .filter(|_| decision.is_none())
+                                                .filter(|t| {
+                                                    decision.is_none() && !t.trim().is_empty()
+                                                })
                                             {
-                                                ui.add(egui::Label::new(text).wrap());
+                                                ui.add_space(4.0_f32);
+                                                document::message_markdown(ui, text);
                                             }
                                             let arms = case["arms"]
                                                 .as_array()
@@ -2548,7 +2496,7 @@ impl App {
                                                         "Active → candidate shifts".to_owned()
                                                     };
                                                     let compass = ComparisonCompass {
-                                                        contract: &contract,
+                                                        contract,
                                                         left_label: left_short.as_str(),
                                                         left_color,
                                                         left_values: &left_map,
@@ -2759,7 +2707,7 @@ impl App {
                                                                         paint_top_delta_strip(
                                                                             ui,
                                                                             &changes,
-                                                                            &contract,
+                                                                            contract,
                                                                             left_short.as_str(),
                                                                             right_short.as_str(),
                                                                             compass_hovered,
@@ -2890,7 +2838,7 @@ impl App {
                                                                     arm,
                                                                     adopted_epoch,
                                                                     &reversed_axes,
-                                                                    &contract,
+                                                                    contract,
                                                                 );
                                                             },
                                                         );
@@ -2906,7 +2854,7 @@ impl App {
                                                         arm,
                                                         adopted_epoch,
                                                         &reversed_axes,
-                                                        &contract,
+                                                        contract,
                                                     );
                                                 }
                                             }
@@ -3052,12 +3000,10 @@ impl App {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(stance_text);
-                            let quoted = format!("“{clean}”");
                             let quote_fill = p
                                 .panel
                                 .lerp_to_gamma(tint, if dark { 0.11_f32 } else { 0.06_f32 });
                             let quote_ink = p.ink_on(color, quote_fill);
-                            let quote_body_ink = p.ink_on(p.text, quote_fill);
                             let quote_frame = egui::Frame::new()
                                 .fill(quote_fill)
                                 .stroke(Stroke::new(
@@ -3074,24 +3020,12 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width().max(1.0_f32));
                                     ui.label(
-                                        RichText::new("CHARACTER STANCE")
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .strong()
+                                        design::mono_bold("CHARACTER STANCE", 10.5_f32)
                                             .color(quote_ink)
                                             .extra_letter_spacing(1.0_f32),
                                     );
                                     ui.add_space(4.0_f32);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(quoted)
-                                                .italics()
-                                                .size(theme::BODY_TEXT - 0.5_f32)
-                                                .color(quote_body_ink),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
+                                    document::message_markdown(ui, clean);
                                 });
                             let qr = quote_frame.response.rect;
                             let bar = egui::Rect::from_min_max(
@@ -3117,11 +3051,7 @@ impl App {
                         if let Some(text) = judgment {
                             eyebrow(ui, "Judgment");
                             ui.add_space(2.0_f32);
-                            ui.add(
-                                egui::Label::new(RichText::new(text).color(p.text))
-                                    .wrap()
-                                    .selectable(true),
-                            );
+                            document::message_markdown(ui, text);
                             if proposed_action.is_some() {
                                 paint_causal_connector(ui, tint);
                             }
@@ -3130,7 +3060,6 @@ impl App {
                         // Stage 3: Proposed action elevated card
                         if let Some(text) = proposed_action {
                             let action_ink = p.ink_on(color, p.field);
-                            let action_body_ink = p.ink_on(p.text, p.field);
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(1.0_f32, tint.gamma_multiply(0.32_f32)))
@@ -3139,21 +3068,12 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width().max(1.0_f32));
                                     ui.label(
-                                        RichText::new("→ PROPOSED ACTION")
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .strong()
+                                        design::mono_bold("→ PROPOSED ACTION", 10.5_f32)
                                             .color(action_ink)
                                             .extra_letter_spacing(1.0_f32),
                                     );
                                     ui.add_space(3.0_f32);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(text).color(action_body_ink),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
+                                    document::message_markdown(ui, text);
                                 });
                         }
 
@@ -3169,7 +3089,7 @@ impl App {
                         if let Some(text) = communication {
                             eyebrow(ui, "Communication");
                             ui.add_space(2.0_f32);
-                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                            document::message_markdown(ui, text);
                             if uncertainty.is_some() || options.is_some() || receipt.is_some() {
                                 ui.add_space(6.0_f32);
                             }
@@ -3177,7 +3097,7 @@ impl App {
                         if let Some(text) = uncertainty {
                             eyebrow(ui, "Remaining uncertainty");
                             ui.add_space(2.0_f32);
-                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                            document::message_markdown(ui, text);
                             if options.is_some() || receipt.is_some() {
                                 ui.add_space(6.0_f32);
                             }
@@ -3219,9 +3139,7 @@ impl App {
                                             .show(ui, |ui| {
                                                 ui.set_min_width(ui.available_width());
                                                 ui.label(
-                                                    RichText::new(option_label)
-                                                        .size(12.5_f32)
-                                                        .strong()
+                                                    design::semibold(option_label, 12.5_f32)
                                                         .color(p.text),
                                                 );
                                                 ui.add_space(4.0_f32);

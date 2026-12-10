@@ -6,8 +6,32 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+fn rich_with_font(text: String, size: f32, family: FontFamily) -> RichText {
+    RichText::new(text).font(FontId::new(size, family))
+}
+
 pub fn display(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(FontId::new(size, FontFamily::Name("Studio display".into())))
+    rich_with_font(text.into(), size, theme::font_display())
+}
+
+pub fn display_italic(text: impl Into<String>, size: f32) -> RichText {
+    rich_with_font(text.into(), size, theme::font_display_italic())
+}
+
+pub fn medium(text: impl Into<String>, size: f32) -> RichText {
+    rich_with_font(text.into(), size, theme::font_medium())
+}
+
+pub fn semibold(text: impl Into<String>, size: f32) -> RichText {
+    rich_with_font(text.into(), size, theme::font_semibold())
+}
+
+pub fn italic(text: impl Into<String>, size: f32) -> RichText {
+    rich_with_font(text.into(), size, theme::font_italic())
+}
+
+pub fn mono_bold(text: impl Into<String>, size: f32) -> RichText {
+    rich_with_font(text.into(), size, theme::font_mono_bold())
 }
 
 fn is_editorial_latin(c: char) -> bool {
@@ -21,22 +45,53 @@ fn is_editorial_latin(c: char) -> bool {
         )
 }
 
-fn is_display_safe(text: &str) -> bool {
+pub fn is_display_safe(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with(['$', '~', '+', '-']) {
+        return false;
+    }
+
     let mut has_whitespace = false;
     let mut underscores = 0usize;
-    let mut tight_slashes = 0usize;
+    let mut non_ws_chars = 0usize;
+    let mut digit_chars = 0usize;
+    let mut run_len = 0usize;
+    let mut run_has_digit = false;
+    let mut run_has_alpha = false;
     let bytes = text.as_bytes();
 
     for (i, ch) in text.char_indices() {
         if !is_editorial_latin(ch) {
             return false;
         }
+        if ch.is_ascii_alphanumeric() {
+            run_len += 1;
+            if ch.is_ascii_digit() {
+                run_has_digit = true;
+            } else {
+                run_has_alpha = true;
+            }
+            if run_len >= 8 && run_has_digit && run_has_alpha {
+                return false;
+            }
+        } else {
+            run_len = 0;
+            run_has_digit = false;
+            run_has_alpha = false;
+        }
+
         if ch.is_ascii_whitespace() {
             has_whitespace = true;
             continue;
         }
+        non_ws_chars += 1;
+        if ch.is_ascii_digit() {
+            digit_chars += 1;
+        }
+
         match ch {
-            '`' | '{' | '}' | '[' | ']' | '<' | '>' | '\\' | '|' | '~' | '^' | ';' => {
+            '`' | '{' | '}' | '[' | ']' | '<' | '>' | '\\' | '|' | '~' | '^' | ';' | '%' | '/'
+            | '@' | '=' | '(' => {
                 return false;
             }
             '_' => {
@@ -45,25 +100,35 @@ fn is_display_safe(text: &str) -> bool {
                     return false;
                 }
             }
-            '/' => {
-                let prev_non_ws = i > 0 && !bytes[i - 1].is_ascii_whitespace();
-                let next_non_ws = i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace();
-                if prev_non_ws && next_non_ws {
-                    tight_slashes += 1;
-                    if tight_slashes >= 2 {
-                        return false;
-                    }
+            '.' => {
+                if bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
+                    return false;
                 }
             }
-            ':' => {
-                if bytes.get(i + 1) == Some(&b':')
-                    || (bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/'))
+            '#' => {
+                if text[i + 1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_hexdigit)
+                    .count()
+                    >= 4
                 {
                     return false;
                 }
             }
-            '-' | '=' => {
+            ':' => {
+                if bytes.get(i + 1) == Some(&b':') {
+                    return false;
+                }
+            }
+            '-' => {
                 if bytes.get(i + 1) == Some(&b'>') {
+                    return false;
+                }
+                if i > 0
+                    && i + 1 < bytes.len()
+                    && bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i + 1].is_ascii_alphanumeric()
+                {
                     return false;
                 }
             }
@@ -74,29 +139,59 @@ fn is_display_safe(text: &str) -> bool {
     if underscores > 0 && !has_whitespace {
         return false;
     }
+    if non_ws_chars > 0 && digit_chars.saturating_mul(5) >= non_ws_chars.saturating_mul(2) {
+        return false;
+    }
     true
 }
 
-/// Editorial display serif (`Instrument Serif`) for clean Latin titles,
-/// gracefully falling back to strong proportional sans for non-Latin scripts
-/// or code/path-heavy strings.
-pub fn safe_display(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
-    let text = text.into();
-    if is_display_safe(&text) {
-        display(text, size).color(color)
+fn safe_display_inner(text: String, size: f32, color: Color32) -> RichText {
+    if size >= 22.0_f32 && is_display_safe(&text) {
+        rich_with_font(text, size, theme::font_display()).color(color)
     } else {
-        RichText::new(text)
-            .size((size * 0.88_f32).max(13.0_f32))
-            .strong()
-            .color(color)
+        let fallback_size = if size.is_finite() {
+            (size * 0.88_f32).clamp(13.0_f32, size.max(13.0_f32))
+        } else {
+            13.0_f32
+        };
+        semibold(text, fallback_size).color(color)
     }
+}
+
+/// Editorial display serif (`Instrument Serif`) for clean Latin titles at `>= 22pt`,
+/// gracefully falling back to Inter SemiBold at smaller sizes or for non-Latin,
+/// slug/path/hash, or telemetry strings.
+pub fn safe_display(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+    safe_display_inner(text.into(), size, color)
+}
+
+fn safe_display_italic_inner(text: String, size: f32, color: Color32) -> RichText {
+    if size >= 18.0_f32 && is_display_safe(&text) {
+        display_italic(text, size).color(color)
+    } else {
+        let fallback_size = if size.is_finite() {
+            (size * 0.88_f32).clamp(13.0_f32, size.max(13.0_f32))
+        } else {
+            13.0_f32
+        };
+        italic(text, fallback_size).color(color)
+    }
+}
+
+/// Editorial display italic (`Instrument Serif Italic`) for clean Latin text at `>= 18pt`,
+/// gracefully falling back to `Inter Italic` at smaller sizes or for non-Latin/code strings.
+pub fn safe_display_italic(
+    text: impl Into<String>,
+    size: f32,
+    color: Color32,
+) -> RichText {
+    safe_display_italic_inner(text.into(), size, color)
 }
 
 pub fn caption(text: &str, color: Color32) -> RichText {
     RichText::new(text.to_uppercase())
-        .monospace()
-        .size(11.0)
-        .extra_letter_spacing(1.1)
+        .font(FontId::new(11.0_f32, FontFamily::Monospace))
+        .extra_letter_spacing(1.05_f32)
         .color(color)
 }
 
@@ -112,45 +207,110 @@ pub fn action_at_right(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 pub fn file_stamp(ui: &Ui, rect: Rect, extension: &str) {
     let p = theme::palette(ui);
-    let hue = match extension {
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" => Color32::from_rgb(115, 105, 164),
-        "csv" | "xlsx" | "ods" | "json" | "sqlite" => Color32::from_rgb(49, 135, 110),
-        "zip" | "gz" | "tar" | "7z" | "rar" => Color32::from_rgb(177, 124, 54),
-        "mid" | "midi" | "mp3" | "wav" | "mp4" => Color32::from_rgb(64, 132, 158),
-        _ => Color32::from_rgb(180, 100, 75),
+    let trimmed = extension.trim();
+    let mut pres = crate::desktop::renderers::probe_path(trimmed, None);
+    // Preserve backwards compatibility for callers passing a bare extension (e.g. `"rs"`, `"sqlite"`).
+    if pres.tag == "FILE"
+        && !trimmed.is_empty()
+        && !trimmed.contains('.')
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+    {
+        let dotted = format!("_.{trimmed}");
+        let probed_ext = crate::desktop::renderers::probe_path(&dotted, None);
+        if probed_ext.tag != "FILE" {
+            pres = probed_ext;
+        }
+    }
+
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let base_lower = base.to_ascii_lowercase();
+    let (mark, hue): (String, Color32) = if pres.tag != "FILE" {
+        let tag = match pres.tag {
+            "SQLITE" => "DB",
+            other => other,
+        };
+        (tag.to_owned(), pres.color)
+    } else if matches!(
+        base_lower.as_str(),
+        "makefile" | "gnumakefile" | "justfile" | "rakefile" | "cmakelists"
+    ) {
+        (
+            "MAKE".to_owned(),
+            crate::desktop::renderers::probe_path("Makefile", None).color,
+        )
+    } else if matches!(
+        base_lower.as_str(),
+        "bashrc"
+            | "zshrc"
+            | "profile"
+            | ".bashrc"
+            | ".zshrc"
+            | ".profile"
+            | ".bash_profile"
+            | ".zprofile"
+            | "configure"
+            | "gradlew"
+            | "mvnw"
+            | "entrypoint"
+    ) {
+        (
+            "SH".to_owned(),
+            crate::desktop::renderers::probe_path("_.sh", None).color,
+        )
+    } else if matches!(
+        base_lower.as_str(),
+        "changelog"
+            | "todo"
+            | "notes"
+            | "authors"
+            | "contributors"
+            | "install"
+            | "news"
+            | "readme"
+            | "license"
+            | "licence"
+            | "copying"
+            | "notice"
+    ) {
+        (
+            "TXT".to_owned(),
+            crate::desktop::renderers::probe_path("_.txt", None).color,
+        )
+    } else if let Some((_, raw_ext)) = base.rsplit_once('.') {
+        let cleaned: String = raw_ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(5)
+            .flat_map(char::to_uppercase)
+            .collect();
+        if cleaned.is_empty() {
+            ("BIN".to_owned(), pres.color)
+        } else {
+            (cleaned, pres.color)
+        }
+    } else {
+        ("BIN".to_owned(), pres.color)
     };
+
     let fill = p
         .panel
         .lerp_to_gamma(hue, if ui.visuals().dark_mode { 0.30 } else { 0.17 });
     let color = p.ink_on(hue, fill);
-    ui.painter().rect_filled(rect, 6, fill);
-    let center = rect.center();
-    let mark: String = extension
-        .chars()
-        .take(5)
-        .flat_map(char::to_uppercase)
-        .collect();
-    if mark.is_empty() {
-        theme::paint_icon(
-            ui.painter(),
-            rect.shrink(rect.width() * 0.25),
-            Icon::Files,
-            color,
-        );
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 6, fill);
+    let size = if mark.len() >= 5 {
+        (rect.width() / (mark.len() as f32 * 0.68 + 0.6)).clamp(7.0, 9.5)
     } else {
-        let size = if mark.len() >= 5 {
-            (rect.width() / (mark.len() as f32 * 0.68 + 0.6)).clamp(7.0, 9.5)
-        } else {
-            (rect.width() / (mark.len() as f32 * 0.7 + 1.0)).clamp(9.0, 13.0)
-        };
-        ui.painter().text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            mark,
-            FontId::monospace(size),
-            color,
-        );
-    }
+        (rect.width() / (mark.len() as f32 * 0.7 + 1.0)).clamp(8.5, 13.0)
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        mark,
+        FontId::monospace(size),
+        color,
+    );
 }
 
 /// Canonical 12-axis behavioral inclination order matching `FeatureContract::standard()`.
@@ -1467,7 +1627,6 @@ pub fn specimen_card_chrome(
 }
 
 /// Atomic semantic pill tag with WCAG-AA contrast (`p.ink_on`) on a calibrated surface wash.
-#[allow(dead_code)]
 pub fn pill_tag(
     ui: &mut Ui,
     text: &str,
@@ -1482,7 +1641,7 @@ pub fn pill_tag(
     let rich = if mono {
         RichText::new(text).monospace().size(11.0_f32).color(ink)
     } else {
-        RichText::new(text).size(12.0_f32).color(ink)
+        medium(text, 12.0_f32).color(ink)
     };
     let pad_l = if dot { 15.0_f32 } else { 7.0_f32 };
     let pad_r = 7.0_f32;
@@ -1538,7 +1697,6 @@ pub fn pill_tag(
 
 /// Recessed segmented tab rail with optional per-tab numeric badges and semantic tinting.
 /// Returns `true` when the active selection changed.
-#[allow(dead_code)]
 pub fn segmented_tabs<T: PartialEq + Copy>(
     ui: &mut Ui,
     id: impl std::hash::Hash,
@@ -1562,9 +1720,9 @@ pub fn segmented_tabs<T: PartialEq + Copy>(
                         let active = *current == value;
                         let count_text = count.map(|n| n.to_string());
                         let label_rich = if active {
-                            RichText::new(label).size(13.0_f32).strong()
+                            semibold(label, 13.0_f32)
                         } else {
-                            RichText::new(label).size(13.0_f32)
+                            medium(label, 13.0_f32)
                         };
                         let label_galley = egui::WidgetText::from(label_rich).into_galley(
                             ui,
@@ -1708,7 +1866,6 @@ pub fn segmented_tabs<T: PartialEq + Copy>(
 }
 
 /// Editorial uppercase tracked section header with optional right-aligned metadata and hairline rule.
-#[allow(dead_code)]
 pub fn section_header(ui: &mut Ui, title: &str, meta: Option<&str>) {
     let p = theme::palette(ui);
     ui.horizontal(|ui| {
@@ -1731,7 +1888,6 @@ pub fn section_header(ui: &mut Ui, title: &str, meta: Option<&str>) {
 }
 
 /// Crisp 1px horizontal hairline divider spanning available width.
-#[allow(dead_code)]
 pub fn divider_h(ui: &mut Ui) {
     let p = theme::palette(ui);
     let w = ui.available_width().max(1.0_f32);
@@ -1746,7 +1902,6 @@ pub fn divider_h(ui: &mut Ui) {
 }
 
 /// Crisp 1px vertical hairline divider of the given height.
-#[allow(dead_code)]
 pub fn divider_v(ui: &mut Ui, height: f32) {
     let p = theme::palette(ui);
     let h = height.max(1.0_f32);
@@ -1762,7 +1917,6 @@ pub fn divider_v(ui: &mut Ui, height: f32) {
 
 /// Recessed Studio search input with leading magnifying-glass icon and trailing clear button.
 /// Returns `true` when the query text changed.
-#[allow(dead_code)]
 pub fn search_field(
     ui: &mut Ui,
     query: &mut String,
@@ -1898,7 +2052,6 @@ pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
 }
 
 /// Replaces `egui::Spinner` to avoid 60+ Hz VSync wakeups during in-flight reads.
-#[allow(dead_code)]
 pub fn calm_spinner(ui: &mut Ui, rect: Rect, color: Color32) {
     let size = rect.width().min(rect.height());
     if !size.is_finite() || size < 2.0_f32 || !ui.is_rect_visible(rect) {
@@ -1981,7 +2134,6 @@ thread_local! {
 /// `painter.clip_rect()`, optionally embedding every-4th `+` crosshair ticks inside
 /// the same mesh. Automatically coarsens on `is_software_gl()` so software OpenGL
 /// stays fast.
-#[allow(dead_code)]
 pub fn paint_cached_dot_grid(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -2167,7 +2319,6 @@ pub fn paint_keycap(ui: &mut egui::Ui, label: &str, p: crate::desktop::theme::Pa
 /// Stores measured layout height under `id` and caps convergence `request_repaint()`
 /// to at most 2 consecutive frames so fractional scrollbar or wrapping rounding can
 /// never oscillate into an infinite repaint loop. Returns the effective stored height.
-#[allow(dead_code)]
 pub fn update_layout_height_bounded(ctx: &egui::Context, id: egui::Id, measured: f32) -> f32 {
     let prev = ctx.data(|d| d.get_temp::<f32>(id));
     if !measured.is_finite() {
@@ -2199,7 +2350,6 @@ pub fn update_layout_height_bounded(ctx: &egui::Context, id: egui::Id, measured:
 }
 
 /// Visual state classification for [`state_card`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateKind {
     Empty,
@@ -2208,7 +2358,6 @@ pub enum StateKind {
 }
 
 /// Studio status surface for empty states, in-flight loading, or error recovery with action slot.
-#[allow(dead_code)]
 pub fn state_card(
     ui: &mut Ui,
     kind: StateKind,
@@ -2251,11 +2400,16 @@ pub fn state_card(
             )
         }
     };
+    let shadow = match kind {
+        StateKind::Empty => egui::Shadow::NONE,
+        StateKind::Loading | StateKind::Error => p.shadow(),
+    };
     let radius = 8.0_f32;
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border_col))
         .corner_radius(radius)
+        .shadow(shadow)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2292,15 +2446,7 @@ pub fn state_card(
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title)
-                                .size(15.0_f32)
-                                .strong()
-                                .color(title_col),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(egui::Label::new(semibold(title, 15.0_f32).color(title_col)).wrap());
                     if !detail.is_empty() {
                         ui.add(
                             egui::Label::new(
@@ -2321,7 +2467,6 @@ pub fn state_card(
 }
 
 /// Recessed monospace code / command / data surface with optional header bar and copy button.
-#[allow(dead_code)]
 pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool) {
     let p = theme::palette(ui);
     let body_fill = if p.dark { p.plinth } else { p.field };
@@ -2377,15 +2522,13 @@ pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool)
                                     } else {
                                         p.muted
                                     };
-                                    let galley = egui::WidgetText::from(
-                                        RichText::new(btn_label).size(11.5_f32),
-                                    )
-                                    .into_galley(
-                                        ui,
-                                        Some(egui::TextWrapMode::Extend),
-                                        f32::INFINITY,
-                                        egui::FontSelection::Default,
-                                    );
+                                    let galley = egui::WidgetText::from(medium(btn_label, 11.5_f32))
+                                        .into_galley(
+                                            ui,
+                                            Some(egui::TextWrapMode::Extend),
+                                            f32::INFINITY,
+                                            egui::FontSelection::Default,
+                                        );
                                     let icon_w = 12.0_f32;
                                     let gap = 4.0_f32;
                                     let pad_x = 6.0_f32;
@@ -2461,6 +2604,7 @@ pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool)
                             RichText::new(text)
                                 .monospace()
                                 .size(12.5_f32)
+                                .line_height(Some(17.5_f32))
                                 .color(p.text),
                         )
                         .wrap()
@@ -2471,7 +2615,6 @@ pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool)
 }
 
 /// Full-viewport modal / sheet backdrop scrim calibrated to the active Studio theme.
-#[allow(dead_code)]
 pub fn backdrop_scrim(ctx: &egui::Context, id: egui::Id, order: egui::Order) -> egui::Response {
     let screen = ctx.content_rect();
     let scrim_color = theme::Palette::new(ctx.style().visuals.dark_mode).backdrop_scrim();
@@ -2492,7 +2635,6 @@ pub fn backdrop_scrim(ctx: &egui::Context, id: egui::Id, order: egui::Order) -> 
 }
 
 /// Understated editorial pagination control returning `(prev_clicked, next_clicked)`.
-#[allow(dead_code)]
 pub fn editorial_pager(
     ui: &mut Ui,
     range_text: &str,
@@ -2531,7 +2673,6 @@ pub fn editorial_pager(
 /// Recessed `-1.0..+1.0` bipolar precision fader with `0.0` calibration notch,
 /// hollow dashed track when `None`, and double-click (or right-click / Delete) to clear.
 /// Returns `true` when `*value` changed.
-#[allow(dead_code)]
 pub fn bipolar_fader(
     ui: &mut Ui,
     id: impl std::hash::Hash,
@@ -2554,27 +2695,21 @@ pub fn bipolar_fader(
         ui.spacing_mut().item_spacing.y = 3.0_f32;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let readout = match current {
-                    Some(v) => format!("{v:+.2}"),
-                    None => "—".to_owned(),
-                };
-                let readout_col = if current.is_some() { ink } else { p.muted };
-                ui.label(
-                    RichText::new(readout)
+                let readout_rich = match current {
+                    Some(v) => mono_bold(format!("{v:+.2}"), 11.5_f32).color(ink),
+                    None => RichText::new("—")
                         .monospace()
                         .size(11.5_f32)
-                        .strong()
-                        .color(readout_col),
-                );
+                        .color(p.muted),
+                };
+                ui.label(readout_rich);
                 ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(label)
-                                .size(12.5_f32)
-                                .color(if current.is_some() { p.text } else { p.muted }),
-                        )
-                        .truncate(),
-                    );
+                    let label_rich = if current.is_some() {
+                        semibold(label, 12.5_f32).color(p.text)
+                    } else {
+                        RichText::new(label).size(12.5_f32).color(p.muted)
+                    };
+                    ui.add(egui::Label::new(label_rich).truncate());
                 });
             });
         });
@@ -2726,37 +2861,47 @@ pub fn bipolar_fader(
             };
             painter.circle_filled(thumb_c, 2.0_f32, pip_col);
         } else {
-            // Hollow dashed track representing unset (`None`) pass-through state.
-            let dash_col = if hovered {
+            // Single recessed hairline trough + center zero tick for unset (`None`) state.
+            let trough_fill = if p.dark {
+                p.plinth.gamma_multiply(0.75_f32)
+            } else {
+                p.field.gamma_multiply(0.85_f32)
+            };
+            let trough_col = if resp.has_focus() {
+                ink.gamma_multiply(0.85_f32)
+            } else if hovered {
                 p.muted.gamma_multiply(0.85_f32)
             } else {
-                p.muted.gamma_multiply(0.52_f32)
+                p.hairline
             };
-            let dash_stroke = Stroke::new(1.0_f32, dash_col);
-            let dash_len = 5.0_f32;
-            let dash_gap = 4.0_f32;
-            let mut x = x_min;
-            while x < x_max {
-                let x1 = (x + dash_len).min(x_max);
-                painter.line_segment([egui::pos2(x, slot.top()), egui::pos2(x1, slot.top())], dash_stroke);
-                painter.line_segment(
-                    [egui::pos2(x, slot.bottom()), egui::pos2(x1, slot.bottom())],
-                    dash_stroke,
-                );
-                x += dash_len + dash_gap;
-            }
+            let tick_col = if hovered {
+                p.muted.gamma_multiply(0.85_f32)
+            } else {
+                p.muted.gamma_multiply(0.55_f32)
+            };
+            let trough = Rect::from_min_max(
+                egui::pos2(x_min, cy - 1.5_f32),
+                egui::pos2(x_max, cy + 1.5_f32),
+            );
+            painter.rect(
+                trough,
+                1.5_f32,
+                trough_fill,
+                Stroke::new(1.0_f32, trough_col),
+                egui::StrokeKind::Inside,
+            );
             painter.line_segment(
                 [
                     egui::pos2(x_mid, slot.top() - 2.5_f32),
                     egui::pos2(x_mid, slot.bottom() + 2.5_f32),
                 ],
-                Stroke::new(1.0_f32, dash_col),
+                Stroke::new(1.0_f32, tick_col),
             );
             painter.circle_filled(egui::pos2(x_mid, cy), 4.5_f32, p.panel);
             painter.circle_stroke(
                 egui::pos2(x_mid, cy),
                 4.5_f32,
-                Stroke::new(1.2_f32, if hovered { ink } else { dash_col }),
+                Stroke::new(1.2_f32, if hovered { ink } else { tick_col }),
             );
         }
 
@@ -2772,7 +2917,6 @@ pub fn bipolar_fader(
 
 /// Compact frameless Studio sheet header with display title, optional subtitle,
 /// optional `ESC` keycap hint, and close button. Returns `true` when close is clicked.
-#[allow(dead_code)]
 pub fn sheet_header_bar(
     ui: &mut Ui,
     title: &str,
@@ -2790,16 +2934,465 @@ pub fn sheet_header_bar(
                 paint_keycap(ui, "ESC", p);
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(display(title, 22.0_f32).color(p.text)).truncate());
+                ui.add(egui::Label::new(safe_display(title, 22.0_f32, p.text)).truncate());
             });
         });
     });
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         ui.add_space(1.0_f32);
-        ui.add(egui::Label::new(RichText::new(sub).size(12.0_f32).color(p.muted)).truncate());
+        ui.add(egui::Label::new(RichText::new(sub).size(12.5_f32).color(p.muted)).wrap());
     }
     ui.add_space(5.0_f32);
     divider_h(ui);
     ui.add_space(6.0_f32);
     closed
+}
+
+/// Recessed single-border Studio surface card (`p.canvas`, subtly tinted with
+/// `accent` and bordered with `p.border_for` when accented) with top
+/// [`specimen_card_chrome`] catchlight and optional accent hairline.
+pub fn editorial_card<R>(
+    ui: &mut Ui,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let p = theme::palette(ui);
+    let fill = match accent {
+        Some(c) => p
+            .canvas
+            .lerp_to_gamma(c, if p.dark { 0.06_f32 } else { 0.04_f32 }),
+        None => p.canvas,
+    };
+    let stroke = match accent {
+        Some(c) => Stroke::new(1.0_f32, p.border_for(c)),
+        None => Stroke::new(1.0_f32, p.border),
+    };
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(11, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        });
+    specimen_card_chrome(ui.painter(), resp.response.rect, 8.0_f32, accent, p, p.dark);
+    resp
+}
+
+/// Compact monospace character-epoch badge (`E{epoch}`) with calibrated wash and hover tooltip.
+pub fn epoch_pill(ui: &mut Ui, epoch: u64, tone: Color32) {
+    let p = theme::palette(ui);
+    let effective_tone = if epoch > 1 { p.amber } else { tone };
+    let fill = p.wash(effective_tone);
+    let ink = p.ink_on(effective_tone, fill);
+    let border = p.border_for(effective_tone);
+    let galley = egui::WidgetText::from(mono_bold(format!("E{epoch}"), 10.5_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+    let w = (galley.size().x + 10.0_f32).ceil();
+    let h = (galley.size().y + 3.0_f32).max(16.0_f32).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        5.0_f32,
+        fill,
+        Stroke::new(0.75_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    resp.on_hover_text(format!("Active character epoch {epoch}"));
+}
+
+/// Compact uppercase editorial section eyebrow with zero heavy box chrome.
+pub fn quiet_section_label(ui: &mut Ui, text: &str) {
+    let p = theme::palette(ui);
+    ui.add(egui::Label::new(caption(text, p.muted)).truncate());
+}
+
+/// Structural surface fill for [`modal_sheet`] and [`modal_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalSurface {
+    /// Recessed Studio canvas (`p.canvas`) — ideal when the sheet body contains `p.panel` cards.
+    Canvas,
+    /// Elevated Studio panel (`p.panel`) — ideal for compact forms and confirmation dialogs.
+    Panel,
+}
+
+/// Top hairline chrome policy painted onto the modal window layer via [`specimen_card_chrome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalChrome {
+    /// Canonical Studio accent top hairline (`Some(p.accent)`) + specular bevel.
+    AccentDefault,
+    /// Custom semantic accent top hairline + specular bevel.
+    Accent(Color32),
+    /// No top chrome painted over the window frame.
+    None,
+}
+
+/// Canonical Studio frameless modal frame (`p.canvas` or `p.panel`, `1px p.border`,
+/// elevated shadow, and calibrated corner radius / inner margin).
+pub fn modal_frame(
+    p: theme::Palette,
+    surface: ModalSurface,
+    corner_radius: u8,
+    inner_margin: egui::Margin,
+) -> egui::Frame {
+    let fill = match surface {
+        ModalSurface::Canvas => p.canvas,
+        ModalSurface::Panel => p.panel,
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(corner_radius))
+        .inner_margin(inner_margin)
+        .shadow(p.elevated_shadow())
+}
+
+/// Declarative configuration for [`modal_sheet`], encapsulating Studio's canonical frameless
+/// modal sheet pattern (`backdrop_scrim`, `set_sublayer`, `modal_frame`,
+/// `egui::Window::title_bar(false)`, `sheet_header_bar`, `specimen_card_chrome`,
+/// and guarded `Key::Escape` + scrim-click dismissal).
+#[derive(Clone, Copy, Debug)]
+pub struct ModalSheetSpec<'a> {
+    pub id: egui::Id,
+    pub title: &'a str,
+    pub header_title: Option<&'a str>,
+    pub subtitle: Option<&'a str>,
+    pub show_header: bool,
+    pub order: egui::Order,
+    pub surface: ModalSurface,
+    pub chrome: ModalChrome,
+    pub corner_radius: u8,
+    pub inner_margin: egui::Margin,
+    pub viewport_margin: f32,
+    pub default_size: egui::Vec2,
+    pub min_size: egui::Vec2,
+    pub max_size: Option<egui::Vec2>,
+    pub fixed_width: Option<f32>,
+    pub resizable: bool,
+    pub anchored: bool,
+    pub vscroll: bool,
+    pub fade_out: bool,
+    pub dismissible: bool,
+    pub close_on_scrim: bool,
+    pub close_on_escape: bool,
+    pub escape_while_typing: bool,
+    pub show_esc_hint: Option<bool>,
+}
+
+impl<'a> ModalSheetSpec<'a> {
+    /// Start a canonical resizable foreground Studio sheet (`p.canvas`, `10px` radius,
+    /// `640×520` default size, `260×180` min size, `sheet_header_bar`, accent chrome,
+    /// and guarded scrim-click + `Escape` dismissal).
+    pub fn new(id: impl std::hash::Hash, title: &'a str) -> Self {
+        Self {
+            id: egui::Id::new(id),
+            title,
+            header_title: None,
+            subtitle: None,
+            show_header: true,
+            order: egui::Order::Foreground,
+            surface: ModalSurface::Canvas,
+            chrome: ModalChrome::AccentDefault,
+            corner_radius: 10,
+            inner_margin: egui::Margin::symmetric(16, 14),
+            viewport_margin: 14.0_f32,
+            default_size: egui::vec2(640.0_f32, 520.0_f32),
+            min_size: egui::vec2(260.0_f32, 180.0_f32),
+            max_size: None,
+            fixed_width: None,
+            resizable: true,
+            anchored: false,
+            vscroll: false,
+            fade_out: true,
+            dismissible: true,
+            close_on_scrim: true,
+            close_on_escape: true,
+            escape_while_typing: false,
+            show_esc_hint: None,
+        }
+    }
+
+    pub fn header_title(mut self, title: &'a str) -> Self {
+        self.header_title = Some(title);
+        self
+    }
+
+    pub fn subtitle(mut self, subtitle: &'a str) -> Self {
+        self.subtitle = (!subtitle.is_empty()).then_some(subtitle);
+        self
+    }
+
+    pub fn maybe_subtitle(mut self, subtitle: Option<&'a str>) -> Self {
+        self.subtitle = subtitle.filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn surface(mut self, surface: ModalSurface) -> Self {
+        self.surface = surface;
+        self
+    }
+
+    pub fn chrome(mut self, chrome: ModalChrome) -> Self {
+        self.chrome = chrome;
+        self
+    }
+
+    pub fn accent(mut self, color: Color32) -> Self {
+        self.chrome = ModalChrome::Accent(color);
+        self
+    }
+
+    pub fn inner_margin(mut self, margin: egui::Margin) -> Self {
+        self.inner_margin = margin;
+        self
+    }
+
+    pub fn viewport_margin(mut self, margin: f32) -> Self {
+        self.viewport_margin = margin;
+        self
+    }
+
+    pub fn default_size(mut self, size: egui::Vec2) -> Self {
+        self.default_size = size;
+        self
+    }
+
+    pub fn min_size(mut self, size: egui::Vec2) -> Self {
+        self.min_size = size;
+        self
+    }
+
+    pub fn max_size(mut self, size: egui::Vec2) -> Self {
+        self.max_size = Some(size);
+        self
+    }
+
+    /// Configure a non-resizable, center-anchored fixed-width dialog sheet (clamped to viewport).
+    pub fn fixed_width(mut self, width: f32) -> Self {
+        self.fixed_width = Some(width);
+        self.resizable = false;
+        self.anchored = true;
+        self
+    }
+
+    pub fn vscroll(mut self, vscroll: bool) -> Self {
+        self.vscroll = vscroll;
+        self
+    }
+
+    pub fn fade_out(mut self, fade_out: bool) -> Self {
+        self.fade_out = fade_out;
+        self
+    }
+
+    /// Master switch for user dismissal (header close button, scrim click, Escape, and `ESC` hint).
+    pub fn dismissible(mut self, dismissible: bool) -> Self {
+        self.dismissible = dismissible;
+        self
+    }
+
+    pub fn close_on_scrim(mut self, allow: bool) -> Self {
+        self.close_on_scrim = allow;
+        self
+    }
+
+    pub fn close_on_escape(mut self, allow: bool) -> Self {
+        self.close_on_escape = allow;
+        self
+    }
+
+    /// Allow `Key::Escape` to dismiss even while a text input inside the sheet has focus.
+    pub fn escape_while_typing(mut self, allow: bool) -> Self {
+        self.escape_while_typing = allow;
+        self
+    }
+
+    pub fn show_esc_hint(mut self, show: bool) -> Self {
+        self.show_esc_hint = Some(show);
+        self
+    }
+}
+
+/// Render a canonical Studio frameless modal sheet over a calibrated backdrop scrim.
+///
+/// Encapsulates:
+/// - full-viewport [`backdrop_scrim`] and `ctx.set_sublayer` ordering
+/// - viewport-clamped sizing (`default_size` / `min_size` / `max_size` / `fixed_width`)
+/// - frameless [`egui::Window`] using [`modal_frame`]
+/// - optional [`sheet_header_bar`]
+/// - top [`specimen_card_chrome`] painted onto the window's own layer
+/// - popup- and modal-layer-guarded `Key::Escape` + scrim-click dismissal (sets `*open = false`)
+///
+/// Returns `None` if `*open` was already `false` (or the window was skipped); otherwise
+/// returns `Some(inner)` produced by `add_contents`.
+pub fn modal_sheet<R>(
+    ctx: &egui::Context,
+    open: &mut bool,
+    spec: ModalSheetSpec<'_>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    if !*open {
+        return None;
+    }
+
+    let dark = ctx.style().visuals.dark_mode;
+    let p = theme::Palette::new(dark);
+    let screen = ctx.content_rect();
+    let vm = if spec.viewport_margin.is_finite() {
+        spec.viewport_margin.max(0.0_f32)
+    } else {
+        14.0_f32
+    };
+    let viewport = if screen.width() > vm * 2.0_f32 + 2.0_f32
+        && screen.height() > vm * 2.0_f32 + 2.0_f32
+    {
+        screen.shrink(vm)
+    } else {
+        screen
+    };
+
+    let popup_open_before = egui::Popup::is_any_open(ctx);
+    let scrim_id = spec.id.with("scrim");
+    let scrim_resp = backdrop_scrim(ctx, scrim_id, spec.order);
+    ctx.set_sublayer(
+        egui::LayerId::new(spec.order, scrim_id),
+        egui::LayerId::new(spec.order, spec.id),
+    );
+
+    let frame = modal_frame(p, spec.surface, spec.corner_radius, spec.inner_margin);
+    let frame_chrome = frame.total_margin().sum();
+    let max_inner_bounds =
+        (viewport.size() - frame_chrome - egui::vec2(2.0_f32, 2.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
+    let max_inner = spec
+        .max_size
+        .map_or(max_inner_bounds, |m| m.min(max_inner_bounds))
+        .max(egui::vec2(1.0_f32, 1.0_f32));
+    let default_size = spec
+        .default_size
+        .min(max_inner)
+        .max(egui::vec2(1.0_f32, 1.0_f32));
+    let min_size = spec
+        .min_size
+        .min(max_inner)
+        .max(egui::vec2(1.0_f32, 1.0_f32));
+    let locked_width = spec.fixed_width.map(|w| w.min(max_inner.x).max(1.0_f32));
+
+    let prev_rect = ctx.memory(|m| m.area_rect(spec.id));
+    let mut window = egui::Window::new(spec.title)
+        .id(spec.id)
+        .order(spec.order)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(spec.resizable && locked_width.is_none())
+        .frame(frame)
+        .constrain_to(viewport)
+        .vscroll(spec.vscroll);
+    if !spec.fade_out {
+        window = window.fade_out(false);
+    }
+    if let Some(width) = locked_width {
+        window = window
+            .min_width(1.0_f32)
+            .max_width(width)
+            .default_width(width)
+            .max_height(max_inner.y);
+        if spec.anchored {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        } else {
+            let outer_est = egui::vec2(width, default_size.y) + frame_chrome;
+            window = window.default_pos(viewport.center() - outer_est * 0.5_f32);
+        }
+    } else {
+        window = window
+            .default_size(default_size)
+            .min_size(min_size)
+            .max_size(max_inner);
+        if spec.anchored {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        } else {
+            let outer_default = default_size + frame_chrome;
+            window = window.default_pos(viewport.center() - outer_default * 0.5_f32);
+        }
+    }
+
+    let mut header_closed = false;
+    let win_resp = window.show(ctx, |ui| {
+        if let Some(width) = locked_width {
+            ui.set_width(width);
+        } else {
+            let cur_max = ui.max_rect().size();
+            if cur_max.x > max_inner.x || cur_max.y > max_inner.y {
+                ui.set_max_size(cur_max.min(max_inner));
+            }
+        }
+        if spec.show_header {
+            let esc_hint = spec
+                .show_esc_hint
+                .unwrap_or(spec.dismissible && spec.close_on_escape);
+            let hdr_title = spec.header_title.unwrap_or(spec.title);
+            if sheet_header_bar(ui, hdr_title, spec.subtitle, esc_hint) && spec.dismissible {
+                header_closed = true;
+            }
+        }
+        add_contents(ui)
+    });
+
+    if let Some(resp) = &win_resp {
+        let win_rect = resp.response.rect;
+        if !viewport.contains_rect(win_rect) && prev_rect != Some(win_rect) {
+            ctx.request_repaint();
+        }
+        let chrome_accent = match spec.chrome {
+            ModalChrome::AccentDefault => Some(p.accent),
+            ModalChrome::Accent(col) => Some(col),
+            ModalChrome::None => None,
+        };
+        if let Some(accent) = chrome_accent {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            specimen_card_chrome(
+                &layer_painter,
+                win_rect.intersect(viewport),
+                f32::from(spec.corner_radius),
+                Some(accent),
+                p,
+                dark,
+            );
+        }
+    }
+
+    let mut dismissed = header_closed;
+    if !dismissed
+        && spec.dismissible
+        && !popup_open_before
+        && !egui::Popup::is_any_open(ctx)
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+    {
+        let scrim_clicked = spec.close_on_scrim && scrim_resp.clicked();
+        let escape_pressed = !scrim_clicked
+            && spec.close_on_escape
+            && (spec.escape_while_typing || !ctx.wants_keyboard_input())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if scrim_clicked || escape_pressed {
+            dismissed = true;
+        }
+    }
+    if dismissed {
+        *open = false;
+    }
+
+    win_resp.and_then(|resp| resp.inner)
 }

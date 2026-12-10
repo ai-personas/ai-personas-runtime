@@ -389,7 +389,9 @@ impl App {
                                 Icon::People,
                                 p.ink(theme::ACCENT),
                             );
-                            ui.strong(&message.sender);
+                            ui.label(
+                                design::semibold(&message.sender, 14.0_f32).color(p.text),
+                            );
                             ui.small(RichText::new(&message.utc).color(p.muted));
                         });
                         if !message.text.is_empty() {
@@ -509,8 +511,7 @@ impl App {
                                             }
                                             hover_str(
                                                 ui.label(
-                                                    RichText::new(reply_label)
-                                                        .strong()
+                                                    design::semibold(reply_label, 14.0_f32)
                                                         .color(reply_ink),
                                                 ),
                                                 reply_sender,

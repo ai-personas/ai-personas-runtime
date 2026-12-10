@@ -747,9 +747,13 @@ impl IdTokenVerifier {
         if claims.exp <= now {
             return Err(AuthError::Expired);
         }
-        if claims.iat > now
+        const IAT_CLOCK_SKEW_SECS: u64 = 60;
+        let max_issued_at = now.saturating_add(IAT_CLOCK_SKEW_SECS);
+        if claims.iat > max_issued_at
             || claims.iat >= claims.exp
-            || claims.nbf.is_some_and(|nbf| nbf > now || nbf >= claims.exp)
+            || claims
+                .nbf
+                .is_some_and(|nbf| nbf > max_issued_at || nbf >= claims.exp)
         {
             return Err(AuthError::Identity);
         }

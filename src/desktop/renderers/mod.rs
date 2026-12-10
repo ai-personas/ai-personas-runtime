@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Extensible, multi-view file format probing and rendering registry.
 //!
 //! Any desktop surface (File Desk, Artifacts sheet, Delivery Desk preview,
@@ -7,14 +6,18 @@
 //! Additional renderers can be registered in Rust via `RendererRegistry::register`
 //! or supplied declaratively as sandboxed JSON renderer manifests in `plugins`.
 
+pub(crate) mod canvas_kit;
+pub(crate) mod chrome_kit;
 pub mod code;
 pub mod diagram;
 pub mod diff;
 pub mod gerber;
 pub mod kicad;
 pub mod notebook;
+pub mod pdf;
 pub mod plugins;
 pub mod probe;
+pub(crate) mod search_kit;
 pub mod shell;
 pub mod spice;
 pub mod structured;
@@ -27,9 +30,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 pub use probe::{
-    probe_bytes, probe_file, probe_path, FileProbe, FormatPresentation, ProbeConfidence,
+    probe_bytes, probe_file, probe_path, probe_stat, FileProbe, FormatPresentation,
+    ProbeConfidence,
 };
-pub use shell::{ProvenanceBadge, ViewerShell};
+pub use shell::{ProvenanceBadge, ShellChrome, ViewerShell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RendererGroup {
@@ -38,13 +42,6 @@ pub enum RendererGroup {
     Structured,
     Source,
     Binary,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ChromeMode {
-    Standalone,
-    #[default]
-    CanvasFirst,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -62,15 +59,10 @@ impl RenderProfile {
         }
     }
 
-    pub fn chrome_mode(&self) -> ChromeMode {
-        match self {
-            Self::FullDesk => ChromeMode::CanvasFirst,
-            Self::InlineBounded { .. } => ChromeMode::CanvasFirst,
-        }
-    }
-
     pub fn hosted_chrome(&self) -> bool {
-        matches!(self.chrome_mode(), ChromeMode::CanvasFirst)
+        match self {
+            Self::FullDesk | Self::InlineBounded { .. } => true,
+        }
     }
 }
 
@@ -79,7 +71,6 @@ pub struct RendererDescriptor {
     pub id: String,
     pub label: String,
     pub group: RendererGroup,
-    pub base_priority: i16,
     pub max_bytes: Option<u64>,
     pub supports_inline: bool,
     pub description: String,
@@ -90,7 +81,7 @@ impl RendererDescriptor {
         id: &'static str,
         label: &'static str,
         group: RendererGroup,
-        base_priority: i16,
+        _base_priority: i16,
         max_bytes: Option<u64>,
         supports_inline: bool,
         description: &'static str,
@@ -99,7 +90,6 @@ impl RendererDescriptor {
             id: id.to_owned(),
             label: label.to_owned(),
             group,
-            base_priority,
             max_bytes,
             supports_inline,
             description: description.to_owned(),
@@ -190,41 +180,6 @@ impl RenderInput {
         }
     }
 
-    pub fn from_path(
-        path: PathBuf,
-        display_name: Option<String>,
-        declared_mime: Option<&str>,
-        allow_adjacent_resources: bool,
-    ) -> std::io::Result<Self> {
-        let name = display_name.unwrap_or_else(|| {
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-                .to_owned()
-        });
-        let probe = probe_file(&path, &name, declared_mime)?;
-        Ok(Self {
-            path: Some(path),
-            display_name: name,
-            probe,
-            bytes: None,
-            allow_adjacent_resources,
-        })
-    }
-
-    pub fn effective_max_bytes(
-        &self,
-        desc_max: Option<u64>,
-        profile: RenderProfile,
-    ) -> Option<u64> {
-        match (desc_max, profile.max_bytes()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-
     pub fn read_bytes_capped(&self, max_bytes: u64) -> Result<(Vec<u8>, bool), String> {
         if let Some(buf) = &self.bytes {
             let cap = (max_bytes as usize).min(buf.len());
@@ -279,7 +234,7 @@ fn looks_like_text_bytes(sample: &[u8]) -> bool {
     ctrl == 0 || (sample.len() >= 50 && ctrl * 50 < sample.len())
 }
 
-fn decode_latin1_fallback(bytes: &[u8]) -> String {
+pub(crate) fn decode_latin1_fallback(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         let ch = match b {
@@ -364,11 +319,22 @@ pub fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionMarkerTone {
+    Added,
+    Modified,
+}
+
 pub trait RenderedView: Send {
     fn renderer_id(&self) -> &str;
     fn label(&self) -> &str;
     fn capabilities(&self) -> ViewCapabilities {
         ViewCapabilities::default()
+    }
+    /// Returns `true` when this view draws its own floating canvas HUD capsule so the
+    /// hosting shell can avoid duplicating zoom controls or colliding with the HUD.
+    fn has_own_hud(&self) -> bool {
+        false
     }
     fn on_command(&mut self, _cmd: ViewCommand, _ctx: &egui::Context) {}
     fn find_next(&mut self) {}
@@ -377,6 +343,8 @@ pub trait RenderedView: Send {
         None
     }
     fn set_hosted_chrome(&mut self, _hosted: bool) {}
+    fn set_section_markers(&mut self, _markers: &[(usize, SectionMarkerTone)]) {}
+    fn scroll_to_section(&mut self, _ordinal: usize) {}
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         Vec::new()
     }
@@ -434,11 +402,13 @@ impl RendererRegistry {
                 diff::register(&mut reg);
                 structured::register(&mut reg);
                 notebook::register(&mut reg);
+                reg.register(Arc::new(pdf::PdfDocRenderer));
                 diagram::register(&mut reg);
                 visual::register(&mut reg);
                 gerber::register(&mut reg);
                 kicad::register(&mut reg);
                 spice::register(&mut reg);
+                crate::desktop::artifacts::register_native_viewers(&mut reg);
                 plugins::register_discovered(&mut reg);
                 Arc::new(reg)
             })
@@ -496,6 +466,17 @@ impl RendererRegistry {
             .find(|r| r.descriptor().id == id)
             .ok_or_else(|| format!("Renderer `{id}` is not registered."))?;
         renderer.render(input)
+    }
+
+    pub(crate) fn render_by_id_hosted(
+        &self,
+        id: &str,
+        input: &RenderInput,
+        hosted: bool,
+    ) -> Result<Box<dyn RenderedView>, String> {
+        let mut view = self.render_by_id(id, input)?;
+        view.set_hosted_chrome(hosted);
+        Ok(view)
     }
 
     pub fn render_with_fallback(

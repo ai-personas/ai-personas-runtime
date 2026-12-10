@@ -59,6 +59,26 @@ impl MeshInput {
     }
 }
 
+const MAX_STL_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+const RATIO_GUARD_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: u64 = 200;
+
+fn check_compression_ratio(
+    name: &str,
+    compressed_size: u64,
+    decompressed_bytes: u64,
+) -> Result<()> {
+    if decompressed_bytes > RATIO_GUARD_THRESHOLD_BYTES {
+        let compressed = compressed_size.max(1);
+        if decompressed_bytes / compressed > MAX_COMPRESSION_RATIO {
+            return Err(failure(format!(
+                "ZIP member {name} exceeds safe compression ratio limit ({decompressed_bytes} bytes from {compressed_size} compressed bytes)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn extract(bytes: &[u8], path: &str, blob_limit: u64) -> Result<(Vec<u8>, usize, u32)> {
     let mut zip = crate::neural::issued_zip::directory(bytes)?;
     let index = zip
@@ -69,14 +89,44 @@ fn extract(bytes: &[u8], path: &str, blob_limit: u64) -> Result<(Vec<u8>, usize,
         return Err(failure("Select a regular mesh file in the ZIP"));
     }
     let size = file.size();
+    let compressed_size = file.compressed_size();
     let crc = file.crc32();
-    let mut mesh = Vec::new();
+    if size > MAX_STL_MEMBER_BYTES {
+        return Err(failure(format!(
+            "ZIP member {path} lists {size} bytes, exceeding the {} MiB STL member limit",
+            MAX_STL_MEMBER_BYTES / (1024 * 1024)
+        )));
+    }
     // Do not inflate beyond what this store can actually retain as a byte object.
     if size > blob_limit {
         return Err(failure(format!("The ZIP member lists {size} bytes; this SQLite connection can store at most {blob_limit} bytes per value")));
     }
-    file.by_ref().take(size).read_to_end(&mut mesh)?;
-    if mesh.len() as u64 != size || file.read(&mut [0])? != 0 {
+    check_compression_ratio(path, compressed_size, size)?;
+    let max_bytes = blob_limit.min(MAX_STL_MEMBER_BYTES);
+    let mut mesh = Vec::new();
+    let mut count = 0u64;
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        count = count
+            .checked_add(n as u64)
+            .ok_or_else(|| failure(format!("ZIP length overflow for {path}")))?;
+        if count > max_bytes {
+            return Err(failure(format!(
+                "ZIP member {path} exceeds the {} MiB STL member limit",
+                MAX_STL_MEMBER_BYTES / (1024 * 1024)
+            )));
+        }
+        if count > size {
+            return Err(failure("The mesh bytes differ from the ZIP member length"));
+        }
+        check_compression_ratio(path, compressed_size, count)?;
+        mesh.extend_from_slice(&buf[..n]);
+    }
+    if count != size {
         return Err(failure("The mesh bytes differ from the ZIP member length"));
     }
     Ok((mesh, index, crc))

@@ -1,6 +1,6 @@
 //! Controls for reading a rendered page or multi-sheet specimen.
 //! The source and renderer never see the view transform.
-use super::theme;
+use super::{design, theme};
 use eframe::egui::{self, Color32, Painter, Rect, RichText, TextureId, Ui, Vec2};
 
 // Keep fine printed lines visible when a large raster shrinks to fit the desk.
@@ -35,10 +35,11 @@ pub(super) fn controls_with_unit(
 
     let Some(count) = count else {
         ui.label(
-            RichText::new(format!("{unit_title} {}", format_count(*page)))
-                .monospace()
-                .size(theme::SMALL_TEXT)
-                .color(p.muted),
+            design::mono_bold(
+                format!("{unit_title} {}", format_count(*page)),
+                theme::SMALL_TEXT,
+            )
+            .color(p.muted),
         );
         return;
     };
@@ -61,10 +62,7 @@ pub(super) fn controls_with_unit(
             .inner_margin(egui::Margin::symmetric(7, 2))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{unit_title} 1 / 1"))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(p.muted),
+                    design::mono_bold(format!("{unit_title} 1 / 1"), 11.5_f32).color(p.muted),
                 )
                 .on_hover_text(format!("Single-{unit_lower} document"));
             });
@@ -85,17 +83,33 @@ pub(super) fn controls_with_unit(
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
             })
         };
+        let home_key = if prev_key || next_key {
+            false
+        } else {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
+        };
+        let end_key = if prev_key || next_key || home_key {
+            false
+        } else {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
+        };
         if prev_key && *page > 1 {
             *page -= 1;
         } else if next_key && *page < count {
             *page += 1;
+        } else if home_key {
+            *page = 1;
+        } else if end_key {
+            *page = count;
         }
     }
 
     if ui
         .add_enabled(
             *page > 1,
-            egui::Button::new(RichText::new("Previous").size(theme::SMALL_TEXT)).small(),
+            egui::Button::new(RichText::new("‹").size(14.0_f32))
+                .small()
+                .frame_when_inactive(false),
         )
         .on_hover_text(format!("Previous {unit_lower} (← / PageUp)"))
         .clicked()
@@ -105,18 +119,19 @@ pub(super) fn controls_with_unit(
     let choose = ui
         .add(
             egui::Button::new(
-                RichText::new(format!(
-                    "{unit_title} {} of {}…",
-                    format_count(*page),
-                    format_count(count)
-                ))
-                .monospace()
-                .size(theme::SMALL_TEXT),
+                design::mono_bold(
+                    format!("{} / {} ▾", format_count(*page), format_count(count)),
+                    11.5_f32,
+                )
+                .color(p.text),
             )
-            .small(),
+            .small()
+            .frame_when_inactive(false),
         )
         .on_hover_text(format!(
-            "Go to a {unit_lower}. Count the first {unit_lower} as 1."
+            "Go to a {unit_lower} ({unit_title} {} of {}). Count the first {unit_lower} as 1.",
+            format_count(*page),
+            format_count(count)
         ));
     if choose.clicked() {
         jump.clear();
@@ -129,9 +144,8 @@ pub(super) fn controls_with_unit(
         .show(|ui| {
             ui.vertical(|ui| {
                 let label = ui.label(
-                    RichText::new(format!("Go to {unit_lower}"))
-                        .size(theme::SMALL_TEXT)
-                        .strong(),
+                    design::semibold(format!("Go to {unit_lower}"), theme::SMALL_TEXT)
+                        .color(p.text),
                 );
                 ui.label(
                     RichText::new(format!("{unit_plural_title} 1–{}", format_count(count)))
@@ -150,7 +164,7 @@ pub(super) fn controls_with_unit(
                 if choose.clicked() {
                     entry.request_focus();
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     ui.close();
                     return;
                 }
@@ -177,10 +191,10 @@ pub(super) fn controls_with_unit(
                     if ui
                         .add_enabled(
                             number.is_some(),
-                            egui::Button::new(
-                                RichText::new(format!("Open {unit_lower}"))
-                                    .size(theme::SMALL_TEXT),
-                            )
+                            egui::Button::new(design::semibold(
+                                format!("Open {unit_lower}"),
+                                theme::SMALL_TEXT,
+                            ))
                             .small(),
                         )
                         .clicked()
@@ -197,10 +211,9 @@ pub(super) fn controls_with_unit(
                     if ui
                         .add_enabled(
                             *page > 1,
-                            egui::Button::new(RichText::new("First").size(theme::SMALL_TEXT))
-                                .small(),
+                            egui::Button::new(design::medium("First", theme::SMALL_TEXT)).small(),
                         )
-                        .on_hover_text(format!("Jump to {unit_lower} 1"))
+                        .on_hover_text(format!("Jump to {unit_lower} 1 (Home)"))
                         .clicked()
                     {
                         *page = 1;
@@ -210,10 +223,9 @@ pub(super) fn controls_with_unit(
                     if ui
                         .add_enabled(
                             *page < count,
-                            egui::Button::new(RichText::new("Last").size(theme::SMALL_TEXT))
-                                .small(),
+                            egui::Button::new(design::medium("Last", theme::SMALL_TEXT)).small(),
                         )
-                        .on_hover_text(format!("Jump to {unit_lower} {}", format_count(count)))
+                        .on_hover_text(format!("Jump to {unit_lower} {} (End)", format_count(count)))
                         .clicked()
                     {
                         *page = count;
@@ -226,7 +238,9 @@ pub(super) fn controls_with_unit(
     if ui
         .add_enabled(
             *page < count,
-            egui::Button::new(RichText::new("Next").size(theme::SMALL_TEXT)).small(),
+            egui::Button::new(RichText::new("›").size(14.0_f32))
+                .small()
+                .frame_when_inactive(false),
         )
         .on_hover_text(format!("Next {unit_lower} (→ / PageDown)"))
         .clicked()
@@ -296,7 +310,8 @@ impl Orientation {
         if ui
             .add(
                 egui::Button::new(RichText::new("⟲").size(theme::SMALL_TEXT).color(p.text))
-                    .small(),
+                    .small()
+                    .frame_when_inactive(false),
             )
             .on_hover_text("Rotate 90° counter-clockwise (Shift+R). Turns the view, not the file.")
             .clicked()
@@ -306,7 +321,8 @@ impl Orientation {
         if ui
             .add(
                 egui::Button::new(RichText::new("⟳").size(theme::SMALL_TEXT).color(p.text))
-                    .small(),
+                    .small()
+                    .frame_when_inactive(false),
             )
             .on_hover_text("Rotate 90° clockwise (R). Turns the view, not the file.")
             .clicked()
@@ -314,16 +330,14 @@ impl Orientation {
             *self = self.rotate_cw();
         }
         if *self != Self::Original {
+            let fg = p.ink_on(p.accent, p.selection);
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(self.short_label())
-                            .monospace()
-                            .size(11.5_f32)
-                            .color(p.accent),
-                    )
+                    egui::Button::new(design::mono_bold(self.short_label(), 11.5_f32).color(fg))
                     .small()
-                    .selected(true),
+                    .fill(p.selection)
+                    .stroke(egui::Stroke::new(0.75_f32, p.accent.gamma_multiply(0.45_f32)))
+                    .corner_radius(4),
                 )
                 .on_hover_text("Reset view orientation to original (0°)")
                 .clicked()

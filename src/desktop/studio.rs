@@ -5,73 +5,39 @@ impl App {
     pub(super) fn top(&mut self, ctx: &egui::Context) {
         let p = theme::Palette::new(ctx.style().visuals.dark_mode);
         let can_switch = !self.busy && self.view.running.is_none() && !self.view.login;
-        let menu_bar = egui::TopBottomPanel::top("application-menu")
+        let top_bar = egui::TopBottomPanel::top("application-bar")
+            .exact_height(38.0_f32)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(p.field)
-                    .inner_margin(egui::Margin::symmetric(10, 3)),
+                    .fill(p.header)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    theme::glyph(ui, Icon::People, p.ink_on(theme::ACCENT, p.field));
-                    ui.label(RichText::new("PERSONAS").size(theme::BODY_TEXT).strong());
-                    ui.add_space(10.0_f32);
-                    ui.menu_button("Workspaces", |ui| {
-                        if ui
-                            .add_enabled(can_switch, egui::Button::new("Browse workspaces"))
-                            .clicked()
-                        {
-                            self.discover();
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(can_switch, egui::Button::new("New workspace"))
-                            .clicked()
-                        {
-                            self.new_workspace();
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(can_switch, egui::Button::new("Open another folder…"))
-                            .clicked()
-                        {
-                            self.dialog = Some(Dialog::OpenWorkspace);
-                            ui.close();
-                        }
-                    });
-                    ui.add_enabled_ui(self.view.ready && !self.choose_progress, |ui| {
-                        ui.menu_button("Tasks", |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if self.view.ready && !self.choose_progress {
+                        egui::containers::menu::MenuButton::from_button(
+                            egui::Button::new(RichText::new("⋯").size(15.0_f32).color(p.muted))
+                                .frame_when_inactive(false)
+                                .min_size(egui::vec2(26.0_f32, 24.0_f32))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .config(
+                            egui::containers::menu::MenuConfig::new()
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| {
+                            ui.set_min_width(205.0_f32);
                             if ui
-                                .add_enabled(can_switch && !self.view.read_only, egui::Button::new("New task…"))
+                                .add_enabled(
+                                    can_switch && !self.view.read_only,
+                                    egui::Button::new("New task…"),
+                                )
                                 .clicked()
                             {
                                 self.text.clear();
                                 self.dialog = Some(Dialog::Task);
-                                ui.close();
-                            }
-                            for (tab, label) in [
-                                (5, "Workspace overview"),
-                                (0, "Conversation"),
-                                (2, "Shared questions"),
-                                (3, "Persona activity"),
-                                (4, "Session history"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    self.tab = tab;
-                                    if tab == 0 {
-                                        self.conversation_mode = 0;
-                                        self.conversation_inputs = false;
-                                    }
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            ui.checkbox(&mut self.show_session_strip, "Show session history panel");
-                        });
-                        ui.menu_button("Personas", |ui| {
-                            if ui.button("All personas").clicked() {
-                                self.tab = 6;
                                 ui.close();
                             }
                             if ui.button("Properties & execution…").clicked() {
@@ -79,113 +45,134 @@ impl App {
                                 ui.close();
                             }
                             ui.separator();
-                            let participants: Vec<_> = self.view.inspection["settings"]
-                                ["persona_labels"]
-                                .as_object()
-                                .into_iter()
-                                .flatten()
-                                .map(|(id, label)| json!({"persona":id,"label":label}))
-                                .collect();
-                            for person in participants {
+                            ui.checkbox(&mut self.show_session_strip, "Session strip");
+                        });
+                    }
+                    if theme::ghost_btn(ui, "Settings").clicked() {
+                        self.show_preferences = !self.show_preferences;
+                    }
+                    if self.view.progress.is_some()
+                        && ui
+                            .add_enabled_ui(!self.busy && !self.view.login, |ui| {
+                                theme::ghost_btn(ui, "Account")
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        self.dialog = Some(Dialog::Account);
+                        if self.view.account.is_null() {
+                            self.send(Action::Models);
+                        }
+                    }
+
+                    let left_w = (ui.available_width() - 4.0_f32).max(0.0_f32);
+                    if left_w < 16.0_f32 {
+                        return;
+                    }
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, ui.available_height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            theme::glyph(ui, Icon::People, p.ink_on(theme::ACCENT, p.header));
+                            ui.label(
+                                design::semibold("PERSONAS", theme::SMALL_TEXT).color(p.text),
+                            );
+                            egui::containers::menu::MenuButton::from_button(
+                                egui::Button::new(RichText::new("Workspaces ▾").color(p.text))
+                                    .frame_when_inactive(false)
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .ui(ui, |ui| {
                                 if ui
                                     .add_enabled(
-                                        !self.busy,
-                                        egui::Button::new(format!(
-                                            "{} · Profile & development",
-                                            s(&person, "label")
-                                        )),
+                                        can_switch,
+                                        egui::Button::new("Browse workspaces"),
                                     )
                                     .clicked()
                                 {
-                                    let id = s(&person, "persona").to_owned();
-                                    self.open_profile(id);
+                                    self.discover();
                                     ui.close();
                                 }
-                            }
-                        });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        if theme::ghost_btn(ui, "Settings").clicked() {
-                            self.show_preferences = !self.show_preferences;
-                        }
-                        if self.view.progress.is_some()
-                            && ui
-                                .add_enabled_ui(!self.busy && !self.view.login, |ui| {
-                                    theme::ghost_btn(ui, "Account")
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            self.dialog = Some(Dialog::Account);
-                            if self.view.account.is_null() {
-                                self.send(Action::Models);
-                            }
-                        }
-                    });
-                });
-            });
-        let mr = menu_bar.response.rect;
-        ctx.layer_painter(menu_bar.response.layer_id).line_segment(
-            [
-                egui::pos2(mr.left(), mr.bottom() - 0.5_f32),
-                egui::pos2(mr.right(), mr.bottom() - 0.5_f32),
-            ],
-            egui::Stroke::new(1.0_f32, p.hairline),
-        );
-        let tabs_bar = egui::TopBottomPanel::top("workspace-tabs")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.header)
-                    .inner_margin(egui::Margin::symmetric(9, 4)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    if self.view.ready && !self.choose_progress {
-                        self.workspace_navigation(ui);
-                    } else {
-                        if ui
-                            .add_enabled(
-                                can_switch,
-                                egui::Button::new("Workspaces").selected(self.choose_progress),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.discover();
-                        }
-                        if self.view.progress.is_some()
-                            && ui
-                                .selectable_label(
-                                    !self.choose_progress,
-                                    if self.view.ready { "Workspace" } else { "Setup" },
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                        {
-                            self.choose_progress = false;
-                        }
-                        if !self.choose_progress && !self.view.ready {
+                                if ui
+                                    .add_enabled(can_switch, egui::Button::new("New workspace"))
+                                    .clicked()
+                                {
+                                    self.new_workspace();
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        can_switch,
+                                        egui::Button::new("Open another folder…"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.dialog = Some(Dialog::OpenWorkspace);
+                                    ui.close();
+                                }
+                            });
                             design::divider_v(ui, 16.0_f32);
-                            let title = self
-                                .view
-                                .root
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy();
-                            ui.add(
-                                egui::Label::new(RichText::new(title).small().color(p.muted))
-                                    .truncate(),
-                            )
-                            .on_hover_text(self.view.root.display().to_string());
-                        }
-                    }
+                            if self.view.ready && !self.choose_progress {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("workspace-nav-scroll")
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        self.workspace_navigation(ui);
+                                    });
+                            } else {
+                                if ui
+                                    .add_enabled(
+                                        can_switch,
+                                        egui::Button::selectable(self.choose_progress, "Workspaces")
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.discover();
+                                }
+                                if self.view.progress.is_some()
+                                    && ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                !self.choose_progress,
+                                                if self.view.ready { "Workspace" } else { "Setup" },
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    self.choose_progress = false;
+                                }
+                                if !self.choose_progress && !self.view.ready {
+                                    design::divider_v(ui, 16.0_f32);
+                                    let title = self
+                                        .view
+                                        .root
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy();
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title).small().color(p.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(self.view.root.display().to_string());
+                                }
+                            }
+                        },
+                    );
                 });
             });
-        let tr = tabs_bar.response.rect;
-        ctx.layer_painter(tabs_bar.response.layer_id).line_segment(
+        let tr = top_bar.response.rect;
+        ctx.layer_painter(top_bar.response.layer_id).line_segment(
             [
                 egui::pos2(tr.left(), tr.bottom() - 0.5_f32),
                 egui::pos2(tr.right(), tr.bottom() - 0.5_f32),
@@ -263,16 +250,12 @@ impl App {
                                 .size(theme::SMALL_TEXT)
                                 .color(p.muted),
                         );
-                        if ui.available_width() > 260.0_f32 {
+                        if self.choose_progress && ui.available_width() > 260.0_f32 {
                             ui.separator();
                             ui.label(
-                                RichText::new(if self.choose_progress {
-                                    "Click to inspect · Double-click to open"
-                                } else {
-                                    "Drag panel borders to resize"
-                                })
-                                .size(theme::SMALL_TEXT)
-                                .color(p.muted),
+                                RichText::new("Click to inspect · Double-click to open")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted),
                             );
                         }
                     });
@@ -295,11 +278,14 @@ impl App {
             .show(ctx, |ui| {
                 let works = models_at(&self.view.inspection, "works").to_vec();
                 theme::header(ui, Icon::Task, "Task outliner", &works.len().to_string());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.task_filter)
-                        .hint_text("Filter tasks…")
-                        .desired_width(f32::INFINITY),
+                ui.add_space(4.0_f32);
+                design::search_field(
+                    ui,
+                    &mut self.task_filter,
+                    "Filter tasks…",
+                    "task-outliner-filter",
                 );
+                ui.add_space(4.0_f32);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -311,21 +297,20 @@ impl App {
                         self.dialog = Some(Dialog::Task);
                         self.text.clear();
                     }
-                    ui.add_enabled_ui(!self.busy && !self.view.read_only && self.view.running.is_none(), |ui| {
-                        ui.menu_button("Add", |ui| {
-                            if ui
-                                .button("Start exploration")
-                                .on_hover_text("Invite voluntary conversation and exploration.")
-                                .clicked()
-                            {
-                                self.send(Action::NewTask {
-                                    text: String::new(),
-                                    optional: true,
-                                });
-                                ui.close();
-                            }
+                    if ui
+                        .add_enabled_ui(
+                            !self.busy && !self.view.read_only && self.view.running.is_none(),
+                            |ui| theme::ghost_btn(ui, "Explore"),
+                        )
+                        .inner
+                        .on_hover_text("Invite voluntary conversation and exploration.")
+                        .clicked()
+                    {
+                        self.send(Action::NewTask {
+                            text: String::new(),
+                            optional: true,
                         });
-                    });
+                    }
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -361,7 +346,7 @@ impl App {
                             let title = if work["optional_activity"] == true {
                                 "Exploration & conversation".into()
                             } else {
-                                short(s(work, "need"), 55)
+                                document::excerpt(s(work, "need"), 55)
                             };
                             let selected = self.view.selected.as_ref() == Some(&id);
                             let response = ui.add_enabled(
@@ -375,7 +360,10 @@ impl App {
                                 .wrap()
                                 .min_size(egui::vec2(ui.available_width(), 54.0_f32)),
                             );
-                            if response.on_hover_text(s(work, "need")).clicked() {
+                            if response
+                                .on_hover_text(document::excerpt(s(work, "need"), 240))
+                                .clicked()
+                            {
                                 self.open_task(id, 0, None);
                             }
                         }
@@ -405,20 +393,82 @@ impl App {
             return;
         }
         let mut open = true;
-        let max_h = (ctx.content_rect().height() - 80.0_f32).max(240.0_f32);
-        egui::Window::new("Persona properties")
-            .open(&mut open)
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let max_w = (viewport.width() - 24.0_f32).max(220.0_f32);
+        let default_w = 360.0_f32.min(max_w);
+        let max_h = (viewport.height() - 24.0_f32).max(240.0_f32);
+        let scrim_id = egui::Id::new("persona-properties-scrim");
+        let win_id = egui::Id::new("persona-properties-window");
+        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let win_frame = egui::Frame::new()
+            .fill(pal.canvas)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(pal.elevated_shadow());
+        let participant_count = self
+            .selected()
+            .map(|work| models_at(work, "participants").len())
+            .unwrap_or(0);
+        let subtitle = if participant_count == 0 {
+            "Current task".to_owned()
+        } else {
+            counted(participant_count as u64, "persona", "personas")
+        };
+        let win_resp = egui::Window::new("Persona properties")
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
             .collapsible(false)
-            .constrain_to(ctx.content_rect().shrink(10.0_f32))
-            .default_width(320.0_f32)
+            .resizable(false)
+            .frame(win_frame)
+            .constrain_to(viewport)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(default_w)
+            .max_width(default_w)
             .max_height(max_h)
             .show(ctx, |ui| {
+                ui.set_width(default_w);
+                if design::sheet_header_bar(ui, "Persona properties", Some(&subtitle), true) {
+                    open = false;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("persona-properties-popup")
-                    .max_height((max_h - 46.0_f32).max(160.0_f32))
+                    .max_height((max_h - 86.0_f32).max(160.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| self.persona_properties(ui, true));
             });
+        if let Some(resp) = &win_resp {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(pal.accent),
+                pal,
+                dark,
+            );
+        }
+        if open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && self.dialog.is_none()
+            && !self.show_preferences
+            && !(self.closing && !self.allow_close)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && (scrim.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+        {
+            open = false;
+        }
         self.show_persona_properties = open;
     }
     fn persona_properties(&mut self, ui: &mut Ui, in_popup: bool) {
@@ -430,12 +480,14 @@ impl App {
         {
             self.inspected_persona = participants.first().map(|p| s(p, "persona").to_owned());
         }
-        theme::header(
-            ui,
-            Icon::People,
-            "Personas",
-            &participants.len().to_string(),
-        );
+        if !in_popup {
+            theme::header(
+                ui,
+                Icon::People,
+                "Personas",
+                &participants.len().to_string(),
+            );
+        }
         let colors = theme::palette(ui);
         let draw_list = |ui: &mut Ui, inspected: &mut Option<String>| {
             for p in participants {
@@ -474,8 +526,16 @@ impl App {
                 .auto_shrink([false, true])
                 .show(ui, |ui| draw_list(ui, &mut self.inspected_persona));
         }
-        ui.separator();
-        theme::header(ui, Icon::Settings, "Properties", "PERSONA");
+        if in_popup {
+            if !participants.is_empty() {
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(4.0_f32);
+            }
+        } else {
+            ui.separator();
+            theme::header(ui, Icon::Settings, "Properties", "PERSONA");
+        }
         let Some(persona) = participants
             .iter()
             .find(|p| p["persona"].as_str() == self.inspected_persona.as_deref())
@@ -486,7 +546,9 @@ impl App {
         };
         let draw_details = |app: &mut Self, ui: &mut Ui| {
             ui.add_space(6.0_f32);
-            ui.label(RichText::new(s(&persona, "label")).size(18.0_f32).strong());
+            ui.label(
+                design::semibold(s(&persona, "label"), 18.0_f32).color(theme::palette(ui).text),
+            );
             ui.label(RichText::new(s(&persona, "persona")).small().weak());
             let continuation = participant_status(&persona);
             theme::badge(
@@ -617,12 +679,18 @@ impl App {
         };
         let id = s(&work, "id").to_owned();
         let p = theme::palette(ui);
-        egui::TopBottomPanel::top("work-editor-header")
-            .frame(egui::Frame::new().fill(p.panel).inner_margin(10))
+        let header = egui::TopBottomPanel::top("work-editor-header")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(egui::Margin::symmetric(10, 7)),
+            )
             .show_inside(ui, |ui| {
                 self.banner(ui);
                 self.pending(ui);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
                     theme::glyph(
                         ui,
                         if work["optional_activity"] == true {
@@ -633,13 +701,15 @@ impl App {
                         p.ink_on(theme::ACCENT, p.panel),
                     );
                     ui.label(
-                        RichText::new(if work["optional_activity"] == true {
-                            "Exploration & conversation"
-                        } else {
-                            "Task workspace"
-                        })
-                        .size(theme::BODY_TEXT)
-                        .strong(),
+                        design::semibold(
+                            if work["optional_activity"] == true {
+                                "Exploration & conversation"
+                            } else {
+                                "Task workspace"
+                            },
+                            theme::BODY_TEXT,
+                        )
+                        .color(p.text),
                     );
                     theme::badge(
                         ui,
@@ -650,109 +720,105 @@ impl App {
                             p.muted
                         },
                     );
-                });
-                ui.add(egui::Label::new(s(&work, "need")).truncate())
-                    .on_hover_text(s(&work, "need"));
-                ui.collapsing("Task brief", |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("task-brief")
-                        .max_height(110.0_f32)
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(s(&work, "need")).wrap().selectable(true));
-                        });
-                });
-                ui.horizontal_wrapped(|ui| {
+                    design::divider_v(ui, 16.0_f32);
                     ui.add_enabled_ui(!self.view.read_only, |ui| {
-                    if work["phase"] == "paused" {
-                        if ui
-                            .add_enabled(
-                                !self.busy && self.view.running.is_none(),
-                                theme::primary("Unpause task"),
-                            )
-                            .on_hover_text("Lift the pause, then choose Start / Continue to run eligible personas.")
-                            .clicked()
-                        {
-                            self.send(Action::Control {
-                                work: id.clone(),
-                                action: "resume".into(),
-                            });
-                        }
-                    } else if work["phase"] == "open"
-                        && self.view.running.is_none()
-                        && ui
-                            .add_enabled(!self.busy, theme::primary("Start / Continue"))
-                            .clicked()
-                    {
-                        self.send(Action::Run(id.clone()));
-                    }
-                    if work["phase"] == "open"
-                        && ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new("Pause").wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                    {
-                        self.send(Action::Control {
-                            work: id.clone(),
-                            action: "pause".into(),
-                        });
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("Feedback").wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .on_hover_text("Give feedback for the next eligible decision")
-                        .clicked()
-                    {
-                        self.dialog = Some(Dialog::Feedback {
-                            work: id.clone(),
-                            participants: models_at(&work, "participants").to_vec(),
-                            items: models_at(&self.view.result["requester_feedback"], "items").to_vec(),
-                        });
-                        self.text.clear();
-                        self.replaced.clear();
-                        self.feedback_persona = models_at(&work, "participants")
-                            .first()
-                            .map(|p| s(p, "persona").to_owned())
-                            .unwrap_or_default();
-                    }
-                    egui::containers::menu::MenuButton::from_button(
-                        egui::Button::new("Task").wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .ui(ui, |ui| {
-                        if ui.add_enabled(!self.busy && self.view.running.is_none(),
-                            egui::Button::new("Recover interrupted work")).clicked()
-                        {
-                            self.send(Action::RecoverWork(id.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("Amend task"))
-                            .clicked()
-                        {
-                            self.dialog = Some(Dialog::Amend(id.clone()));
-                            self.send(Action::AmendSnapshot(id.clone()));
-                            ui.close();
-                        }
-                        if work["phase"] != "ended" {
-                            ui.separator();
+                        if work["phase"] == "paused" {
                             if ui
-                                .add_enabled_ui(!self.busy, |ui| {
-                                    theme::danger_btn(ui, "Cancel task")
-                                })
-                                .inner
+                                .add_enabled(
+                                    !self.busy && self.view.running.is_none(),
+                                    theme::primary("Unpause task"),
+                                )
+                                .on_hover_text("Lift the pause, then choose Start / Continue to run eligible personas.")
                                 .clicked()
                             {
                                 self.send(Action::Control {
                                     work: id.clone(),
-                                    action: "cancel".into(),
+                                    action: "resume".into(),
                                 });
+                            }
+                        } else if work["phase"] == "open"
+                            && self.view.running.is_none()
+                            && ui
+                                .add_enabled(!self.busy, theme::primary("Start / Continue"))
+                                .clicked()
+                        {
+                            self.send(Action::Run(id.clone()));
+                        }
+                        if work["phase"] == "open"
+                            && ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new("Pause")
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .clicked()
+                        {
+                            self.send(Action::Control {
+                                work: id.clone(),
+                                action: "pause".into(),
+                            });
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new("Feedback")
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_text("Give feedback for the next eligible decision")
+                            .clicked()
+                        {
+                            self.dialog = Some(Dialog::Feedback {
+                                work: id.clone(),
+                                participants: models_at(&work, "participants").to_vec(),
+                                items: models_at(&self.view.result["requester_feedback"], "items")
+                                    .to_vec(),
+                            });
+                            self.text.clear();
+                            self.replaced.clear();
+                            self.feedback_persona = models_at(&work, "participants")
+                                .first()
+                                .map(|p| s(p, "persona").to_owned())
+                                .unwrap_or_default();
+                        }
+                        egui::containers::menu::MenuButton::from_button(
+                            egui::Button::new("Task").wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .ui(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.busy && self.view.running.is_none(),
+                                    egui::Button::new("Recover interrupted work"),
+                                )
+                                .clicked()
+                            {
+                                self.send(Action::RecoverWork(id.clone()));
                                 ui.close();
                             }
-                        }
-                    });
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Amend task"))
+                                .clicked()
+                            {
+                                self.dialog = Some(Dialog::Amend(id.clone()));
+                                self.send(Action::AmendSnapshot(id.clone()));
+                                ui.close();
+                            }
+                            if work["phase"] != "ended" {
+                                ui.separator();
+                                if ui
+                                    .add_enabled_ui(!self.busy, |ui| {
+                                        theme::danger_btn(ui, "Cancel task")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.send(Action::Control {
+                                        work: id.clone(),
+                                        action: "cancel".into(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
                     ui.add_enabled_ui(!self.busy, |ui| {
                         if theme::icon_button(ui, Icon::Refresh, "Refresh task records").clicked() {
@@ -760,7 +826,72 @@ impl App {
                         }
                     });
                 });
+                let need = s(&work, "need");
+                if !need.is_empty() {
+                    let preview = document::excerpt(need, 120);
+                    let brief_id = ui.id().with(("work-brief-open", &id));
+                    let mut brief_open = ui
+                        .data(|d| d.get_temp::<bool>(brief_id))
+                        .unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    design::semibold(
+                                        if brief_open { "▾ Brief" } else { "▸ Brief" },
+                                        theme::SMALL_TEXT,
+                                    )
+                                    .color(p.ink_on(p.accent, p.panel)),
+                                )
+                                .frame_when_inactive(false)
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            brief_open = !brief_open;
+                        }
+                        if !brief_open {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&preview)
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&preview);
+                        }
+                    });
+                    ui.data_mut(|d| d.insert_temp(brief_id, brief_open));
+                    if brief_open {
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("task-brief", &id))
+                                    .max_height(150.0_f32)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        document::message_markdown(ui, need);
+                                    });
+                            });
+                    }
+                }
             });
+        let hr = header.response.rect;
+        ui.ctx().layer_painter(header.response.layer_id).line_segment(
+            [
+                egui::pos2(hr.left(), hr.bottom() - 0.5_f32),
+                egui::pos2(hr.right(), hr.bottom() - 0.5_f32),
+            ],
+            egui::Stroke::new(1.0_f32, p.hairline),
+        );
         if self.show_session_strip && self.tab != 1 && self.tab != 5 {
             self.session_strip(ui, &id);
         }
@@ -813,7 +944,7 @@ impl App {
                 let wide = ui.available_width() > 370.0_f32;
                 ui.horizontal(|ui| {
                     theme::glyph(ui, Icon::Sessions, p.muted);
-                    ui.label(RichText::new("Session history").size(theme::BODY_TEXT).strong());
+                    ui.label(design::semibold("Session history", theme::BODY_TEXT).color(p.text));
                     if wide {
                         ui.label(
                             RichText::new(format!("{} retained", sessions.len()))

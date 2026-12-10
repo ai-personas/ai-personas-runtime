@@ -34,45 +34,23 @@ impl App {
         let mut visible = true;
         let mut open = None;
         let root = self.root.clone();
-        let rect = ctx.content_rect().shrink(12.0_f32);
-        let bounds =
-            (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
-        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let modal_frame = egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(Stroke::new(
-                1.0_f32,
-                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
-            ))
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
-                    140
-                } else {
-                    48
-                }),
-            });
-        let popup_open_before = egui::Popup::is_any_open(ctx);
-        let win_resp = egui::Window::new("File origins")
-            .id(egui::Id::new(("delivery-file-origins", &package.reference)))
-            .open(&mut visible)
-            .collapsible(false)
-            .frame(modal_frame)
-            .resizable(true)
-            .default_size(egui::vec2(660.0_f32, 560.0_f32).min(bounds))
-            .min_size(egui::vec2(240.0_f32, 180.0_f32).min(bounds))
-            .max_size(bounds)
-            .constrain_to(rect)
-            .show(ctx, |ui| {
+        let subtitle = s(&package.body, "title");
+        let allow_dismiss = self.dialog.is_none() && !self.workspace_find.open;
+        design::modal_sheet(
+            ctx,
+            &mut visible,
+            design::ModalSheetSpec::new(
+                ("delivery-file-origins", &package.reference),
+                "File origins",
+            )
+            .subtitle(subtitle)
+            .accent(theme::ACCENT)
+            .default_size(egui::vec2(680.0_f32, 580.0_f32))
+            .close_on_scrim(allow_dismiss)
+            .close_on_escape(allow_dismiss)
+            .show_esc_hint(true),
+            |ui| {
                 ui.set_max_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(RichText::new(s(&package.body, "title")).strong().size(18.0_f32))
-                        .wrap(),
-                );
                 let result = window
                     .result
                     .get_or_insert_with(|| {
@@ -91,7 +69,7 @@ impl App {
                     .clone();
                 match result.get() {
                     None => {
-                        design::inline_calm_spinner(ui, 14.0, pal.accent);
+                        design::inline_calm_spinner(ui, 14.0, theme::palette(ui).accent);
                     }
                     Some(Err(issue)) => {
                         ui.colored_label(ui.visuals().error_fg_color, issue);
@@ -110,20 +88,8 @@ impl App {
                             });
                     }
                 }
-            });
-        if !popup_open_before
-            && !egui::Popup::is_any_open(ctx)
-            && !ctx.wants_keyboard_input()
-            && win_resp
-                .as_ref()
-                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
-            && self.dialog.is_none()
-            && !self.workspace_find.open
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            visible = false;
-        }
+            },
+        );
         match open {
             Some(Open::Record(r)) => self.open_resource(ctx, r),
             Some(Open::Choice(r)) => self.open_choice_or_record(ctx, r),
@@ -263,7 +229,7 @@ impl Window {
                             ui.spacing_mut().item_spacing.x = 6.0_f32;
                             file_tag_pill(ui, tag.label, tag.color, "");
                             if ui
-                                .link(RichText::new(path).strong())
+                                .link(design::mono_bold(path, theme::MONO_TEXT))
                                 .on_hover_text(s(file, "reference"))
                                 .clicked()
                             {

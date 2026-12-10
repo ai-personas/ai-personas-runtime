@@ -1,10 +1,10 @@
 //! Read-only history of an exact retained file, with independent drill-downs.
 use super::*;
 use crate::desktop::renderers::{
-    diff::DiffView, ProvenanceBadge, RenderInput, RenderOutcome, RenderProfile, RendererRegistry,
-    ViewerShell,
+    diff::DiffView, probe_stat, FileProbe, ProbeConfidence, ProvenanceBadge, RenderInput,
+    RenderOutcome, RenderProfile, RendererGroup, RendererRegistry, ShellChrome, ViewerShell,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -40,18 +40,12 @@ const PUBLIC_FIELDS: &[&str] = &[
 ];
 
 pub(super) fn open_readonly(root: &Path) -> Result<Connection, String> {
-    let db = Connection::open_with_flags(
-        root.join("neural.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| e.to_string())?;
+    let db = crate::desktop::sqlite_ro::open_readonly_db(&root.join("neural.sqlite"))
+        .map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
     db.execute_batch(
-        "PRAGMA query_only=ON;
-         PRAGMA trusted_schema=OFF;
-         PRAGMA temp_store=MEMORY;
-         PRAGMA cache_size=-16384;
+        "PRAGMA cache_size=-16384;
          PRAGMA mmap_size=2147418112;",
     )
     .map_err(|e| e.to_string())?;
@@ -624,6 +618,8 @@ fn read_history_page(
                 "changes": {
                     "content": "unknown",
                     "previous_path": prior_path,
+                    "previous_bytes": Value::Null,
+                    "bytes_delta": Value::Null,
                     "fields": [],
                 },
             }));
@@ -721,6 +717,10 @@ fn read_history_page(
         last_blob = blob.clone();
         last_origin = origin.clone();
 
+        let bytes_delta: Option<i64> = match (size, prior_size) {
+            (Some(cur), Some(prev)) => i64::try_from(i128::from(cur) - i128::from(prev)).ok(),
+            _ => None,
+        };
         out_rows.push(json!({
             "reference": reference,
             "revision": rev,
@@ -743,6 +743,8 @@ fn read_history_page(
             "changes": {
                 "content": changes_content,
                 "previous_path": prior_path,
+                "previous_bytes": prior_size,
+                "bytes_delta": bytes_delta,
                 "fields": changed_fields,
             },
         }));
@@ -894,7 +896,22 @@ impl PreviewSlot {
     }
 }
 
-#[derive(Default)]
+struct DiffPanelState {
+    view: DiffView,
+    query: String,
+    copied_until: f64,
+}
+
+impl DiffPanelState {
+    fn new(view: DiffView) -> Self {
+        Self {
+            view,
+            query: String::new(),
+            copied_until: 0.0_f64,
+        }
+    }
+}
+
 pub(super) struct History {
     visible: bool,
     opened: String,
@@ -905,13 +922,166 @@ pub(super) struct History {
     page: Read<Value>,
     generation: u64,
     comparison: compare::ComparisonSlot,
-    diff_view: Option<(String, String, DiffView)>,
+    diff_view: Option<(String, String, DiffPanelState)>,
     detail_tab: DetailTab,
+    tab_user_chosen: bool,
+    default_tab_applied_for: String,
     preview_side: PreviewSide,
     preview: PreviewSlot,
     preview_shell: ViewerShell,
     show_list: bool,
     uses: deliveries::Uses,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            opened: String::new(),
+            opened_path: String::new(),
+            selected: String::new(),
+            origin: None,
+            target: None,
+            page: Default::default(),
+            generation: 0,
+            comparison: Default::default(),
+            diff_view: None,
+            detail_tab: DetailTab::default(),
+            tab_user_chosen: false,
+            default_tab_applied_for: String::new(),
+            preview_side: PreviewSide::default(),
+            preview: Default::default(),
+            preview_shell: ViewerShell::new()
+                .with_id_salt("file-history-inline-preview")
+                .with_deferred_switch(true)
+                .with_chrome(ShellChrome::BodyOnly),
+            show_list: false,
+            uses: Default::default(),
+        }
+    }
+}
+
+fn probe_for_preview_default(path: &str, media: Option<&str>) -> FileProbe {
+    let mut probe = probe_stat(path, 0, media);
+    if matches!(
+        probe.confidence,
+        ProbeConfidence::TextFallback | ProbeConfidence::BinaryFallback
+    ) && !probe.ext.is_empty()
+    {
+        probe.format_id = probe.ext.clone();
+    }
+    probe
+}
+
+fn has_rich_inline_offer(probe: &FileProbe) -> bool {
+    RendererRegistry::standard()
+        .match_all(probe, INLINE_PREVIEW_PROFILE)
+        .first()
+        .is_some_and(|offer| {
+            matches!(
+                offer.group,
+                RendererGroup::Primary | RendererGroup::Visual | RendererGroup::Structured
+            )
+        })
+}
+
+fn is_preview_first_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "mdx"
+            | "mdown"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "ipynb"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+    ) || is_visual_media_path(path)
+    {
+        return true;
+    }
+    has_rich_inline_offer(&probe_for_preview_default(path, None))
+}
+
+fn is_visual_media_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg"
+    )
+}
+
+fn is_binary_media(path: &str, media: Option<&str>) -> bool {
+    let probe = probe_stat(path, 0, media);
+    if !probe.is_text
+        || matches!(
+            probe.ext.as_str(),
+            "dst"
+                | "dwg"
+                | "xls"
+                | "doc"
+                | "ppt"
+                | "exr"
+                | "jxl"
+                | "jp2"
+                | "tga"
+                | "iso"
+                | "deb"
+                | "rpm"
+                | "cab"
+                | "lz"
+                | "lzma"
+        )
+    {
+        return true;
+    }
+    let Some(m) = media else {
+        return false;
+    };
+    let base = m
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (base.starts_with("image/") && !base.ends_with("+xml"))
+        || base.starts_with("audio/")
+        || base.starts_with("video/")
+        || base.starts_with("font/")
+        || matches!(
+            base.as_str(),
+            "application/pdf"
+                | "application/zip"
+                | "application/wasm"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-tar"
+                | "application/zstd"
+                | "application/x-bzip2"
+                | "application/x-xz"
+                | "application/x-7z-compressed"
+                | "application/vnd.rar"
+                | "application/x-rar-compressed"
+                | "application/vnd.sqlite3"
+                | "application/x-sqlite3"
+                | "application/epub+zip"
+        )
 }
 
 enum Action {
@@ -1015,7 +1185,8 @@ impl History {
                 comp.after.path.clone(),
                 rows.iter().map(|l| (l.old, l.new, l.text.clone(), l.gap)),
             )
-            .with_toolbar(true)
+            .with_toolbar(false)
+            .with_single_file_header(false)
             .with_truncated(*shortened)
             .with_id_salt(format!(
                 "file-history-diff-{}-{}",
@@ -1024,7 +1195,7 @@ impl History {
             self.diff_view = Some((
                 comp.before.reference.clone(),
                 comp.after.reference.clone(),
-                diff,
+                DiffPanelState::new(diff),
             ));
         } else {
             self.diff_view = None;
@@ -1226,11 +1397,64 @@ impl History {
                 s(r, "reference").to_owned(),
             ))
         });
+        let row_path = row
+            .and_then(|r| r["path"].as_str())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&self.opened_path)
+            .to_owned();
+        let row_media = row
+            .and_then(|r| r["media"].as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let has_row = row.is_some();
+        let has_prev = pair.is_some();
         let change = row.map(|r| s(&r["changes"], "content").to_owned());
+
+        // Preview-First default for rich documents, registry-matched Primary/Visual/Structured
+        // renderers, initial/non-changed visual media, and Rev-1 binary media.
+        if !self.tab_user_chosen
+            && !self.selected.is_empty()
+            && self.default_tab_applied_for != self.selected
+            && has_row
+        {
+            self.default_tab_applied_for = self.selected.clone();
+            let media_opt = row_media.as_deref();
+            let has_visual_image_diff = has_prev
+                && change.as_deref() == Some("changed")
+                && is_visual_media_path(&row_path);
+            let preview_first = if has_visual_image_diff {
+                false
+            } else {
+                is_preview_first_path(&row_path)
+                    || media_opt.is_some_and(|m| {
+                        has_rich_inline_offer(&probe_for_preview_default(&row_path, Some(m)))
+                    })
+                    || (!has_prev && is_binary_media(&row_path, media_opt))
+            };
+            self.detail_tab = if preview_first {
+                DetailTab::Preview
+            } else {
+                DetailTab::Changes
+            };
+        }
+
         let prev_comparing = self.comparison.comparing.clone();
         self.comparison.sync(ctx, root, pair, change);
         if self.comparison.comparing != prev_comparing {
             self.diff_view = None;
+        }
+        // When a binary/oversized comparison yields Content::Summary (no line diff and no
+        // visual ImageDiff), automatically switch to Inline preview unless user opted out.
+        if !self.tab_user_chosen && self.detail_tab == DetailTab::Changes {
+            if let Some(Ok(comp)) = &self.comparison.result {
+                if matches!(comp.content, compare::Content::Summary(_))
+                    || (is_visual_media_path(&comp.after.path)
+                        && matches!(comp.content, compare::Content::Identical))
+                {
+                    self.detail_tab = DetailTab::Preview;
+                }
+            }
         }
         self.sync_diff_view();
         self.sync_inline_preview(ctx, root);
@@ -1279,7 +1503,8 @@ impl App {
             generation: self.home_index.generation,
             preview_shell: ViewerShell::new()
                 .with_id_salt("file-history-inline-preview")
-                .with_deferred_switch(true),
+                .with_deferred_switch(true)
+                .with_chrome(ShellChrome::BodyOnly),
             ..Default::default()
         };
         self.file_history.read_page(ctx, &self.root, None);
@@ -1370,21 +1595,21 @@ impl App {
             .movable(false)
             .constrain_to(viewport.shrink(4.0_f32))
             .show(ctx, |ui| {
-                let frame_resp = egui::Frame::new()
-                    .fill(p.canvas)
-                    .inner_margin(margin)
-                    .corner_radius(10)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .shadow(p.elevated_shadow())
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_min_height(inner_h);
-                        ui.set_max_height(inner_h);
-                        if self.file_history_contents(ui, inner_w, inner_h, &mut action) {
-                            closed = true;
-                        }
-                    })
-                    .response;
+                let frame_resp = design::modal_frame(
+                    p,
+                    design::ModalSurface::Canvas,
+                    10,
+                    egui::Margin::same(margin),
+                )
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    if self.file_history_contents(ui, inner_w, inner_h, &mut action) {
+                        closed = true;
+                    }
+                })
+                .response;
                 design::specimen_card_chrome(
                     ui.painter(),
                     frame_resp.rect,
@@ -1419,6 +1644,8 @@ impl App {
                     .is_some_and(|page| rows(page).iter().any(|row| row["reference"] == r));
                 self.file_history.selected = r;
                 self.file_history.preview_side = PreviewSide::Selected;
+                self.file_history.tab_user_chosen = false;
+                self.file_history.default_tab_applied_for.clear();
                 self.file_history.show_list = false;
                 if !here {
                     self.file_history.read_page(ctx, &self.root, None);
@@ -1432,6 +1659,7 @@ impl App {
             }
             Some(Action::Preview(side)) => {
                 self.file_history.detail_tab = DetailTab::Preview;
+                self.file_history.tab_user_chosen = true;
                 self.file_history.preview_side = side;
                 self.file_history.sync_inline_preview(ctx, &self.root);
                 ctx.request_repaint();

@@ -35,13 +35,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -> Result<PathBuf> {
+fn executable(
+    program: &str,
+    arguments: &[String],
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<PathBuf> {
     if program.is_empty() || matches!(program, "." | "..") {
         return Err(failure(format!(
             "Local executable {program:?} was not found or is not executable"
         )));
     }
-    if program.contains('/') || (cfg!(windows) && program.contains('\\')) {
+    if is_path_like(program) {
         let candidate = cwd.join(program);
         for candidate in crate::platform::executable_candidates(
             candidate.parent().unwrap_or(cwd),
@@ -72,6 +77,8 @@ fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -
                     Err(failure(format!(
                         "Local executable {program:?} is a broken symlink (target not found)"
                     )))
+                } else if program_looks_like_command_line(program, Some(cwd)) {
+                    Err(failure(shell_command_program_error(program, arguments)))
                 } else {
                     Err(failure(format!(
                         "Local executable {program:?} was not found"
@@ -113,6 +120,9 @@ fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -
             found.display()
         )));
     }
+    if program_looks_like_command_line(program, Some(cwd)) {
+        return Err(failure(shell_command_program_error(program, arguments)));
+    }
     Err(failure(format!(
         "Local executable {program:?} was not found on PATH"
     )))
@@ -138,6 +148,7 @@ fn observe_launcher(path: &Path, setting: &str) -> Result<Value> {
 
 pub(super) fn prepare(
     program: &str,
+    arguments: &[String],
     cwd: &Path,
     environment: &[(OsString, OsString)],
     outer: Option<&Path>,
@@ -151,7 +162,7 @@ pub(super) fn prepare(
         host["receiving_launcher"] = record;
         receiver.to_owned()
     } else {
-        let target = executable(program, cwd, environment)?;
+        let target = executable(program, arguments, cwd, environment)?;
         host["resolved_executable"] = json!(target.canonicalize()?);
         if let Ok(mut file) = File::open(&target) {
             host["executable_sha256_before_launch"] = json!(digest(&mut file)?);

@@ -43,12 +43,162 @@ impl FeedbackInput {
 const INBOX: &str = "requester-feedback-inbox-v1";
 const INPUT_KIND: &str = "requester-feedback-input-v1";
 
+#[derive(Clone, Copy)]
+pub(super) struct InboxSpec {
+    pub(super) inbox_id: &'static str,
+    pub(super) input_kind: &'static str,
+    pub(super) inbox_kind_error: &'static str,
+    pub(super) lease_missing_error: &'static str,
+    pub(super) queue_binding_error: &'static str,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Inbox {
-    sequence: u64,
-    pending: BTreeMap<u64, String>,
-    unavailable: BTreeMap<u64, String>,
+pub(super) struct QueuedInbox {
+    pub(super) sequence: u64,
+    pub(super) pending: BTreeMap<u64, String>,
+    pub(super) unavailable: BTreeMap<u64, String>,
+}
+
+pub(super) trait QueuedRecord: Serialize + Sized {
+    type Delivered;
+
+    const SPEC: InboxSpec;
+
+    fn load(records: &s::RuntimeInspection<'_, '_>, key: &str) -> Result<(s::StoredObject, Self)>;
+    fn sequence(&self) -> u64;
+    fn is_queued(&self) -> bool;
+    fn work(&self) -> &str;
+    fn install(&self, state: &mut State, saved: &Saved, now: i64) -> Result<Self::Delivered>;
+    fn mark_delivered(&mut self, now: i64, delivered: Self::Delivered);
+    fn mark_unavailable(&mut self, now: i64, reason: String);
+}
+
+pub(super) fn read_inbox<R: QueuedRecord>(
+    records: &s::RuntimeInspection<'_, '_>,
+) -> Result<(Option<s::StoredObject>, QueuedInbox)> {
+    let head = records.object(R::SPEC.inbox_id)?;
+    let value = head
+        .as_ref()
+        .map(|head| {
+            require(head.kind == R::SPEC.inbox_id, R::SPEC.inbox_kind_error)?;
+            Ok::<_, RuntimeError>(serde_json::from_value(head.body.clone())?)
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok((head, value))
+}
+
+pub(super) fn change<T: Serialize>(
+    old: Option<&s::StoredObject>,
+    id: &str,
+    kind: &str,
+    body: &T,
+) -> Result<s::Change> {
+    Ok(s::Change {
+        expected_revision: old.map(|head| head.revision),
+        object: s::StoredObject {
+            id: id.into(),
+            kind: kind.into(),
+            revision: old.map(|head| increment(head.revision)).transpose()?.unwrap_or(1),
+            body: serde_json::to_value(body)?,
+        },
+        depends_on: Vec::new(),
+    })
+}
+
+pub(super) fn has_pending_queued<R: QueuedRecord>(app: &mut Runtime) -> Result<bool> {
+    let Some(head) = app.store.read(R::SPEC.inbox_id)? else { return Ok(false); };
+    require(head.kind == R::SPEC.inbox_id, R::SPEC.inbox_kind_error)?;
+    let inbox: QueuedInbox = serde_json::from_value(head.body)?;
+    Ok(!inbox.pending.is_empty())
+}
+
+pub(super) fn deliver_queued<R: QueuedRecord>(
+    app: &mut Runtime,
+    owner: &s::ExecutionOwner,
+    now: i64,
+) -> Result<usize> {
+    if app.has_background_host_commands() {
+        return Ok(0);
+    }
+    let Some(head) = app.store.read(R::SPEC.inbox_id)? else { return Ok(0); };
+    let pending: QueuedInbox = serde_json::from_value(head.body)?;
+    if pending.pending.is_empty() {
+        return Ok(0);
+    }
+    app.store.work_input_transaction(Some(owner), |runtime, launch, records| {
+        let mut state = Runtime::decode_inspection_state(&runtime)?;
+        if !check_invocation_leases(&state, &BTreeSet::new(), |id| {
+            records.invocation(id)?.ok_or_else(|| held(R::SPEC.lease_missing_error))
+        })? {
+            return Ok::<_, RuntimeError>((0, Vec::new()));
+        }
+        let saved = decode_saved(&launch)?;
+        let (old, mut inbox) = read_inbox::<R>(records)?;
+        let mut changes = Vec::new();
+        let mut delivered = 0;
+        for (sequence, id) in std::mem::take(&mut inbox.pending) {
+            let (head, mut record) = R::load(records, &id)?;
+            require(
+                record.sequence() == sequence && record.is_queued(),
+                R::SPEC.queue_binding_error,
+            )?;
+            // A restarted caller has no in-memory worker handles. Retained
+            // unsettled commands still own their effects and must be reconciled
+            // independently; an input receipt must not change their task scope.
+            if state.host_command_jobs.values().any(|job| {
+                job.work == record.work() && job.observation.is_none()
+            }) {
+                inbox.pending.insert(sequence, id);
+                continue;
+            }
+            let mut candidate = state.clone();
+            match record.install(&mut candidate, &saved, now) {
+                Ok(outcome) => {
+                    state = candidate;
+                    delivered += 1;
+                    record.mark_delivered(now, outcome);
+                }
+                Err(error) => {
+                    inbox.unavailable.insert(sequence, id.clone());
+                    record.mark_unavailable(now, error.to_string());
+                }
+            }
+            changes.push(change(Some(&head), &id, R::SPEC.input_kind, &record)?);
+        }
+        if changes.is_empty() {
+            return Ok((0, changes));
+        }
+        changes.push(change(old.as_ref(), R::SPEC.inbox_id, R::SPEC.inbox_id, &inbox)?);
+        if delivered > 0 {
+            changes.push(s::Change {
+                expected_revision: Some(runtime.revision),
+                object: state_object(&runtime, &state)?,
+                depends_on: Vec::new(),
+            });
+        }
+        Ok((delivered, changes))
+    })?
+}
+
+pub(super) fn try_deliver_after_enqueue<R: QueuedRecord>(
+    app: &mut Runtime,
+    result: Value,
+    now: i64,
+    refresh: impl FnOnce(&s::StoredObject, &s::RuntimeInspection<'_, '_>, bool) -> Result<Value>,
+) -> Result<Value> {
+    if result["queued"] != true {
+        return Ok(result);
+    }
+    if let Some(owner) = app.store.try_execution_owner_without_recovery()? {
+        deliver_queued::<R>(app, &owner, now)?;
+        let replayed = result["replayed"] == true;
+        return app.store.work_input_transaction(None, |runtime, _, records| {
+            Ok::<_, RuntimeError>((refresh(&runtime, records, replayed)?, Vec::new()))
+        })?;
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,17 +238,42 @@ struct ReceivedCall {
     request_sha256: String,
 }
 
-fn input_id(operator: &str, input: &FeedbackInput) -> Result<String> {
-    Ok(format!("requester-feedback-input:{}", digest(&(operator, &input.id))?))
+impl QueuedRecord for InputRecord {
+    type Delivered = ();
+
+    const SPEC: InboxSpec = InboxSpec {
+        inbox_id: INBOX,
+        input_kind: INPUT_KIND,
+        inbox_kind_error: "feedback inbox kind changed",
+        lease_missing_error: "feedback delivery lease missing",
+        queue_binding_error: "feedback queue binding changed",
+    };
+
+    fn load(records: &s::RuntimeInspection<'_, '_>, key: &str) -> Result<(s::StoredObject, Self)> {
+        entry(records, key)
+    }
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn is_queued(&self) -> bool {
+        matches!(self.delivery, Delivery::Queued)
+    }
+    fn work(&self) -> &str {
+        &self.input.work
+    }
+    fn install(&self, state: &mut State, saved: &Saved, now: i64) -> Result<()> {
+        install(state, saved, self, now)
+    }
+    fn mark_delivered(&mut self, now: i64, (): ()) {
+        self.delivery = Delivery::Delivered { at_unix: now };
+    }
+    fn mark_unavailable(&mut self, now: i64, reason: String) {
+        self.delivery = Delivery::Unavailable { at_unix: now, reason };
+    }
 }
 
-fn inbox(records: &s::RuntimeInspection<'_, '_>) -> Result<(Option<s::StoredObject>, Inbox)> {
-    let head = records.object(INBOX)?;
-    let value = head.as_ref().map(|head| {
-        require(head.kind == INBOX, "feedback inbox kind changed")?;
-        Ok::<_, RuntimeError>(serde_json::from_value(head.body.clone())?)
-    }).transpose()?.unwrap_or_default();
-    Ok((head, value))
+fn input_id(operator: &str, input: &FeedbackInput) -> Result<String> {
+    Ok(format!("requester-feedback-input:{}", digest(&(operator, &input.id))?))
 }
 
 fn entry(records: &s::RuntimeInspection<'_, '_>, id: &str) -> Result<(s::StoredObject, InputRecord)> {
@@ -114,16 +289,6 @@ fn entry(records: &s::RuntimeInspection<'_, '_>, id: &str) -> Result<(s::StoredO
         && value.observation.kind == "received_local_operator_feedback"
         && value.sequence > 0 && value.received_context.is_some(), "feedback receipt binding changed")?;
     Ok((head, value))
-}
-
-fn change<T: Serialize>(old: Option<&s::StoredObject>, id: &str, kind: &str, body: &T) -> Result<s::Change> {
-    Ok(s::Change {
-        expected_revision: old.map(|head| head.revision),
-        object: s::StoredObject { id: id.into(), kind: kind.into(),
-            revision: old.map(|head| increment(head.revision)).transpose()?.unwrap_or(1),
-            body: serde_json::to_value(body)? },
-        depends_on: Vec::new(),
-    })
 }
 
 fn authorize(state: &State, saved: &Saved, operator: &str, input: &FeedbackInput, now: i64) -> Result<Exposure> {
@@ -229,7 +394,7 @@ pub fn feedback(app: &mut Runtime, operator: &str, input: &FeedbackInput, now: i
             require(retained.operator == operator && retained.input == *input, "feedback identity conflict")?;
             return Ok::<_, RuntimeError>((view(&state, &retained, Some(head.exact_ref()?), true)?, Vec::new()));
         }
-        let (old, mut inbox) = inbox(records)?;
+        let (old, mut inbox) = read_inbox::<InputRecord>(records)?;
         let queued = inbox.pending.values().map(|id| entry(records, id).map(|(_, value)| value)).collect::<Result<Vec<_>>>()?;
         // Capture once at receipt, including when delivery must wait. An exact
         // replay of an older observation preserves its recorded or absent origin.
@@ -267,17 +432,12 @@ pub fn feedback(app: &mut Runtime, operator: &str, input: &FeedbackInput, now: i
         Ok((result, vec![input_change, change(old.as_ref(), INBOX, INBOX, &inbox)?]))
     };
     let result = app.store.work_input_transaction(None, enqueue)??;
-    if result["queued"] != true { return Ok(result); }
-    if let Some(owner) = app.store.try_execution_owner_without_recovery()? {
-        deliver(app, &owner, now)?;
+    try_deliver_after_enqueue::<InputRecord>(app, result, now, |runtime, records, replayed| {
         let id = input_id(operator, input)?;
-        return app.store.work_input_transaction(None, |runtime, _, records| {
-            let state = Runtime::decode_inspection_state(&runtime)?;
-            let (head, record) = entry(records, &id)?;
-            Ok::<_, RuntimeError>((view(&state, &record, Some(head.exact_ref()?), result["replayed"] == true)?, Vec::new()))
-        })?;
-    }
-    Ok(result)
+        let state = Runtime::decode_inspection_state(runtime)?;
+        let (head, record) = entry(records, &id)?;
+        view(&state, &record, Some(head.exact_ref()?), replayed)
+    })
 }
 
 fn install(state: &mut State, saved: &Saved, record: &InputRecord, now: i64) -> Result<()> {
@@ -317,64 +477,20 @@ fn install(state: &mut State, saved: &Saved, record: &InputRecord, now: i64) -> 
 
 /// Pending input needs a settled owner before it can enter decision context.
 pub(super) fn has_pending(app: &mut Runtime) -> Result<bool> {
-    let Some(head) = app.store.read(INBOX)? else { return Ok(false); };
-    require(head.kind == INBOX, "feedback inbox kind changed")?;
-    let inbox: Inbox = serde_json::from_value(head.body)?;
-    Ok(!inbox.pending.is_empty())
+    has_pending_queued::<InputRecord>(app)
 }
 
 /// The coordinator calls this before another admission and before returning its
 /// final result. Failed/uncertain leases keep their dispositions; no recovery,
 /// cancellation, grant or resumption is manufactured by delivering user input.
 pub(super) fn deliver(app: &mut Runtime, owner: &s::ExecutionOwner, now: i64) -> Result<usize> {
-    if app.has_background_host_commands() { return Ok(0); }
-    let Some(head) = app.store.read(INBOX)? else { return Ok(0) };
-    let pending: Inbox = serde_json::from_value(head.body)?;
-    if pending.pending.is_empty() { return Ok(0); }
-    app.store.work_input_transaction(Some(owner), |runtime, launch, records| {
-        let mut state = Runtime::decode_inspection_state(&runtime)?;
-        if !check_invocation_leases(&state, &BTreeSet::new(), |id| {
-            records.invocation(id)?.ok_or_else(|| held("feedback delivery lease missing"))
-        })? { return Ok::<_, RuntimeError>((0, Vec::new())); }
-        let saved = decode_saved(&launch)?;
-        let (old, mut inbox) = inbox(records)?;
-        let mut changes = Vec::new();
-        let mut delivered = 0;
-        for (sequence, id) in std::mem::take(&mut inbox.pending) {
-            let (head, mut record) = entry(records, &id)?;
-            require(record.sequence == sequence && matches!(record.delivery, Delivery::Queued),
-                "feedback queue binding changed")?;
-            // A restarted caller has no in-memory worker handles. Retained
-            // unsettled commands still own their effects and must be reconciled
-            // independently; an input receipt must not change their task scope.
-            if state.host_command_jobs.values().any(|job| {
-                job.work == record.input.work && job.observation.is_none()
-            }) {
-                inbox.pending.insert(sequence, id);
-                continue;
-            }
-            let mut candidate = state.clone();
-            record.delivery = match install(&mut candidate, &saved, &record, now) {
-                Ok(()) => { state = candidate; delivered += 1; Delivery::Delivered { at_unix: now } },
-                Err(error) => { inbox.unavailable.insert(sequence, id.clone());
-                    Delivery::Unavailable { at_unix: now, reason: error.to_string() } },
-            };
-            changes.push(change(Some(&head), &id, INPUT_KIND, &record)?);
-        }
-        if changes.is_empty() { return Ok((0, changes)); }
-        changes.push(change(old.as_ref(), INBOX, INBOX, &inbox)?);
-        if delivered > 0 {
-            changes.push(s::Change { expected_revision: Some(runtime.revision),
-                object: state_object(&runtime, &state)?, depends_on: Vec::new() });
-        }
-        Ok((delivered, changes))
-    })?
+    deliver_queued::<InputRecord>(app, owner, now)
 }
 
 pub(super) fn append_view(
     output: &mut Output, state: &State, operator: &str, records: &s::RuntimeInspection<'_, '_>,
 ) -> Result<()> {
-    let (_, inbox) = inbox(records)?;
+    let (_, inbox) = read_inbox::<InputRecord>(records)?;
     let mut queued = Vec::new();
     for id in inbox.pending.values().chain(inbox.unavailable.values()) {
         let (head, record) = entry(records, id)?;

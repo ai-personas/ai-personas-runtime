@@ -16,14 +16,17 @@ use super::canvas::{
     paint_sch_label_flag, paint_triangulated_mesh, paint_zone_fill, scale_alpha, with_alpha,
     ViewportXform,
 };
-use super::geom::{self, BBox};
+use super::geom::{
+    self, axis_aligned_rect_bbox, bbox_of_pts, graphic_cull_bbox, graphic_layer,
+    sch_prim_cull_bbox, track_cull_bbox, BBox,
+};
 use super::model::{
     LabelKind, PadKind, PadShape, PcbDoc, PcbFootprint, PcbGraphic, PcbPad, PcbTrack, PcbVia,
     PcbZone, SchLabel, SchPrim, SchSymbol, SchWire, SchematicDoc,
 };
 use super::palette::{self, SchPalette};
 use super::{parse_pcb, parse_sch};
-use crate::desktop::theme;
+use crate::desktop::{design, theme};
 
 const MIN_ZOOM: f32 = 0.15;
 const MAX_ZOOM: f32 = 64.0;
@@ -263,30 +266,6 @@ impl KicadDiff {
         match self {
             Self::Pcb(d) => d.bounds,
             Self::Schematic(d) => d.bounds,
-        }
-    }
-
-    pub fn has_changes(&self) -> bool {
-        match self {
-            Self::Pcb(d) => {
-                d.added_tracks > 0
-                    || d.removed_tracks > 0
-                    || d.added_vias > 0
-                    || d.removed_vias > 0
-                    || d.added_footprints > 0
-                    || d.removed_footprints > 0
-                    || d.moved_footprints > 0
-                    || d.modified_zones > 0
-            }
-            Self::Schematic(d) => {
-                d.added_symbols > 0
-                    || d.removed_symbols > 0
-                    || d.modified_symbols > 0
-                    || d.added_wires > 0
-                    || d.removed_wires > 0
-                    || d.added_labels > 0
-                    || d.removed_labels > 0
-            }
         }
     }
 }
@@ -1423,7 +1402,7 @@ pub fn paint_kicad_diff_thumbnail(
 struct DiffGalleyCache {
     ppp_bits: u32,
     frame_seq: u64,
-    by_font: HashMap<(bool, u32), (u64, HashMap<String, Arc<egui::Galley>>)>,
+    by_font: HashMap<(u8, u32), (u64, HashMap<String, Arc<egui::Galley>>)>,
     total_entries: usize,
 }
 
@@ -1462,7 +1441,26 @@ impl DiffGalleyCache {
         mono: bool,
         font_px: f32,
     ) -> Arc<egui::Galley> {
-        let font_key = (mono, font_px.to_bits());
+        self.layout_no_wrap_kind(painter, text, if mono { 1 } else { 0 }, font_px)
+    }
+
+    fn layout_no_wrap_mono_bold(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        font_px: f32,
+    ) -> Arc<egui::Galley> {
+        self.layout_no_wrap_kind(painter, text, 2, font_px)
+    }
+
+    fn layout_no_wrap_kind(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        kind: u8,
+        font_px: f32,
+    ) -> Arc<egui::Galley> {
+        let font_key = (kind, font_px.to_bits());
         let frame_seq = self.frame_seq;
         if let Some((last_used, map)) = self.by_font.get_mut(&font_key) {
             *last_used = frame_seq;
@@ -1479,10 +1477,10 @@ impl DiffGalleyCache {
                 self.total_entries = 0;
             }
         }
-        let font_id = if mono {
-            FontId::monospace(font_px)
-        } else {
-            FontId::proportional(font_px)
+        let font_id = match kind {
+            2 => FontId::new(font_px, theme::font_mono_bold()),
+            1 => FontId::monospace(font_px),
+            _ => FontId::proportional(font_px),
         };
         let galley = painter.layout_no_wrap(text.to_owned(), font_id, Color32::PLACEHOLDER);
         let entry = self
@@ -1724,6 +1722,28 @@ pub fn paint_kicad_diff_interactive(
     };
     painter.rect_filled(rect, CornerRadius::same(6), bg);
 
+    // Floating translucent HUD palette (shared by viewport side pills and overlays)
+    let hud_bg = if on_dark {
+        Color32::from_rgba_unmultiplied(18, 25, 31, 226)
+    } else {
+        Color32::from_rgba_unmultiplied(252, 250, 244, 234)
+    };
+    let hud_border = if on_dark {
+        Color32::from_rgba_unmultiplied(84, 108, 124, 160)
+    } else {
+        Color32::from_rgba_unmultiplied(166, 158, 144, 185)
+    };
+    let hud_text = if on_dark {
+        Color32::from_rgb(232, 240, 246)
+    } else {
+        Color32::from_rgb(30, 34, 38)
+    };
+    let hud_muted = if on_dark {
+        Color32::from_rgb(148, 170, 184)
+    } else {
+        Color32::from_rgb(94, 98, 96)
+    };
+
     let galley_arc = Arc::clone(&state.galley_cache.0);
     let mut galleys = match galley_arc.lock() {
         Ok(guard) => guard,
@@ -1804,16 +1824,18 @@ pub fn paint_kicad_diff_interactive(
                 &painter,
                 Pos2::new(rect.left() + HUD_INSET, rect.bottom() - HUD_INSET - 20.0),
                 "BEFORE",
-                palette::DIFF_REMOVED,
+                p.ink_on(palette::DIFF_REMOVED, hud_bg),
                 on_dark,
+                p,
                 &mut galleys,
             );
             paint_side_pill_right(
                 &painter,
                 Pos2::new(rect.right() - HUD_INSET, rect.bottom() - HUD_INSET - 20.0),
                 "AFTER",
-                palette::DIFF_ADDED,
+                p.ink_on(palette::DIFF_ADDED, hud_bg),
                 on_dark,
+                p,
                 &mut galleys,
             );
         }
@@ -1840,12 +1862,16 @@ pub fn paint_kicad_diff_interactive(
                 &painter,
                 Pos2::new(rect.left() + HUD_INSET, rect.bottom() - HUD_INSET - 20.0),
                 if blink_after { "AFTER (B)" } else { "BEFORE (A)" },
-                if blink_after {
-                    palette::DIFF_ADDED
-                } else {
-                    palette::DIFF_REMOVED
-                },
+                p.ink_on(
+                    if blink_after {
+                        palette::DIFF_ADDED
+                    } else {
+                        palette::DIFF_REMOVED
+                    },
+                    hud_bg,
+                ),
                 on_dark,
+                p,
                 &mut galleys,
             );
         }
@@ -1879,27 +1905,6 @@ pub fn paint_kicad_diff_interactive(
     );
 
     // Floating translucent HUD overlays inside the diff viewport
-    let hud_bg = if on_dark {
-        Color32::from_rgba_unmultiplied(18, 25, 31, 226)
-    } else {
-        Color32::from_rgba_unmultiplied(252, 250, 244, 234)
-    };
-    let hud_border = if on_dark {
-        Color32::from_rgba_unmultiplied(84, 108, 124, 160)
-    } else {
-        Color32::from_rgba_unmultiplied(166, 158, 144, 185)
-    };
-    let hud_text = if on_dark {
-        Color32::from_rgb(232, 240, 246)
-    } else {
-        Color32::from_rgb(30, 34, 38)
-    };
-    let hud_muted = if on_dark {
-        Color32::from_rgb(148, 170, 184)
-    } else {
-        Color32::from_rgb(94, 98, 96)
-    };
-
     let mut next_hud_rects = [Rect::NOTHING; 4];
     let mut next_hud_count = 0usize;
     let mut push_hud = |r: Rect| {
@@ -1974,9 +1979,14 @@ pub fn paint_kicad_diff_interactive(
                     ui.label(RichText::new("·").size(11.0).color(scale_alpha(hud_muted, 0.6)));
 
                     if diff.changed_bbox().valid
-                        && diff_hud_btn(ui, "Zoom to changes", palette::DIFF_ADDED, false)
-                            .on_hover_text("Frame all added, removed, and moved elements")
-                            .clicked()
+                        && diff_hud_btn(
+                            ui,
+                            "Zoom to changes",
+                            p.ink_on(palette::DIFF_ADDED, hud_bg),
+                            false,
+                        )
+                        .on_hover_text("Frame all added, removed, and moved elements")
+                        .clicked()
                     {
                         state.zoom_to_changes(diff);
                     }
@@ -2011,13 +2021,13 @@ pub fn paint_kicad_diff_interactive(
         let mut chip_count = 0usize;
         let mut buf = [0u8; 24];
         for (prefix, count, col) in [
-            (b'+', added_n, palette::DIFF_ADDED),
-            (b'-', removed_n, palette::DIFF_REMOVED),
-            (b'~', modified_n, palette::DIFF_MODIFIED),
+            (b'+', added_n, p.ink_on(palette::DIFF_ADDED, hud_bg)),
+            (b'-', removed_n, p.ink_on(palette::DIFF_REMOVED, hud_bg)),
+            (b'~', modified_n, p.ink_on(palette::DIFF_MODIFIED, hud_bg)),
         ] {
             if count > 0 {
                 let txt = format_chip_buf(prefix, count, &mut buf);
-                let g = galleys.layout_no_wrap(&painter, txt, true, 11.0_f32);
+                let g = galleys.layout_no_wrap_mono_bold(&painter, txt, 11.0_f32);
                 chip_galleys[chip_count] = Some((g, col));
                 chip_count += 1;
             }
@@ -2037,27 +2047,29 @@ pub fn paint_kicad_diff_interactive(
                 Pos2::new(rect.right() - HUD_INSET - pill_w, rect.top() + HUD_INSET),
                 Vec2::new(pill_w, pill_h),
             );
-            painter.rect(
-                tr_rect,
-                CornerRadius::same(6),
-                hud_bg,
-                Stroke::new(0.9_f32, hud_border),
-                StrokeKind::Inside,
-            );
-            let mut cursor_x = tr_rect.left() + pad_x;
-            for slot in chip_galleys.into_iter().take(chip_count) {
-                if let Some((g, col)) = slot {
-                    let w = g.size().x;
-                    let h = g.size().y;
-                    painter.galley(
-                        Pos2::new(cursor_x, tr_rect.center().y - h * 0.5),
-                        g,
-                        col,
-                    );
-                    cursor_x += w + gap;
+            if tr_rect.left() > tl_resp.inner.right() + 8.0 {
+                painter.rect(
+                    tr_rect,
+                    CornerRadius::same(6),
+                    hud_bg,
+                    Stroke::new(0.9_f32, hud_border),
+                    StrokeKind::Inside,
+                );
+                let mut cursor_x = tr_rect.left() + pad_x;
+                for slot in chip_galleys.into_iter().take(chip_count) {
+                    if let Some((g, col)) = slot {
+                        let w = g.size().x;
+                        let h = g.size().y;
+                        painter.galley(
+                            Pos2::new(cursor_x, tr_rect.center().y - h * 0.5),
+                            g,
+                            col,
+                        );
+                        cursor_x += w + gap;
+                    }
                 }
+                push_hud(tr_rect);
             }
-            push_hud(tr_rect);
         }
     }
 
@@ -2086,26 +2098,36 @@ pub fn paint_kicad_diff_interactive(
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
+                        let base_hud = if on_dark {
+                            Color32::from_rgb(18, 25, 31)
+                        } else {
+                            Color32::from_rgb(252, 250, 244)
+                        };
                         for (idx, item) in items.iter().take(18).enumerate() {
                             let col = item.status.color();
                             let selected = state.selected_item == Some(idx);
+                            let chip_fill = if selected {
+                                base_hud.lerp_to_gamma(col, 0.18)
+                            } else {
+                                hud_bg
+                            };
+                            let chip_ink = p.ink_on(col, chip_fill);
                             let chip_txt = format!("{} {}", item.status.symbol(), item.label);
+                            let chip_rt = if selected {
+                                design::mono_bold(chip_txt, 10.5_f32).color(chip_ink)
+                            } else {
+                                RichText::new(chip_txt)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(chip_ink)
+                            };
                             let btn = ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new(chip_txt)
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .color(col),
-                                    )
-                                    .fill(if selected {
-                                        with_alpha(col, 44)
-                                    } else {
-                                        hud_bg
-                                    })
+                                    egui::Button::new(chip_rt)
+                                    .fill(chip_fill)
                                     .stroke(Stroke::new(
                                         if selected { 1.25_f32 } else { 0.85_f32 },
-                                        if selected { col } else { hud_border },
+                                        if selected { chip_ink } else { hud_border },
                                     ))
                                     .corner_radius(CornerRadius::same(11))
                                     .min_size(Vec2::new(0.0, 22.0)),
@@ -2454,25 +2476,6 @@ fn screen_bbox_of_two(a: Pos2, b: Pos2) -> Rect {
 }
 
 #[inline]
-fn points_bbox(pts: &[[f64; 2]]) -> BBox {
-    let mut bb = BBox::empty();
-    for pt in pts {
-        bb.include(*pt);
-    }
-    bb
-}
-
-#[inline]
-fn track_cull_bbox(tr: &PcbTrack) -> BBox {
-    let bb = if tr.bbox.valid {
-        tr.bbox
-    } else {
-        points_bbox(&tr.pts)
-    };
-    bb.expand(tr.width.max(0.2))
-}
-
-#[inline]
 fn via_cull_bbox(v: &PcbVia) -> BBox {
     let r = v.size.max(v.drill) * 0.5 + 0.05;
     BBox {
@@ -2483,92 +2486,13 @@ fn via_cull_bbox(v: &PcbVia) -> BBox {
 }
 
 #[inline]
-fn graphic_cull_bbox(g: &PcbGraphic) -> BBox {
-    match g {
-        PcbGraphic::Line { a, b, width, .. } => {
-            let mut bb = BBox::empty();
-            bb.include(*a);
-            bb.include(*b);
-            bb.expand(*width)
-        }
-        PcbGraphic::Rect {
-            min, max, width, ..
-        } => {
-            let mut bb = BBox::empty();
-            bb.include(*min);
-            bb.include(*max);
-            bb.expand(*width)
-        }
-        PcbGraphic::Circle {
-            center,
-            radius,
-            width,
-            ..
-        } => {
-            let bb = BBox {
-                min: [center[0] - radius, center[1] - radius],
-                max: [center[0] + radius, center[1] + radius],
-                valid: true,
-            };
-            bb.expand(*width)
-        }
-        PcbGraphic::Poly { pts, width, .. } => points_bbox(pts).expand(*width),
-    }
-}
-
-#[inline]
-fn sch_prim_cull_bbox(prim: &SchPrim) -> BBox {
-    match prim {
-        SchPrim::Rect {
-            min, max, width, ..
-        } => {
-            let mut bb = BBox::empty();
-            bb.include(*min);
-            bb.include(*max);
-            bb.expand((*width).max(0.25))
-        }
-        SchPrim::Circle {
-            center,
-            radius,
-            width,
-            ..
-        } => {
-            let pad = (*width).max(0.25);
-            BBox {
-                min: [center[0] - radius - pad, center[1] - radius - pad],
-                max: [center[0] + radius + pad, center[1] + radius + pad],
-                valid: true,
-            }
-        }
-        SchPrim::Polyline { pts, width, .. } => points_bbox(pts).expand((*width).max(0.25)),
-    }
-}
-
-#[inline]
 fn wire_cull_bbox(w: &SchWire) -> BBox {
     let bb = if w.bbox.valid {
         w.bbox
     } else {
-        points_bbox(&w.pts)
+        bbox_of_pts(&w.pts)
     };
     bb.expand(1.0)
-}
-
-#[inline]
-fn axis_aligned_rect_bbox(center: [f64; 2], size: [f64; 2], angle_deg: f64) -> Option<BBox> {
-    let a = angle_deg.rem_euclid(360.0);
-    let (hx, hy) = if a < 1e-4 || (a - 360.0).abs() < 1e-4 || (a - 180.0).abs() < 1e-4 {
-        ((size[0] * 0.5).max(1e-4), (size[1] * 0.5).max(1e-4))
-    } else if (a - 90.0).abs() < 1e-4 || (a - 270.0).abs() < 1e-4 {
-        ((size[1] * 0.5).max(1e-4), (size[0] * 0.5).max(1e-4))
-    } else {
-        return None;
-    };
-    Some(BBox {
-        min: [center[0] - hx, center[1] - hy],
-        max: [center[0] + hx, center[1] + hy],
-        valid: true,
-    })
 }
 
 fn build_chunks_from_bboxes<T>(items: &[T], get_bb: impl Fn(&T) -> [f32; 4]) -> Vec<[f32; 4]> {
@@ -2738,14 +2662,14 @@ fn build_pcb_side_cache(
         let mut poly_bboxes = Vec::with_capacity(z.filled_polys.len());
         let mut z_bb = z.bbox;
         for (verts, _) in &z.filled_polys {
-            let pbb = points_bbox(verts);
+            let pbb = bbox_of_pts(verts);
             if !z_bb.valid {
                 z_bb.include_bbox(pbb);
             }
             poly_bboxes.push(bbox_to_f32_conservative(pbb));
         }
         if !z_bb.valid {
-            z_bb.include_bbox(points_bbox(&z.outline));
+            z_bb.include_bbox(bbox_of_pts(&z.outline));
         }
         zones.push(CachedZone {
             idx: zi,
@@ -4378,23 +4302,26 @@ fn paint_side_pill_galley(
     g: Arc<egui::Galley>,
     accent: Color32,
     on_dark: bool,
+    p: theme::Palette,
 ) {
+    let pill_bg = if on_dark {
+        Color32::from_rgba_unmultiplied(18, 25, 31, 224)
+    } else {
+        Color32::from_rgba_unmultiplied(252, 250, 244, 232)
+    };
+    let ink = p.ink_on(accent, pill_bg);
     let r = Rect::from_min_size(min, Vec2::new(g.size().x + 12.0, 18.0));
     painter.rect(
         r,
         CornerRadius::same(9),
-        if on_dark {
-            Color32::from_rgba_unmultiplied(18, 25, 31, 224)
-        } else {
-            Color32::from_rgba_unmultiplied(252, 250, 244, 232)
-        },
-        Stroke::new(0.85_f32, with_alpha(accent, 170)),
+        pill_bg,
+        Stroke::new(0.85_f32, with_alpha(ink, 170)),
         StrokeKind::Inside,
     );
     painter.galley(
         Pos2::new(r.left() + 6.0, r.center().y - g.size().y * 0.5),
         g,
-        accent,
+        ink,
     );
 }
 
@@ -4404,10 +4331,11 @@ fn paint_side_pill(
     text: &str,
     accent: Color32,
     on_dark: bool,
+    p: theme::Palette,
     galleys: &mut DiffGalleyCache,
 ) {
-    let g = galleys.layout_no_wrap(painter, text, true, 9.5_f32);
-    paint_side_pill_galley(painter, min, g, accent, on_dark);
+    let g = galleys.layout_no_wrap_mono_bold(painter, text, 9.5_f32);
+    paint_side_pill_galley(painter, min, g, accent, on_dark, p);
 }
 
 fn paint_side_pill_right(
@@ -4416,9 +4344,10 @@ fn paint_side_pill_right(
     text: &str,
     accent: Color32,
     on_dark: bool,
+    p: theme::Palette,
     galleys: &mut DiffGalleyCache,
 ) {
-    let g = galleys.layout_no_wrap(painter, text, true, 9.5_f32);
+    let g = galleys.layout_no_wrap_mono_bold(painter, text, 9.5_f32);
     let w = g.size().x + 12.0;
     paint_side_pill_galley(
         painter,
@@ -4426,12 +4355,18 @@ fn paint_side_pill_right(
         g,
         accent,
         on_dark,
+        p,
     );
 }
 
 fn diff_hud_btn(ui: &mut Ui, label: &str, color: Color32, active: bool) -> egui::Response {
+    let rt = if active {
+        design::semibold(label, 11.0_f32).color(color)
+    } else {
+        design::medium(label, 11.0_f32).color(color)
+    };
     ui.add(
-        egui::Button::new(RichText::new(label).size(11.0_f32).color(color))
+        egui::Button::new(rt)
             .fill(if active {
                 scale_alpha(color, 0.16)
             } else {
@@ -4504,25 +4439,11 @@ fn pad_layer_color(pad: &super::model::PcbPad, fp_layer: &str) -> Color32 {
 }
 
 fn is_edge_graphic(g: &PcbGraphic) -> bool {
-    matches!(
-        g,
-        PcbGraphic::Line { layer, .. }
-            | PcbGraphic::Rect { layer, .. }
-            | PcbGraphic::Circle { layer, .. }
-            | PcbGraphic::Poly { layer, .. }
-            if layer == "Edge.Cuts"
-    )
+    graphic_layer(g) == "Edge.Cuts"
 }
 
 fn is_silk_graphic(g: &PcbGraphic) -> bool {
-    matches!(
-        g,
-        PcbGraphic::Line { layer, .. }
-            | PcbGraphic::Rect { layer, .. }
-            | PcbGraphic::Circle { layer, .. }
-            | PcbGraphic::Poly { layer, .. }
-            if layer.contains("Silk")
-    )
+    graphic_layer(g).contains("Silk")
 }
 
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
