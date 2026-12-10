@@ -145,9 +145,20 @@ impl Capture {
             .as_str()
             .or_else(|| raw_error.and_then(|e| e["type"].as_str()));
         result.error_type = match raw_type_str {
-            Some("unavailable_error" | "ServiceUnavailableError" | "EngineDeadError") => {
-                Some("service_unavailable_error")
-            }
+            Some(
+                "unavailable_error"
+                | "ServiceUnavailableError"
+                | "EngineDeadError"
+                | "TimeoutError"
+                | "ReadTimeout"
+                | "GatewayTimeout"
+                | "APITimeoutError"
+                | "RequestTimeout"
+                | "ConnectionError"
+                | "APIConnectionError"
+                | "BadGateway",
+            ) => Some("service_unavailable_error"),
+            Some("OverloadedError") => Some("overloaded_error"),
             Some("runtime_disconnected" | "colab_runtime_disconnected" | "proxy_error")
                 if is_colab =>
             {
@@ -253,6 +264,21 @@ impl Capture {
             {
                 result.error_type = Some("service_unavailable_error");
             }
+        }
+
+        // Classify transient transport/gateway/timeout failures (502/503/504, reset,
+        // premature EOF, bridge timeouts) as retryable `service_unavailable_error`
+        // rather than unrecognized or rate-limit errors.
+        if matches!(result.error_type, None | Some("unrecognized"))
+            && result.error_code != Some("insufficient_quota")
+            && result.error_code != Some("context_length_exceeded")
+            && result.error_code != Some("rate_limit_exceeded")
+            && all_messages
+                .iter()
+                .copied()
+                .any(is_transient_transport_error_message)
+        {
+            result.error_type = Some("service_unavailable_error");
         }
 
         if result.error_type == Some("not_found_error")
@@ -371,7 +397,11 @@ pub(super) fn is_colab_permission_error_message(message: &str) -> bool {
         || lower.contains("permission_denied")
         || lower.contains("backend rejected accelerator")
         || lower.contains("requires colab pro")
-        || lower.contains("terms of service")
+        || (lower.contains("terms of service")
+            && !lower.contains("http 502")
+            && !lower.contains("http 503")
+            && !lower.contains("http 504")
+            && !lower.contains("timed out"))
 }
 
 pub(super) fn is_colab_runtime_disconnected_message(message: &str) -> bool {
@@ -390,6 +420,20 @@ pub(super) fn is_colab_runtime_disconnected_message(message: &str) -> bool {
         || lower.contains("remote inference server unreachable")
         || lower.contains("colab kernel proxy failed to reach")
         || lower.contains("colab kernel returned no http response metadata")
+        || lower.contains("colab kernel proxy is shutting down")
+        || lower.contains("colab kernel execution timed out")
+        || lower.contains("colab kernel execution failed")
+        || lower.contains("timed out waiting for an available colab kernel slot")
+        || lower.contains("timed out waiting for colab subprocess slot")
+        || lower.contains("remote response stream ended prematurely")
+        || lower.contains("connection was lost")
+        || lower.contains("websocketconnectionclosedexception")
+        || lower.contains("websockettimeoutexception")
+        || (lower.contains("colab session")
+            && (lower.contains("not found")
+                || lower.contains("terminated")
+                || lower.contains("lost")
+                || lower.contains("unavailable")))
         || (lower.contains("colab runtime")
             && (lower.contains("disconnected")
                 || lower.contains("terminated")
@@ -403,6 +447,30 @@ pub(super) fn is_colab_runtime_disconnected_message(message: &str) -> bool {
                 || lower.contains("disconnected")
                 || lower.contains("broken")
                 || lower.contains("dropped")))
+        || is_transient_transport_error_message(message)
+}
+
+pub(super) fn is_transient_transport_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("502 bad gateway")
+        || lower.contains("http 502")
+        || lower.contains("503 service unavailable")
+        || lower.contains("http 503")
+        || lower.contains("504 gateway timeout")
+        || lower.contains("http 504")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("service unavailable")
+        || lower.contains("connection reset by peer")
+        || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+        || lower.contains("premature eof")
+        || lower.contains("unexpected eof")
+        || lower.contains("read timed out")
+        || lower.contains("readtimeout")
+        || lower.contains("deadline exceeded")
+        || (lower.contains("assign") && lower.contains("timed out"))
+        || lower.contains("loading model")
 }
 
 /// Some routes report an input-field length rejection without the usual

@@ -1,8 +1,8 @@
 //! Shared 12-axis radar/compass geometry, GPU star-polygon mesh rendering,
 //! and canonical persona model evaluation extractors.
-use crate::desktop::design;
+use crate::desktop::{design, theme};
 use ai_personas::persona_model::{Evaluation, FeatureContract};
-use eframe::egui::{self, Color32, Pos2, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use std::sync::OnceLock;
 
 /// Inner `-1.0` floor radius fraction on the calibrated 12-axis behavioral compass.
@@ -178,4 +178,275 @@ pub(super) fn paint_radar_polygon_mesh(
     if !mesh.indices.is_empty() {
         painter.add(mesh);
     }
+}
+
+/// Canonical concise axis code for 12-spoke radar perimeters so spoke labels
+/// never collide or clip across compact and spacious panels.
+pub(super) fn radar_axis_code(id: &str) -> &str {
+    match id {
+        "exploration" => "Expl",
+        "initiative" => "Init",
+        "persistence" => "Pers",
+        "verification" => "Verif",
+        "clarification" => "Clar",
+        "challenge" => "Chal",
+        "collaboration" => "Coll",
+        "warmth" => "Warm",
+        "assertiveness" => "Asst",
+        "detail" => "Det",
+        "revision" => "Rev",
+        "integration" => "Intg",
+        other => other,
+    }
+}
+
+/// Compute non-overlapping, rim-clear, bounds-clamped rectangles for radar
+/// perimeter labels. Each item is `(unit_dir, radial_pad, measured_size)`.
+pub(super) fn layout_radar_perimeter_labels(
+    center: Pos2,
+    radius: f32,
+    safe_bounds: Rect,
+    items: &[(Vec2, f32, Vec2)],
+) -> Vec<Rect> {
+    let clamp_rect = |r: Rect| -> Rect {
+        let w = r.width();
+        let h = r.height();
+        let min_x = safe_bounds.left();
+        let max_x = (safe_bounds.right() - w).max(min_x);
+        let min_y = safe_bounds.top();
+        let max_y = (safe_bounds.bottom() - h).max(min_y);
+        Rect::from_min_size(
+            egui::pos2(r.min.x.clamp(min_x, max_x), r.min.y.clamp(min_y, max_y)),
+            egui::vec2(w, h),
+        )
+    };
+    let min_r = radius + 4.5_f32;
+    let push_outside_circle = |r: Rect, dir: Vec2| -> Rect {
+        let closest = egui::pos2(
+            center.x.clamp(r.left(), r.right()),
+            center.y.clamp(r.top(), r.bottom()),
+        );
+        let delta = closest - center;
+        let dist = delta.length();
+        if dist < min_r {
+            let push_dir = if dist > 1e-3_f32 {
+                delta / dist
+            } else if dir.length_sq() > 1e-4_f32 {
+                dir.normalized()
+            } else {
+                egui::vec2(0.0_f32, -1.0_f32)
+            };
+            clamp_rect(r.translate(push_dir * (min_r - dist)))
+        } else {
+            r
+        }
+    };
+
+    let mut rects: Vec<Rect> = items
+        .iter()
+        .map(|&(dir, pad, gsz)| {
+            let anchor = center + dir * (radius + pad);
+            let align = radar_label_align(dir.x, dir.y);
+            let raw = align.anchor_size(anchor, gsz);
+            push_outside_circle(clamp_rect(raw), dir)
+        })
+        .collect();
+
+    let gap_x = 3.5_f32;
+    let gap_y = 2.0_f32;
+    for _ in 0..8 {
+        let mut moved = false;
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let ri = rects[i];
+                let rj = rects[j];
+                let ox = (ri.right() + gap_x - rj.left()).min(rj.right() + gap_x - ri.left());
+                let oy = (ri.bottom() + gap_y - rj.top()).min(rj.bottom() + gap_y - ri.top());
+                if ox > 0.0_f32 && oy > 0.0_f32 {
+                    let di = items[i].0;
+                    let dj = items[j].0;
+                    if ox < oy * 1.15_f32 {
+                        let wi = di.x.abs() + 0.15_f32;
+                        let wj = dj.x.abs() + 0.15_f32;
+                        let sum = wi + wj;
+                        let sign = if ri.center().x <= rj.center().x {
+                            -1.0_f32
+                        } else {
+                            1.0_f32
+                        };
+                        rects[i] = push_outside_circle(
+                            clamp_rect(ri.translate(egui::vec2(sign * ox * (wi / sum), 0.0_f32))),
+                            di,
+                        );
+                        rects[j] = push_outside_circle(
+                            clamp_rect(rj.translate(egui::vec2(-sign * ox * (wj / sum), 0.0_f32))),
+                            dj,
+                        );
+                    } else {
+                        let wi = di.y.abs() + 0.15_f32;
+                        let wj = dj.y.abs() + 0.15_f32;
+                        let sum = wi + wj;
+                        let sign = if ri.center().y <= rj.center().y {
+                            -1.0_f32
+                        } else {
+                            1.0_f32
+                        };
+                        rects[i] = push_outside_circle(
+                            clamp_rect(ri.translate(egui::vec2(0.0_f32, sign * oy * (wi / sum)))),
+                            di,
+                        );
+                        rects[j] = push_outside_circle(
+                            clamp_rect(rj.translate(egui::vec2(0.0_f32, -sign * oy * (wj / sum)))),
+                            dj,
+                        );
+                    }
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    rects
+}
+
+fn axis_legend_columns(inner_w: f32) -> usize {
+    if inner_w >= 500.0_f32 {
+        4
+    } else if inner_w >= 378.0_f32 {
+        3
+    } else if inner_w >= 230.0_f32 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Estimated vertical height of [`paint_axis_code_legend`] for layout budgeting.
+pub(super) fn estimate_axis_code_legend_height(
+    width: f32,
+    axis_count: usize,
+    include_vad: bool,
+) -> f32 {
+    if axis_count == 0 {
+        return 0.0_f32;
+    }
+    let cols = axis_legend_columns((width - 16.0_f32).max(120.0_f32));
+    let rows = axis_count.div_ceil(cols);
+    let vad_h = if include_vad { 20.0_f32 } else { 0.0_f32 };
+    14.0_f32 + rows as f32 * 16.5_f32 + vad_h
+}
+
+/// Clean, compact, non-overlapping axis-code legend placed outside a radar well,
+/// mapping concise spoke codes (`Expl`..`Intg`) and optional `V`/`A`/`D` affect
+/// codes to their full names. Clicking an axis returns its canonical axis ID.
+pub(super) fn paint_axis_code_legend(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    contract: &FeatureContract,
+    selected_axis: Option<&str>,
+    include_vad: bool,
+    p: theme::Palette,
+) -> Option<String> {
+    if contract.outputs.is_empty() {
+        return None;
+    }
+    let mut clicked: Option<String> = None;
+    let accent_ink = p.ink(theme::ACCENT);
+    let avail_w = ui.available_width().max(180.0_f32);
+    let inner_w = (avail_w - 16.0_f32).max(140.0_f32);
+    let cols = axis_legend_columns(inner_w);
+    let rows = contract.outputs.len().div_ceil(cols);
+    let col_gap = 8.0_f32;
+    let col_w = ((inner_w - col_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(84.0_f32);
+    let row_h = 14.5_f32;
+    let base_id = ui.make_persistent_id(id_salt);
+
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(0.8_f32, p.hairline))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 2.0_f32);
+            for row in 0..rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    for col in 0..cols {
+                        let idx = row + col * rows;
+                        let (_, cell_rect) = ui.allocate_space(egui::vec2(col_w, row_h));
+                        if let Some(axis) = contract.outputs.get(idx) {
+                            let code = radar_axis_code(&axis.id);
+                            let full_name = super::title(&axis.id);
+                            let is_sel = selected_axis == Some(axis.id.as_str());
+                            let code_col = if is_sel { accent_ink } else { p.text };
+                            let name_col = if is_sel { accent_ink } else { p.muted };
+                            let mut cell_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(cell_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            cell_ui.set_clip_rect(ui.clip_rect().intersect(cell_rect));
+                            cell_ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            cell_ui.add(
+                                egui::Label::new(design::mono_bold(code, 9.5_f32).color(code_col))
+                                    .selectable(false),
+                            );
+                            cell_ui.add(
+                                egui::Label::new(
+                                    RichText::new(full_name.as_str())
+                                        .size(9.5_f32)
+                                        .color(name_col),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                            let hit = ui
+                                .interact(
+                                    cell_rect,
+                                    base_id.with(("radar-legend-axis", idx)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{code} — {full_name}\n{}", axis.meaning));
+                            if hit.clicked() {
+                                clicked = Some(axis.id.clone());
+                            }
+                        }
+                    }
+                });
+            }
+            if include_vad {
+                ui.add_space(2.0_f32);
+                design::divider_h(ui);
+                ui.add_space(2.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 1.0_f32);
+                    for (i, (code, name, tip)) in [
+                        ("V", "Valence", "Valence — unpleasant (−1) to pleasant (+1)"),
+                        ("A", "Arousal", "Arousal — low activation (−1) to high activation (+1)"),
+                        ("D", "Dominance", "Dominance — low control (−1) to high control (+1)"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        if i > 0 {
+                            ui.label(RichText::new("·").size(9.5_f32).color(p.muted_subtle()));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0_f32;
+                            ui.label(design::mono_bold(*code, 9.5_f32).color(p.text));
+                            ui.label(RichText::new(*name).size(9.5_f32).color(p.muted));
+                        })
+                        .response
+                        .on_hover_text(*tip);
+                    }
+                });
+            }
+        });
+    clicked
 }

@@ -2,11 +2,11 @@
 use super::{
     clickable_card, compact_action_button,
     composer::{paint_team_agreements_section, room_composer},
-    count_label, delivery_card, delta_rev_headline, editorial_card, hairline_divider, heading,
-    humanize_tool_name, live_dock_action_label, micro_source_tag, mono_badge, non_empty,
-    revision_source_description, revision_source_tag, sanitize_diagnostic_text, secondary_link,
-    status_pill, utf8_tail_ellipsis, OverviewDeltaGroup, OverviewDeltasCache, OverviewScopeCache,
-    State, CORAL, TEAL,
+    count_label, delivery_card, delta_rev_headline, drawer_scroll_body, editorial_card,
+    hairline_divider, heading, humanize_tool_name, live_dock_action_label, micro_source_tag,
+    mono_badge, non_empty, revision_source_description, revision_source_tag,
+    sanitize_diagnostic_text, secondary_link, status_pill, utf8_tail_ellipsis,
+    OverviewDeltaGroup, OverviewDeltasCache, OverviewScopeCache, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
@@ -319,71 +319,60 @@ pub(super) fn overview(
     } else {
         None
     };
-    heading(
-        ui,
-        "Ensemble pulse",
-        eyebrow_tone,
-        scope_crumb,
-        &scope.status_title,
-        focus,
-        actions,
-        false,
+    let header_w = ui.available_width().max(80.0_f32);
+    ui.allocate_ui_with_layout(
+        vec2(header_w, 0.0_f32),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(header_w);
+            ui.set_max_width(header_w);
+            heading(
+                ui,
+                "Ensemble pulse",
+                eyebrow_tone,
+                scope_crumb,
+                &scope.status_title,
+                focus,
+                actions,
+                false,
+            );
+
+            // Compact stat strip (pinned with header above the scrollable body so
+            // scrolled-out text descenders never bleed across the Ensemble Pulse header)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                let stats = format!(
+                    "{} · {} · {} · {}",
+                    count_label(scope.scoped_persona_indices.len(), "persona", "personas"),
+                    count_label(scope.open_work_indices.len(), "open work", "open works"),
+                    count_label(scope.scoped_outcomes_count, "outcome", "outcomes"),
+                    count_label(scope.scoped_delivery_indices.len(), "delivery", "deliveries"),
+                );
+                ui.label(RichText::new(stats).size(11.5_f32).color(p.muted));
+            });
+            ui.add_space(4.0_f32);
+            hairline_divider(ui);
+        },
     );
 
-    // Compact stat strip (pinned with header above the scrollable body so
-    // scrolled-out text descenders never bleed across the Ensemble Pulse header)
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-        let stats = format!(
-            "{} · {} · {} · {}",
-            count_label(scope.scoped_persona_indices.len(), "persona", "personas"),
-            count_label(scope.open_work_indices.len(), "open work", "open works"),
-            count_label(scope.scoped_outcomes_count, "outcome", "outcomes"),
-            count_label(scope.scoped_delivery_indices.len(), "delivery", "deliveries"),
+    drawer_scroll_body(ui, "stage-drawer-overview", 0, 28, |ui| {
+        paint_overview_body(
+            ui,
+            view,
+            state,
+            stream,
+            ledger,
+            delta_service,
+            delta_view,
+            &scope,
+            scoped_waiting_or_stopped,
+            dock_action,
+            time,
+            focus,
+            actions,
+            p,
+            dark,
         );
-        ui.label(RichText::new(stats).size(11.5_f32).color(p.muted));
-    });
-    ui.add_space(4.0_f32);
-    hairline_divider(ui);
-
-    let body_h = ui.available_height().max(80.0_f32);
-    ui.scope(|ui| {
-        ui.visuals_mut().clip_rect_margin = 0.0_f32;
-        let clip_r = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-        ui.set_clip_rect(clip_r);
-        egui::ScrollArea::vertical()
-            .id_salt("stage-drawer-overview")
-            .max_height(body_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: 0,
-                        right: 10,
-                        top: 0,
-                        bottom: 24,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width().max(0.0_f32));
-                        paint_overview_body(
-                            ui,
-                            view,
-                            state,
-                            stream,
-                            ledger,
-                            delta_service,
-                            delta_view,
-                            &scope,
-                            scoped_waiting_or_stopped,
-                            dock_action,
-                            time,
-                            focus,
-                            actions,
-                            p,
-                            dark,
-                        );
-                    });
-            });
     });
 }
 
@@ -605,6 +594,7 @@ fn paint_overview_body(
                         ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
                     view.paint_sigil(ui, sigil_rect, &person.id);
                     ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().max(80.0_f32));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
                             ui.label(
@@ -855,12 +845,18 @@ fn paint_overview_body(
     }
 
     // Latest Deliveries
-    if !scope.scoped_delivery_indices.is_empty() {
-        overview_section_with_meta(
-            ui,
-            "Latest deliveries",
-            Some(&format!("{} total", scope.scoped_delivery_indices.len())),
-        );
+    let deliveries_meta = (!scope.scoped_delivery_indices.is_empty())
+        .then(|| format!("{} total", scope.scoped_delivery_indices.len()));
+    overview_section_with_meta(ui, "Latest deliveries", deliveries_meta.as_deref());
+    if scope.scoped_delivery_indices.is_empty() {
+        editorial_card(ui, None, |ui| {
+            ui.label(
+                RichText::new("No deliveries yet.")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+        });
+    } else {
         for &d_idx in scope.scoped_delivery_indices.iter().take(5) {
             if let Some(d) = model.deliveries.get(d_idx) {
                 delivery_card(ui, view, &d.reference, focus, true);
@@ -1324,7 +1320,7 @@ fn paint_overview_latest_deltas(
                             rev_summary_full.clone()
                         };
                         egui::Sides::new()
-                            .height(17.0_f32)
+                            .height(19.0_f32)
                             .spacing(5.0_f32)
                             .shrink_left()
                             .show(
@@ -1362,7 +1358,7 @@ fn paint_overview_latest_deltas(
                             .selectable(false),
                         );
                         egui::Sides::new()
-                            .height(15.0_f32)
+                            .height(18.0_f32)
                             .spacing(5.0_f32)
                             .shrink_left()
                             .show(
@@ -1425,7 +1421,7 @@ fn paint_overview_latest_deltas(
                             rev_summary_full.clone()
                         };
                         egui::Sides::new()
-                            .height(18.0_f32)
+                            .height(19.0_f32)
                             .spacing(6.0_f32)
                             .shrink_left()
                             .show(
@@ -1464,7 +1460,7 @@ fn paint_overview_latest_deltas(
                         // Row 2: real semantic headline + author dot + timestamp (+ source tag only if mixed)
                         let show_author_name = col_w >= 245.0_f32;
                         egui::Sides::new()
-                            .height(16.0_f32)
+                            .height(18.0_f32)
                             .spacing(6.0_f32)
                             .shrink_left()
                             .show(

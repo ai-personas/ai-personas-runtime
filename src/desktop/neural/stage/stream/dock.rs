@@ -9,7 +9,7 @@ use super::super::{
     Action, Actions, Focus, View,
 };
 use super::{
-    actor_display_name, actor_tone,
+    actor_display_name, actor_tone, elide_filename_middle_chars,
     flow_dock::show_mode_flow_and_outputs,
     format_bytes, format_rate, format_tool_activity_chip, frame_unix_secs, is_visual_delta,
     mind_card::{
@@ -18,9 +18,10 @@ use super::{
     },
     paint_persona_filter_chips, phosphor_caret_color,
     prose::{live_tail_one_line, paint_micro_cadence_spark},
-    revision_headline_text, scoped_flow_count, scoped_personas, scoped_revision_count,
-    short_format_badge, theater_pill_btn, CachedLatestChangeEntry, DockMode, DockOutput, DockSize,
-    LatestChangesCache, StreamMonitorState, CORAL,
+    revision_headline_text, sanitize_single_line_preview, scoped_flow_count, scoped_personas,
+    scoped_revision_count, short_format_badge, strip_workspace_prefixes, theater_pill_btn,
+    CachedLatestChangeEntry, DockMode, DockOutput, DockSize, LatestChangesCache,
+    StreamMonitorState, CORAL,
 };
 use crate::desktop::{
     delta::{
@@ -439,9 +440,12 @@ fn show_ticker_bar(
                     {
                         live_tail_one_line(draft, 54)
                     } else if let Some((chip_txt, _)) = format_tool_activity_chip(person, 54) {
-                        chip_txt
+                        strip_workspace_prefixes(&chip_txt, view.root)
                     } else if !person.doing.trim().is_empty() {
-                        clip(person.doing.trim(), 54)
+                        let cleaned = sanitize_single_line_preview(
+                            &strip_workspace_prefixes(person.doing.trim(), view.root),
+                        );
+                        clip(&cleaned, 54)
                     } else {
                         person.state.label().to_owned()
                     };
@@ -524,7 +528,10 @@ fn show_ticker_bar(
                         ui.painter()
                             .circle_filled(dot_r.center(), 2.8_f32, p.ink_on(from_hue, bg));
                         let route_txt = format!("{from_lbl} → {to_lbl}");
-                        let body_txt = format!("· {}", clip(&hh.snippet, 54));
+                        let clean_snip = sanitize_single_line_preview(
+                            &strip_workspace_prefixes(&hh.snippet, view.root),
+                        );
+                        let body_txt = format!("· {}", clip(&clean_snip, 54));
                         let r1 = ui
                             .add(
                                 egui::Label::new(
@@ -610,9 +617,13 @@ fn show_ticker_bar(
                         );
                         presp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     };
-                    let headline = revision_headline_text(rev, delta.as_deref());
+                    let headline = sanitize_single_line_preview(&strip_workspace_prefixes(
+                        &revision_headline_text(rev, delta.as_deref()),
+                        view.root,
+                    ));
                     let badge = rev.rev_badge();
-                    let label_txt = format!("{} {badge} · {}", rev.short_name(), clip(&headline, 54));
+                    let short_name = elide_filename_middle_chars(rev.short_name(), 28);
+                    let label_txt = format!("{short_name} {badge} · {}", clip(&headline, 54));
                     let lbl_resp = ui
                         .add(
                             egui::Label::new(
@@ -945,7 +956,25 @@ fn show_live_dock_body(
                         } else {
                             "Delta Sequence".to_owned()
                         };
-                        let log_lbl = if compact_tabs { "Log" } else { "Raw Log" };
+                        let (raw_log_ev_n, raw_log_err_n) =
+                            super::super::timeline::raw_log_header_stats(view, timeline_state);
+                        let log_lbl = if ultra_tabs {
+                            if raw_log_ev_n > 0 {
+                                format!("Log ({raw_log_ev_n})")
+                            } else {
+                                "Log".to_owned()
+                            }
+                        } else if compact_tabs {
+                            if raw_log_ev_n > 0 {
+                                format!("Log ({raw_log_ev_n})")
+                            } else {
+                                "Log".to_owned()
+                            }
+                        } else if raw_log_ev_n > 0 {
+                            format!("Raw Log ({raw_log_ev_n})")
+                        } else {
+                            "Raw Log".to_owned()
+                        };
 
                         if dock_tab_btn(
                             ui,
@@ -993,9 +1022,13 @@ fn show_live_dock_body(
                         }
                         if dock_tab_btn(
                             ui,
-                            log_lbl,
+                            &log_lbl,
                             state.mode == DockMode::RawLog,
-                            p.muted,
+                            if raw_log_err_n > 0 && state.mode == DockMode::RawLog {
+                                CORAL
+                            } else {
+                                p.muted
+                            },
                             p,
                             dark,
                             bg,
@@ -1025,11 +1058,7 @@ fn show_live_dock_body(
                                         p.ink_on(p.blue, bg),
                                     )
                                 } else if state.mode == DockMode::RawLog {
-                                    let (ev_n, err_n) =
-                                        super::super::timeline::raw_log_header_stats(
-                                            view,
-                                            timeline_state,
-                                        );
+                                    let (ev_n, err_n) = (raw_log_ev_n, raw_log_err_n);
                                     let ev_word = if ev_n == 1 { "event" } else { "events" };
                                     if err_n > 0 {
                                         let err_word = if err_n == 1 { "error" } else { "errors" };
@@ -1819,9 +1848,17 @@ fn paint_latest_change_card(
                         .show(
                             ui,
                             |ui| {
+                                let name_w = ui.available_width().max(40.0_f32);
+                                let fitted_name = theme::elide_filename_to_width(
+                                    ui,
+                                    rev.short_name(),
+                                    name_w,
+                                    |s| design::semibold(s, 12.2_f32).color(p.text),
+                                );
                                 ui.add(
                                     egui::Label::new(
-                                        design::semibold(rev.short_name(), 12.2_f32).color(p.text),
+                                        design::semibold(fitted_name.as_ref(), 12.2_f32)
+                                            .color(p.text),
                                     )
                                     .truncate()
                                     .selectable(false),
@@ -2116,55 +2153,73 @@ fn show_mode_live_and_changes(
                                 520.0_f32,
                             );
                             let card_expanded = in_central_panel && card_h >= 196.0_f32;
-                            let minds_scroll = egui::ScrollArea::horizontal()
+                            let minds_nudge_id = egui::Id::new("stage-live-minds-split-nudge");
+                            let mut minds_area = egui::ScrollArea::horizontal()
                                 .id_salt("stage-live-minds-split-hscroll")
                                 .max_height(pane_scroll_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.horizontal_top(|ui| {
-                                        ui.spacing_mut().item_spacing.x = card_gap;
-                                        for &person in &visible {
-                                            let pred = Rect::from_min_size(
-                                                ui.cursor().min,
-                                                vec2(card_w, card_h),
-                                            );
-                                            let p_rev = if ui.is_rect_visible(pred) {
-                                                latest_scoped_for_persona(view, ledger, &person.id)
-                                            } else {
-                                                None
-                                            };
-                                            let rev_cnt = ledger.persona_revision_count(&person.id);
-                                            let pref =
-                                                state.card_strip_pref.get(&person.id).copied();
-                                            let inter = paint_mind_card_with_delta(
-                                                ui,
-                                                view,
-                                                person,
-                                                state.trace(&person.id),
-                                                p_rev,
-                                                rev_cnt,
-                                                Some(delta_service),
-                                                pref,
-                                                card_w,
-                                                card_h,
-                                                card_expanded,
-                                                time,
-                                                now_unix,
-                                                focus,
-                                                p,
-                                                dark,
-                                            );
-                                            card_interactions.push((person.id.clone(), inter));
-                                        }
-                                    });
-                                });
-                            let can_scroll_minds_right = minds_scroll.content_size.x
-                                > minds_scroll.inner_rect.width() + 2.0_f32
-                                && minds_scroll.state.offset.x + minds_scroll.inner_rect.width()
-                                    < minds_scroll.content_size.x - 2.0_f32;
-                            if can_scroll_minds_right {
-                                paint_right_edge_fade(ui, minds_scroll.inner_rect, bg);
+                                .auto_shrink([false, false]);
+                            if let Some(off) =
+                                ui.ctx().data_mut(|d| d.remove_temp::<f32>(minds_nudge_id))
+                            {
+                                minds_area = minds_area.horizontal_scroll_offset(off);
                             }
+                            let minds_scroll = minds_area.show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = card_gap;
+                                    ui.add_space(2.0_f32);
+                                    for &person in &visible {
+                                        let pred = Rect::from_min_size(
+                                            ui.cursor().min,
+                                            vec2(card_w, card_h),
+                                        );
+                                        let p_rev = if ui.is_rect_visible(pred) {
+                                            latest_scoped_for_persona(view, ledger, &person.id)
+                                        } else {
+                                            None
+                                        };
+                                        let rev_cnt = ledger.persona_revision_count(&person.id);
+                                        let pref =
+                                            state.card_strip_pref.get(&person.id).copied();
+                                        let inter = paint_mind_card_with_delta(
+                                            ui,
+                                            view,
+                                            person,
+                                            state.trace(&person.id),
+                                            p_rev,
+                                            rev_cnt,
+                                            Some(delta_service),
+                                            pref,
+                                            card_w,
+                                            card_h,
+                                            card_expanded,
+                                            time,
+                                            now_unix,
+                                            focus,
+                                            p,
+                                            dark,
+                                        );
+                                        card_interactions.push((person.id.clone(), inter));
+                                    }
+                                    ui.add_space(2.0_f32);
+                                });
+                            });
+                            paint_hscroll_overflow_controls(
+                                ui,
+                                HScrollOverflowSpec {
+                                    viewport: minds_scroll.inner_rect,
+                                    offset_x: minds_scroll.state.offset.x,
+                                    content_w: minds_scroll.content_size.x,
+                                    item_count: visible.len(),
+                                    card_w,
+                                    gap: card_gap,
+                                    edge_pad_x: 2.0_f32,
+                                    nudge_id: minds_nudge_id,
+                                    tone: if any_live { TEAL } else { p.accent },
+                                    bg,
+                                },
+                                p,
+                                dark,
+                            );
                         }
                     },
                 );
@@ -2268,38 +2323,58 @@ fn show_mode_live_and_changes(
                             } else {
                                 244.0_f32.min((right_w - 4.0_f32).max(180.0_f32))
                             };
-                            let scroll_out = egui::ScrollArea::horizontal()
+                            let changes_nudge_id =
+                                egui::Id::new("stage-latest-changes-split-nudge");
+                            let mut changes_area = egui::ScrollArea::horizontal()
                                 .id_salt("stage-latest-changes-split-hscroll")
                                 .max_height(pane_scroll_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.horizontal_top(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                        for card in &latest_cards {
-                                            paint_latest_change_card(
-                                                ui,
-                                                view,
-                                                card,
-                                                delta_service,
-                                                card.is_selected(active_selected_rev),
-                                                card_w,
-                                                card_h,
-                                                now_unix,
-                                                focus,
-                                                output,
-                                                p,
-                                                dark,
-                                            );
-                                        }
-                                    });
-                                });
-                            let can_scroll_right = scroll_out.content_size.x
-                                > scroll_out.inner_rect.width() + 2.0_f32
-                                && scroll_out.state.offset.x + scroll_out.inner_rect.width()
-                                    < scroll_out.content_size.x - 2.0_f32;
-                            if can_scroll_right {
-                                paint_right_edge_fade(ui, scroll_out.inner_rect, bg);
+                                .auto_shrink([false, false]);
+                            if let Some(off) = ui
+                                .ctx()
+                                .data_mut(|d| d.remove_temp::<f32>(changes_nudge_id))
+                            {
+                                changes_area = changes_area.horizontal_scroll_offset(off);
                             }
+                            let scroll_out = changes_area.show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                    ui.add_space(2.0_f32);
+                                    for card in &latest_cards {
+                                        paint_latest_change_card(
+                                            ui,
+                                            view,
+                                            card,
+                                            delta_service,
+                                            card.is_selected(active_selected_rev),
+                                            card_w,
+                                            card_h,
+                                            now_unix,
+                                            focus,
+                                            output,
+                                            p,
+                                            dark,
+                                        );
+                                    }
+                                    ui.add_space(2.0_f32);
+                                });
+                            });
+                            paint_hscroll_overflow_controls(
+                                ui,
+                                HScrollOverflowSpec {
+                                    viewport: scroll_out.inner_rect,
+                                    offset_x: scroll_out.state.offset.x,
+                                    content_w: scroll_out.content_size.x,
+                                    item_count: latest_cards.len(),
+                                    card_w,
+                                    gap: 8.0_f32,
+                                    edge_pad_x: 2.0_f32,
+                                    nudge_id: changes_nudge_id,
+                                    tone: p.amber,
+                                    bg,
+                                },
+                                p,
+                                dark,
+                            );
                         }
                     },
                 );
@@ -2439,80 +2514,106 @@ fn show_mode_live_and_changes(
     let mind_card_w = mind_card_width_for_row(avail_w, visible.len(), card_gap, single_max);
     let delta_card_w = 244.0_f32;
 
-    let unified_scroll = egui::ScrollArea::horizontal()
+    let unified_nudge_id = egui::Id::new("stage-live-unified-nudge");
+    let mut unified_area = egui::ScrollArea::horizontal()
         .id_salt("stage-live-unified-hscroll")
         .max_height(avail_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = card_gap;
-                for &person in &visible {
-                    let pred = Rect::from_min_size(ui.cursor().min, vec2(mind_card_w, card_h));
-                    let p_rev = if ui.is_rect_visible(pred) {
-                        latest_scoped_for_persona(view, ledger, &person.id)
-                    } else {
-                        None
-                    };
-                    let rev_cnt = ledger.persona_revision_count(&person.id);
-                    let pref = state.card_strip_pref.get(&person.id).copied();
-                    let inter = paint_mind_card_with_delta(
-                        ui,
-                        view,
-                        person,
-                        state.trace(&person.id),
-                        p_rev,
-                        rev_cnt,
-                        Some(delta_service),
-                        pref,
-                        mind_card_w,
-                        card_h,
-                        false,
-                        time,
-                        now_unix,
-                        focus,
-                        p,
-                        dark,
-                    );
-                    card_interactions.push((person.id.clone(), inter));
-                }
-
-                if !visible.is_empty() && !latest_cards.is_empty() {
-                    let (sep_r, _) =
-                        ui.allocate_exact_size(vec2(6.0_f32, card_h), Sense::hover());
-                    ui.painter().line_segment(
-                        [
-                            pos2(sep_r.center().x, sep_r.top() + 8.0_f32),
-                            pos2(sep_r.center().x, sep_r.bottom() - 8.0_f32),
-                        ],
-                        Stroke::new(1.0_f32, p.hairline),
-                    );
-                }
-
-                for card in &latest_cards {
-                    paint_latest_change_card(
-                        ui,
-                        view,
-                        card,
-                        delta_service,
-                        card.is_selected(active_selected_rev),
-                        delta_card_w,
-                        card_h,
-                        now_unix,
-                        focus,
-                        output,
-                        p,
-                        dark,
-                    );
-                }
-            });
-        });
-    let can_scroll_right = unified_scroll.content_size.x
-        > unified_scroll.inner_rect.width() + 2.0_f32
-        && unified_scroll.state.offset.x + unified_scroll.inner_rect.width()
-            < unified_scroll.content_size.x - 2.0_f32;
-    if can_scroll_right {
-        paint_right_edge_fade(ui, unified_scroll.inner_rect, bg);
+        .auto_shrink([false, false]);
+    if let Some(off) = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<f32>(unified_nudge_id))
+    {
+        unified_area = unified_area.horizontal_scroll_offset(off);
     }
+    let unified_scroll = unified_area.show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = card_gap;
+            ui.add_space(2.0_f32);
+            for &person in &visible {
+                let pred = Rect::from_min_size(ui.cursor().min, vec2(mind_card_w, card_h));
+                let p_rev = if ui.is_rect_visible(pred) {
+                    latest_scoped_for_persona(view, ledger, &person.id)
+                } else {
+                    None
+                };
+                let rev_cnt = ledger.persona_revision_count(&person.id);
+                let pref = state.card_strip_pref.get(&person.id).copied();
+                let inter = paint_mind_card_with_delta(
+                    ui,
+                    view,
+                    person,
+                    state.trace(&person.id),
+                    p_rev,
+                    rev_cnt,
+                    Some(delta_service),
+                    pref,
+                    mind_card_w,
+                    card_h,
+                    false,
+                    time,
+                    now_unix,
+                    focus,
+                    p,
+                    dark,
+                );
+                card_interactions.push((person.id.clone(), inter));
+            }
+
+            if !visible.is_empty() && !latest_cards.is_empty() {
+                let (sep_r, _) = ui.allocate_exact_size(vec2(6.0_f32, card_h), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(sep_r.center().x, sep_r.top() + 8.0_f32),
+                        pos2(sep_r.center().x, sep_r.bottom() - 8.0_f32),
+                    ],
+                    Stroke::new(1.0_f32, p.hairline),
+                );
+            }
+
+            for card in &latest_cards {
+                paint_latest_change_card(
+                    ui,
+                    view,
+                    card,
+                    delta_service,
+                    card.is_selected(active_selected_rev),
+                    delta_card_w,
+                    card_h,
+                    now_unix,
+                    focus,
+                    output,
+                    p,
+                    dark,
+                );
+            }
+            ui.add_space(2.0_f32);
+        });
+    });
+    let total_cards = visible.len().saturating_add(latest_cards.len());
+    let avg_card_w = if visible.is_empty() {
+        delta_card_w
+    } else if latest_cards.is_empty() {
+        mind_card_w
+    } else {
+        (mind_card_w + delta_card_w) * 0.5_f32
+    };
+    paint_hscroll_overflow_controls(
+        ui,
+        HScrollOverflowSpec {
+            viewport: unified_scroll.inner_rect,
+            offset_x: unified_scroll.state.offset.x,
+            content_w: unified_scroll.content_size.x,
+            item_count: total_cards,
+            card_w: avg_card_w,
+            gap: card_gap,
+            edge_pad_x: 2.0_f32,
+            nudge_id: unified_nudge_id,
+            tone: if any_live { TEAL } else { p.accent },
+            bg,
+        },
+        p,
+        dark,
+    );
 
     for (pid, inter) in card_interactions {
         apply_mind_card_interaction(&pid, inter, view, state, focus, actions, Some(output));
@@ -2522,36 +2623,213 @@ fn show_mode_live_and_changes(
     }
 }
 
-fn paint_right_edge_fade(ui: &Ui, viewport: Rect, bg: Color32) {
-    let fade_w = 20.0_f32.min(viewport.width() * 0.25_f32);
+pub(crate) struct HScrollOverflowSpec {
+    pub viewport: Rect,
+    pub offset_x: f32,
+    pub content_w: f32,
+    pub item_count: usize,
+    pub card_w: f32,
+    pub gap: f32,
+    pub edge_pad_x: f32,
+    pub nudge_id: egui::Id,
+    pub tone: Color32,
+    pub bg: Color32,
+}
+
+/// Paint smooth left/right edge fades and interactive `‹ +N` / `+N more ›` overflow
+/// affordances over a horizontal card `ScrollArea` whenever cards extend beyond the viewport.
+pub(crate) fn paint_hscroll_overflow_controls(
+    ui: &mut Ui,
+    spec: HScrollOverflowSpec,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let viewport = spec.viewport;
+    if viewport.width() < 48.0_f32 || viewport.height() < 24.0_f32 {
+        return;
+    }
+    let max_offset = (spec.content_w - viewport.width()).max(0.0_f32);
+    if max_offset <= 2.0_f32 {
+        return;
+    }
+
+    let stride = (spec.card_w + spec.gap).max(1.0_f32);
+    let can_scroll_left = spec.offset_x > 6.0_f32;
+    let vis_right = spec.offset_x + viewport.width();
+    let hidden_right = (0..spec.item_count)
+        .filter(|&i| {
+            spec.edge_pad_x + (i as f32) * stride + spec.card_w * 0.78_f32 > vis_right
+        })
+        .count();
+    let can_scroll_right = spec.offset_x < max_offset - 6.0_f32 && hidden_right > 0;
+
+    if can_scroll_left {
+        paint_edge_fade(ui, viewport, spec.bg, true);
+        let hidden_left = (0..spec.item_count)
+            .filter(|&i| {
+                spec.edge_pad_x + (i as f32) * stride + spec.card_w * 0.35_f32 < spec.offset_x
+            })
+            .count()
+            .max(1);
+        let label = format!("‹ +{hidden_left}");
+        if paint_overflow_nudge_pill(
+            ui,
+            viewport,
+            true,
+            &label,
+            spec.tone,
+            spec.nudge_id.with("left"),
+            "Scroll left to earlier cards",
+            p,
+            dark,
+        ) {
+            let raw_next = spec.offset_x - stride;
+            let next_off = if raw_next < 28.0_f32 { 0.0_f32 } else { raw_next };
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(spec.nudge_id, next_off));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if can_scroll_right {
+        paint_edge_fade(ui, viewport, spec.bg, false);
+        let label = if viewport.width() < 220.0_f32 {
+            format!("+{hidden_right} ›")
+        } else {
+            format!("+{hidden_right} more ›")
+        };
+        if paint_overflow_nudge_pill(
+            ui,
+            viewport,
+            false,
+            &label,
+            spec.tone,
+            spec.nudge_id.with("right"),
+            "Scroll right to see more cards",
+            p,
+            dark,
+        ) {
+            let raw_next = spec.offset_x + stride;
+            let next_off = if max_offset - raw_next < 36.0_f32 {
+                max_offset
+            } else {
+                raw_next.min(max_offset)
+            };
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(spec.nudge_id, next_off));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn paint_edge_fade(ui: &Ui, viewport: Rect, bg: Color32, is_left: bool) {
+    let fade_w = 24.0_f32.min(viewport.width() * 0.24_f32);
     if fade_w < 6.0_f32 || viewport.height() < 6.0_f32 {
         return;
     }
     // Egui's ScrollArea expands its content clip rect by `clip_rect_margin` (~3pt = 6px),
-    // so scrolled card strokes can poke past `viewport.right()` at 100% alpha. Paint a solid
-    // `bg` cap over the overhang immediately after the fade so the edge terminates cleanly.
+    // so scrolled card strokes can poke past the viewport edge at 100% alpha. Paint a solid
+    // `bg` cap over the overhang immediately outside the fade so the edge terminates cleanly.
     let margin = ui.visuals().clip_rect_margin.max(3.0_f32) + 1.0_f32;
     let solid_bg = Color32::from_rgb(bg.r(), bg.g(), bg.b());
-    let fade_rect = Rect::from_min_max(
-        pos2(viewport.right() - fade_w, viewport.top() - margin),
-        pos2(viewport.right(), viewport.bottom() + margin),
-    );
-    let cap_rect = Rect::from_min_max(
-        pos2(viewport.right(), viewport.top() - margin),
-        pos2(viewport.right() + margin, viewport.bottom() + margin),
-    );
+    let (fade_rect, cap_rect, left_col, right_col) = if is_left {
+        (
+            Rect::from_min_max(
+                pos2(viewport.left(), viewport.top() - margin),
+                pos2(viewport.left() + fade_w, viewport.bottom() + margin),
+            ),
+            Rect::from_min_max(
+                pos2(viewport.left() - margin, viewport.top() - margin),
+                pos2(viewport.left(), viewport.bottom() + margin),
+            ),
+            solid_bg,
+            Color32::TRANSPARENT,
+        )
+    } else {
+        (
+            Rect::from_min_max(
+                pos2(viewport.right() - fade_w, viewport.top() - margin),
+                pos2(viewport.right(), viewport.bottom() + margin),
+            ),
+            Rect::from_min_max(
+                pos2(viewport.right(), viewport.top() - margin),
+                pos2(viewport.right() + margin, viewport.bottom() + margin),
+            ),
+            Color32::TRANSPARENT,
+            solid_bg,
+        )
+    };
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(fade_rect.right_top(), solid_bg);
-    mesh.colored_vertex(fade_rect.right_bottom(), solid_bg);
-    mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade_rect.left_top(), left_col);
+    mesh.colored_vertex(fade_rect.right_top(), right_col);
+    mesh.colored_vertex(fade_rect.right_bottom(), right_col);
+    mesh.colored_vertex(fade_rect.left_bottom(), left_col);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     let extended_clip = Rect::from_min_max(
-        pos2(viewport.left(), viewport.top() - margin),
+        pos2(viewport.left() - margin, viewport.top() - margin),
         pos2(viewport.right() + margin, viewport.bottom() + margin),
     );
     let painter = ui.painter().with_clip_rect(extended_clip);
     painter.add(egui::Shape::mesh(mesh));
     painter.rect_filled(cap_rect, CornerRadius::ZERO, solid_bg);
+}
+
+fn paint_overflow_nudge_pill(
+    ui: &mut Ui,
+    viewport: Rect,
+    is_left: bool,
+    label: &str,
+    tone: Color32,
+    id: egui::Id,
+    tip: &str,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let galley = WidgetText::from(design::mono_bold(label, 9.8_f32)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let gsz = galley.size();
+    let pill_w = (gsz.x + 14.0_f32).ceil();
+    let pill_h = 21.0_f32;
+    let x = if is_left {
+        viewport.left() + 6.0_f32
+    } else {
+        (viewport.right() - pill_w - 6.0_f32).max(viewport.left() + 4.0_f32)
+    };
+    let y = (viewport.center().y - pill_h * 0.5_f32)
+        .clamp(viewport.top() + 4.0_f32, (viewport.bottom() - pill_h - 4.0_f32).max(viewport.top() + 4.0_f32));
+    let rect = Rect::from_min_size(pos2(x, y), vec2(pill_w, pill_h));
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let hovered = resp.hovered();
+    let base_fill = p
+        .panel
+        .lerp_to_gamma(tone, if hovered { if dark { 0.24_f32 } else { 0.16_f32 } } else if dark { 0.14_f32 } else { 0.09_f32 });
+    let ink = p.ink_on(tone, base_fill);
+    let border = if hovered {
+        ink.gamma_multiply(0.75_f32)
+    } else {
+        p.border_for(tone)
+    };
+    let painter = ui.painter().with_clip_rect(viewport.expand(4.0_f32));
+    painter.add(p.shadow().as_shape(rect, CornerRadius::same(10)));
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        base_fill,
+        Stroke::new(if hovered { 1.05_f32 } else { 0.85_f32 }, border),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.center().x - gsz.x * 0.5_f32, rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    resp.clicked()
 }

@@ -24,6 +24,9 @@ const MAX_DISPLAY_LINE_BYTES: usize = 4096;
 const MAX_SYNTAX_CACHE_LINES: usize = 4096;
 const MAX_JOB_CACHE_ROWS: usize = 1024;
 const MAX_SEARCH_MATCHES: usize = 20_000;
+const TAB_WIDTH: usize = 4;
+const CODE_GUTTER_GAP: f32 = 9.0_f32;
+const CODE_RIGHT_MARGIN: f32 = 52.0_f32;
 
 #[derive(Clone, Copy, Debug)]
 struct SearchMatch {
@@ -57,6 +60,7 @@ pub struct CodeView {
     text: Arc<str>,
     lines: Vec<Range<usize>>,
     max_line_cols: usize,
+    longest_line_candidates: Vec<usize>,
     language: String,
     filename: String,
     display_lang: String,
@@ -87,21 +91,23 @@ pub struct CodeView {
     gutter_galleys: HashMap<usize, Arc<egui::Galley>>,
     gutter_galley_order: VecDeque<usize>,
     wrap_dot_galley: Option<Arc<egui::Galley>>,
-    cached_char_w: Option<(u64, f32)>,
-    observed_max_galley_w: Option<(u64, f32)>,
+    cached_font_metrics: Option<(u64, f32, f32)>,
+    measured_max_text_w: Option<((u64, bool), f32)>,
+    observed_max_galley_w: Option<((u64, bool), f32)>,
 }
 
 impl CodeView {
     pub fn new(text: impl Into<Arc<str>>, language: impl Into<String>) -> Self {
         let text: Arc<str> = text.into();
         let language: String = language.into();
-        let (lines, max_line_cols) = index_lines(&text);
+        let (lines, max_line_cols, longest_line_candidates) = index_lines(&text);
         let first_line = lines.first().map(|r| &text[r.clone()]).unwrap_or("");
         let (backend, display_lang) = resolve_backend(&language, "", first_line);
         Self {
             text,
             lines,
             max_line_cols,
+            longest_line_candidates,
             language,
             filename: String::new(),
             display_lang,
@@ -132,7 +138,8 @@ impl CodeView {
             gutter_galleys: HashMap::new(),
             gutter_galley_order: VecDeque::new(),
             wrap_dot_galley: None,
-            cached_char_w: None,
+            cached_font_metrics: None,
+            measured_max_text_w: None,
             observed_max_galley_w: None,
         }
     }
@@ -280,6 +287,11 @@ impl CodeView {
         self.galley_cache.clear();
         self.galley_cache_order.clear();
         self.galley_cache_key = None;
+        self.gutter_galleys.clear();
+        self.gutter_galley_order.clear();
+        self.wrap_dot_galley = None;
+        self.gutter_galley_epoch = None;
+        self.measured_max_text_w = None;
         self.observed_max_galley_w = None;
     }
 
@@ -601,8 +613,21 @@ impl CodeView {
             .get(&line_idx)
             .cloned()
             .unwrap_or(0..0);
+        let match_ctx = RowMatchContext {
+            line_matches: &self.matches[line_matches.clone()],
+            first_match_global_idx: line_matches.start,
+            active_match: self.active_match,
+            p,
+            dark,
+        };
 
+        let mut col = 0_usize;
         let mut emitted_to = r0;
+        let plain_fmt = egui::TextFormat {
+            font_id: font_id.clone(),
+            color: plain_fg,
+            ..Default::default()
+        };
         for span in spans {
             let s0 = span.range.start.max(r0);
             let s1 = span.range.end.min(display_cap);
@@ -614,29 +639,28 @@ impl CodeView {
                     &mut job,
                     full_line,
                     emitted_to..s0,
-                    plain_fg,
-                    false,
-                    &font_id,
-                    &self.matches[line_matches.clone()],
-                    line_matches.start,
-                    self.active_match,
-                    p,
-                    dark,
+                    &mut col,
+                    &plain_fmt,
+                    &match_ctx,
                 );
             }
-            let span_font = if span.bold { &bold_font_id } else { &font_id };
+            let span_fmt = egui::TextFormat {
+                font_id: if span.bold {
+                    bold_font_id.clone()
+                } else {
+                    font_id.clone()
+                },
+                color: span.color,
+                italics: span.italics,
+                ..Default::default()
+            };
             append_segment_with_matches(
                 &mut job,
                 full_line,
                 s0..s1,
-                span.color,
-                span.italics,
-                span_font,
-                &self.matches[line_matches.clone()],
-                line_matches.start,
-                self.active_match,
-                p,
-                dark,
+                &mut col,
+                &span_fmt,
+                &match_ctx,
             );
             emitted_to = s1;
         }
@@ -646,14 +670,9 @@ impl CodeView {
                 &mut job,
                 full_line,
                 emitted_to..display_cap,
-                plain_fg,
-                false,
-                &font_id,
-                &self.matches[line_matches.clone()],
-                line_matches.start,
-                self.active_match,
-                p,
-                dark,
+                &mut col,
+                &plain_fmt,
+                &match_ctx,
             );
         }
 
@@ -674,11 +693,15 @@ impl CodeView {
     }
 
     fn render_code_body(&mut self, ui: &mut Ui, p: theme::Palette, dark: bool) {
-        const CODE_RIGHT_MARGIN: f32 = 36.0_f32;
         let mono_font = FontId::monospace(theme::MONO_TEXT);
         let galley_epoch = theme::galley_epoch(ui.ctx());
-        let char_w = match self.cached_char_w {
-            Some((ep, w)) if ep == galley_epoch => w,
+        let max_line = self
+            .start_line
+            .saturating_add(self.lines.len().saturating_sub(1))
+            .max(1);
+        let digits = (max_line.checked_ilog10().unwrap_or(0) as usize + 1).max(2);
+        let (char_w, max_line_num_w) = match self.cached_font_metrics {
+            Some((ep, w, num_w)) if ep == galley_epoch => (w, num_w),
             _ => {
                 const SAMPLE: &str = "0000000000000000";
                 let reg_w = ui
@@ -695,8 +718,14 @@ impl CodeView {
                     .x
                     / (SAMPLE.len() as f32);
                 let w = reg_w.max(bold_w).max(7.5_f32);
-                self.cached_char_w = Some((galley_epoch, w));
-                w
+                let max_num_galley = ui.painter().layout_no_wrap(
+                    "8".repeat(digits),
+                    mono_font.clone(),
+                    Color32::PLACEHOLDER,
+                );
+                let num_w = galley_text_width(&max_num_galley);
+                self.cached_font_metrics = Some((galley_epoch, w, num_w));
+                (w, num_w)
             }
         };
         let row_h = (ui
@@ -706,13 +735,9 @@ impl CodeView {
             .round();
         let viewport_w = ui.available_width().max(1.0_f32);
         let avail_w = viewport_w.max(120.0_f32);
-
-        let max_line = self
-            .start_line
-            .saturating_add(self.lines.len().saturating_sub(1))
-            .max(1);
-        let digits = (max_line.checked_ilog10().unwrap_or(0) as usize + 1).max(2);
-        let gutter_w = ((digits as f32) * char_w + 18.0_f32).max(40.0_f32);
+        let gutter_w = (max_line_num_w.max((digits as f32) * char_w) + 18.0_f32)
+            .ceil()
+            .max(40.0_f32);
 
         let wrap_cols = if self.wrap {
             let cols = ((avail_w - gutter_w - 22.0_f32) / char_w)
@@ -749,10 +774,44 @@ impl CodeView {
             self.lines.len().max(1)
         };
 
+        let ctx = ui.ctx().clone();
+        let style = ui.style().clone();
+        let width_epoch_key = (galley_epoch, dark);
+
+        let measured_text_w = if self.wrap {
+            0.0_f32
+        } else {
+            match self.measured_max_text_w {
+                Some((k, w)) if k == width_epoch_key => w,
+                _ => {
+                    let candidates = self.longest_line_candidates.clone();
+                    let mut max_w = 0.0_f32;
+                    for line_idx in candidates {
+                        if line_idx >= self.lines.len() {
+                            continue;
+                        }
+                        self.ensure_lines_highlighted(
+                            &ctx,
+                            &style,
+                            p,
+                            dark,
+                            line_idx..(line_idx + 1),
+                        );
+                        let len = self.lines[line_idx].len();
+                        let job = self.build_row_job(line_idx, 0..len, p, dark);
+                        let shaped = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                        max_w = max_w.max(galley_text_width(&shaped));
+                    }
+                    self.measured_max_text_w = Some((width_epoch_key, max_w));
+                    max_w
+                }
+            }
+        };
+
         let observed_w = match self.observed_max_galley_w {
-            Some((ep, w)) if ep == galley_epoch => w,
+            Some((k, w)) if k == width_epoch_key => w,
             _ => {
-                self.observed_max_galley_w = Some((galley_epoch, 0.0_f32));
+                self.observed_max_galley_w = Some((width_epoch_key, 0.0_f32));
                 0.0_f32
             }
         };
@@ -761,9 +820,11 @@ impl CodeView {
         } else {
             let est_cols = self
                 .max_line_cols
-                .min(MAX_DISPLAY_LINE_BYTES * 2 + 64) as f32;
-            let est_w = gutter_w + 9.0_f32 + est_cols * char_w + CODE_RIGHT_MARGIN;
-            est_w.max(observed_w).max(viewport_w)
+                .min(MAX_DISPLAY_LINE_BYTES * TAB_WIDTH + 64) as f32;
+            let est_w =
+                gutter_w + CODE_GUTTER_GAP + (est_cols * char_w).ceil() + CODE_RIGHT_MARGIN;
+            let measured_w = gutter_w + CODE_GUTTER_GAP + measured_text_w + CODE_RIGHT_MARGIN;
+            est_w.max(measured_w).max(observed_w).max(viewport_w)
         };
         let has_h_overflow = !self.wrap && content_w > viewport_w + 1.0_f32;
 
@@ -804,8 +865,6 @@ impl CodeView {
         let focus_bg = p
             .accent
             .gamma_multiply(if dark { 0.11_f32 } else { 0.08_f32 });
-        let ctx = ui.ctx().clone();
-        let style = ui.style().clone();
 
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0_f32;
@@ -922,7 +981,10 @@ impl CodeView {
                     let actual_row_w = if self.wrap {
                         content_w
                     } else {
-                        let w = gutter_w + 9.0_f32 + galley.size().x + CODE_RIGHT_MARGIN;
+                        let w = gutter_w
+                            + CODE_GUTTER_GAP
+                            + galley_text_width(&galley)
+                            + CODE_RIGHT_MARGIN;
                         if let Some((_, obs)) = &mut self.observed_max_galley_w {
                             if w > *obs {
                                 *obs = w;
@@ -989,7 +1051,7 @@ impl CodeView {
                                 .min;
                             ui.painter().galley(num_pos, num_galley, num_color);
 
-                            ui.add_space(9.0_f32);
+                            ui.add_space(CODE_GUTTER_GAP);
                             ui.add(
                                 egui::Label::new(galley)
                                     .wrap_mode(egui::TextWrapMode::Extend)
@@ -1455,9 +1517,38 @@ fn is_pure_source_file(ext: &str, filename: &str) -> bool {
     )
 }
 
-fn index_lines(text: &str) -> (Vec<Range<usize>>, usize) {
+fn push_top_candidate(top: &mut Vec<(usize, usize)>, line_idx: usize, score: usize, cap: usize) {
+    if score == 0 {
+        return;
+    }
+    if top.len() < cap {
+        top.push((score, line_idx));
+        return;
+    }
+    if let Some((min_pos, &(min_score, _))) =
+        top.iter().enumerate().min_by_key(|&(_, &(s, _))| s)
+    {
+        if score > min_score {
+            top[min_pos] = (score, line_idx);
+        }
+    }
+}
+
+fn index_lines(text: &str) -> (Vec<Range<usize>>, usize, Vec<usize>) {
     let mut lines = Vec::new();
     let mut max_cols = 0_usize;
+    let mut top_by_cols: Vec<(usize, usize)> = Vec::with_capacity(4);
+    let mut top_by_wide: Vec<(usize, usize)> = Vec::with_capacity(2);
+    let mut top_by_bytes: Vec<(usize, usize)> = Vec::with_capacity(2);
+
+    let mut record = |line_idx: usize, line: &str| {
+        let (cols, wide_cols, byte_score) = line_width_scores(line);
+        max_cols = max_cols.max(cols);
+        push_top_candidate(&mut top_by_cols, line_idx, cols, 4);
+        push_top_candidate(&mut top_by_wide, line_idx, wide_cols, 2);
+        push_top_candidate(&mut top_by_bytes, line_idx, byte_score, 2);
+    };
+
     let bytes = text.as_bytes();
     let mut start = 0_usize;
     for (i, &b) in bytes.iter().enumerate() {
@@ -1467,7 +1558,8 @@ fn index_lines(text: &str) -> (Vec<Range<usize>>, usize) {
             } else {
                 i
             };
-            max_cols = max_cols.max(line_display_cols(&text[start..end]));
+            let idx = lines.len();
+            record(idx, &text[start..end]);
             lines.push(start..end);
             start = i + 1;
         }
@@ -1478,37 +1570,103 @@ fn index_lines(text: &str) -> (Vec<Range<usize>>, usize) {
         } else {
             text.len()
         };
-        max_cols = max_cols.max(line_display_cols(&text[start..end]));
+        let idx = lines.len();
+        record(idx, &text[start..end]);
         lines.push(start..end);
     }
-    (lines, max_cols)
+
+    let mut candidates = Vec::with_capacity(8);
+    for (_, idx) in top_by_cols
+        .into_iter()
+        .chain(top_by_wide)
+        .chain(top_by_bytes)
+    {
+        if !candidates.contains(&idx) {
+            candidates.push(idx);
+        }
+    }
+    (lines, max_cols, candidates)
+}
+
+fn is_wide_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
 }
 
 fn char_display_cols(ch: char) -> usize {
     if ch == '\t' {
-        4
+        TAB_WIDTH
     } else if ch.is_ascii() {
         1
-    } else {
+    } else if is_wide_char(ch) {
         2
+    } else {
+        1
     }
 }
 
-fn line_display_cols(line: &str) -> usize {
+fn char_advance_cols(ch: char, col: usize) -> usize {
+    if ch == '\t' {
+        TAB_WIDTH - (col % TAB_WIDTH)
+    } else {
+        char_display_cols(ch)
+    }
+}
+
+fn line_width_scores(line: &str) -> (usize, usize, usize) {
     let clipped_end = if line.len() > MAX_DISPLAY_LINE_BYTES {
         clamp_char_boundary(line, MAX_DISPLAY_LINE_BYTES)
     } else {
         line.len()
     };
     let mut cols = 0_usize;
+    let mut wide_cols = 0_usize;
     for ch in line[..clipped_end].chars() {
-        cols += char_display_cols(ch);
+        let step = char_advance_cols(ch, cols);
+        cols += step;
+        wide_cols += if ch == '\t' {
+            step
+        } else if ch.is_ascii() {
+            1
+        } else if is_wide_char(ch) {
+            3
+        } else {
+            2
+        };
     }
+    let mut byte_score = clipped_end;
     if clipped_end < line.len() {
         // Reserve width for the clipped-line notice appended in `build_row_job`.
         cols += 46;
+        wide_cols += 48;
+        byte_score += 48;
     }
-    cols
+    (cols, wide_cols, byte_score)
+}
+
+fn galley_text_width(galley: &egui::Galley) -> f32 {
+    let mut w = galley.size().x.max(0.0_f32);
+    if galley.rect.max.x.is_finite() {
+        w = w.max(galley.rect.max.x);
+    }
+    if galley.mesh_bounds.max.x.is_finite() {
+        w = w.max(galley.mesh_bounds.max.x);
+    }
+    w.ceil()
 }
 
 fn split_wrapped_line(line: &str, max_cols: usize) -> Vec<Range<usize>> {
@@ -1520,7 +1678,7 @@ fn split_wrapped_line(line: &str, max_cols: usize) -> Vec<Range<usize>> {
     let mut last_space_cols = 0_usize;
 
     for (byte_idx, ch) in line.char_indices() {
-        let w = char_display_cols(ch);
+        let w = char_advance_cols(ch, cols);
         if cols + w > limit && byte_idx > seg_start {
             let split_at = match last_space_after {
                 Some(sp) if sp > seg_start && cols.saturating_sub(last_space_cols) <= 14 => sp,
@@ -1528,14 +1686,14 @@ fn split_wrapped_line(line: &str, max_cols: usize) -> Vec<Range<usize>> {
             };
             out.push(seg_start..split_at);
             seg_start = split_at;
-            cols = line[seg_start..byte_idx]
-                .chars()
-                .map(char_display_cols)
-                .sum();
+            cols = 0;
+            for c in line[seg_start..byte_idx].chars() {
+                cols += char_advance_cols(c, cols);
+            }
             last_space_after = None;
             last_space_cols = 0;
         }
-        cols += w;
+        cols += char_advance_cols(ch, cols);
         if ch.is_ascii_whitespace() {
             last_space_after = Some(byte_idx + ch.len_utf8());
             last_space_cols = cols;
@@ -1547,36 +1705,61 @@ fn split_wrapped_line(line: &str, max_cols: usize) -> Vec<Range<usize>> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_segment_with_matches(
-    job: &mut egui::text::LayoutJob,
-    line: &str,
-    seg: Range<usize>,
-    color: Color32,
-    italics: bool,
-    font_id: &FontId,
-    line_matches: &[SearchMatch],
+struct RowMatchContext<'a> {
+    line_matches: &'a [SearchMatch],
     first_match_global_idx: usize,
     active_match: usize,
     p: theme::Palette,
     dark: bool,
+}
+
+fn append_tab_expanded(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    col: &mut usize,
+    format: egui::TextFormat,
+) {
+    if !text.contains('\t') {
+        for ch in text.chars() {
+            *col += char_display_cols(ch);
+        }
+        job.append(text, 0.0_f32, format);
+        return;
+    }
+    let mut buf = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = TAB_WIDTH - (*col % TAB_WIDTH);
+            for _ in 0..spaces {
+                buf.push(' ');
+            }
+            *col += spaces;
+        } else {
+            buf.push(ch);
+            *col += char_display_cols(ch);
+        }
+    }
+    job.append(&buf, 0.0_f32, format);
+}
+
+fn append_segment_with_matches(
+    job: &mut egui::text::LayoutJob,
+    line: &str,
+    seg: Range<usize>,
+    col: &mut usize,
+    base_fmt: &egui::TextFormat,
+    ctx: &RowMatchContext<'_>,
 ) {
     if seg.start >= seg.end {
         return;
     }
-    let make_plain = || egui::TextFormat {
-        font_id: font_id.clone(),
-        color,
-        italics,
-        ..Default::default()
-    };
-    if line_matches.is_empty() {
-        job.append(&line[seg], 0.0_f32, make_plain());
+    if ctx.line_matches.is_empty() {
+        append_tab_expanded(job, &line[seg], col, base_fmt.clone());
         return;
     }
 
     let mut cur = seg.start;
-    for (local_i, m) in line_matches.iter().enumerate() {
+    for (local_i, m) in ctx.line_matches.iter().enumerate() {
         if m.end <= cur {
             continue;
         }
@@ -1586,27 +1769,20 @@ fn append_segment_with_matches(
         let ov_start = m.start.max(cur);
         let ov_end = m.end.min(seg.end);
         if ov_start > cur {
-            job.append(&line[cur..ov_start], 0.0_f32, make_plain());
+            append_tab_expanded(job, &line[cur..ov_start], col, base_fmt.clone());
         }
-        let global_idx = first_match_global_idx + local_i;
-        let is_active = global_idx == active_match;
-        let (bg, fg) = find_highlight_colors(p, dark, is_active);
-        job.append(
-            &line[ov_start..ov_end],
-            0.0_f32,
-            egui::TextFormat {
-                font_id: font_id.clone(),
-                color: fg,
-                italics,
-                background: bg,
-                expand_bg: if is_active { 1.5_f32 } else { 1.25_f32 },
-                ..Default::default()
-            },
-        );
+        let global_idx = ctx.first_match_global_idx + local_i;
+        let is_active = global_idx == ctx.active_match;
+        let (bg, fg) = find_highlight_colors(ctx.p, ctx.dark, is_active);
+        let mut match_fmt = base_fmt.clone();
+        match_fmt.color = fg;
+        match_fmt.background = bg;
+        match_fmt.expand_bg = if is_active { 1.5_f32 } else { 1.25_f32 };
+        append_tab_expanded(job, &line[ov_start..ov_end], col, match_fmt);
         cur = ov_end;
     }
     if cur < seg.end {
-        job.append(&line[cur..seg.end], 0.0_f32, make_plain());
+        append_tab_expanded(job, &line[cur..seg.end], col, base_fmt.clone());
     }
 }
 

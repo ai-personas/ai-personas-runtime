@@ -820,6 +820,7 @@ pub struct TrackerController {
     seen_codex_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
     seen_colab_routes: BTreeSet<store::ColabRouteInfo>,
     seen_colab_account_hashes: BTreeSet<String>,
+    seen_colab_calls: bool,
     dirty_rollup: bool,
     rollup_gen: u64,
     rollup_gen_applied: u64,
@@ -948,6 +949,7 @@ impl TrackerController {
             seen_codex_routes: BTreeSet::new(),
             seen_colab_routes: BTreeSet::new(),
             seen_colab_account_hashes: BTreeSet::new(),
+            seen_colab_calls: false,
             dirty_rollup: true,
             rollup_gen: 0,
             rollup_gen_applied: 0,
@@ -1056,7 +1058,8 @@ impl TrackerController {
     }
 
     pub fn has_colab_workspace(&self) -> bool {
-        !self.seen_colab_routes.is_empty()
+        self.seen_colab_calls
+            || !self.seen_colab_routes.is_empty()
             || !self.seen_colab_account_hashes.is_empty()
             || self.workspaces.iter().any(|w| w.is_colab_cli_configured)
     }
@@ -1080,13 +1083,18 @@ impl TrackerController {
         for c in &ws.calls {
             let is_colab = c.transport_profile.to_ascii_lowercase().contains("colab")
                 || c.provider_label.to_ascii_lowercase().contains("colab");
-            if is_colab
-                && !c.account_sha256.is_empty()
-                && self
-                    .seen_colab_account_hashes
-                    .insert(c.account_sha256.clone())
-            {
-                discovered = true;
+            if is_colab {
+                if !self.seen_colab_calls {
+                    self.seen_colab_calls = true;
+                    discovered = true;
+                }
+                if !c.account_sha256.is_empty()
+                    && self
+                        .seen_colab_account_hashes
+                        .insert(c.account_sha256.clone())
+                {
+                    discovered = true;
+                }
             }
         }
         discovered
@@ -1348,6 +1356,57 @@ impl TrackerController {
                             for h in &snap.account_hashes {
                                 if !h.is_empty() && !hashes.contains(h) {
                                     hashes.push(h.clone());
+                                }
+                            }
+                            for ws in &self.workspaces {
+                                if let Some(h) = ws
+                                    .colab_account_sha256
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !hashes.iter().any(|x| x == h) {
+                                        hashes.push(h.to_owned());
+                                    }
+                                }
+                            }
+                            if snap
+                                .email
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                            {
+                                let prev_email = self
+                                    .colab_live
+                                    .as_ref()
+                                    .filter(|prev| prev.connected)
+                                    .and_then(|prev| prev.email.clone())
+                                    .or_else(|| {
+                                        self.plan_store
+                                            .latest_for_account("", "google_colab")
+                                            .and_then(|s| s.account_identity.clone())
+                                    })
+                                    .or_else(|| {
+                                        hashes.iter().find_map(|h| {
+                                            self.plan_store
+                                                .latest_for_account(h, "google_colab")
+                                                .and_then(|s| s.account_identity.clone())
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        self.plan_store
+                                            .latest
+                                            .values()
+                                            .filter(|s| {
+                                                s.provider_kind == "google_colab"
+                                                    && s.account_identity
+                                                        .as_deref()
+                                                        .is_some_and(|id| !id.trim().is_empty())
+                                            })
+                                            .max_by_key(|s| s.retrieved_unix)
+                                            .and_then(|s| s.account_identity.clone())
+                                    });
+                                if prev_email.is_some() {
+                                    snap.email = prev_email;
                                 }
                             }
                             if snap.balance_compute_units.is_none() {
@@ -1636,7 +1695,10 @@ impl TrackerController {
 }
 
 fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
-    let active_alert = r.quota_alerts.iter().find(|a| a.active_now);
+    let active_alert = r
+        .quota_alerts
+        .iter()
+        .find(|a| a.active_now && !a.is_colab_disconnect && a.http_status != 502);
     let show_openrouter_free = matches!(r.scope, TrackerScope::Global)
         || r.accounts
             .iter()

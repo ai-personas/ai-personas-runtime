@@ -1307,17 +1307,18 @@ fn has_nonempty_remaining(body: &Value) -> bool {
     })
 }
 
+const APPRAISAL_STATIC_FIRST_KEYS: &[&str] = &[
+    "work",
+    "identity",
+    "your_baseline_character",
+    "your_model_sensitivities",
+    "your_signed_model_weights",
+];
+
 /// Deterministic wire ordering for the user appraisal payload: place stable
 /// work/persona fields FIRST for prompt-cache prefix reuse and volatile
 /// per-turn observations and timestamps LAST.
 fn payload_order(payload: &Value) -> Result<Vec<String>> {
-    const FIRST: &[&str] = &[
-        "work",
-        "identity",
-        "your_baseline_character",
-        "your_model_sensitivities",
-        "your_signed_model_weights",
-    ];
     const LAST: &[&str] = &[
         "user_conversation",
         "earlier_operator_messages",
@@ -1334,7 +1335,7 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
         .as_object()
         .ok_or_else(|| failure("appraisal payload is not a JSON object"))?;
     let mut order = Vec::with_capacity(fields.len());
-    for &name in FIRST {
+    for &name in APPRAISAL_STATIC_FIRST_KEYS {
         if fields.contains_key(name) {
             order.push(name.to_owned());
         }
@@ -1342,7 +1343,7 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
     let middle: BTreeSet<&str> = fields
         .keys()
         .map(String::as_str)
-        .filter(|name| !FIRST.contains(name) && !LAST.contains(name))
+        .filter(|name| !APPRAISAL_STATIC_FIRST_KEYS.contains(name) && !LAST.contains(name))
         .collect();
     for name in middle {
         order.push(name.to_owned());
@@ -1355,12 +1356,38 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
     Ok(order)
 }
 
-fn render_payload(payload: &Value, order: &[String]) -> Result<String> {
+fn render_payload_with_split(payload: &Value, order: &[String]) -> Result<(String, Option<usize>)> {
     let fields = payload
         .as_object()
         .ok_or_else(|| failure("appraisal payload is not a JSON object"))?;
-    let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
-    super::serialize_ordered_json(fields, &order_refs, true)
+    let mut remaining: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
+    let mut out = String::with_capacity(2048);
+    out.push('{');
+    let mut split_offset: Option<usize> = None;
+    for (idx, name) in order.iter().enumerate() {
+        if !remaining.remove(name.as_str()) {
+            return Err(failure(
+                "appraisal payload order has an unknown or duplicate field",
+            ));
+        }
+        if idx > 0 {
+            out.push(',');
+        }
+        if split_offset.is_none() && !APPRAISAL_STATIC_FIRST_KEYS.contains(&name.as_str()) {
+            split_offset = Some(out.len());
+        }
+        let val = fields
+            .get(name.as_str())
+            .ok_or_else(|| failure("appraisal payload order references missing field"))?;
+        out.push_str(&serde_json::to_string(name)?);
+        out.push(':');
+        out.push_str(&serde_json::to_string(val)?);
+    }
+    if !remaining.is_empty() {
+        return Err(failure("appraisal payload order omits fields"));
+    }
+    out.push('}');
+    Ok((out, split_offset))
 }
 
 struct PreparedAppraisal {
@@ -1370,6 +1397,7 @@ struct PreparedAppraisal {
     fallback_settings: Option<provider::DirectSettings>,
     prompt: String,
     reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
     persona_rev: i64,
     part_rev: i64,
     work_handle: String,
@@ -1396,7 +1424,7 @@ impl PreparedAppraisal {
         provider::ProviderRequest {
             prompt: self.prompt.clone(),
             reusable_prefix_bytes: self.reusable_prefix_bytes,
-            stable_user_prefix_bytes: None,
+            stable_user_prefix_bytes: self.stable_user_prefix_bytes,
             input_history: None,
             images: vec![],
             output_schema,
@@ -2034,7 +2062,16 @@ fn prepare(
             serde_json::to_string(&definitions)?
         );
         let data_order = payload_order(&payload)?;
-        let prompt = format!("{prefix}{}", render_payload(&payload, &data_order)?);
+        let (rendered_payload, data_volatile_split) =
+            render_payload_with_split(&payload, &data_order)?;
+        let prompt = format!("{prefix}{rendered_payload}");
+        let stable_user_prefix_bytes = data_volatile_split.and_then(|rel| {
+            let split = prefix.len().checked_add(rel)?;
+            (split > prefix.len() + 256
+                && split < prompt.len()
+                && prompt.is_char_boundary(split))
+            .then_some(split)
+        });
         let (settings, fallback_settings) = if force_base_effort
             || prior == PriorAttempt::RetryWithBaseEffort
             || downgraded.effort == persona.provider.effort
@@ -2073,6 +2110,7 @@ fn prepare(
             fallback_settings,
             prompt,
             reusable_prefix_bytes: Some(prefix.len()),
+            stable_user_prefix_bytes,
             persona_rev: p_rec.reference.revision,
             part_rev: part_rec.reference.revision,
             work_handle: work_rec.reference.handle(),
@@ -2164,18 +2202,15 @@ fn cleanup_probe_invocation(
     if let Err(first_err) = run(store) {
         let retry_res = Store::open(root).and_then(|mut fresh| run(&mut fresh));
         if let Err(retry_err) = retry_res {
-            eprintln!(
-                "{}",
-                json!({
-                    "event": "pre_decision_appraisal_cleanup_failed",
-                    "actor": actor,
-                    "work": work_id,
-                    "invocation": call_id,
-                    "phase": phase,
-                    "first_error": first_err.to_string(),
-                    "retry_error": retry_err.to_string(),
-                })
-            );
+            runner::emit_runner_jsonl(json!({
+                "event": "pre_decision_appraisal_cleanup_failed",
+                "actor": actor,
+                "work": work_id,
+                "invocation": call_id,
+                "phase": phase,
+                "first_error": runner::sanitize_user_facing_error(&first_err.to_string()),
+                "retry_error": runner::sanitize_user_facing_error(&retry_err.to_string()),
+            }));
             return Err(failure(format!(
                 "failed to clean up pre-decision appraisal {call_id} ({phase}): {first_err}; retry failed: {retry_err}"
             )));
@@ -2229,16 +2264,13 @@ pub(super) async fn maybe_appraise(
                     "invoke_failed",
                 )?;
                 if is_local_llm && is_local_llm_permission_denied(&err) {
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "event": "pre_decision_appraisal_permission_denied",
-                            "actor": actor,
-                            "work": work_id,
-                            "invocation": prepared.call_id,
-                            "reason": err.to_string(),
-                        })
-                    );
+                    runner::emit_runner_jsonl(json!({
+                        "event": "pre_decision_appraisal_permission_denied",
+                        "actor": actor,
+                        "work": work_id,
+                        "invocation": prepared.call_id,
+                        "reason": runner::sanitize_user_facing_error(&err.to_string()),
+                    }));
                     return Err(err);
                 }
                 let Some(fallback_settings) = prepared
@@ -2249,18 +2281,16 @@ pub(super) async fn maybe_appraise(
                     return Err(err);
                 };
                 force_base_effort = true;
-                eprintln!(
-                    "{}",
-                    json!({
-                        "event": "pre_decision_appraisal_effort_fallback",
-                        "actor": actor,
-                        "work": work_id,
-                        "failed_invocation": prepared.call_id,
-                        "from_effort": prepared.settings.effort,
-                        "to_effort": fallback_settings.effort,
-                        "reason": err.to_string(),
-                    })
-                );
+                runner::emit_runner_jsonl(json!({
+                    "event": "pre_decision_appraisal_effort_fallback",
+                    "actor": actor,
+                    "work": work_id,
+                    "invocation": prepared.call_id,
+                    "failed_invocation": prepared.call_id,
+                    "from_effort": prepared.settings.effort,
+                    "to_effort": fallback_settings.effort,
+                    "reason": runner::sanitize_user_facing_error(&err.to_string()),
+                }));
                 let retry_call_id = id("appr")?;
                 store.transaction(|db| {
                     let admission_paused: bool = db.query_row(
@@ -2439,17 +2469,14 @@ pub(super) async fn maybe_appraise(
                         }),
                         Some(&prepared.call_id),
                     )?;
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "event": "pre_decision_appraisal_applied",
-                            "actor": actor,
-                            "work": work_id,
-                            "invocation": prepared.call_id,
-                            "features": appraisal.features.keys().collect::<Vec<_>>(),
-                            "evaluation": eval_ref,
-                        })
-                    );
+                    runner::emit_runner_jsonl(json!({
+                        "event": "pre_decision_appraisal_applied",
+                        "actor": actor,
+                        "work": work_id,
+                        "invocation": prepared.call_id,
+                        "features": appraisal.features.keys().collect::<Vec<_>>(),
+                        "evaluation": eval_ref,
+                    }));
                     Ok(false)
                 }
             }

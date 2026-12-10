@@ -58,6 +58,12 @@ struct DiffRenderCache {
     gutter_order: VecDeque<usize>,
     /// Pre-shaped placeholder-colored glyphs for `["+", "−", "\\", "·"]`.
     sign_galleys: [Option<Arc<egui::Galley>>; 4],
+    /// Measured widest laid-out unified-mode line text in logical pixels.
+    observed_max_text_w: f32,
+    /// Measured widest laid-out split-mode line text in logical pixels.
+    observed_split_text_w: f32,
+    /// Measured inner code column width of a split half (accounting for scrollbars).
+    observed_split_half_text_w: f32,
 }
 
 impl DiffRenderCache {
@@ -98,6 +104,9 @@ impl DiffRenderCache {
             self.gutter_galleys.clear();
             self.gutter_order.clear();
             self.sign_galleys = [None, None, None, None];
+            self.observed_max_text_w = 0.0_f32;
+            self.observed_split_text_w = 0.0_f32;
+            self.observed_split_half_text_w = 0.0_f32;
             self.gutter_epoch = Some(galley_epoch);
         }
         (char_w, glyph_h)
@@ -201,6 +210,9 @@ pub struct DiffView {
     show_toolbar: bool,
     truncated: bool,
     id_salt: String,
+    max_display_cells: usize,
+    max_code_cells: usize,
+    split_scroll_x: f32,
     render_cache: DiffRenderCache,
     preview_hunk_cache_key: Option<(bool, bool, usize)>,
     preview_hunk_cache: HashMap<(usize, usize), Vec<DisplayRow>>,
@@ -215,6 +227,7 @@ impl DiffView {
             .collect();
         let default_wrap = !file_formats.is_empty() && file_formats.iter().all(|f| f.is_prose);
         let inline_changes = compute_all_inline_changes(&parsed);
+        let (max_display_cells, max_code_cells) = compute_max_display_cells(&parsed);
         let mut view = Self {
             source: source.into(),
             parsed,
@@ -240,6 +253,9 @@ impl DiffView {
             show_toolbar: true,
             truncated: false,
             id_salt: "diff-view".to_owned(),
+            max_display_cells,
+            max_code_cells,
+            split_scroll_x: 0.0_f32,
             render_cache: DiffRenderCache::default(),
             preview_hunk_cache_key: None,
             preview_hunk_cache: HashMap::new(),
@@ -383,6 +399,9 @@ impl DiffView {
     pub fn set_split(&mut self, split: bool) {
         if self.split != split {
             self.split = split;
+            if !split {
+                self.split_scroll_x = 0.0_f32;
+            }
             let cols = self.built_wrap_cols;
             self.rebuild_display_rows(split, cols);
             self.recompute_matches();
@@ -396,6 +415,9 @@ impl DiffView {
     pub fn set_wrap(&mut self, wrap: bool) {
         if self.wrap != wrap {
             self.wrap = wrap;
+            if wrap {
+                self.split_scroll_x = 0.0_f32;
+            }
             let split = self.built_split;
             let cols = if wrap { self.built_wrap_cols } else { 0 };
             self.rebuild_display_rows(split, cols);
@@ -897,6 +919,9 @@ impl DiffView {
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&file.display_path);
+            let fitted_name = theme::elide_filename_to_width(ui, short_name, 180.0_f32, |s| {
+                RichText::new(s).font(font.clone())
+            });
             let mut job = egui::text::LayoutJob::default();
             if file.status != DiffFileStatus::Modified {
                 let st_col = status_color(file.status, p);
@@ -911,7 +936,7 @@ impl DiffView {
                 );
             }
             job.append(
-                short_name,
+                fitted_name.as_ref(),
                 0.0_f32,
                 egui::TextFormat {
                     font_id: font.clone(),
@@ -1548,8 +1573,13 @@ impl DiffView {
         let avail_w = ui.available_width().max(180.0_f32);
         let effective_split = self.split && avail_w >= 680.0_f32;
 
-        let metrics = DiffRenderMetrics::new(
+        let mut metrics = DiffRenderMetrics::new(
             &self.parsed,
+            self.max_display_cells,
+            self.max_code_cells,
+            self.render_cache.observed_max_text_w,
+            self.render_cache.observed_split_text_w,
+            self.render_cache.observed_split_half_text_w,
             avail_w,
             char_w,
             row_h,
@@ -1558,6 +1588,9 @@ impl DiffView {
             p,
             dark,
         );
+        self.split_scroll_x = self.split_scroll_x.clamp(0.0_f32, metrics.max_split_scroll);
+        metrics.split_scroll_x = self.split_scroll_x;
+
         let target_wrap_cols = if self.wrap { metrics.wrap_cols } else { 0 };
         if effective_split != self.built_split || target_wrap_cols != self.built_wrap_cols {
             self.rebuild_display_rows(effective_split, target_wrap_cols);
@@ -1572,6 +1605,9 @@ impl DiffView {
             return;
         }
 
+        let show_split_hbar = !self.wrap && effective_split && metrics.max_split_scroll > 0.5_f32;
+        let split_hbar_h = if show_split_hbar { 14.0_f32 } else { 0.0_f32 };
+
         let rows_id = egui::Id::new((
             &self.id_salt,
             "diff-rows",
@@ -1580,13 +1616,16 @@ impl DiffView {
             self.wrap,
             self.display_rows.len(),
         ));
-        let mut scroll = if self.wrap {
+        let mut scroll = if self.wrap || effective_split {
             egui::ScrollArea::vertical()
         } else {
             egui::ScrollArea::both()
         }
         .id_salt(rows_id)
         .auto_shrink([false, false]);
+        if show_split_hbar && ui.available_height().is_finite() {
+            scroll = scroll.max_height((ui.available_height() - split_hbar_h).max(60.0_f32));
+        }
         if let Some(target_row) = self.pending_scroll_row.take() {
             let offset = (target_row.saturating_sub(2) as f32) * row_h;
             scroll = scroll.vertical_scroll_offset(offset);
@@ -1597,45 +1636,74 @@ impl DiffView {
         let total_rows = self.display_rows.len();
         let top_right_inset = shell::hud_safe_zones(ui.ctx()).top_right_inset;
         let mut cache = std::mem::take(&mut self.render_cache);
+        let prev_unified_w = cache.observed_max_text_w;
+        let prev_split_w = cache.observed_split_text_w;
+        let prev_half_w = cache.observed_split_half_text_w;
 
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0_f32;
-            scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
-                if !self.wrap {
-                    ui.set_min_width(metrics.content_w);
-                }
-                for row_idx in row_range {
-                    let row = &self.display_rows[row_idx];
-                    let row_w = ui.available_width().max(metrics.content_w);
-                    let row_matches = self
-                        .matches_by_row
-                        .get(&row_idx)
-                        .cloned()
-                        .unwrap_or(0..0);
-                    let has_active_match = !row_matches.is_empty()
-                        && row_matches.contains(&self.active_match);
+        let scroll_inner_rect = ui
+            .scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                let out = scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
+                    let viewport_w = ui.available_width().max(180.0_f32);
+                    let row_w = if self.wrap || effective_split {
+                        viewport_w
+                    } else {
+                        viewport_w.max(metrics.desired_content_w)
+                    };
+                    if !self.wrap && !effective_split && metrics.desired_content_w > viewport_w {
+                        ui.set_min_width(row_w);
+                    }
+                    for row_idx in row_range {
+                        let row = &self.display_rows[row_idx];
+                        let row_matches = self
+                            .matches_by_row
+                            .get(&row_idx)
+                            .cloned()
+                            .unwrap_or(0..0);
+                        let has_active_match = !row_matches.is_empty()
+                            && row_matches.contains(&self.active_match);
 
-                    self.paint_display_row(
-                        ui,
-                        row,
-                        row_w,
-                        &metrics,
-                        &mono_font,
-                        &small_mono,
-                        row_matches,
-                        has_active_match,
-                        top_right_inset,
-                        p,
-                        dark,
-                        &mut cache,
-                        &mut toggle_file,
-                        &mut set_md_preview,
-                    );
-                }
-            });
-        });
+                        self.paint_display_row(
+                            ui,
+                            row,
+                            row_w,
+                            &metrics,
+                            &mono_font,
+                            &small_mono,
+                            row_matches,
+                            has_active_match,
+                            top_right_inset,
+                            p,
+                            dark,
+                            &mut cache,
+                            &mut toggle_file,
+                            &mut set_md_preview,
+                        );
+                    }
+                });
+                out.inner_rect
+            })
+            .inner;
 
+        let metrics_grew = cache.observed_max_text_w > prev_unified_w + 1.0_f32
+            || cache.observed_split_text_w > prev_split_w + 1.0_f32
+            || (cache.observed_split_half_text_w - prev_half_w).abs() > 1.0_f32;
         self.render_cache = cache;
+        if metrics_grew {
+            ui.ctx().request_repaint();
+        }
+
+        if show_split_hbar {
+            if ui.rect_contains_pointer(scroll_inner_rect) {
+                let dx = ui.input(|i| i.smooth_scroll_delta.x);
+                if dx.abs() > 0.01_f32 {
+                    self.split_scroll_x =
+                        (self.split_scroll_x - dx).clamp(0.0_f32, metrics.max_split_scroll);
+                }
+            }
+            let hbar_id = ui.id().with((&self.id_salt, "split-hbar"));
+            paint_split_h_scrollbar(ui, hbar_id, &mut self.split_scroll_x, &metrics, p);
+        }
 
         if let Some(file_idx) = toggle_file {
             if !self.collapsed_files.remove(&file_idx) {
@@ -1676,8 +1744,13 @@ impl DiffView {
             .round();
         let avail_w = ui.available_width().max(180.0_f32);
         let effective_split = self.split && avail_w >= 680.0_f32;
-        let metrics = DiffRenderMetrics::new(
+        let mut metrics = DiffRenderMetrics::new(
             &self.parsed,
+            self.max_display_cells,
+            self.max_code_cells,
+            self.render_cache.observed_max_text_w,
+            self.render_cache.observed_split_text_w,
+            self.render_cache.observed_split_half_text_w,
             avail_w,
             char_w,
             row_h,
@@ -1686,6 +1759,8 @@ impl DiffView {
             p,
             dark,
         );
+        self.split_scroll_x = self.split_scroll_x.clamp(0.0_f32, metrics.max_split_scroll);
+        metrics.split_scroll_x = self.split_scroll_x;
         let top_right_inset = shell::hud_safe_zones(ui.ctx()).top_right_inset;
         let hide_single_header = !self.show_single_file_header && self.parsed.files.len() == 1;
         let target_wrap_cols = if self.wrap { metrics.wrap_cols } else { 0 };
@@ -1699,12 +1774,14 @@ impl DiffView {
         } else {
             None
         };
+        let mut has_hunk_files = false;
         for file_idx in 0..self.parsed.files.len() {
             if (!hide_single_header && self.collapsed_files.contains(&file_idx))
                 || self.md_preview_files.contains(&file_idx)
             {
                 continue;
             }
+            has_hunk_files = true;
             let file = &self.parsed.files[file_idx];
             for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
                 self.preview_hunk_cache
@@ -1725,14 +1802,43 @@ impl DiffView {
         let mut toggle_file: Option<usize> = None;
         let mut set_md_preview: Option<(usize, bool)> = None;
         let mut cache = std::mem::take(&mut self.render_cache);
+        let prev_unified_w = cache.observed_max_text_w;
+        let prev_split_w = cache.observed_split_text_w;
+        let prev_half_w = cache.observed_split_half_text_w;
 
-        let scroll_id = egui::Id::new((&self.id_salt, "diff-md-preview-body", self.compact));
-        egui::ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0_f32;
-                let row_w = ui.available_width().max(avail_w);
+        let unified_hscroll = has_hunk_files && !self.wrap && !effective_split;
+        let show_split_hbar =
+            has_hunk_files && !self.wrap && effective_split && metrics.max_split_scroll > 0.5_f32;
+        let split_hbar_h = if show_split_hbar { 14.0_f32 } else { 0.0_f32 };
+
+        let scroll_id = egui::Id::new((
+            &self.id_salt,
+            "diff-md-preview-body",
+            self.compact,
+            effective_split,
+            self.wrap,
+        ));
+        let mut scroll = if unified_hscroll {
+            egui::ScrollArea::both()
+        } else {
+            egui::ScrollArea::vertical()
+        }
+        .id_salt(scroll_id)
+        .auto_shrink([false, false]);
+        if show_split_hbar && ui.available_height().is_finite() {
+            scroll = scroll.max_height((ui.available_height() - split_hbar_h).max(60.0_f32));
+        }
+        let scroll_out = scroll.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            let viewport_w = ui.available_width().max(180.0_f32);
+            let row_w = if unified_hscroll {
+                viewport_w.max(metrics.desired_content_w)
+            } else {
+                viewport_w
+            };
+            if unified_hscroll && metrics.desired_content_w > viewport_w {
+                ui.set_min_width(row_w);
+            }
 
                 if !self.compact && !self.parsed.preamble.is_empty() {
                     if self.parsed.preamble.iter().any(|l| !l.trim().is_empty()) {
@@ -1861,7 +1967,25 @@ impl DiffView {
                 }
             });
 
+        let metrics_grew = cache.observed_max_text_w > prev_unified_w + 1.0_f32
+            || cache.observed_split_text_w > prev_split_w + 1.0_f32
+            || (cache.observed_split_half_text_w - prev_half_w).abs() > 1.0_f32;
         self.render_cache = cache;
+        if metrics_grew {
+            ui.ctx().request_repaint();
+        }
+
+        if show_split_hbar {
+            if ui.rect_contains_pointer(scroll_out.inner_rect) {
+                let dx = ui.input(|i| i.smooth_scroll_delta.x);
+                if dx.abs() > 0.01_f32 {
+                    self.split_scroll_x =
+                        (self.split_scroll_x - dx).clamp(0.0_f32, metrics.max_split_scroll);
+                }
+            }
+            let hbar_id = ui.id().with((&self.id_salt, "preview-split-hbar"));
+            paint_split_h_scrollbar(ui, hbar_id, &mut self.split_scroll_x, &metrics, p);
+        }
 
         if let Some(file_idx) = toggle_file {
             if !self.collapsed_files.remove(&file_idx) {
@@ -1929,8 +2053,13 @@ impl DiffView {
                             p,
                             dark,
                         );
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        if !self.wrap && !m.effective_split {
+                            let adj_w = (galley.size().x - m.gutter_total_w + 2.0_f32).max(0.0_f32);
+                            cache.observed_max_text_w = cache.observed_max_text_w.max(adj_w);
+                        }
                         ui.add(
-                            egui::Label::new(job)
+                            egui::Label::new(galley)
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(true),
                         );
@@ -2030,7 +2159,8 @@ impl DiffView {
                     Stroke::new(1.0_f32, p.border),
                     egui::StrokeKind::Inside,
                 );
-                collapse_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let collapse_resp =
+                    collapse_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
                 let mut x = card_rect.left() + 8.0_f32;
                 let arrow = if collapsed { "▸" } else { "▾" };
@@ -2299,15 +2429,29 @@ impl DiffView {
                     rx -= 8.0_f32;
                 }
 
-                // Path clipped cleanly before right controls
+                // Path middle-elided cleanly before right controls (preserving .ext)
+                let path_max_w = (rx - x - 4.0_f32).max(24.0_f32);
                 let path_clip = Rect::from_min_max(
                     egui::pos2(x, card_rect.top()),
                     egui::pos2(rx.max(x + 20.0_f32), card_rect.bottom()),
                 )
                 .intersect(ui.clip_rect());
+                let path_font = FontId::new(13.0_f32, theme::font_mono_bold());
+                let (display_path, was_elided) = if row_matches.is_empty() {
+                    let fitted = theme::elide_filename_to_width(
+                        ui,
+                        &file.display_path,
+                        path_max_w,
+                        |s| RichText::new(s).font(path_font.clone()),
+                    );
+                    let elided = fitted.as_ref() != file.display_path.as_str();
+                    (fitted, elided)
+                } else {
+                    (std::borrow::Cow::Borrowed(file.display_path.as_str()), false)
+                };
                 let path_job = build_highlighted_job(
-                    &file.display_path,
-                    FontId::new(13.0_f32, theme::font_mono_bold()),
+                    display_path.as_ref(),
+                    path_font,
                     p.ink_on(p.text, fill),
                     false,
                     &self.matches[row_matches.clone()],
@@ -2322,6 +2466,9 @@ impl DiffView {
                     galley,
                     p.text,
                 );
+                if was_elided {
+                    collapse_resp.on_hover_text(&file.display_path);
+                }
             }
             DisplayRow::FileMeta { file_idx, meta_idx } => {
                 let text = self
@@ -2348,8 +2495,13 @@ impl DiffView {
                             p,
                             dark,
                         );
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        if !self.wrap && !m.effective_split {
+                            let adj_w = (galley.size().x - m.gutter_total_w + 6.0_f32).max(0.0_f32);
+                            cache.observed_max_text_w = cache.observed_max_text_w.max(adj_w);
+                        }
                         ui.add(
-                            egui::Label::new(job)
+                            egui::Label::new(galley)
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(true),
                         );
@@ -2454,8 +2606,13 @@ impl DiffView {
                                 },
                             );
                         }
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        if !self.wrap && !m.effective_split {
+                            cache.observed_max_text_w =
+                                cache.observed_max_text_w.max(galley.size().x + 2.0_f32);
+                        }
                         ui.add(
-                            egui::Label::new(job)
+                            egui::Label::new(galley)
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(true),
                         );
@@ -2690,6 +2847,10 @@ impl DiffView {
                                 dark,
                             )
                         });
+                        if !self.wrap && !m.effective_split {
+                            cache.observed_max_text_w =
+                                cache.observed_max_text_w.max(galley.size().x);
+                        }
                         ui.add(
                             egui::Label::new(galley)
                                 .wrap_mode(egui::TextWrapMode::Extend)
@@ -2959,6 +3120,16 @@ impl DiffView {
             egui::pos2(text_right, half_rect.bottom()),
         );
         if text_rect.width() > 1.0_f32 {
+            if !self.wrap {
+                cache.observed_split_text_w = cache.observed_split_text_w.max(galley.size().x);
+                cache.observed_split_half_text_w = text_rect.width();
+            }
+            let shifted_left = text_left - m.split_scroll_x;
+            let child_right = (shifted_left + galley.size().x + 16.0_f32).max(text_right);
+            let child_rect = Rect::from_min_max(
+                egui::pos2(shifted_left, half_rect.top()),
+                egui::pos2(child_right, half_rect.bottom()),
+            );
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt((
@@ -2970,7 +3141,7 @@ impl DiffView {
                         sh.line_idx,
                         sh.slice.start,
                     ))
-                    .max_rect(text_rect)
+                    .max_rect(child_rect)
                     .layout(egui::Layout::left_to_right(Align::Center)),
             );
             child.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -2994,7 +3165,11 @@ struct DiffRenderMetrics {
     split_gutter_w: f32,
     effective_split: bool,
     wrap_cols: usize,
-    content_w: f32,
+    desired_content_w: f32,
+    split_half_text_w: f32,
+    split_content_text_w: f32,
+    max_split_scroll: f32,
+    split_scroll_x: f32,
     add_row_bg: Color32,
     add_gutter_bg: Color32,
     add_gutter_ink: Color32,
@@ -3018,6 +3193,11 @@ impl DiffRenderMetrics {
     #[allow(clippy::too_many_arguments)]
     fn new(
         parsed: &ParsedDiff,
+        max_display_cells: usize,
+        max_code_cells: usize,
+        observed_max_text_w: f32,
+        observed_split_text_w: f32,
+        observed_split_half_text_w: f32,
         avail_w: f32,
         char_w: f32,
         row_h: f32,
@@ -3050,11 +3230,33 @@ impl DiffRenderMetrics {
             0
         };
 
-        let est_cols = parsed.max_line_cols.min(MAX_DISPLAY_LINE_BYTES) as f32;
-        let content_w = if wrap || effective_split {
-            avail_w
+        let unified_cols = max_display_cells
+            .max(parsed.max_line_cols)
+            .min(MAX_DISPLAY_LINE_BYTES * 2 + 16) as f32;
+        let unified_text_w = (unified_cols * char_w).max(observed_max_text_w);
+        let desired_content_w = if wrap || effective_split {
+            0.0_f32
         } else {
-            (card_pad_x * 2.0_f32 + gutter_total_w + 24.0_f32 + est_cols * char_w).max(avail_w)
+            (card_pad_x * 2.0_f32 + gutter_total_w + 6.0_f32 + unified_text_w + 24.0_f32).ceil()
+        };
+
+        let est_half_text_w =
+            (((avail_w - card_pad_x * 2.0_f32 - 1.0_f32) * 0.5_f32) - split_gutter_w - 14.0_f32)
+                .max(20.0_f32);
+        let split_half_text_w = if observed_split_half_text_w > 20.0_f32
+            && observed_split_half_text_w <= est_half_text_w + 16.0_f32
+        {
+            observed_split_half_text_w
+        } else {
+            est_half_text_w
+        };
+        let split_cols = max_code_cells.min(MAX_DISPLAY_LINE_BYTES * 2 + 16) as f32;
+        let split_content_text_w =
+            ((split_cols * char_w).max(observed_split_text_w) + 20.0_f32).ceil();
+        let max_split_scroll = if !wrap && effective_split {
+            (split_content_text_w - split_half_text_w).max(0.0_f32)
+        } else {
+            0.0_f32
         };
 
         let add_row_bg = p
@@ -3113,7 +3315,11 @@ impl DiffRenderMetrics {
             split_gutter_w,
             effective_split,
             wrap_cols,
-            content_w,
+            desired_content_w,
+            split_half_text_w,
+            split_content_text_w,
+            max_split_scroll,
+            split_scroll_x: 0.0_f32,
             add_row_bg,
             add_gutter_bg,
             add_gutter_ink,
@@ -3279,6 +3485,152 @@ impl FileRenderer for DiffRenderer {
             .with_id_salt(format!("diff:{}", input.display_name));
         Ok(Box::new(view))
     }
+}
+
+fn is_wide_glyph(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+fn display_cells_wide(line: &str) -> usize {
+    let clipped = clip_display_line(line);
+    let mut cols = 0_usize;
+    for ch in clipped.chars() {
+        cols += match ch {
+            '\t' => 4,
+            c if is_wide_glyph(c) => 2,
+            _ => 1,
+        };
+    }
+    if line.len() > clipped.len() {
+        cols += 16;
+    }
+    cols
+}
+
+fn compute_max_display_cells(parsed: &ParsedDiff) -> (usize, usize) {
+    let mut max_all = parsed.max_line_cols;
+    let mut max_code = 0_usize;
+    for line in &parsed.preamble {
+        max_all = max_all.max(display_cells_wide(line));
+    }
+    for file in &parsed.files {
+        for meta in &file.meta_lines {
+            max_all = max_all.max(display_cells_wide(meta));
+        }
+        for hunk in &file.hunks {
+            let hdr_cells = display_cells_wide(&hunk.header)
+                + if hunk.section_heading.is_empty() {
+                    0
+                } else {
+                    2 + display_cells_wide(&hunk.section_heading)
+                };
+            max_all = max_all.max(hdr_cells);
+            for line in &hunk.lines {
+                let cells = display_cells_wide(&line.text);
+                max_all = max_all.max(cells);
+                max_code = max_code.max(cells);
+            }
+        }
+    }
+    (max_all, max_code)
+}
+
+fn paint_split_h_scrollbar(
+    ui: &mut Ui,
+    id: egui::Id,
+    scroll_x: &mut f32,
+    m: &DiffRenderMetrics,
+    p: theme::Palette,
+) {
+    let max_scroll = m.max_split_scroll;
+    if max_scroll <= 0.5_f32 || m.split_content_text_w <= 1.0_f32 {
+        return;
+    }
+    let bar_w = ui.available_width().max(80.0_f32);
+    let bar_h = 14.0_f32;
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, bar_h), egui::Sense::hover());
+    let track_rect = Rect::from_min_max(
+        egui::pos2(bar_rect.left() + m.card_pad_x, bar_rect.top() + 3.0_f32),
+        egui::pos2(
+            (bar_rect.right() - m.card_pad_x).max(bar_rect.left() + m.card_pad_x + 32.0_f32),
+            bar_rect.bottom() - 2.0_f32,
+        ),
+    );
+    let track_w = track_rect.width().max(32.0_f32);
+    let thumb_w =
+        ((m.split_half_text_w / m.split_content_text_w) * track_w).clamp(32.0_f32, track_w);
+    let travel = (track_w - thumb_w).max(1.0_f32);
+
+    let resp = ui
+        .interact(bar_rect, id, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let frac_before = (*scroll_x / max_scroll).clamp(0.0_f32, 1.0_f32);
+    let thumb_rect_before = Rect::from_min_size(
+        egui::pos2(track_rect.left() + frac_before * travel, track_rect.top()),
+        egui::vec2(thumb_w, track_rect.height()),
+    );
+
+    if resp.drag_started() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if !thumb_rect_before.contains(pos) {
+                let target = ((pos.x - track_rect.left() - thumb_w * 0.5_f32) / travel)
+                    .clamp(0.0_f32, 1.0_f32);
+                *scroll_x = target * max_scroll;
+            }
+        }
+    }
+    if resp.dragged() {
+        let dx = resp.drag_delta().x;
+        if dx.abs() > 0.0_f32 {
+            *scroll_x = (*scroll_x + (dx / travel) * max_scroll).clamp(0.0_f32, max_scroll);
+        }
+    } else if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let target = ((pos.x - track_rect.left() - thumb_w * 0.5_f32) / travel)
+                .clamp(0.0_f32, 1.0_f32);
+            *scroll_x = target * max_scroll;
+        }
+    }
+
+    let frac = (*scroll_x / max_scroll).clamp(0.0_f32, 1.0_f32);
+    let thumb_rect = Rect::from_min_size(
+        egui::pos2(track_rect.left() + frac * travel, track_rect.top()),
+        egui::vec2(thumb_w, track_rect.height()),
+    );
+
+    let painter = ui.painter();
+    painter.rect_filled(bar_rect, CornerRadius::ZERO, p.plinth);
+    painter.line_segment(
+        [
+            egui::pos2(bar_rect.left(), bar_rect.top() + 0.5_f32),
+            egui::pos2(bar_rect.right(), bar_rect.top() + 0.5_f32),
+        ],
+        Stroke::new(0.75_f32, p.hairline),
+    );
+    let thumb_col = if resp.dragged() {
+        p.accent
+    } else if resp.hovered() {
+        p.muted.gamma_multiply(0.85_f32)
+    } else {
+        p.muted.gamma_multiply(0.50_f32)
+    };
+    painter.rect_filled(thumb_rect, CornerRadius::same(4), thumb_col);
 }
 
 fn status_color(status: DiffFileStatus, p: theme::Palette) -> Color32 {

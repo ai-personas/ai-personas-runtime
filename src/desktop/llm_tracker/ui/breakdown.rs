@@ -5,8 +5,8 @@ use super::{
     economics::begin_edit_model_rate,
     fmt::{
         badge, billed_spend_tag, billing_color, clip_str, fmt_cache_pct, format_call_subcounts,
-        frameless_link, is_colab_disconnect_call, is_true_rate_limit_or_quota, mini_metric_bar,
-        paint_inline_persona_sigil, persona_key, plural, show_section_card,
+        frameless_link, is_colab_disconnect_call, mini_metric_bar, paint_inline_persona_sigil,
+        persona_key, plural, show_section_card,
     },
     fmt_int, fmt_usd,
 };
@@ -20,32 +20,23 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, 
 use std::{collections::HashMap, hash::Hash};
 
 #[derive(Default, Clone, Copy)]
-struct ExtraCallStats {
-    abandoned: u64,
-    live: u64,
-    true_429: u64,
-    colab_disconnects: u64,
+struct LatestDisconnect {
     latest_is_colab_dc: bool,
     seen_latest: bool,
 }
 
-impl ExtraCallStats {
+impl LatestDisconnect {
     fn observe(&mut self, c: &CallRecord) {
         if !self.seen_latest {
             self.seen_latest = true;
             self.latest_is_colab_dc =
                 c.state == "provider_failed" && is_colab_disconnect_call(c);
         }
-        if c.state == "abandoned_preparation" {
-            self.abandoned += 1;
-        } else if c.is_in_flight() {
-            self.live += 1;
-        }
-        if is_colab_disconnect_call(c) {
-            self.colab_disconnects += 1;
-        } else if is_true_rate_limit_or_quota(c) {
-            self.true_429 += 1;
-        }
+    }
+
+    fn is_disconnect_block(self, m: &MetricBucket) -> bool {
+        self.latest_is_colab_dc
+            || (m.colab_disconnects > 0 && m.rate_limited_429 == 0 && m.quota_hits == 0)
     }
 }
 
@@ -120,27 +111,30 @@ fn plain_row(
         });
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BreakdownSection<'a> {
+    accent: Option<Color32>,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+}
+
 fn show_breakdown_section_card<T>(
     ui: &mut Ui,
     p: theme::Palette,
-    accent: Option<Color32>,
-    title: &str,
-    subtitle: Option<&str>,
+    section: BreakdownSection<'_>,
     items: &[T],
     metrics_of: impl Fn(&T) -> &MetricBucket,
     mut render_row: impl FnMut(&mut Ui, usize, &T, u64),
 ) {
-    show_section_card(ui, p, accent, |ui| {
-        if let Some(sub) = subtitle {
+    show_section_card(ui, p, section.accent, |ui| {
+        if let Some(sub) = section.subtitle {
             ui.horizontal_wrapped(|ui| {
-                ui.label(design::semibold(title, 15.0_f32).color(p.text));
+                ui.label(design::semibold(section.title, 15.0_f32).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(sub).size(11.0).color(p.muted));
                 });
             });
         } else {
-            ui.label(design::semibold(title, 15.0_f32).color(p.text));
+            ui.label(design::semibold(section.title, 15.0_f32).color(p.text));
         }
         ui.add_space(6.0);
         let max_tok = items
@@ -238,9 +232,9 @@ pub(super) fn show_breakdown_tab(
 
     match ctrl.breakdown {
         BreakdownKind::Tasks => {
-            let mut task_extra: HashMap<(&std::path::Path, &str), ExtraCallStats> = HashMap::new();
+            let mut task_dc: HashMap<(&std::path::Path, &str), LatestDisconnect> = HashMap::new();
             for ec in &r.recent_calls {
-                task_extra
+                task_dc
                     .entry((ec.raw.workspace_dir.as_path(), ec.raw.work_id.as_str()))
                     .or_default()
                     .observe(&ec.raw);
@@ -248,36 +242,31 @@ pub(super) fn show_breakdown_tab(
             show_breakdown_section_card(
                 ui,
                 p,
-                Some(p.teal),
-                "Per-Task Token Volume & Dates",
-                Some("Click any task to scope Observatory"),
+                BreakdownSection {
+                    accent: Some(p.teal),
+                    title: "Per-Task Token Volume & Dates",
+                    subtitle: Some("Click any task to scope Observatory"),
+                },
                 &r.tasks,
                 |t| &t.metrics,
                 |ui, t_idx, task, max_tok| {
-                    let extra = task_extra
+                    let dc = task_dc
                         .get(&(task.workspace_dir.as_path(), task.work_id.as_str()))
                         .copied()
-                        .unwrap_or_default();
-                    let is_true_quota_block = task.quota_blocked_now && !extra.latest_is_colab_dc;
-                    let is_dc_block = task.quota_blocked_now && extra.latest_is_colab_dc;
-                    let calls_detail = if extra.abandoned > 0
+                        .unwrap_or_default()
+                        .is_disconnect_block(&task.metrics);
+                    let is_true_quota_block = task.quota_blocked_now && !dc;
+                    let is_dc_block = task.quota_blocked_now && dc;
+                    let calls_detail = if task.metrics.abandoned > 0
                         || task.metrics.provider_failed > 0
                         || task.metrics.rejected > 0
-                        || extra.live > 0
+                        || task.metrics.in_flight > 0
                     {
                         format!(
-                            "{} calls ({})",
+                            "{} {} ({})",
                             task.metrics.calls,
-                            format_call_subcounts(
-                                task.metrics.calls,
-                                task.metrics.accepted,
-                                task.metrics.appraisals,
-                                task.metrics.rejected,
-                                task.metrics.provider_failed,
-                                extra.abandoned,
-                                extra.live,
-                                false,
-                            ),
+                            plural(task.metrics.calls, "call", "calls"),
+                            format_call_subcounts(&task.metrics, false),
                         )
                     } else {
                         format!(
@@ -349,44 +338,28 @@ pub(super) fn show_breakdown_tab(
         }
 
         BreakdownKind::Models => {
-            let mut model_extra: HashMap<(&str, &str), ExtraCallStats> = HashMap::new();
-            for ec in &r.recent_calls {
-                model_extra
-                    .entry((ec.raw.model.as_str(), ec.raw.provider_label.as_str()))
-                    .or_default()
-                    .observe(&ec.raw);
-            }
             show_breakdown_section_card(
                 ui,
                 p,
-                Some(p.accent),
-                "Models, Billing Modes & Resolved Market Rates",
-                None,
+                BreakdownSection {
+                    accent: Some(p.accent),
+                    title: "Models, Billing Modes & Resolved Market Rates",
+                    subtitle: None,
+                },
                 &r.models,
                 |m| &m.metrics,
                 |ui, _, m, max_tok| {
-                    let extra = model_extra
-                        .get(&(m.model.as_str(), m.provider_label.as_str()))
-                        .copied()
-                        .unwrap_or_default();
                     let tag = billed_spend_tag(&m.metrics, "Est.", "Billed");
-                    let calls_detail = if extra.abandoned > 0
+                    let calls_detail = if m.metrics.abandoned > 0
                         || m.metrics.provider_failed > 0
                         || m.metrics.rejected > 0
+                        || m.metrics.in_flight > 0
                     {
                         format!(
-                            "{} calls ({})",
+                            "{} {} ({})",
                             m.metrics.calls,
-                            format_call_subcounts(
-                                m.metrics.calls,
-                                m.metrics.accepted,
-                                m.metrics.appraisals,
-                                m.metrics.rejected,
-                                m.metrics.provider_failed,
-                                extra.abandoned,
-                                extra.live,
-                                true,
-                            ),
+                            plural(m.metrics.calls, "call", "calls"),
+                            format_call_subcounts(&m.metrics, true),
                         )
                     } else {
                         format!(
@@ -450,37 +423,19 @@ pub(super) fn show_breakdown_tab(
         }
 
         BreakdownKind::Personas => {
-            let mut persona_extra: HashMap<(&str, &str), ExtraCallStats> = HashMap::new();
-            for ec in &r.recent_calls {
-                persona_extra
-                    .entry((ec.raw.workspace_name.as_str(), ec.raw.actor.as_str()))
-                    .or_default()
-                    .observe(&ec.raw);
-            }
             show_breakdown_section_card(
                 ui,
                 p,
-                Some(p.purple),
-                "Per-Persona Token & Cache Breakdown",
-                Some("Click any persona to filter Calls"),
+                BreakdownSection {
+                    accent: Some(p.purple),
+                    title: "Per-Persona Token & Cache Breakdown",
+                    subtitle: Some("Click any persona to filter Calls"),
+                },
                 &r.personas,
                 |a| &a.metrics,
                 |ui, p_idx, per, max_tok| {
-                    let extra = persona_extra
-                        .get(&(per.workspace_name.as_str(), per.actor.as_str()))
-                        .copied()
-                        .unwrap_or_default();
                     let pid = persona_key(&per.actor, &per.actor_label);
-                    let subcounts = format_call_subcounts(
-                        per.metrics.calls,
-                        per.metrics.accepted,
-                        per.metrics.appraisals,
-                        per.metrics.rejected,
-                        per.metrics.provider_failed,
-                        extra.abandoned,
-                        extra.live,
-                        true,
-                    );
+                    let subcounts = format_call_subcounts(&per.metrics, true);
                     let row = RowSummary {
                         metrics: &per.metrics,
                         max_tok,
@@ -524,18 +479,26 @@ pub(super) fn show_breakdown_tab(
                                     );
                                     badge(ui, &per.primary_model, p.teal, p);
                                     badge(ui, &per.account_display, p.muted, p);
-                                    if extra.true_429 > 0 {
+                                    if per.metrics.rate_limited_429 > 0 {
                                         badge(
                                             ui,
-                                            &format!("{} × 429", extra.true_429),
+                                            &format!("{} × 429", per.metrics.rate_limited_429),
                                             p.coral,
                                             p,
                                         );
                                     }
-                                    if extra.colab_disconnects > 0 {
+                                    if per.metrics.colab_disconnects > 0 {
                                         badge(
                                             ui,
-                                            &format!("{} × 502", extra.colab_disconnects),
+                                            &format!(
+                                                "{} {}",
+                                                per.metrics.colab_disconnects,
+                                                plural(
+                                                    per.metrics.colab_disconnects,
+                                                    "502 disconnect",
+                                                    "502 disconnects",
+                                                ),
+                                            ),
                                             p.amber,
                                             p,
                                         )
@@ -558,9 +521,9 @@ pub(super) fn show_breakdown_tab(
         }
 
         BreakdownKind::Workspaces => {
-            let mut ws_extra: HashMap<&std::path::Path, ExtraCallStats> = HashMap::new();
+            let mut ws_dc: HashMap<&std::path::Path, LatestDisconnect> = HashMap::new();
             for ec in &r.recent_calls {
-                ws_extra
+                ws_dc
                     .entry(ec.raw.workspace_dir.as_path())
                     .or_default()
                     .observe(&ec.raw);
@@ -568,32 +531,31 @@ pub(super) fn show_breakdown_tab(
             show_breakdown_section_card(
                 ui,
                 p,
-                Some(p.blue),
-                "Global Workspaces on This Machine",
-                None,
+                BreakdownSection {
+                    accent: Some(p.blue),
+                    title: "Global Workspaces on This Machine",
+                    subtitle: None,
+                },
                 &r.workspaces,
                 |w| &w.metrics,
                 |ui, _, ws, max_tok| {
-                    let extra = ws_extra
+                    let dc = ws_dc
                         .get(ws.dir.as_path())
                         .copied()
-                        .unwrap_or_default();
-                    let is_true_quota_block = ws.quota_blocked_now && !extra.latest_is_colab_dc;
-                    let is_dc_block = ws.quota_blocked_now && extra.latest_is_colab_dc;
-                    let calls_detail = if extra.abandoned > 0 {
+                        .unwrap_or_default()
+                        .is_disconnect_block(&ws.metrics);
+                    let is_true_quota_block = ws.quota_blocked_now && !dc;
+                    let is_dc_block = ws.quota_blocked_now && dc;
+                    let calls_detail = if ws.metrics.abandoned > 0
+                        || ws.metrics.provider_failed > 0
+                        || ws.metrics.rejected > 0
+                        || ws.metrics.in_flight > 0
+                    {
                         format!(
-                            "{} calls ({})",
+                            "{} {} ({})",
                             fmt_int(ws.metrics.calls),
-                            format_call_subcounts(
-                                ws.metrics.calls,
-                                ws.metrics.accepted,
-                                ws.metrics.appraisals,
-                                ws.metrics.rejected,
-                                ws.metrics.provider_failed,
-                                extra.abandoned,
-                                extra.live,
-                                true,
-                            ),
+                            plural(ws.metrics.calls, "call", "calls"),
+                            format_call_subcounts(&ws.metrics, true),
                         )
                     } else {
                         format!(
@@ -658,9 +620,9 @@ pub(super) fn show_breakdown_tab(
         }
 
         BreakdownKind::Providers => {
-            let mut prov_extra: HashMap<&str, ExtraCallStats> = HashMap::new();
+            let mut prov_dc: HashMap<&str, LatestDisconnect> = HashMap::new();
             for ec in &r.recent_calls {
-                prov_extra
+                prov_dc
                     .entry(ec.raw.provider_label.as_str())
                     .or_default()
                     .observe(&ec.raw);
@@ -668,33 +630,32 @@ pub(super) fn show_breakdown_tab(
             show_breakdown_section_card(
                 ui,
                 p,
-                Some(p.teal),
-                "Providers & Health Status",
-                None,
+                BreakdownSection {
+                    accent: Some(p.teal),
+                    title: "Providers & Health Status",
+                    subtitle: None,
+                },
                 &r.providers,
                 |pr| &pr.metrics,
                 |ui, _, prov, max_tok| {
-                    let extra = prov_extra
+                    let dc = prov_dc
                         .get(prov.provider_label.as_str())
                         .copied()
-                        .unwrap_or_default();
-                    let is_true_quota_block = prov.quota_blocked_now && !extra.latest_is_colab_dc;
-                    let is_dc_block = prov.quota_blocked_now && extra.latest_is_colab_dc;
+                        .unwrap_or_default()
+                        .is_disconnect_block(&prov.metrics);
+                    let is_true_quota_block = prov.quota_blocked_now && !dc;
+                    let is_dc_block = prov.quota_blocked_now && dc;
                     let tag = billed_spend_tag(&prov.metrics, "Est. API", "Billed");
-                    let calls_detail = if extra.abandoned > 0 {
+                    let calls_detail = if prov.metrics.abandoned > 0
+                        || prov.metrics.provider_failed > 0
+                        || prov.metrics.rejected > 0
+                        || prov.metrics.in_flight > 0
+                    {
                         format!(
-                            "{} calls ({})",
+                            "{} {} ({})",
                             fmt_int(prov.metrics.calls),
-                            format_call_subcounts(
-                                prov.metrics.calls,
-                                prov.metrics.accepted,
-                                prov.metrics.appraisals,
-                                prov.metrics.rejected,
-                                prov.metrics.provider_failed,
-                                extra.abandoned,
-                                extra.live,
-                                true,
-                            ),
+                            plural(prov.metrics.calls, "call", "calls"),
+                            format_call_subcounts(&prov.metrics, true),
                         )
                     } else {
                         format!(

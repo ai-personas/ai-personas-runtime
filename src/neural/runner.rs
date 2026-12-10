@@ -77,7 +77,7 @@ impl Config {
     }
 }
 
-fn emit_runner_jsonl(mut event: Value) {
+pub(super) fn emit_runner_jsonl(mut event: Value) {
     if let Some(obj) = event.as_object_mut() {
         obj.entry("ts_unix".to_owned())
             .or_insert_with(|| json!(now()));
@@ -274,9 +274,35 @@ fn strip_rich_inline(text: &str) -> String {
 fn clean_rich_fragment(text: &str) -> String {
     let stripped = strip_rich_inline(text);
     let mut kept: Vec<String> = Vec::new();
+    let mut skip_next_py_code_line = false;
     for raw_line in stripped.lines() {
+        let line_trimmed = raw_line.trim();
+        if line_trimmed.is_empty() {
+            skip_next_py_code_line = false;
+            continue;
+        }
+        if line_trimmed.starts_with("File \"") && line_trimmed.contains("\", line ") {
+            skip_next_py_code_line = true;
+            continue;
+        }
+        if skip_next_py_code_line {
+            skip_next_py_code_line = false;
+            if raw_line.starts_with("    ") && !looks_like_error_diagnostic_line(line_trimmed) {
+                continue;
+            }
+        }
         for raw_piece in raw_line.split(" | ") {
-            let trimmed = raw_piece.trim().trim_matches('|').trim();
+            let mut trimmed = raw_piece.trim().trim_matches('|').trim();
+            if let Some(tb_idx) = trimmed
+                .to_ascii_lowercase()
+                .find("traceback (most recent call last)")
+            {
+                if tb_idx > 0 {
+                    trimmed = trimmed[..tb_idx].trim();
+                } else {
+                    continue;
+                }
+            }
             if trimmed.is_empty()
                 || is_box_border_or_noise_segment(trimmed)
                 || is_routine_proxy_startup_line(trimmed)
@@ -378,7 +404,7 @@ fn extract_tail_diagnostic(tail: &str) -> Option<String> {
     Some(clip_reason(best, 180))
 }
 
-fn sanitize_user_facing_error(raw: &str) -> String {
+pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
     let de_ansi = strip_ansi_sequences(raw);
     let text = de_ansi.trim();
     if text.is_empty() {
@@ -414,7 +440,11 @@ fn sanitize_user_facing_error(raw: &str) -> String {
     clip_reason(&result, 420)
 }
 
+const CONSTRAINED_GPU_VRAM_GB: f64 = 16.5;
+const CONSTRAINED_GPU_HEAVY_PROMPT_BYTES: usize = 64_000;
+
 struct LocalLlmDispatchGate {
+    heavy_dispatch: tokio::sync::Mutex<()>,
     semaphore: tokio::sync::Semaphore,
     configured_permits: std::sync::Mutex<usize>,
     lifecycle: tokio::sync::RwLock<()>,
@@ -423,10 +453,16 @@ struct LocalLlmDispatchGate {
 struct LocalLlmDispatchGuard {
     _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
     _permit: tokio::sync::SemaphorePermit<'static>,
+    _heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
 }
 
 static LOCAL_LLM_DISPATCH_GATE: std::sync::OnceLock<LocalLlmDispatchGate> =
     std::sync::OnceLock::new();
+
+fn local_llm_is_constrained_gpu() -> bool {
+    let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
+    !hw.has_gpu() || hw.total_vram_gb <= CONSTRAINED_GPU_VRAM_GB
+}
 
 fn desired_local_llm_permits() -> usize {
     if let Some(slots) = crate::local_llm::load_live_server_state().map(|s| s.parallel_slots) {
@@ -447,6 +483,7 @@ impl LocalLlmDispatchGate {
         LOCAL_LLM_DISPATCH_GATE.get_or_init(|| {
             let permits = desired_local_llm_permits();
             Self {
+                heavy_dispatch: tokio::sync::Mutex::new(()),
                 semaphore: tokio::sync::Semaphore::new(permits),
                 configured_permits: std::sync::Mutex::new(permits),
                 lifecycle: tokio::sync::RwLock::new(()),
@@ -529,17 +566,38 @@ async fn acquire_local_llm_guard(
     invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
+    prompt_bytes: usize,
 ) -> Result<LocalLlmDispatchGuard> {
     if control_stopped_async(root, work, actor).await {
         return Err(failure("control stopped before provider dispatch"));
     }
-    let gate = tokio::task::spawn_blocking(|| {
+    let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
         let gate = LocalLlmDispatchGate::global();
         gate.sync_permits(desired_local_llm_permits());
-        gate
+        let heavy = prompt_bytes >= CONSTRAINED_GPU_HEAVY_PROMPT_BYTES
+            && local_llm_is_constrained_gpu();
+        (gate, heavy)
     })
     .await
     .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?;
+
+    let heavy_guard = if needs_heavy_pacing {
+        let heavy_fut = gate.heavy_dispatch.lock();
+        tokio::pin!(heavy_fut);
+        let guard = loop {
+            tokio::select! {
+                g = &mut heavy_fut => break g,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(failure("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        };
+        Some(guard)
+    } else {
+        None
+    };
 
     let acquire = gate.semaphore.acquire();
     tokio::pin!(acquire);
@@ -569,10 +627,25 @@ async fn acquire_local_llm_guard(
         }
     };
 
-    if !local_llm_needs_start(cfg, settings).await? {
+    let needs_start = {
+        let probe_fut = local_llm_needs_start(cfg, settings);
+        tokio::pin!(probe_fut);
+        loop {
+            tokio::select! {
+                res = &mut probe_fut => break res?,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(failure("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        }
+    };
+    if !needs_start {
         return Ok(LocalLlmDispatchGuard {
             _lifecycle: read_guard,
             _permit: permit,
+            _heavy: heavy_guard,
         });
     }
 
@@ -602,6 +675,7 @@ async fn acquire_local_llm_guard(
     Ok(LocalLlmDispatchGuard {
         _lifecycle: write_guard.downgrade(),
         _permit: permit,
+        _heavy: heavy_guard,
     })
 }
 
@@ -725,6 +799,7 @@ async fn ensure_local_llm_ready(
 }
 
 struct ColabCliDispatchGate {
+    heavy_dispatch: tokio::sync::Mutex<()>,
     semaphore: tokio::sync::Semaphore,
     configured_permits: std::sync::Mutex<usize>,
     lifecycle: tokio::sync::RwLock<()>,
@@ -733,10 +808,41 @@ struct ColabCliDispatchGate {
 struct ColabCliDispatchGuard {
     _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
     _permit: tokio::sync::SemaphorePermit<'static>,
+    _heavy: Option<tokio::sync::MutexGuard<'static, ()>>,
 }
 
 static COLAB_CLI_DISPATCH_GATE: std::sync::OnceLock<ColabCliDispatchGate> =
     std::sync::OnceLock::new();
+
+fn colab_is_constrained_gpu(colab: Option<&crate::colab_cli::WorkspaceColabConfig>) -> bool {
+    if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
+        let matches_endpoint = colab.is_none_or(|c| {
+            let mut norm = c.clone();
+            norm.normalize();
+            crate::colab_cli::normalize_colab_endpoint_base(&norm.endpoint_base)
+                .ok()
+                .is_some_and(|base| {
+                    crate::colab_cli::runtime::endpoint_matches_managed(&state, &base)
+                })
+        });
+        if matches_endpoint {
+            if state.accelerator.is_cpu()
+                || state.engine == crate::colab_cli::ColabServingEngine::VllmTpu
+            {
+                return true;
+            }
+            return state.accelerator.accelerator_memory_gb(state.high_mem)
+                <= CONSTRAINED_GPU_VRAM_GB;
+        }
+    }
+    if let Some(cfg) = colab {
+        if cfg.accelerator.is_cpu() || cfg.accelerator.is_tpu() {
+            return true;
+        }
+        return cfg.accelerator.accelerator_memory_gb(cfg.high_mem) <= CONSTRAINED_GPU_VRAM_GB;
+    }
+    true
+}
 
 fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConfig>) -> usize {
     if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
@@ -753,7 +859,12 @@ fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConf
             if state.parallel_slots >= 1 {
                 return (state.parallel_slots as usize).clamp(1, 8);
             }
-            if (state.accelerator.is_gpu() || state.accelerator.is_tpu())
+            if state.engine == crate::colab_cli::ColabServingEngine::VllmTpu
+                || state.accelerator.is_tpu()
+            {
+                return 1;
+            }
+            if state.accelerator.is_gpu()
                 && state.accelerator.accelerator_memory_gb(state.high_mem) >= 16.0
             {
                 return 2;
@@ -762,7 +873,10 @@ fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConf
         }
     }
     if let Some(cfg) = colab {
-        if (cfg.accelerator.is_gpu() || cfg.accelerator.is_tpu())
+        if cfg.accelerator.is_tpu() {
+            return 1;
+        }
+        if cfg.accelerator.is_gpu()
             && cfg.accelerator.accelerator_memory_gb(cfg.high_mem) >= 16.0
         {
             return 2;
@@ -776,6 +890,7 @@ impl ColabCliDispatchGate {
         COLAB_CLI_DISPATCH_GATE.get_or_init(|| {
             let permits = desired_colab_cli_permits(colab);
             Self {
+                heavy_dispatch: tokio::sync::Mutex::new(()),
                 semaphore: tokio::sync::Semaphore::new(permits),
                 configured_permits: std::sync::Mutex::new(permits),
                 lifecycle: tokio::sync::RwLock::new(()),
@@ -838,48 +953,155 @@ fn build_colab_start_request(
     }
 }
 
-async fn colab_cli_needs_start(
+#[derive(Clone, Debug)]
+struct ColabAcceptedFallback {
+    endpoint_base: String,
+    session_name: String,
+    requested_accelerator: crate::colab_cli::ColabAccelerator,
+    requested_model_id: String,
+    effective_accelerator: crate::colab_cli::ColabAccelerator,
+    effective_high_mem: bool,
+    effective_engine: crate::colab_cli::ColabServingEngine,
+}
+
+static COLAB_ACCEPTED_FALLBACK: std::sync::OnceLock<
+    std::sync::Mutex<Option<ColabAcceptedFallback>>,
+> = std::sync::OnceLock::new();
+
+fn colab_accepted_fallback() -> &'static std::sync::Mutex<Option<ColabAcceptedFallback>> {
+    COLAB_ACCEPTED_FALLBACK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn record_colab_accepted_fallback(
+    endpoint_base: &str,
+    req: &crate::colab_cli::runtime::ColabStartRequest,
+    live: &crate::colab_cli::ManagedColabState,
+) {
+    let mut guard = colab_accepted_fallback()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let req_high_mem = req.high_mem && req.accelerator.supports_high_mem();
+    let differed = live.accelerator != req.accelerator
+        || live.high_mem != req_high_mem
+        || (req.engine != crate::colab_cli::ColabServingEngine::Auto
+            && live.engine != req.engine);
+    if differed {
+        *guard = Some(ColabAcceptedFallback {
+            endpoint_base: endpoint_base.to_owned(),
+            session_name: req.session_name.clone(),
+            requested_accelerator: req.accelerator,
+            requested_model_id: req.model_id.clone(),
+            effective_accelerator: live.accelerator,
+            effective_high_mem: live.high_mem,
+            effective_engine: live.engine,
+        });
+    } else {
+        *guard = None;
+    }
+}
+
+fn colab_fallback_matches(
+    state: &crate::colab_cli::ManagedColabState,
+    req: &crate::colab_cli::runtime::ColabStartRequest,
+    endpoint_base: &str,
+) -> bool {
+    let guard = colab_accepted_fallback()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(fb) = guard.as_ref() else {
+        return false;
+    };
+    fb.endpoint_base == endpoint_base
+        && fb.session_name == req.session_name
+        && fb.requested_accelerator == req.accelerator
+        && fb.requested_model_id == req.model_id
+        && state.accelerator == fb.effective_accelerator
+        && state.high_mem == fb.effective_high_mem
+        && state.engine == fb.effective_engine
+}
+
+fn colab_state_satisfies_request(
+    state: &crate::colab_cli::ManagedColabState,
+    req: &crate::colab_cli::runtime::ColabStartRequest,
+    endpoint_base: &str,
+) -> bool {
+    if crate::colab_cli::managed_state_matches_request(state, req) {
+        return true;
+    }
+    // Accept a healthy GPU fallback runtime (e.g. T4/L4/A100 after TPU v6e-1 assign timeout)
+    // on the same session, port, auth mode, and model so sibling personas never tear down a
+    // working fallback runtime to re-attempt a failing TPU allocation.
+    let accepted_fallback = colab_fallback_matches(state, req, endpoint_base)
+        || (req.accelerator.is_tpu() && state.accelerator.is_gpu());
+    if accepted_fallback {
+        let mut fallback_req = req.clone();
+        fallback_req.accelerator = state.accelerator;
+        fallback_req.high_mem = state.high_mem;
+        if req.engine == crate::colab_cli::ColabServingEngine::Auto
+            || req.engine == crate::colab_cli::ColabServingEngine::VllmTpu
+        {
+            fallback_req.engine = state.engine;
+        }
+        return crate::colab_cli::managed_state_matches_request(state, &fallback_req);
+    }
+    false
+}
+
+fn resolve_colab_target(
     cfg: &Config,
     settings: &provider::DirectSettings,
-) -> Result<bool> {
+) -> std::result::Result<Option<(String, crate::colab_cli::runtime::ColabStartRequest)>, ColabSetupFailure>
+{
     if settings.mode != provider::AccessMode::ColabCli {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(colab) = &cfg.colab_cli else {
-        return Ok(false);
+        return Ok(None);
     };
     if cfg.auth_route.is_some()
         || cfg.platform_key_file.is_some()
         || cfg.openrouter_key_file.is_some()
         || cfg.local_llm.is_some()
     {
-        return Err(failure(
+        return Err(ColabSetupFailure::plain(
             "The saved Google Colab CLI configuration does not match this provider configuration",
         ));
     }
     let mut colab_norm = colab.clone();
     colab_norm.normalize();
     let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
-        .map_err(failure)?;
+        .map_err(ColabSetupFailure::plain)?;
     let Some(hf_repo) = colab_norm
         .hf_repo
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let port = url::Url::parse(&base)
         .ok()
         .and_then(|u| u.port_or_known_default())
         .unwrap_or(crate::colab_cli::DEFAULT_COLAB_CLI_PORT);
     let req = build_colab_start_request(&colab_norm, port, &settings.model, hf_repo);
+    Ok(Some((base, req)))
+}
+
+async fn colab_cli_needs_start(
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+) -> Result<bool> {
+    let Some((base, req)) = resolve_colab_target(cfg, settings)
+        .map_err(|e| failure(e.raw_error))?
+    else {
+        return Ok(false);
+    };
     let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
     Ok(!status.healthy
         || status
             .managed_state
             .as_ref()
-            .is_some_and(|s| !crate::colab_cli::managed_state_matches_request(s, &req)))
+            .is_some_and(|s| !colab_state_satisfies_request(s, &req, &base)))
 }
 
 const COLAB_PRE_DISPATCH_BACKOFF_SECONDS: &[i64] = &[5, 15, 30, 60, 120];
@@ -891,9 +1113,12 @@ const COLAB_SETUP_COOLDOWN_PERMANENT: std::time::Duration = std::time::Duration:
 #[derive(Clone, Debug)]
 struct ColabSetupFailureRecord {
     failed_at: std::time::Instant,
+    failed_at_unix: u64,
     cooldown: std::time::Duration,
     endpoint_base: String,
     session_name: String,
+    accelerator: crate::colab_cli::ColabAccelerator,
+    model_id: String,
     raw_error: String,
 }
 
@@ -928,43 +1153,93 @@ fn clear_colab_setup_failure() {
 
 fn active_colab_setup_failure(
     endpoint_base: &str,
-    session_name: &str,
+    req: &crate::colab_cli::runtime::ColabStartRequest,
 ) -> Option<(String, std::time::Duration)> {
-    let mut guard = colab_setup_breaker()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let record = guard.as_ref()?;
+    let record = {
+        let mut guard = colab_setup_breaker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let record = guard.as_ref()?;
+        if record.failed_at.elapsed() >= record.cooldown {
+            *guard = None;
+            return None;
+        }
+        if record.endpoint_base != endpoint_base
+            || record.session_name != req.session_name
+            || record.accelerator != req.accelerator
+            || record.model_id != req.model_id
+        {
+            // Configuration changed (e.g. switched accelerator from TPU v6e-1 to T4/L4/A100
+            // or changed model); clear the stale breaker immediately so recovery proceeds.
+            *guard = None;
+            return None;
+        }
+        record.clone()
+    };
+    // If another process (e.g. Persona Studio UI or CLI) launched a fresh bridge after
+    // our failure, clear the breaker immediately so we probe and recover without waiting.
+    if let Some(live) = crate::colab_cli::runtime::load_live_colab_state() {
+        if live.started_unix > record.failed_at_unix
+            && crate::colab_cli::runtime::endpoint_matches_managed(&live, endpoint_base)
+            && colab_state_satisfies_request(&live, req, endpoint_base)
+        {
+            clear_colab_setup_failure();
+            return None;
+        }
+    }
     let elapsed = record.failed_at.elapsed();
     if elapsed >= record.cooldown {
-        *guard = None;
+        clear_colab_setup_failure();
         return None;
     }
-    if record.endpoint_base == endpoint_base && record.session_name == session_name {
-        Some((
-            record.raw_error.clone(),
-            record.cooldown.saturating_sub(elapsed),
-        ))
-    } else {
-        None
-    }
+    Some((
+        record.raw_error,
+        record.cooldown.saturating_sub(elapsed),
+    ))
 }
 
 fn record_colab_setup_failure(
     endpoint_base: &str,
-    session_name: &str,
+    req: &crate::colab_cli::runtime::ColabStartRequest,
     raw_error: &str,
     cooldown: std::time::Duration,
 ) {
+    let failed_at_unix = u64::try_from(now()).unwrap_or(0);
     let mut guard = colab_setup_breaker()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(ColabSetupFailureRecord {
         failed_at: std::time::Instant::now(),
+        failed_at_unix,
         cooldown,
         endpoint_base: endpoint_base.to_owned(),
-        session_name: session_name.to_owned(),
+        session_name: req.session_name.clone(),
+        accelerator: req.accelerator,
+        model_id: req.model_id.clone(),
         raw_error: raw_error.to_owned(),
     });
+}
+
+fn emit_colab_cooldown_event(
+    actor: &str,
+    invocation: Option<&str>,
+    remaining: std::time::Duration,
+) {
+    let secs = remaining.as_secs().max(1);
+    let mut payload = json!({
+        "event": "colab_cli_setup",
+        "actor": actor,
+        "stage": "cooldown",
+        "message": format!(
+            "Skipping Colab setup during {secs}s failure cooldown after recent setup error"
+        ),
+        "pct": Value::Null,
+        "cooldown_remaining_secs": secs,
+    });
+    if let Some(inv) = invocation {
+        payload["invocation"] = json!(inv);
+    }
+    emit_runner_jsonl(payload);
 }
 
 fn is_colab_setup_cancelled(msg: &str) -> bool {
@@ -998,12 +1273,17 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
     let primary_lower = find_log_tail_split(msg)
         .map_or(msg, |(head, _)| head)
         .to_ascii_lowercase();
-    // Fail-closed on permanent configuration, auth, quota, and missing-CLI errors.
+    // Fail-closed on permanent configuration, auth, quota, invalid-model, and missing-CLI errors.
+    let is_alloc_timeout =
+        lower.contains("timed out after ") && lower.contains("waiting for google colab to allocate");
     let permanent_anywhere = lower.contains("does not match this provider configuration")
         || lower.contains("cannot be auto-started")
         || lower.contains("invalid google colab cli loopback endpoint")
         || lower.contains("invalid session name")
+        || lower.contains("invalid colab session name")
+        || lower.contains("colab session name cannot be empty")
         || lower.contains("google colab cli ('colab') was not found")
+        || lower.contains("google colab cli (`colab`) not found")
         || lower.contains("could not locate python interpreter")
         || lower.contains("colab cli is missing")
         || lower.contains("missing `colab_cli`")
@@ -1011,6 +1291,7 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("not signed in to google colab")
         || lower.contains("authentication/authorization failed")
         || lower.contains("authentication check failed")
+        || lower.contains("authorization was denied")
         || lower.contains("missing required scopes")
         || lower.contains("keyring is locked")
         || lower.contains("no os keyring available")
@@ -1031,8 +1312,27 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("compute_units_exhausted")
         || lower.contains("out of compute units")
         || lower.contains("insufficient compute units")
+        || lower.contains("zero compute units")
+        || lower.contains("0 compute units")
+        || lower.contains("0.00 cu")
+        || lower.contains("no compute units remaining")
+        || lower.contains("compute unit balance is 0")
         || lower.contains("insufficient credits")
         || lower.contains("insufficient_quota")
+        || lower.contains("does not support google colab")
+        || lower.contains("no curated gguf model fits")
+        || lower.contains("requires a hugging face repository")
+        || lower.contains("invalid hugging face")
+        || lower.contains("invalid hf ")
+        || lower.contains("invalid model")
+        || lower.contains("model not found")
+        || lower.contains("repository not found")
+        || lower.contains("gated repo")
+        || lower.contains("gated model")
+        || lower.contains("requires hf_token")
+        || lower.contains("no gguf files")
+        || lower.contains("does not support fp8")
+        || (lower.contains("fp8") && lower.contains("not supported"))
         || lower.contains("refusing unsafe file")
         || lower.contains("refusing to write")
         || lower.contains("exceeds maximum size")
@@ -1040,15 +1340,20 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("semaphore init failed")
         || lower.contains("http 412")
         || lower.contains("toomanyassignments")
-        || lower.contains("too many active sessions");
+        || lower.contains("too many active sessions")
+        || (!is_alloc_timeout
+            && (lower.contains("terms of service") || lower.contains("terms and conditions")));
     let permanent_primary = primary_lower.contains("401 unauthorized")
         || primary_lower.contains("401 client error")
         || primary_lower.contains("http 401")
         || primary_lower.contains("403 forbidden")
         || primary_lower.contains("403 client error")
         || primary_lower.contains("http 403")
+        || primary_lower.contains("404 client error")
         || primary_lower.contains("permission_denied")
-        || primary_lower.contains("rejected generated api key");
+        || primary_lower.contains("rejected generated api key")
+        || primary_lower.contains("cuda out of memory")
+        || primary_lower.contains("out of memory");
     if permanent_anywhere || permanent_primary {
         return false;
     }
@@ -1062,6 +1367,7 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("/health returned http 408")
         || lower.contains("/health probe failed")
         || lower.contains("timed out waiting for colab loopback bridge")
+        || lower.contains("failed launching colab loopback bridge")
         || (lower.contains("colab loopback bridge")
             && (lower.contains("exited prematurely")
                 || lower.contains("exited during readiness check")
@@ -1069,15 +1375,21 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
                 || lower.contains("failed")))
         || lower.contains("connection was lost")
         || lower.contains("connection reset")
+        || lower.contains("reset by peer")
         || lower.contains("connection refused")
         || lower.contains("connection aborted")
         || lower.contains("connection closed")
+        || lower.contains("server disconnected")
         || lower.contains("broken pipe")
         || lower.contains("unexpected eof")
         || lower.contains("early eof")
         || lower.contains("remotedisconnected")
         || lower.contains("remote inference server unreachable")
         || lower.contains("proxy_error")
+        || lower.contains("kernel died")
+        || lower.contains("kernel restarted")
+        || lower.contains("kernel busy")
+        || lower.contains("channel closed")
         || (lower.contains("websocket")
             && (lower.contains("closed")
                 || lower.contains("lost")
@@ -1093,6 +1405,7 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("status 503")
         || lower.contains("503 service unavailable")
         || lower.contains("service unavailable")
+        || lower.contains("temporarily unavailable")
         || lower.contains("http 504")
         || lower.contains("status 504")
         || lower.contains("504 gateway timeout")
@@ -1114,6 +1427,7 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("nameresolutionerror")
         || lower.contains("temporary failure in name resolution")
         || lower.contains("colab session unavailable")
+        || lower.contains("assignment not found")
         || lower.contains("appears to be lost")
         || lower.contains("is no longer active")
         || lower.contains("no active sessions found")
@@ -1195,11 +1509,11 @@ fn schedule_colab_pre_dispatch_recovery(
             .unwrap_or(60)
             .saturating_add(1)
     };
-    store.transaction(|db| {
+    let scheduled_meta = store.transaction(|db| {
         if crate::process_control::signal().is_some()
             || store::stopped(db, work, actor)?.is_some()
         {
-            return Ok(ColabRecoveryOutcome::NotEligible);
+            return Ok(None);
         }
         let untouched: bool = db.query_row(
             "SELECT EXISTS(
@@ -1212,7 +1526,7 @@ fn schedule_colab_pre_dispatch_recovery(
             |row| row.get(0),
         )?;
         if !untouched {
-            return Ok(ColabRecoveryOutcome::NotEligible);
+            return Ok(None);
         }
 
         let previous_inv: Option<String> = db
@@ -1253,7 +1567,7 @@ fn schedule_colab_pre_dispatch_recovery(
         };
         let pre_dispatch_failures = prev_pre_dispatch.saturating_add(1);
         if pre_dispatch_failures > MAX_COLAB_PRE_DISPATCH_RETRIES {
-            return Ok(ColabRecoveryOutcome::Exhausted);
+            return Ok(Some(Err(ColabRecoveryOutcome::Exhausted)));
         }
         let consecutive_failures = prev_consecutive.saturating_add(1);
         let idx = usize::try_from(consecutive_failures - 1)
@@ -1281,7 +1595,7 @@ fn schedule_colab_pre_dispatch_recovery(
             params![call_id, receipt, current_unix],
         )?;
         if changed != 1 {
-            return Ok(ColabRecoveryOutcome::NotEligible);
+            return Ok(None);
         }
         store::event(
             db,
@@ -1324,8 +1638,29 @@ fn schedule_colab_pre_dispatch_recovery(
             }),
             Some(call_id),
         )?;
-        Ok(ColabRecoveryOutcome::Scheduled)
-    })
+        Ok(Some(Ok((pre_dispatch_failures, delay_seconds, not_before_unix))))
+    })?;
+    match scheduled_meta {
+        None => Ok(ColabRecoveryOutcome::NotEligible),
+        Some(Err(outcome)) => Ok(outcome),
+        Some(Ok((pre_dispatch_failures, delay_seconds, not_before_unix))) => {
+            emit_runner_jsonl(json!({
+                "event": "colab_cli_setup",
+                "actor": actor,
+                "invocation": call_id,
+                "stage": "retry_scheduled",
+                "message": format!(
+                    "Transient Colab setup failure (attempt {pre_dispatch_failures}/{MAX_COLAB_PRE_DISPATCH_RETRIES}); retrying in {delay_seconds}s: {clean_error}"
+                ),
+                "pct": Value::Null,
+                "attempt": pre_dispatch_failures,
+                "max_attempts": MAX_COLAB_PRE_DISPATCH_RETRIES,
+                "delay_seconds": delay_seconds,
+                "not_before_unix": not_before_unix,
+            }));
+            Ok(ColabRecoveryOutcome::Scheduled)
+        }
+    }
 }
 
 async fn acquire_colab_cli_guard(
@@ -1335,22 +1670,66 @@ async fn acquire_colab_cli_guard(
     invocation: Option<&str>,
     cfg: &Config,
     settings: &provider::DirectSettings,
+    prompt_bytes: usize,
 ) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
     if control_stopped_async(root, work, actor).await {
         return Err(ColabSetupFailure::plain(
             "control stopped before provider dispatch",
         ));
     }
+    let colab_target = resolve_colab_target(cfg, settings)?;
+    if let Some((base, req)) = colab_target.as_ref() {
+        if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+            emit_colab_cooldown_event(actor, invocation, remaining);
+            return Err(ColabSetupFailure {
+                raw_error: cached_error,
+                cooldown_remaining: remaining,
+            });
+        }
+    }
     let colab_cfg = cfg.colab_cli.clone();
-    let gate = tokio::task::spawn_blocking(move || {
+    let (gate, needs_heavy_pacing) = tokio::task::spawn_blocking(move || {
         let gate = ColabCliDispatchGate::global(colab_cfg.as_ref());
         gate.sync_permits(desired_colab_cli_permits(colab_cfg.as_ref()));
-        gate
+        let heavy = prompt_bytes >= CONSTRAINED_GPU_HEAVY_PROMPT_BYTES
+            && colab_is_constrained_gpu(colab_cfg.as_ref());
+        (gate, heavy)
     })
     .await
     .map_err(|e| {
         ColabSetupFailure::plain(format!("Google Colab CLI semaphore init failed: {e}"))
     })?;
+
+    // Strict lock ordering: heavy_dispatch -> semaphore -> lifecycle.
+    // On constrained single-GPU backends (e.g. T4 16GB), serialize heavy prompts
+    // (>= 64 KiB / ~16K+ tokens) so multiple 30K-token prefills never collide and
+    // trigger bridge/proxy 502s, while allowing normal prompts & appraisals to batch.
+    let heavy_guard = if needs_heavy_pacing {
+        let heavy_fut = gate.heavy_dispatch.lock();
+        tokio::pin!(heavy_fut);
+        let guard = loop {
+            tokio::select! {
+                g = &mut heavy_fut => break g,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        };
+        if let Some((base, req)) = colab_target.as_ref() {
+            if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+                emit_colab_cooldown_event(actor, invocation, remaining);
+                return Err(ColabSetupFailure {
+                    raw_error: cached_error,
+                    cooldown_remaining: remaining,
+                });
+            }
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     let acquire = gate.semaphore.acquire();
     tokio::pin!(acquire);
@@ -1366,6 +1745,15 @@ async fn acquire_colab_cli_guard(
             }
         }
     };
+    if let Some((base, req)) = colab_target.as_ref() {
+        if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+            emit_colab_cooldown_event(actor, invocation, remaining);
+            return Err(ColabSetupFailure {
+                raw_error: cached_error,
+                cooldown_remaining: remaining,
+            });
+        }
+    }
 
     let read_fut = gate.lifecycle.read();
     tokio::pin!(read_fut);
@@ -1379,21 +1767,44 @@ async fn acquire_colab_cli_guard(
             }
         }
     };
+    if let Some((base, req)) = colab_target.as_ref() {
+        if let Some((cached_error, remaining)) = active_colab_setup_failure(base, req) {
+            emit_colab_cooldown_event(actor, invocation, remaining);
+            return Err(ColabSetupFailure {
+                raw_error: cached_error,
+                cooldown_remaining: remaining,
+            });
+        }
+    }
 
-    if !colab_cli_needs_start(cfg, settings)
-        .await
-        .map_err(|e| ColabSetupFailure::plain(e.to_string()))?
-    {
+    let needs_start = {
+        let probe_fut = colab_cli_needs_start(cfg, settings);
+        tokio::pin!(probe_fut);
+        loop {
+            tokio::select! {
+                res = &mut probe_fut => {
+                    break res.map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        }
+    };
+    if !needs_start {
         clear_colab_setup_failure();
         return Ok(ColabCliDispatchGuard {
             _lifecycle: read_guard,
             _permit: permit,
+            _heavy: heavy_guard,
         });
     }
 
     // Drain all in-flight Colab streams via the exclusive lifecycle lock before
     // starting or switching the remote Colab runtime/bridge so concurrent personas
-    // are never killed mid-stream.
+    // are never killed mid-stream (singleflight recovery gate).
     drop(read_guard);
     let write_fut = gate.lifecycle.write();
     tokio::pin!(write_fut);
@@ -1419,6 +1830,7 @@ async fn acquire_colab_cli_guard(
     Ok(ColabCliDispatchGuard {
         _lifecycle: write_guard.downgrade(),
         _permit: permit,
+        _heavy: heavy_guard,
     })
 }
 
@@ -1430,31 +1842,7 @@ async fn ensure_colab_cli_ready(
     cfg: &Config,
     settings: &provider::DirectSettings,
 ) -> std::result::Result<(), ColabSetupFailure> {
-    if settings.mode != provider::AccessMode::ColabCli {
-        return Ok(());
-    }
-    let Some(colab) = &cfg.colab_cli else {
-        return Ok(());
-    };
-    if cfg.auth_route.is_some()
-        || cfg.platform_key_file.is_some()
-        || cfg.openrouter_key_file.is_some()
-        || cfg.local_llm.is_some()
-    {
-        return Err(ColabSetupFailure::plain(
-            "The saved Google Colab CLI configuration does not match this provider configuration",
-        ));
-    }
-    let mut colab_norm = colab.clone();
-    colab_norm.normalize();
-    let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
-        .map_err(ColabSetupFailure::plain)?;
-    let Some(hf_repo) = colab_norm
-        .hf_repo
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some((base, req)) = resolve_colab_target(cfg, settings)? else {
         return Ok(());
     };
     let parsed_base = url::Url::parse(&base).map_err(|_| {
@@ -1473,37 +1861,38 @@ async fn ensure_colab_cli_ready(
             "Managed Google Colab CLI bridge only binds to IPv4 loopback (http://127.0.0.1:<port>/v1); endpoint '{base}' cannot be auto-started. Configure http://127.0.0.1:{port}/v1 instead."
         )));
     }
-    let req = build_colab_start_request(&colab_norm, port, &settings.model, hf_repo);
-    let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
-    let needs_start = !status.healthy
-        || status
-            .managed_state
-            .as_ref()
-            .is_some_and(|s| !crate::colab_cli::managed_state_matches_request(s, &req));
-    if !needs_start {
-        clear_colab_setup_failure();
-        return Ok(());
-    }
-    if let Some((cached_error, remaining)) = active_colab_setup_failure(&base, &req.session_name) {
-        let mut payload = json!({
-            "event": "colab_cli_setup",
-            "actor": actor,
-            "stage": "cooldown",
-            "message": format!(
-                "Skipping Colab setup during {}s failure cooldown after recent setup error",
-                remaining.as_secs().max(1)
-            ),
-            "pct": Value::Null,
-            "cooldown_remaining_secs": remaining.as_secs().max(1),
-        });
-        if let Some(inv) = invocation {
-            payload["invocation"] = json!(inv);
-        }
-        emit_runner_jsonl(payload);
+    if let Some((cached_error, remaining)) = active_colab_setup_failure(&base, &req) {
+        emit_colab_cooldown_event(actor, invocation, remaining);
         return Err(ColabSetupFailure {
             raw_error: cached_error,
             cooldown_remaining: remaining,
         });
+    }
+    let status = {
+        let probe_fut = crate::colab_cli::runtime::probe_colab_server(&base);
+        tokio::pin!(probe_fut);
+        loop {
+            tokio::select! {
+                s = &mut probe_fut => break s,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if control_stopped_async(root, work, actor).await {
+                        return Err(ColabSetupFailure::plain("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        }
+    };
+    let needs_start = !status.healthy
+        || status
+            .managed_state
+            .as_ref()
+            .is_some_and(|s| !colab_state_satisfies_request(s, &req, &base));
+    if !needs_start {
+        if let Some(live) = status.managed_state.as_ref() {
+            record_colab_accepted_fallback(&base, &req, live);
+        }
+        clear_colab_setup_failure();
+        return Ok(());
     }
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1537,7 +1926,7 @@ async fn ensure_colab_cli_ready(
                 "event": "colab_cli_setup",
                 "actor": setup_actor,
                 "stage": p.stage,
-                "message": p.message,
+                "message": sanitize_user_facing_error(&p.message),
                 "pct": round_pct_2dp(p.pct),
             });
             if let Some(inv) = setup_invocation.as_deref() {
@@ -1551,8 +1940,26 @@ async fn ensure_colab_cli_ready(
     done.store(true, std::sync::atomic::Ordering::Release);
     let _ = watcher.await;
     match result {
-        Ok(_) => {
+        Ok(live_state) => {
             clear_colab_setup_failure();
+            record_colab_accepted_fallback(&base, &req, &live_state);
+            if live_state.accelerator != req.accelerator {
+                let mut payload = json!({
+                    "event": "colab_cli_setup",
+                    "actor": actor,
+                    "stage": "fallback_active",
+                    "message": format!(
+                        "Colab runtime recovered on fallback accelerator {} (requested {})",
+                        live_state.accelerator.short_label(live_state.high_mem),
+                        req.accelerator.short_label(req.high_mem),
+                    ),
+                    "pct": round_pct_2dp(Some(1.0)),
+                });
+                if let Some(inv) = invocation {
+                    payload["invocation"] = json!(inv);
+                }
+                emit_runner_jsonl(payload);
+            }
             Ok(())
         }
         Err(raw_error) => {
@@ -1573,7 +1980,7 @@ async fn ensure_colab_cli_ready(
             } else {
                 COLAB_SETUP_COOLDOWN_PERMANENT
             };
-            record_colab_setup_failure(&base, &req.session_name, &raw_error, cooldown);
+            record_colab_setup_failure(&base, &req, &raw_error, cooldown);
             Err(ColabSetupFailure {
                 raw_error,
                 cooldown_remaining: cooldown,
@@ -1903,11 +2310,12 @@ pub async fn invoke(
                 .or_else(|| cfg.colab_cli.as_ref().map(|c| c.endpoint_base.clone()))
         })
         .flatten();
+    let prompt_bytes = request.prompt.len();
     // Acquire the local LLM dispatch semaphore & lifecycle read lock BEFORE
     // starting/switching llama-server so concurrent personas can never kill an
     // active stream mid-flight.
     let _local_llm_guard = if is_local_llm {
-        match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings).await {
+        match acquire_local_llm_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes).await {
             Ok(guard) => Some(guard),
             Err(err) => {
                 let _ = abandon_prepared_invocation(&mut store, &call_id);
@@ -1918,7 +2326,7 @@ pub async fn invoke(
         None
     };
     let _colab_guard = if is_colab_cli {
-        match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings).await {
+        match acquire_colab_cli_guard(root, work, actor, Some(&call_id), &cfg, &settings, prompt_bytes).await {
             Ok(guard) => Some(guard),
             Err(setup_err) => {
                 let clean_error = sanitize_user_facing_error(&setup_err.raw_error);
@@ -2166,11 +2574,12 @@ pub async fn invoke(
             Ok(output)
         }
         Err(error) => {
+            let clean_error = sanitize_user_facing_error(&error.to_string());
             store.transaction(|db|{
-                let receipt=match &error{provider::ProviderError::Attempt{receipt,..}=>super::provider_evidence::save(db,receipt)?,_=>store::put(db,&json!({"error":error.to_string(),"dispatch_observation":"consult prepared receipt; no automatic retry"}))?};
+                let receipt=match &error{provider::ProviderError::Attempt{receipt,..}=>super::provider_evidence::save(db,receipt)?,_=>store::put(db,&json!({"error":clean_error,"dispatch_observation":"consult prepared receipt; no automatic retry"}))?};
                 db.execute("UPDATE invocations SET state='provider_failed',receipt=?2,updated=?3 WHERE id=?1",params![call_id,receipt,now()])?;
                 let fresh_inference_scheduled=recovery::schedule(db,work,actor,&call_id,&format!("object:{receipt}"),&error,probe)?;
-                store::event(db,work,"runtime",actor,"provider_failure",&json!({"invocation":call_id,"error":error.to_string(),"receipt":format!("object:{receipt}"),"automatic_retry":fresh_inference_scheduled,"fresh_inference_scheduled":fresh_inference_scheduled}),Some(&call_id))?;Ok(())
+                store::event(db,work,"runtime",actor,"provider_failure",&json!({"invocation":call_id,"error":clean_error,"receipt":format!("object:{receipt}"),"automatic_retry":fresh_inference_scheduled,"fresh_inference_scheduled":fresh_inference_scheduled}),Some(&call_id))?;Ok(())
             })?;
             Err(error.into())
         }
@@ -2474,7 +2883,7 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
                 return Ok(());
             }
             if let Some(recovery) = recovery::scheduled(&store.db, &snapshot.invocation)? {
-                emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
+                emit_runner_jsonl(json!({"event":"inference_recovery_scheduled","work":work,"actor":actor,"invocation":snapshot.invocation,"recovery":recovery}));
                 return Ok(());
             }
             if let Some(recovery) = context::pending_context_recovery(&store.db, work, actor)? {
@@ -2510,7 +2919,7 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
                 return Ok(());
             }
             reject(&mut store, &snapshot, &error.to_string())?;
-            emit_runner_jsonl(json!({"event":"decision_rejected","actor":actor,"invocation":snapshot.invocation,"reason":error.to_string()}));
+            emit_runner_jsonl(json!({"event":"decision_rejected","work":work,"actor":actor,"invocation":snapshot.invocation,"reason":sanitize_user_facing_error(&error.to_string())}));
         }
     }
     Ok(())
@@ -3991,7 +4400,8 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
     let scope=super::live::RunScope::selected(work,actor,from_activity);
     // A failure to publish optional Studio observations cannot prevent work.
     let mut owner=super::live::SessionOwner::publish(&store.root,scope,watch).map_err(|e| {
-        eprintln!("Could not publish the runner observation: {e}"); e
+        emit_runner_jsonl(json!({"event":"runner_observation_publish_failed","error":sanitize_user_facing_error(&e.to_string())}));
+        e
     }).ok();
     recover(&mut store,work.or(from_activity),actor)?;
     let mut tree = from_activity.map(super::activity_tree::Tree::new);

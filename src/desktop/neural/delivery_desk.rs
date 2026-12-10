@@ -380,16 +380,30 @@ fn panel(ui: &Ui) -> egui::Frame {
         .corner_radius(8)
 }
 
-/// Padded, horizontally centered empty-state card for the delivery page.
-fn centered_empty_card(ui: &mut Ui, title: &str, detail: &str) {
+/// Padded, horizontally centered state card for the delivery page.
+fn centered_state_card(
+    ui: &mut Ui,
+    kind: design::StateKind,
+    title: &str,
+    detail: &str,
+    add_actions: impl FnOnce(&mut Ui),
+) {
     let avail = ui.available_size();
-    let card_w = (avail.x - 48.0_f32).clamp(240.0_f32, 480.0_f32).min(avail.x);
+    let pad_x = 24.0_f32;
+    let card_w = (avail.x - pad_x * 2.0_f32)
+        .max(160.0_f32)
+        .min(480.0_f32)
+        .min(avail.x.max(1.0_f32));
     ui.add_space((avail.y * 0.16_f32).clamp(24.0_f32, 120.0_f32));
     ui.horizontal(|ui| {
-        ui.add_space(((avail.x - card_w) * 0.5_f32).max(0.0_f32));
+        ui.spacing_mut().item_spacing.x = 0.0_f32;
+        let left_gap = ((avail.x - card_w) * 0.5_f32).max(0.0_f32);
+        if left_gap > 0.0_f32 {
+            ui.add_space(left_gap);
+        }
         ui.vertical(|ui| {
             ui.set_width(card_w);
-            design::state_card(ui, design::StateKind::Empty, title, detail, |_| {});
+            design::state_card(ui, kind, title, detail, add_actions);
         });
     });
 }
@@ -3039,30 +3053,67 @@ impl App {
         let package = self.delivery_desk.model.clone();
         let compact = ui.available_width() < 760.0_f32;
         let Some(p) = package else {
-            self.delivery_breadcrumb(ui, None, compact);
-            ui.add_space(6.0_f32);
-            if self.snapshot.status.is_null() {
-                if self.error.is_none() {
-                    let p = theme::palette(ui);
-                    design::inline_calm_spinner(ui, 14.0, p.accent);
-                }
-                ui.label(if self.error.is_some() {
-                    "Workspace data is unavailable."
-                } else {
-                    "Opening delivery…"
+            let mut open_editions = false;
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(20, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(1.0_f32));
+                    if self.snapshot.status.is_null() {
+                        if self.error.is_none() {
+                            centered_state_card(
+                                ui,
+                                design::StateKind::Loading,
+                                "Opening delivery…",
+                                "Loading workspace delivery records.",
+                                |_| {},
+                            );
+                        } else {
+                            centered_state_card(
+                                ui,
+                                design::StateKind::Empty,
+                                "Workspace data unavailable",
+                                "Refresh or reconnect the workspace to inspect deliveries.",
+                                |_| {},
+                            );
+                        }
+                    } else if self.records("deliveries").is_empty() {
+                        centered_state_card(
+                            ui,
+                            design::StateKind::Empty,
+                            "No issued deliveries yet",
+                            "Deliveries appear here once a persona issues a package.",
+                            |_| {},
+                        );
+                    } else {
+                        self.delivery_breadcrumb(ui, None, compact);
+                        ui.add_space(6.0_f32);
+                        let (title, detail) = if self.layout.delivery.is_empty() {
+                            (
+                                "No delivery selected",
+                                "Choose an issued edition to inspect its files, checks, and provenance.",
+                            )
+                        } else {
+                            (
+                                "Delivery unavailable",
+                                "This delivery revision is unavailable in the workspace.",
+                            )
+                        };
+                        centered_state_card(
+                            ui,
+                            design::StateKind::Empty,
+                            title,
+                            detail,
+                            |ui| {
+                                if theme::ghost_btn(ui, "Browse issued editions").clicked() {
+                                    open_editions = true;
+                                }
+                            },
+                        );
+                    }
                 });
-            } else if self.records("deliveries").is_empty() {
-                centered_empty_card(
-                    ui,
-                    "No issued deliveries yet",
-                    "Deliveries appear here once a persona issues a package.",
-                );
-            } else {
-                centered_empty_card(
-                    ui,
-                    "Delivery unavailable",
-                    "This delivery revision is unavailable in the workspace.",
-                );
+            if open_editions {
+                self.browse_editions();
             }
             return;
         };
@@ -3686,12 +3737,10 @@ impl App {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 file_tag_pill(ui, tag.label, tag.color, &file.format.label);
-                                ui.add(
-                                    egui::Label::new(
-                                        design::semibold(basename, 12.5_f32).color(colors.text),
-                                    )
-                                    .truncate(),
-                                );
+                                let name_cap = ui.available_width();
+                                theme::filename_label(ui, basename, name_cap, |s| {
+                                    design::semibold(s, 12.5_f32).color(colors.text)
+                                });
                             });
                         });
                     });
@@ -4096,13 +4145,19 @@ impl App {
                                             let name_max_w =
                                                 (rect.width() - 36.0_f32 - count_g.size().x - 14.0_f32)
                                                     .max(24.0_f32);
+                                            let fitted_folder = theme::elide_filename_to_width(
+                                                ui,
+                                                &folder_name,
+                                                name_max_w,
+                                                |s| design::semibold(s, 12.5_f32),
+                                            );
                                             let name_g = egui::WidgetText::from(
-                                                design::semibold(&folder_name, 12.5_f32),
+                                                design::semibold(fitted_folder.as_ref(), 12.5_f32),
                                             )
                                             .into_galley(
                                                 ui,
-                                                Some(egui::TextWrapMode::Truncate),
-                                                name_max_w,
+                                                Some(egui::TextWrapMode::Extend),
+                                                f32::INFINITY,
                                                 egui::TextStyle::Body,
                                             );
                                             ui.painter().galley(
@@ -4191,13 +4246,17 @@ impl App {
                                                             );
                                                         });
                                                         if flattened && !dir.is_empty() {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(format!("{dir}/"))
+                                                            let dir_label = format!("{dir}/");
+                                                            let dir_cap = ui.available_width();
+                                                            theme::filename_label(
+                                                                ui,
+                                                                &dir_label,
+                                                                dir_cap,
+                                                                |s| {
+                                                                    RichText::new(s)
                                                                         .size(10.5_f32)
-                                                                        .color(colors.muted),
-                                                                )
-                                                                .truncate(),
+                                                                        .color(colors.muted)
+                                                                },
                                                             );
                                                         }
                                                         ui.horizontal(|ui| {
@@ -4470,10 +4529,35 @@ impl App {
                                     }
                                 }
                                 file_tag_pill(ui, tag.label, tag.color, format_label);
+                                let counter_reserve = if file_count > 1 {
+                                    let counter_w = egui::WidgetText::from(
+                                        RichText::new(&counter).monospace().size(11.0_f32),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::TextStyle::Small,
+                                    )
+                                    .size()
+                                    .x;
+                                    // `·` + `‹` (18px) + counter + `›` (18px) + inter-item gaps
+                                    counter_w + 68.0_f32
+                                } else {
+                                    0.0_f32
+                                };
                                 if !wide_split && file_count > 1 {
-                                    let short = widgets::short_text(&cur.path, 38);
+                                    let btn_cap =
+                                        (ui.available_width() - counter_reserve - 26.0_f32)
+                                            .max(48.0_f32);
+                                    let fitted = theme::elide_filename_to_width(
+                                        ui,
+                                        &cur.path,
+                                        btn_cap,
+                                        |s| design::semibold(s, 12.0_f32).color(colors.text),
+                                    );
                                     let picker = ui.menu_button(
-                                        design::semibold(format!("{short} ▾"), 12.0_f32)
+                                        design::semibold(format!("{fitted} ▾"), 12.0_f32)
                                             .color(colors.text),
                                         |ui| {
                                             ui.set_min_width(240.0_f32);
@@ -4499,13 +4583,11 @@ impl App {
                                     );
                                     picker.response.on_hover_text(&path_hover);
                                 } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            design::semibold(&cur.path, 12.5_f32)
-                                                .color(colors.text),
-                                        )
-                                        .truncate(),
-                                    )
+                                    let name_cap =
+                                        (ui.available_width() - counter_reserve).max(48.0_f32);
+                                    theme::filename_label(ui, &cur.path, name_cap, |s| {
+                                        design::semibold(s, 12.5_f32).color(colors.text)
+                                    })
                                     .on_hover_text(&path_hover);
                                 }
                                 if file_count > 1 {
@@ -5005,9 +5087,13 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         file_tag_pill(ui, tag.label, tag.color, &file.format.label);
                         let pal = theme::palette(ui);
+                        let link_cap = ui.available_width().max(60.0_f32);
+                        let fitted = theme::elide_filename_to_width(ui, name, link_cap, |s| {
+                            design::semibold(s, theme::BODY_TEXT).color(pal.ink(pal.accent))
+                        });
                         if ui
                             .link(
-                                design::semibold(name, theme::BODY_TEXT)
+                                design::semibold(fitted.as_ref(), theme::BODY_TEXT)
                                     .color(pal.ink(pal.accent)),
                             )
                             .on_hover_text(format!("{}\n{}", file.path, file.reference))

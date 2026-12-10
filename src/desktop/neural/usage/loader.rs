@@ -3,8 +3,9 @@
 
 use super::{
     stats::{
-        file_len_mtime, ActivityStats, CallData, CompactCompletion, CompactContextResource,
-        CompactOpenedFile, CompactReceipt, CompactTextEntry, CompactToolObj, ResolvedTextAsset,
+        file_len_mtime, is_abandoned_state, ActivityStats, CallData, CompactCompletion,
+        CompactContextResource, CompactOpenedFile, CompactReceipt, CompactTextEntry,
+        CompactToolObj, ResolvedTextAsset,
     },
     UsageProgress,
 };
@@ -760,6 +761,7 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
     let rowid: i64 = row.get(9).map_err(|e| e.to_string())?;
 
     let mode = initial_call_mode(&id, &state);
+    let is_abandoned = is_abandoned_state(&state);
     let mut call = CallData {
         id,
         actor,
@@ -781,6 +783,9 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
         prompt_sha256: None,
         response_completed: false,
         is_failed_connect: false,
+        is_abandoned,
+        http_status: None,
+        is_colab_disconnect: false,
         receipt_problem: None,
         input_evidence: "completion_unconfirmed",
         images: Vec::new(),
@@ -808,6 +813,18 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
             }
             Ok(parsed) => match (call.state.as_str(), call.response_digest.as_deref()) {
                 ("provider_failed", None) => {
+                    let err_is_colab_dc = parsed.http_status == Some(502)
+                        || parsed.error.as_deref().is_some_and(|e| {
+                            let low = e.to_ascii_lowercase();
+                            (low.contains("colab")
+                                && (low.contains("disconnect")
+                                    || low.contains("tunnel")
+                                    || low.contains("bridge")
+                                    || low.contains("502")))
+                                || (low.contains("502") && low.contains("bad gateway"))
+                        });
+                    call.http_status = parsed.http_status;
+                    call.is_colab_disconnect = err_is_colab_dc;
                     if parsed.audit.is_none()
                         && parsed.dispatch_observation.is_some()
                         && parsed.error.is_some()
@@ -844,7 +861,11 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
                         };
                     }
                 }
-                ("dispatched" | "probe_dispatched" | "uncertain" | "interrupted", None) => {
+                (
+                    "dispatched" | "probe_dispatched" | "uncertain" | "interrupted"
+                    | "abandoned_preparation",
+                    None,
+                ) => {
                     if parsed.request_sha256.is_none()
                         || parsed.prompt_sha256.is_none()
                         || parsed.audit.is_some()
@@ -1632,7 +1653,9 @@ pub(super) fn load_activity_2phase(
                                 start,
                                 end,
                             } => (reference, Some((start, end))),
-                            CompactContextResource::Other(_) => continue,
+                            CompactContextResource::Other(_) => {
+                                continue;
+                            }
                         };
                         if !reference.starts_with("asset:") && !reference.starts_with("object:") {
                             continue;

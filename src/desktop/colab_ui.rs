@@ -593,6 +593,54 @@ impl ColabPanel {
             })
     }
 
+    /// Resolve the live hourly Compute Unit burn rate `(cu_per_hour, is_live)` for the
+    /// currently active Colab runtime (or probed account usage), matching `ColabUsageSummary`.
+    pub fn active_cu_rate(&self) -> Option<(f64, bool)> {
+        if let Some(usage) = self.usage_info.as_ref() {
+            if usage.consumption_rate_hourly.is_finite() && usage.consumption_rate_hourly > 0.0 {
+                return Some((usage.consumption_rate_hourly, true));
+            }
+        }
+        if let Some(ms) = self.active_managed_state() {
+            if let Some(rate) = ms.cu_rate_hourly.filter(|r| r.is_finite() && *r > 0.0) {
+                return Some((rate, ms.cu_rate_is_live));
+            }
+            let ref_rate = ms.accelerator.ref_cu_per_hour(ms.high_mem);
+            if ref_rate.is_finite() && ref_rate > 0.0 {
+                return Some((ref_rate, false));
+            }
+        }
+        None
+    }
+
+    /// Resolve the hourly Compute Unit rate `(cu_per_hour, is_live)` for the currently
+    /// selected accelerator configuration.
+    pub fn selected_cu_rate(&self) -> (f64, bool) {
+        self.effective_cu_rate_per_hour(self.accelerator, self.high_mem)
+    }
+
+    /// Summarize any active accelerator fallback or runtime fallback note on the live
+    /// Colab session so dialogs can surface the assigned accelerator cleanly.
+    pub fn active_fallback_summary(&self) -> Option<String> {
+        let ms = self.active_managed_state()?;
+        let active_hw = ms.accelerator.short_label(ms.high_mem);
+        let requested_hw = ms
+            .requested_accelerator
+            .filter(|&ra| ra != ms.accelerator || ms.requested_high_mem.unwrap_or(false) != ms.high_mem)
+            .map(|ra| ra.short_label(ms.requested_high_mem.unwrap_or(false)));
+        let note = ms
+            .fallback_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (requested_hw, note) {
+            (Some(req), Some(n)) => Some(format!("Active {active_hw} (fell back from {req}): {n}")),
+            (Some(req), None) => Some(format!("Active {active_hw} (fell back from {req})")),
+            (None, Some(n)) => Some(format!("Active {active_hw}: {n}")),
+            (None, None) => None,
+        }
+    }
+
     /// Resolve the effective hourly Compute Unit burn rate `(cu_per_hour, is_live)`
     /// for `(accelerator, high_mem)`, preferring the live observed burn rate for an
     /// active matching Colab session over the static reference rate.
@@ -1701,7 +1749,7 @@ impl ColabPanel {
     }
 
     pub fn trigger_start(&mut self, ctx: &egui::Context) {
-        if self.busy_starting {
+        if self.busy_starting || self.busy_stopping {
             return;
         }
         let norm_endpoint = match runtime::normalize_colab_endpoint_base(&self.endpoint_base) {
@@ -2229,13 +2277,40 @@ impl ColabPanel {
                             }
                             self.progress = None;
                             self.error = None;
-                            self.notice = Some(format!(
-                                "Live on Colab {}: {} via {} (:{})",
-                                state.accelerator.short_label(state.high_mem),
+                            let active_hw_lbl = state.accelerator.short_label(state.high_mem);
+                            let base_notice = format!(
+                                "Live on Colab {active_hw_lbl}: {} via {} (:{})",
                                 state.model_id,
                                 state.bridge_kind.label(),
                                 state.port
-                            ));
+                            );
+                            let fallback_suffix = state
+                                .fallback_note
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .or_else(|| {
+                                    state
+                                        .requested_accelerator
+                                        .filter(|&ra| {
+                                            ra != state.accelerator
+                                                || state.requested_high_mem.unwrap_or(false)
+                                                    != state.high_mem
+                                        })
+                                        .map(|ra| {
+                                            format!(
+                                                "fell back from {}",
+                                                ra.short_label(
+                                                    state.requested_high_mem.unwrap_or(false)
+                                                )
+                                            )
+                                        })
+                                });
+                            self.notice = Some(match fallback_suffix {
+                                Some(fb) => format!("{base_notice} — {fb}"),
+                                None => base_notice,
+                            });
                             self.server_status = Some(ColabServerStatus {
                                 endpoint_base: state.endpoint_base.clone(),
                                 healthy: true,
@@ -2345,6 +2420,7 @@ impl ColabPanel {
         let mut copied_adc_cmd = false;
         let mut low_cu_switch_t4 = false;
         let mut low_cu_switch_cpu = false;
+        let mut match_fallback_hw: Option<(ColabAccelerator, bool)> = None;
 
         let auth_tone = match &self.auth_status {
             Some(ColabAuthStatus::SignedIn { .. }) => p.green,
@@ -2399,24 +2475,36 @@ impl ColabPanel {
                                 }
                             }
                             if let Some(usage) = &self.usage_info {
-                                let cu_text = format!(
-                                    "{:.1} CU · {:.2}/hr",
-                                    usage.balance_compute_units, usage.consumption_rate_hourly
-                                );
-                                let cu_tone = if usage.balance_compute_units < 5.0 {
+                                let bal = usage.balance_compute_units;
+                                let active_n = usage.active_assignments;
+                                let (rate, rate_is_live, rate_has_active) =
+                                    if usage.consumption_rate_hourly.is_finite()
+                                        && usage.consumption_rate_hourly > 0.0
+                                    {
+                                        (usage.consumption_rate_hourly, true, true)
+                                    } else if let Some((ms_rate, ms_live)) = self.active_cu_rate() {
+                                        (ms_rate, ms_live, true)
+                                    } else {
+                                        (0.0, false, false)
+                                    };
+                                let cu_text = if rate_has_active && rate_is_live {
+                                    format!("{bal:.1} CU · {rate:.2} CU/hr live")
+                                } else if rate_has_active {
+                                    format!("{bal:.1} CU · ~{rate:.2} CU/hr ref")
+                                } else {
+                                    format!("{bal:.1} CU · 0.00 CU/hr")
+                                };
+                                let cu_tone = if bal < 5.0 {
                                     p.coral
-                                } else if usage.balance_compute_units < 25.0 {
+                                } else if bal < 25.0 {
                                     p.amber
                                 } else {
                                     p.teal
                                 };
-                                let bal = usage.balance_compute_units;
-                                let rate = usage.consumption_rate_hourly;
-                                let active_n = usage.active_assignments;
                                 design::pill_tag(ui, &cu_text, cu_tone, true, false).on_hover_ui(
                                     move |ui| {
                                         let tp = theme::palette(ui);
-                                        ui.set_max_width(300.0_f32);
+                                        ui.set_max_width(310.0_f32);
                                         ui.label(
                                             design::semibold(
                                                 "Google Colab Compute Units",
@@ -2424,9 +2512,14 @@ impl ColabPanel {
                                             )
                                             .color(tp.text),
                                         );
+                                        let rate_desc = if rate_has_active {
+                                            format_cu_rate_label(rate, rate_is_live)
+                                        } else {
+                                            "0.00 CU/hr (idle)".to_owned()
+                                        };
                                         ui.label(
                                             RichText::new(format!(
-                                                "Live balance: {bal:.2} CU · Burn rate: {rate:.2} CU/hr"
+                                                "Live balance: {bal:.2} CU · Burn: {rate_desc}"
                                             ))
                                             .monospace()
                                             .size(11.0_f32)
@@ -2453,8 +2546,36 @@ impl ColabPanel {
                                         );
                                     },
                                 );
+                            } else if let Some(ms) = self.active_managed_state() {
+                                let bal_opt = ms.cu_balance_snapshot.filter(|b| b.is_finite());
+                                let rate_opt = self.active_cu_rate();
+                                if bal_opt.is_some() || rate_opt.is_some() {
+                                    let cu_text = match (bal_opt, rate_opt) {
+                                        (Some(bal), Some((r, live))) => {
+                                            format!("{bal:.1} CU · {}", format_cu_rate_label(r, live))
+                                        }
+                                        (None, Some((r, live))) => format_cu_rate_label(r, live),
+                                        (Some(bal), None) => format!("{bal:.1} CU"),
+                                        (None, None) => String::new(),
+                                    };
+                                    let cu_tone = match bal_opt {
+                                        Some(bal) if bal < 5.0 => p.coral,
+                                        Some(bal) if bal < 25.0 => p.amber,
+                                        _ => p.teal,
+                                    };
+                                    design::pill_tag(ui, &cu_text, cu_tone, true, false)
+                                        .on_hover_text(
+                                            "Compute Unit rate from active Colab runtime state (refreshing live usage…).",
+                                        );
+                                }
                             }
-                            if self.busy_auth || self.busy_installing || self.busy_login_start {
+                            if self.busy_auth
+                                || self.busy_installing
+                                || self.busy_login_start
+                                || self.in_flight_probe
+                                || self.pending_probe
+                                || !self.probed_once
+                            {
                                 design::inline_calm_spinner(ui, 12.0_f32, auth_tone);
                             }
                         });
@@ -2797,19 +2918,130 @@ impl ColabPanel {
                 ui.add_space(7.0_f32);
                 design::divider_h(ui);
                 ui.add_space(6.0_f32);
+                let live_cu_rate = self.active_cu_rate();
+                let probing_bridge = !self.probed_once
+                    || self.in_flight_probe
+                    || self.pending_probe
+                    || self.server_status.is_none();
                 if paint_session_status_strip(
                     ui,
-                    self.server_status.as_ref(),
-                    self.cached_live_state.as_ref(),
-                    &self.sessions,
-                    &self.endpoint_base,
-                    self.busy_starting,
-                    self.busy_stopping,
-                    self.auto_stop_on_exit,
-                    can_edit,
+                    SessionStatusStrip {
+                        status: self.server_status.as_ref(),
+                        live_state: self.cached_live_state.as_ref(),
+                        sessions: &self.sessions,
+                        endpoint_base: &self.endpoint_base,
+                        live_cu_rate,
+                        probing_bridge,
+                        busy_starting: self.busy_starting,
+                        busy_stopping: self.busy_stopping,
+                        auto_stop_on_exit: self.auto_stop_on_exit,
+                        can_edit,
+                    },
                     p,
                 ) {
                     do_stop = true;
+                }
+
+                // Clear active fallback / timeout callout whenever the live runtime fell back
+                // from the requested accelerator or carries a runtime fallback note.
+                if let Some(ms) = self.active_managed_state() {
+                    let req_differs = ms.requested_accelerator.filter(|&ra| {
+                        ra != ms.accelerator
+                            || ms.requested_high_mem.unwrap_or(false) != ms.high_mem
+                    });
+                    let fb_note = ms
+                        .fallback_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if req_differs.is_some() || fb_note.is_some() {
+                        ui.add_space(7.0_f32);
+                        let fb_fill = p.wash(p.amber);
+                        let active_hw_lbl = ms.accelerator.short_label(ms.high_mem);
+                        let gpu_detail = ms
+                            .remote_gpu_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(active_hw_lbl));
+                        let active_desc = match gpu_detail {
+                            Some(gpu) => format!("{active_hw_lbl} ({gpu})"),
+                            None => active_hw_lbl.to_owned(),
+                        };
+                        let badge_text = if req_differs.is_some() {
+                            "ACCELERATOR FALLBACK"
+                        } else {
+                            "FALLBACK NOTE"
+                        };
+                        let body_text = match (req_differs, fb_note) {
+                            (Some(req_acc), Some(note)) => {
+                                let req_lbl =
+                                    req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
+                                format!(
+                                    "Running on assigned {active_desc} (requested {req_lbl}). {note}"
+                                )
+                            }
+                            (Some(req_acc), None) => {
+                                let req_lbl =
+                                    req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
+                                format!(
+                                    "Requested {req_lbl} was unavailable; running on assigned {active_desc}."
+                                )
+                            }
+                            (None, Some(note)) => {
+                                format!("Active {active_desc}: {note}")
+                            }
+                            (None, None) => String::new(),
+                        };
+                        let selector_differs = self.accelerator != ms.accelerator
+                            || (ms.accelerator.supports_high_mem()
+                                && self.high_mem != ms.high_mem);
+                        let ms_accel = ms.accelerator;
+                        let ms_high_mem = ms.high_mem;
+                        let fb_resp = egui::Frame::new()
+                            .fill(fb_fill)
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin {
+                                left: 13,
+                                right: 10,
+                                top: 7,
+                                bottom: 7,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                    design::pill_tag(ui, badge_text, p.amber, true, true);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&body_text)
+                                                .size(11.0_f32)
+                                                .color(p.ink_on(p.amber, fb_fill)),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if selector_differs
+                                        && ui
+                                            .add_enabled_ui(can_edit, |ui| {
+                                                theme::tinted_btn(
+                                                    ui,
+                                                    &format!("Use active {active_hw_lbl}"),
+                                                    p.amber,
+                                                )
+                                            })
+                                            .inner
+                                            .on_hover_text(
+                                                "Align the hardware selector with the currently assigned fallback accelerator.",
+                                            )
+                                            .clicked()
+                                    {
+                                        match_fallback_hw = Some((ms_accel, ms_high_mem));
+                                    }
+                                });
+                            })
+                            .response;
+                        paint_left_accent_spine(ui, fb_resp.rect, p.ink_on(p.amber, fb_fill));
+                    }
                 }
             })
             .response;
@@ -2826,7 +3058,10 @@ impl ColabPanel {
             self.notice =
                 Some("Copied `gcloud auth application-default login` command to clipboard.".into());
         }
-        if low_cu_switch_t4 {
+        if let Some((fb_accel, fb_hm)) = match_fallback_hw {
+            self.on_accelerator_changed(fb_accel, fb_hm);
+            changed = true;
+        } else if low_cu_switch_t4 {
             self.on_accelerator_changed(ColabAccelerator::T4, false);
             changed = true;
         } else if low_cu_switch_cpu {
@@ -3993,6 +4228,9 @@ impl ColabPanel {
                                     } else {
                                         "Use & Start"
                                     };
+                                    if probing {
+                                        design::inline_calm_spinner(ui, 11.0_f32, p.teal);
+                                    }
                                     if ui
                                         .add_enabled_ui(can_edit && !probing, |ui| {
                                             theme::tinted_btn(ui, best_btn_lbl, p.green)
@@ -4464,6 +4702,13 @@ impl ColabPanel {
                 if resp.clicked() {
                     do_start = true;
                 }
+                if probing || self.busy_starting || self.busy_stopping {
+                    design::inline_calm_spinner(
+                        ui,
+                        12.0_f32,
+                        if probing { p.teal } else { p.accent },
+                    );
+                }
                 let selected_display = if self.selected_model_id.trim().is_empty() {
                     "(none)".to_owned()
                 } else {
@@ -4638,13 +4883,25 @@ impl ColabPanel {
                 }
                 if !self.auto_stop_on_exit {
                     ui.add_space(5.0_f32);
-                    let _ = paint_auto_stop_warning(ui, false, can_edit, p);
+                    let (warn_rate, warn_live) = self
+                        .active_cu_rate()
+                        .unwrap_or_else(|| self.selected_cu_rate());
+                    let _ = paint_auto_stop_warning(
+                        ui,
+                        false,
+                        can_edit,
+                        Some((warn_rate, warn_live)),
+                        p,
+                    );
                 }
             },
         );
         if !self.auto_stop_on_exit && adv_resp.body_returned.is_none() {
             ui.add_space(5.0_f32);
-            if paint_auto_stop_warning(ui, true, can_edit, p) {
+            let (warn_rate, warn_live) = self
+                .active_cu_rate()
+                .unwrap_or_else(|| self.selected_cu_rate());
+            if paint_auto_stop_warning(ui, true, can_edit, Some((warn_rate, warn_live)), p) {
                 self.auto_stop_on_exit = true;
                 self.user_edited = true;
                 changed = true;
@@ -5182,7 +5439,7 @@ fn colab_accel_memory_summary(
 
 fn format_cu_rate_label(cu_hr: f64, is_live: bool) -> String {
     if is_live {
-        format!("~{cu_hr:.2} CU/hr live")
+        format!("{cu_hr:.2} CU/hr live")
     } else {
         format!("~{cu_hr:.2} CU/hr ref")
     }
@@ -5194,10 +5451,18 @@ fn paint_auto_stop_warning(
     ui: &mut Ui,
     show_enable_btn: bool,
     can_edit: bool,
+    cu_rate: Option<(f64, bool)>,
     p: theme::Palette,
 ) -> bool {
     let mut enable_clicked = false;
     let fill = p.wash(p.amber);
+    let warn_text = match cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0) {
+        Some((r, is_live)) => format!(
+            "Colab VM stays running & keeps burning compute units ({}) after Studio exits — remember to stop when idle.",
+            format_cu_rate_label(r, is_live)
+        ),
+        None => "Colab VM stays running & keeps burning compute units after Studio exits — remember to stop when idle.".to_owned(),
+    };
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
@@ -5215,11 +5480,9 @@ fn paint_auto_stop_warning(
                 design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "VM stays running & billing CU after Studio closes — remember to stop when idle",
-                        )
-                        .size(11.0_f32)
-                        .color(p.ink_on(p.amber, fill)),
+                        RichText::new(warn_text)
+                            .size(11.0_f32)
+                            .color(p.ink_on(p.amber, fill)),
                     )
                     .wrap(),
                 );
@@ -5243,20 +5506,38 @@ fn paint_auto_stop_warning(
     enable_clicked
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_session_status_strip(
-    ui: &mut Ui,
-    status: Option<&ColabServerStatus>,
-    live_state: Option<&ManagedColabState>,
-    sessions: &[ColabSessionEntry],
-    endpoint_base: &str,
+struct SessionStatusStrip<'a> {
+    status: Option<&'a ColabServerStatus>,
+    live_state: Option<&'a ManagedColabState>,
+    sessions: &'a [ColabSessionEntry],
+    endpoint_base: &'a str,
+    live_cu_rate: Option<(f64, bool)>,
+    probing_bridge: bool,
     busy_starting: bool,
     busy_stopping: bool,
     auto_stop_on_exit: bool,
     can_edit: bool,
+}
+
+fn paint_session_status_strip(
+    ui: &mut Ui,
+    strip: SessionStatusStrip<'_>,
     p: theme::Palette,
 ) -> bool {
+    let SessionStatusStrip {
+        status,
+        live_state,
+        sessions,
+        endpoint_base,
+        live_cu_rate,
+        probing_bridge,
+        busy_starting,
+        busy_stopping,
+        auto_stop_on_exit,
+        can_edit,
+    } = strip;
     let mut stop_clicked = false;
+    let mut fallback_pill: Option<(String, Option<String>)> = None;
     let (dot_tone, label, items): (Color32, &str, Vec<String>) = if busy_starting {
         (
             p.accent,
@@ -5268,14 +5549,38 @@ fn paint_session_status_strip(
             Some(st) if st.healthy => {
                 let mut parts = Vec::new();
                 if let Some(ms) = st.managed_state.as_ref().or(live_state) {
+                    let active_short = ms.accelerator.short_label(ms.high_mem);
                     let hw_lbl = ms
                         .remote_gpu_name
                         .as_deref()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| ms.accelerator.short_label(ms.high_mem).to_owned());
+                        .map(|gpu| {
+                            if gpu.eq_ignore_ascii_case(active_short) {
+                                active_short.to_owned()
+                            } else {
+                                format!("{active_short} · {gpu}")
+                            }
+                        })
+                        .unwrap_or_else(|| active_short.to_owned());
                     parts.push(hw_lbl);
+                    if let Some(req_acc) = ms.requested_accelerator.filter(|&ra| {
+                        ra != ms.accelerator
+                            || ms.requested_high_mem.unwrap_or(false) != ms.high_mem
+                    }) {
+                        let req_short =
+                            req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
+                        fallback_pill = Some((
+                            format!("FALLBACK ← {req_short}"),
+                            ms.fallback_note.clone(),
+                        ));
+                    }
                     parts.push(ms.bridge_kind.label().to_owned());
+                }
+                if let Some((rate, is_live)) =
+                    live_cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0)
+                {
+                    parts.push(format_cu_rate_label(rate, is_live));
                 }
                 parts.push(st.endpoint_base.clone());
                 if let Some(model) = st
@@ -5315,6 +5620,19 @@ fn paint_session_status_strip(
             .circle_filled(dot_rect.center(), 4.5_f32, dot_ink.gamma_multiply(0.24_f32));
         ui.painter().circle_filled(dot_rect.center(), 2.6_f32, dot_ink);
         ui.label(design::mono_bold(label, 11.0_f32).color(dot_ink));
+        if probing_bridge && !busy_starting && !busy_stopping {
+            design::inline_calm_spinner(ui, 11.0_f32, p.teal);
+        }
+        if let Some((fb_tag, fb_note)) = fallback_pill {
+            let resp = design::pill_tag(ui, &fb_tag, p.amber, true, true);
+            if let Some(note) = fb_note.as_deref().filter(|s| !s.trim().is_empty()) {
+                resp.on_hover_text(note);
+            } else {
+                resp.on_hover_text(
+                    "Requested accelerator timed out or lacked capacity; automatically fell back to this active Colab runtime.",
+                );
+            }
+        }
         for item in items {
             ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
             ui.add(
@@ -5367,7 +5685,7 @@ fn paint_session_status_strip(
         }
         if !auto_stop_on_exit {
             design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true).on_hover_text(
-                "VM stays running & billing CU after Studio closes — remember to stop when idle",
+                "Colab VM stays running & keeps burning compute units after Studio exits — remember to stop when idle.",
             );
         }
         if has_stoppable {
@@ -6612,6 +6930,18 @@ fn paint_provisioning_progress_card(
 ) -> bool {
     let stage_l = prog.stage.to_ascii_lowercase();
     let msg_l = prog.message.to_ascii_lowercase();
+    let detail_trimmed = prog
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_fallback_stage = stage_l.contains("fallback")
+        || msg_l.contains("fallback")
+        || msg_l.contains("fell back")
+        || detail_trimmed.is_some_and(|d| {
+            let dl = d.to_ascii_lowercase();
+            dl.contains("fell back") || dl.contains("fallback") || dl.contains("timed out")
+        });
     let active_stage: usize = if stage_l == "ready"
         || stage_l.starts_with("bridge")
         || stage_l.contains("tunnel")
@@ -6631,7 +6961,7 @@ fn paint_provisioning_progress_card(
         || msg_l.contains("loading model")
     {
         2
-    } else if stage_l == "session"
+    } else if stage_l.starts_with("session")
         || stage_l == "tpu_prepare"
         || stage_l.contains("alloc")
         || stage_l.contains("vm")
@@ -6644,10 +6974,23 @@ fn paint_provisioning_progress_card(
         0
     };
 
+    let progress_tone = if cancelling || is_fallback_stage {
+        p.amber
+    } else {
+        p.accent
+    };
+
     let mut cancel_clicked = false;
     let card_resp = egui::Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if is_fallback_stage {
+                p.border_for(p.amber)
+            } else {
+                p.border
+            },
+        ))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -6671,10 +7014,10 @@ fn paint_provisioning_progress_card(
                                 .color(p.ink(p.green)),
                         );
                     } else if idx == active_stage {
-                        design::inline_calm_spinner(ui, 11.0_f32, p.accent);
+                        design::inline_calm_spinner(ui, 11.0_f32, progress_tone);
                         ui.label(
                             design::mono_bold(format!("{num} {title}"), 11.0_f32)
-                                .color(p.ink(p.accent)),
+                                .color(p.ink(progress_tone)),
                         );
                     } else {
                         ui.label(
@@ -6684,6 +7027,9 @@ fn paint_provisioning_progress_card(
                                 .color(p.muted),
                         );
                     }
+                }
+                if is_fallback_stage && !cancelling {
+                    design::pill_tag(ui, "FALLBACK", p.amber, true, true);
                 }
             });
 
@@ -6701,7 +7047,7 @@ fn paint_provisioning_progress_card(
                 Stroke::new(0.75_f32, p.hairline),
                 egui::StrokeKind::Inside,
             );
-            let fill_col = p.ink(if cancelling { p.amber } else { p.accent });
+            let fill_col = p.ink(progress_tone);
             let frac = prog.pct.filter(|v| v.is_finite()).map(|v| {
                 if v > 1.0_f32 {
                     (v / 100.0_f32).clamp(0.0_f32, 1.0_f32)
@@ -6746,13 +7092,9 @@ fn paint_provisioning_progress_card(
                         cancel_clicked = true;
                     }
                     ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                        let line = match prog.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            Some(d) => format!("{} — {d}", prog.message),
-                            None => prog.message.clone(),
-                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(line)
+                                RichText::new(&prog.message)
                                     .monospace()
                                     .size(11.0_f32)
                                     .color(p.text),
@@ -6762,13 +7104,30 @@ fn paint_provisioning_progress_card(
                     });
                 });
             });
+            if let Some(detail) = detail_trimmed {
+                ui.add_space(4.0_f32);
+                let detail_col = if is_fallback_stage {
+                    p.ink(p.amber)
+                } else {
+                    p.muted
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(detail)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(detail_col),
+                    )
+                    .wrap(),
+                );
+            }
         })
         .response;
     design::specimen_card_chrome(
         ui.painter(),
         card_resp.rect,
         8.0_f32,
-        Some(p.accent),
+        Some(progress_tone),
         p,
         dark,
     );
@@ -7060,8 +7419,11 @@ fn classify_colab_error_kind(err: &str) -> ColabErrorKind {
         || lower.contains("504 gateway")
         || lower.contains("status 504")
         || lower.contains("readtimeout")
-        || ((lower.contains("allocat") || lower.contains("provision") || lower.contains("assign"))
-            && lower.contains("timed out"))
+        || ((lower.contains("allocat")
+            || lower.contains("provision")
+            || lower.contains("assign")
+            || lower.contains("fallback"))
+            && (lower.contains("timed out") || lower.contains("timeout")))
     {
         return ColabErrorKind::TosOr503;
     }
@@ -7123,10 +7485,24 @@ fn diagnose_colab_error(err: &str) -> (&'static str, &'static str) {
             "Endpoint must remain on loopback",
             "Use http://127.0.0.1:<port>/v1 or http://localhost:<port>/v1.",
         ),
-        ColabErrorKind::TosOr503 => (
-            "Accept Google Colab Terms of Service or check capacity",
-            "1. Click 'Accept Terms in Colab ↗' (https://colab.research.google.com/) and accept Google Colab Terms of Service for your signed-in account.\n2. Optionally connect a matching TPU/GPU notebook there (Studio auto-attaches on Retry), or switch to a more available accelerator below.",
-        ),
+        ColabErrorKind::TosOr503 => {
+            let lower = err.to_ascii_lowercase();
+            let is_timeout = lower.contains("readtimeout")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("504");
+            if is_timeout && !lower.contains("terms of service") {
+                (
+                    "Colab accelerator request timed out or lacked capacity",
+                    "Google's Colab assign endpoint timed out for the requested accelerator (and automatic fallback tiers were unavailable). Switch to T4 (16G) or CPU below, or connect a runtime in Colab and click Retry.",
+                )
+            } else {
+                (
+                    "Accept Google Colab Terms of Service or check capacity",
+                    "1. Click 'Accept Terms in Colab ↗' (https://colab.research.google.com/) and accept Google Colab Terms of Service for your signed-in account.\n2. Optionally connect a matching TPU/GPU notebook there (Studio auto-attaches on Retry), or switch to a more available accelerator below.",
+                )
+            }
+        }
         ColabErrorKind::QuotaOr400 => (
             "Colab GPU/TPU entitlement or Compute Units needed",
             "Switch to a lower-tier accelerator below or click 'Open Colab Plans ↗' to check your Google Colab Compute Units and tier eligibility.",

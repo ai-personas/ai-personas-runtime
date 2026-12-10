@@ -242,7 +242,7 @@ impl Desk {
         }
         self.message = None;
         let was_multi = self.files.len() > 1;
-        let mut first = None;
+        let mut target = None;
         let mut errors: Vec<String> = Vec::new();
         for path in paths {
             match std::fs::metadata(&path) {
@@ -255,7 +255,7 @@ impl Desk {
                             size: m.len(),
                         });
                     }
-                    first.get_or_insert(path);
+                    target = Some(path);
                 }
                 Ok(_) => errors.push(format!(
                     "Choose a regular file. {} is a directory or device.",
@@ -286,7 +286,7 @@ impl Desk {
                 )
             });
         }
-        if let Some(path) = first {
+        if let Some(path) = target {
             self.select(path);
         }
     }
@@ -467,9 +467,15 @@ impl Desk {
                             if trail.is_empty() {
                                 if let Some(name) = &active_leaf_name {
                                     let tip = active_full_path.as_deref().unwrap_or(name.as_str());
+                                    let max_w = (ui.available_width() - 2.0_f32).max(24.0_f32);
+                                    let shown = theme::elide_filename_to_width(ui, name, max_w, |s| {
+                                        design::semibold(s, 13.0_f32).color(p.text)
+                                    });
                                     ui.add(
-                                        egui::Label::new(design::semibold(name, 13.0_f32).color(p.text))
-                                            .truncate(),
+                                        egui::Label::new(
+                                            design::semibold(shown.as_ref(), 13.0_f32).color(p.text),
+                                        )
+                                        .truncate(),
                                     )
                                     .on_hover_text(tip);
                                 } else {
@@ -494,9 +500,17 @@ impl Desk {
                                         let tip = active_full_path
                                             .as_deref()
                                             .unwrap_or(segment.as_str());
+                                        let max_w = (ui.available_width() - 2.0_f32).max(24.0_f32);
+                                        let shown = theme::elide_filename_to_width(
+                                            ui,
+                                            segment,
+                                            max_w,
+                                            |s| design::semibold(s, 13.0_f32).color(p.text),
+                                        );
                                         ui.add(
                                             egui::Label::new(
-                                                design::semibold(segment, 13.0_f32).color(p.text),
+                                                design::semibold(shown.as_ref(), 13.0_f32)
+                                                    .color(p.text),
                                             )
                                             .truncate(),
                                         )
@@ -831,6 +845,16 @@ impl Desk {
                         .inner_margin(Margin::symmetric(10, 8)),
                 )
                 .show(ctx, |ui| {
+                    let panel_rect = ui.max_rect();
+                    ui.advance_cursor_after_rect(panel_rect);
+                    let mut shelf_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("file-shelf-body")
+                            .max_rect(panel_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    shelf_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                    let ui = &mut shelf_ui;
                     let shelf_count = self.files.len();
                     let mut hide_shelf = false;
                     egui::Sides::new()
@@ -1220,22 +1244,23 @@ impl Desk {
             let text_left = r.left() + 40.0_f32;
             let right_reserve = if show_close { 32.0_f32 } else { 8.0_f32 };
             let text_w = (r.right() - text_left - right_reserve).max(1.0_f32);
-            let title_font = if selected {
-                egui::FontId::new(13.5_f32, theme::font_semibold())
-            } else {
-                egui::FontId::proportional(13.5_f32)
-            };
-            let display_name = middle_elide_filename(ui, name.as_ref(), title_font, text_w);
+            let display_name = theme::elide_filename_to_width(ui, name.as_ref(), text_w, |s| {
+                if selected {
+                    design::semibold(s, 13.5_f32)
+                } else {
+                    RichText::new(s).size(13.5_f32)
+                }
+            });
             let title_text = if selected {
-                design::semibold(display_name, 13.5_f32)
+                design::semibold(display_name.as_ref(), 13.5_f32)
             } else {
-                RichText::new(display_name).size(13.5_f32)
+                RichText::new(display_name.as_ref()).size(13.5_f32)
             };
             let title_galley = egui::WidgetText::from(title_text).into_galley(
                 ui,
                 Some(egui::TextWrapMode::Truncate),
-                text_w,
-                egui::TextStyle::Body,
+                (text_w + 0.5_f32).max(1.0_f32),
+                egui::FontSelection::Default,
             );
             let parent_leaf = path
                 .parent()
@@ -1603,93 +1628,6 @@ fn paint_centered_format_strip(
             x += w + gap_x;
         }
     }
-}
-
-fn middle_elide_filename(
-    ui: &Ui,
-    name: &str,
-    font_id: egui::FontId,
-    max_width: f32,
-) -> String {
-    let measure = |s: &str| -> f32 {
-        ui.painter()
-            .layout_no_wrap(s.to_owned(), font_id.clone(), Color32::WHITE)
-            .size()
-            .x
-    };
-    if name.is_empty() || max_width <= 0.0_f32 || measure(name) <= max_width {
-        return name.to_owned();
-    }
-    let chars: Vec<char> = name.chars().collect();
-    let n = chars.len();
-    if n <= 2 {
-        return name.to_owned();
-    }
-
-    let ext_chars = name
-        .rfind('.')
-        .filter(|&dot| dot > 0 && name.len() - dot >= 2 && name.len() - dot <= 12)
-        .map(|dot| name[dot..].chars().count())
-        .unwrap_or(0);
-
-    let ellipsis_w = measure("…");
-    if ellipsis_w >= max_width {
-        return "…".to_owned();
-    }
-
-    let target_suffix_w = (max_width - ellipsis_w) * 0.42_f32;
-    let mut suffix_len = ext_chars.min(n.saturating_sub(1));
-    let max_suffix_len = n.saturating_sub(2).max(suffix_len);
-    while suffix_len < max_suffix_len {
-        let cand_len = suffix_len + 1;
-        let cand: String = chars[n - cand_len..].iter().collect();
-        if measure(&cand) <= target_suffix_w {
-            suffix_len = cand_len;
-        } else {
-            break;
-        }
-    }
-    while suffix_len > ext_chars && chars[n - suffix_len].is_whitespace() {
-        suffix_len -= 1;
-    }
-
-    let build_candidate = |p_len: usize, s_len: usize| -> String {
-        let mut p_end = p_len.min(n.saturating_sub(s_len));
-        while p_end > 1 && (chars[p_end - 1] == '.' || chars[p_end - 1].is_whitespace()) {
-            p_end -= 1;
-        }
-        let mut out = String::with_capacity(name.len());
-        for &c in &chars[..p_end] {
-            out.push(c);
-        }
-        out.push('…');
-        for &c in &chars[n - s_len..] {
-            out.push(c);
-        }
-        out
-    };
-
-    while suffix_len > 0 && measure(&build_candidate(1, suffix_len)) > max_width {
-        suffix_len -= 1;
-    }
-
-    let max_prefix = n.saturating_sub(suffix_len).saturating_sub(1);
-    let mut lo = 0usize;
-    let mut hi = max_prefix;
-    let mut best = build_candidate(0, suffix_len);
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let cand = build_candidate(mid, suffix_len);
-        if measure(&cand) <= max_width {
-            best = cand;
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    best
 }
 
 fn size_label(size: u64) -> String {

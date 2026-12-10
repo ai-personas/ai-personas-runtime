@@ -91,6 +91,7 @@ impl renderers::FileRenderer for MagicGuardedRenderer {
 }
 
 pub(crate) fn register_native_viewers(reg: &mut renderers::RendererRegistry) {
+    sound::register_pcm_wave_builder();
     reg.register(MagicGuardedRenderer::new(
         database::sqlite_renderer(),
         &["sqlite"],
@@ -728,6 +729,9 @@ impl Viewer {
     pub(super) fn workspace_file_count(&self) -> usize {
         self.catalog.files.len()
     }
+    pub(super) fn workspace_dir_count(&self) -> usize {
+        self.catalog_dirs.len()
+    }
     pub(super) fn current_folder(&self) -> &Path {
         &self.folder
     }
@@ -759,6 +763,9 @@ impl Viewer {
         if self.recorded {
             self.recorded = false;
             self.initialized = false;
+            self.catalog_version = self.catalog_version.wrapping_add(1);
+            self.sidebar_cache.rows.clear();
+            self.sidebar_cache.catalog_version = u64::MAX;
         }
         if self.context != context {
             self.context = context.into();
@@ -766,6 +773,9 @@ impl Viewer {
             self.filter.clear();
             self.kind = 0;
             self.citation_filter = None;
+            self.catalog_version = self.catalog_version.wrapping_add(1);
+            self.sidebar_cache.rows.clear();
+            self.sidebar_cache.catalog_version = u64::MAX;
         }
         if !self.initialized && !root.as_os_str().is_empty() {
             document::forget_local_images(ctx);
@@ -872,7 +882,7 @@ impl Viewer {
                         ui.set_max_width(left_w);
                         let combo_w = (left_w - 2.0_f32).max(60.0_f32);
                         egui::ComboBox::from_id_salt(("ws-sidebar-kind", self.instance_id))
-                            .selected_text(kinds[self.kind])
+                            .selected_text(kinds.get(self.kind).copied().unwrap_or(kinds[0]))
                             .width(combo_w)
                             .show_ui(ui, |ui| {
                                 for (i, name) in kinds.iter().enumerate() {
@@ -1201,27 +1211,36 @@ impl Viewer {
                                                         );
                                                         let name_w =
                                                             ui.available_width().max(12.0_f32);
-                                                        let name_font = if selected {
-                                                            egui::FontId::new(
-                                                                12.0_f32,
-                                                                theme::font_semibold(),
-                                                            )
+                                                        let text_col = if selected {
+                                                            p.ink_on(p.text, row_bg)
                                                         } else {
-                                                            egui::FontId::proportional(12.0_f32)
+                                                            p.text
                                                         };
-                                                        let shown = middle_elide_filename(
+                                                        let shown = theme::elide_filename_to_width(
                                                             ui,
                                                             label.as_ref(),
-                                                            name_font,
-                                                            name_w,
+                                                            (name_w - 1.0_f32).max(1.0_f32),
+                                                            |s| {
+                                                                if selected {
+                                                                    design::semibold(s, 12.0_f32)
+                                                                        .color(text_col)
+                                                                } else {
+                                                                    egui::RichText::new(s)
+                                                                        .size(12.0_f32)
+                                                                        .color(text_col)
+                                                                }
+                                                            },
                                                         );
                                                         let txt = if selected {
-                                                            design::semibold(shown, 12.0_f32)
-                                                                .color(p.ink_on(p.text, row_bg))
+                                                            design::semibold(
+                                                                shown.as_ref(),
+                                                                12.0_f32,
+                                                            )
+                                                            .color(text_col)
                                                         } else {
-                                                            egui::RichText::new(shown)
+                                                            egui::RichText::new(shown.as_ref())
                                                                 .size(12.0_f32)
-                                                                .color(p.text)
+                                                                .color(text_col)
                                                         };
                                                         ui.add(
                                                             egui::Label::new(txt)
@@ -1257,6 +1276,9 @@ impl Viewer {
         }
         if let Some(folder) = enter_folder {
             self.folder = folder;
+            if !self.filter.is_empty() {
+                self.filter.clear();
+            }
         }
 
         if let Some(index) = open_idx {
@@ -1292,6 +1314,9 @@ impl Viewer {
         }
     }
     pub(super) fn focus_find(&mut self) {
+        if !self.active_supports_find() {
+            return;
+        }
         match (&self.active_slot, self.decoded.as_ref().map(|d| &d.body)) {
             (ViewSlot::Primary, Some(Body::Archive(..))) => {
                 self.focus_archive_filter = true;
@@ -1547,6 +1572,7 @@ impl Viewer {
                 }
             }
             ViewSlot::Hex => {
+                self.dismiss_find();
                 self.active_slot = ViewSlot::Hex;
                 self.alt_hex_text = false;
                 if matches!(self.decoded.as_ref().map(|d| &d.body), Some(Body::Bytes(_))) {
@@ -1723,6 +1749,8 @@ impl Viewer {
                             self.catalog = c;
                             self.catalog_dirs = dirs;
                             self.catalog_version = self.catalog_version.wrapping_add(1);
+                            self.sidebar_cache.rows.clear();
+                            self.sidebar_cache.catalog_version = u64::MAX;
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -2093,9 +2121,19 @@ impl Viewer {
         ui.separator();
         let mut open = None;
         egui::SidePanel::left("produced-file-browser").default_width(205.0_f32).width_range(155.0_f32..=350.0_f32).frame(egui::Frame::new().inner_margin(6).fill(theme::palette(ui).panel)).show_inside(ui,|ui|{
+            let panel_rect = ui.max_rect();
+            ui.advance_cursor_after_rect(panel_rect);
+            let mut browser_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("produced-file-browser-body")
+                    .max_rect(panel_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            browser_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+            let ui = &mut browser_ui;
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Find files…").desired_width(f32::INFINITY));
             let kinds=["All formats","Images & drawings","3D geometry","Documents & code","Data & parameters","Packages","Other formats","Electronics","Audio & video"];
-            egui::ComboBox::from_id_salt("artifact-kind").selected_text(kinds[self.kind]).width(ui.available_width()).show_ui(ui,|ui|{for (i,name) in kinds.iter().enumerate(){ui.selectable_value(&mut self.kind,i,*name);}});
+            egui::ComboBox::from_id_salt("artifact-kind").selected_text(kinds.get(self.kind).copied().unwrap_or(kinds[0])).width(ui.available_width()).show_ui(ui,|ui|{for (i,name) in kinds.iter().enumerate(){ui.selectable_value(&mut self.kind,i,*name);}});
             ui.horizontal(|ui|{
                 if ui.add_enabled(!self.folder.as_os_str().is_empty(),egui::Button::new("Up")).clicked(){self.folder.pop();}
                 if ui.button("Root").clicked(){self.folder.clear();self.filter.clear();self.kind=0;}
@@ -2151,10 +2189,16 @@ impl Viewer {
                 }
                 for index in entries {
                     let Some(e) = self.catalog.files.get(index) else { continue; };
-                    let label=e.path.file_name().unwrap_or_default().to_string_lossy();
-                    let selected=self.selected.as_ref()==Some(&e.path);
-                    let response=ui.add_sized([ui.available_width(), 23.0_f32], egui::Button::new(label).right_text(egui::RichText::new(size_label(e.size)).small().weak()).selected(selected).frame(selected).truncate());
-                    if response.on_hover_text(format!("{}\n{}",e.path.display(),size_label(e.size))).clicked(){open=Some(index);}
+                    let label = e.path.file_name().unwrap_or_default().to_string_lossy();
+                    let selected = self.selected.as_ref() == Some(&e.path);
+                    let row_w = ui.available_width().max(40.0_f32);
+                    let size_text = size_label(e.size);
+                    let name_cap = (row_w - 64.0_f32).max(24.0_f32);
+                    let shown = theme::elide_filename_to_width(ui, label.as_ref(), name_cap, |s| {
+                        egui::RichText::new(s)
+                    });
+                    let response = ui.add_sized([row_w, 23.0_f32], egui::Button::new(shown.as_ref()).right_text(egui::RichText::new(&size_text).small().weak()).selected(selected).frame(selected).truncate());
+                    if response.on_hover_text(format!("{}\n{size_text}", e.path.display())).clicked() { open = Some(index); }
                 }
                 if self.catalog.files.is_empty() && self.catalog_dirs.is_empty() && !self.loading && self.error.is_none() && !self.cancelled {ui.weak(if self.recorded{"No delivered or cited files yet. Check Workspace files for other produced work."}else{"No visible files in the working folder."});}
             });
@@ -2395,10 +2439,13 @@ impl Viewer {
                 Some(Body::Registry(v)) => v.renderer_id() == "builtin.hex",
                 _ => false,
             },
-            ViewSlot::Registry(id) => self
-                .alt_views
-                .get(id)
-                .is_some_and(|v| v.renderer_id() == "builtin.hex"),
+            ViewSlot::Registry(id) => {
+                id == "builtin.hex"
+                    || self
+                        .alt_views
+                        .get(id)
+                        .is_some_and(|v| v.renderer_id() == "builtin.hex")
+            }
             ViewSlot::Source => {
                 !matches!(
                     self.decoded.as_ref().map(|d| &d.body),
@@ -2616,6 +2663,7 @@ impl Viewer {
             || can_fit
             || can_copy
             || searchable
+            || self.toast.is_some()
             || (is_hex_view && self.file_meta.is_some());
         if (pills.is_empty() && !show_header && !show_archive_back)
             || (!show_header
@@ -2727,31 +2775,38 @@ impl Viewer {
                                         p,
                                         dark,
                                     );
+                                    let avail = ui.available_width().max(24.0_f32);
                                     let max_name_w = if pills.is_empty() {
-                                        ui.available_width().max(64.0_f32)
+                                        avail
                                     } else if narrow_switcher {
-                                        (ui.available_width() * 0.34_f32).clamp(64.0_f32, 140.0_f32)
+                                        (avail * 0.38_f32).clamp(64.0_f32, 148.0_f32).min(avail)
                                     } else {
-                                        (ui.available_width() * 0.42_f32).clamp(80.0_f32, 280.0_f32)
+                                        (avail * 0.42_f32).clamp(80.0_f32, 280.0_f32).min(avail)
                                     };
-                                    let name_font =
-                                        egui::FontId::new(12.5_f32, theme::font_semibold());
-                                    let display_name = middle_elide_filename(
+                                    let display_name = theme::elide_filename_to_width(
                                         ui,
                                         &name,
-                                        name_font.clone(),
-                                        (max_name_w - 6.0_f32).max(24.0_f32),
+                                        (max_name_w - 4.0_f32).max(20.0_f32),
+                                        |s| design::semibold(s, 12.5_f32).color(p.text),
                                     );
-                                    let natural_w = ui
-                                        .painter()
-                                        .layout_no_wrap(display_name.clone(), name_font, p.text)
-                                        .size()
-                                        .x
-                                        + 6.0_f32;
+                                    let natural_w = egui::WidgetText::from(
+                                        design::semibold(display_name.as_ref(), 12.5_f32)
+                                            .color(p.text),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::FontSelection::Default,
+                                    )
+                                    .size()
+                                    .x
+                                        + 4.0_f32;
                                     ui.add_sized(
                                         [natural_w.min(max_name_w), 20.0_f32],
                                         egui::Label::new(
-                                            design::semibold(&display_name, 12.5_f32).color(p.text),
+                                            design::semibold(display_name.as_ref(), 12.5_f32)
+                                                .color(p.text),
                                         )
                                         .truncate()
                                         .halign(egui::Align::Min),
@@ -3466,25 +3521,8 @@ impl Viewer {
         if self.source.is_none() {
             return;
         }
-        let Some(meta) = self.file_meta.clone() else {
-            return;
-        };
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let source_name = self
-            .source
-            .as_ref()
-            .map(Source::name)
-            .unwrap_or_default();
-        let source_label = self
-            .source
-            .as_ref()
-            .map(Source::label)
-            .unwrap_or_default();
-        let snapshot_sha = match &self.source {
-            Some(Source::Snapshot { sha256, .. }) => Some(sha256.clone()),
-            _ => None,
-        };
         let toast_info = self
             .toast
             .as_ref()
@@ -3513,6 +3551,24 @@ impl Viewer {
                     );
                 });
         }
+
+        let Some(meta) = self.file_meta.clone() else {
+            return;
+        };
+        let source_name = self
+            .source
+            .as_ref()
+            .map(Source::name)
+            .unwrap_or_default();
+        let source_label = self
+            .source
+            .as_ref()
+            .map(Source::label)
+            .unwrap_or_default();
+        let snapshot_sha = match &self.source {
+            Some(Source::Snapshot { sha256, .. }) => Some(sha256.clone()),
+            _ => None,
+        };
 
         let compact = bar_avail_w < 560.0_f32;
         let pill_summary = format!("{} · {}", size_label(meta.size), meta.encoding);
@@ -4086,7 +4142,13 @@ impl Viewer {
                                         page = page.saturating_sub(1);
                                     }
                                     egui::ComboBox::from_id_salt("native-preview-page")
-                                        .selected_text(&document.labels[page])
+                                        .selected_text(
+                                            document
+                                                .labels
+                                                .get(page)
+                                                .map(String::as_str)
+                                                .unwrap_or(""),
+                                        )
                                         .show_ui(ui, |ui| {
                                             for (index, label) in document.labels.iter().enumerate()
                                             {
@@ -4831,7 +4893,11 @@ impl Viewer {
                                                 } else {
                                                     &module.exports
                                                 };
-                                                let (sym_name, sym_kind) = &entries[entry_idx];
+                                                let Some((sym_name, sym_kind)) =
+                                                    entries.get(entry_idx)
+                                                else {
+                                                    continue;
+                                                };
                                                 let row_bg = if row_idx % 2 == 1 {
                                                     p.field
                                                 } else {
@@ -5560,7 +5626,9 @@ impl Viewer {
                                                         });
                                                 }
                                                 ArchiveRow::File(i) => {
-                                                    let entry = &entries[*i];
+                                                    let Some(entry) = entries.get(*i) else {
+                                                        continue;
+                                                    };
                                                     let (parent, name) =
                                                         library_folders::split(&entry.name);
                                                     let pres =
@@ -5811,11 +5879,6 @@ impl Viewer {
                     ctx.copy_text(text);
                     self.toast = Some(("Copied to clipboard".into(), Instant::now(), false));
                 }
-                ShellAction::OpenExternal => {
-                    if let Some(source) = self.source.clone() {
-                        self.open_external(ctx, source, false);
-                    }
-                }
                 ShellAction::SwitchRenderer(id) => {
                     if id.eq_ignore_ascii_case("hex") {
                         self.switch_view(ViewSlot::Hex);
@@ -5851,10 +5914,6 @@ impl Viewer {
                             name: member_name,
                         });
                     }
-                }
-                ShellAction::NavigateLink(link) => {
-                    ctx.copy_text(link.clone());
-                    self.toast = Some((format!("Copied link: {link}"), Instant::now(), false));
                 }
                 ShellAction::Toast(msg) => {
                     self.toast = Some((msg, Instant::now(), false));
@@ -5945,7 +6004,13 @@ impl Viewer {
                         .stderr(std::process::Stdio::piped());
                     command
                 } else {
-                    std::process::Command::new(command)
+                    let mut cmd = std::process::Command::new(command);
+                    if is_player {
+                        cmd.stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::piped());
+                    }
+                    cmd
                 };
                 ai_personas::platform::configure_no_window(&mut playback);
                 let path = ai_personas::platform::canonicalize(&path).unwrap_or_else(|_| {
@@ -5965,7 +6030,9 @@ impl Viewer {
                         format!("Could not open {}: {e}", path.display())
                     }
                 })?;
-                let stderr_pipe = using_ffplay.then(|| child.stderr.take()).flatten();
+                let stderr_pipe = (using_ffplay || is_player)
+                    .then(|| child.stderr.take())
+                    .flatten();
                 let errors = tx.clone();
                 let repaint = ctx.clone();
                 let label = source.label();
@@ -7288,93 +7355,6 @@ fn concise_external_toast(error: &str) -> String {
     } else {
         "External launch failed".to_owned()
     }
-}
-
-fn middle_elide_filename(
-    ui: &egui::Ui,
-    name: &str,
-    font_id: egui::FontId,
-    max_width: f32,
-) -> String {
-    let measure = |s: &str| -> f32 {
-        ui.painter()
-            .layout_no_wrap(s.to_owned(), font_id.clone(), egui::Color32::WHITE)
-            .size()
-            .x
-    };
-    if name.is_empty() || max_width <= 0.0_f32 || measure(name) <= max_width {
-        return name.to_owned();
-    }
-    let chars: Vec<char> = name.chars().collect();
-    let n = chars.len();
-    if n <= 2 {
-        return name.to_owned();
-    }
-
-    let ext_chars = name
-        .rfind('.')
-        .filter(|&dot| dot > 0 && name.len() - dot >= 2 && name.len() - dot <= 12)
-        .map(|dot| name[dot..].chars().count())
-        .unwrap_or(0);
-
-    let ellipsis_w = measure("…");
-    if ellipsis_w >= max_width {
-        return "…".to_owned();
-    }
-
-    let target_suffix_w = (max_width - ellipsis_w) * 0.42_f32;
-    let mut suffix_len = ext_chars.min(n.saturating_sub(1));
-    let max_suffix_len = n.saturating_sub(2).max(suffix_len);
-    while suffix_len < max_suffix_len {
-        let cand_len = suffix_len + 1;
-        let cand: String = chars[n - cand_len..].iter().collect();
-        if measure(&cand) <= target_suffix_w {
-            suffix_len = cand_len;
-        } else {
-            break;
-        }
-    }
-    while suffix_len > ext_chars && chars[n - suffix_len].is_whitespace() {
-        suffix_len -= 1;
-    }
-
-    let build_candidate = |p_len: usize, s_len: usize| -> String {
-        let mut p_end = p_len.min(n.saturating_sub(s_len));
-        while p_end > 1 && (chars[p_end - 1] == '.' || chars[p_end - 1].is_whitespace()) {
-            p_end -= 1;
-        }
-        let mut out = String::with_capacity(name.len());
-        for &c in &chars[..p_end] {
-            out.push(c);
-        }
-        out.push('…');
-        for &c in &chars[n - s_len..] {
-            out.push(c);
-        }
-        out
-    };
-
-    while suffix_len > 0 && measure(&build_candidate(1, suffix_len)) > max_width {
-        suffix_len -= 1;
-    }
-
-    let max_prefix = n.saturating_sub(suffix_len).saturating_sub(1);
-    let mut lo = 0usize;
-    let mut hi = max_prefix;
-    let mut best = build_candidate(0, suffix_len);
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let cand = build_candidate(mid, suffix_len);
-        if measure(&cand) <= max_width {
-            best = cand;
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    best
 }
 
 fn format_u64(n: u64) -> String {

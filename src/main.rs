@@ -3544,13 +3544,14 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     &req,
                     move |p: ColabProgress| {
                         if json {
+                            let pct_2dp = p.pct.map(|v| ((v as f64) * 100.0).round() / 100.0);
                             eprintln!(
                                 "{}",
                                 serde_json::json!({
                                     "event": "colab_progress",
                                     "stage": p.stage,
                                     "message": p.message,
-                                    "pct": p.pct,
+                                    "pct": pct_2dp,
                                     "detail": p.detail,
                                 })
                             );

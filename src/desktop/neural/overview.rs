@@ -43,6 +43,7 @@ struct CachedOverviewMember {
 struct OverviewWorkCache {
     work: String,
     generation: u64,
+    snapshot_generation: u64,
     amendments_len: usize,
     brief: String,
     brief_excerpt: String,
@@ -57,6 +58,8 @@ struct OverviewWorkCache {
     open_requests: Vec<CachedOpenRequest>,
     active_human_roles: usize,
     paused_count: usize,
+    complete_unreviewed_deliveries: usize,
+    first_complete_unreviewed_delivery: Option<String>,
     unreviewed_deliveries: usize,
     first_unreviewed_delivery: Option<String>,
     outcomes_gap: usize,
@@ -364,6 +367,7 @@ impl App {
     fn overview_work_cache(&self, ctx: &egui::Context) -> Arc<OverviewWorkCache> {
         let cache_id = egui::Id::new("activity-overview-cache");
         let generation = self.home_index.generation;
+        let snapshot_generation = self.snapshot_generation;
         let record_ref = self
             .records("work")
             .iter()
@@ -377,6 +381,7 @@ impl App {
             if cached_root == self.root
                 && cached.work == self.work
                 && cached.generation == generation
+                && cached.snapshot_generation == snapshot_generation
                 && cached.amendments_len == amendments_len
             {
                 return cached;
@@ -490,6 +495,19 @@ impl App {
                 }
             }
         }
+        for item in self
+            .snapshot
+            .active
+            .iter()
+            .chain(&self.snapshot.active_effects)
+            .chain(&self.snapshot.uncertain_calls)
+            .filter(|a| a["work"] == self.work)
+        {
+            let actor = s(item, "actor");
+            if !actor.is_empty() {
+                member_ids.insert(actor);
+            }
+        }
 
         let work_scope = format!("work:{}", self.work);
         let paused_count = self
@@ -512,6 +530,8 @@ impl App {
             })
             .count();
 
+        let mut complete_unreviewed_deliveries = 0usize;
+        let mut first_complete_unreviewed_delivery: Option<String> = None;
         let mut unreviewed_deliveries = 0usize;
         let mut first_unreviewed_delivery: Option<String> = None;
         let mut owned_deliveries: HashMap<&str, usize> = HashMap::new();
@@ -522,6 +542,12 @@ impl App {
             if review["decision_count"].as_u64().unwrap_or(0) == 0
                 && review["accepted"].as_bool().is_none()
             {
+                if matches!(s(&d["body"], "scope"), "complete" | "claimed_complete") {
+                    if first_complete_unreviewed_delivery.is_none() {
+                        first_complete_unreviewed_delivery = Some(href.clone());
+                    }
+                    complete_unreviewed_deliveries += 1;
+                }
                 if first_unreviewed_delivery.is_none() {
                     first_unreviewed_delivery = Some(href);
                 }
@@ -676,6 +702,7 @@ impl App {
         let built = Arc::new(OverviewWorkCache {
             work: self.work.clone(),
             generation,
+            snapshot_generation,
             amendments_len,
             brief,
             brief_excerpt,
@@ -690,6 +717,8 @@ impl App {
             open_requests,
             active_human_roles,
             paused_count,
+            complete_unreviewed_deliveries,
+            first_complete_unreviewed_delivery,
             unreviewed_deliveries,
             first_unreviewed_delivery,
             outcomes_gap,
@@ -767,10 +796,12 @@ impl App {
         let open_requests_count = cache.open_requests.len();
         let active_human_roles = cache.active_human_roles;
         let paused_count = cache.paused_count;
+        let complete_unreviewed_deliveries = cache.complete_unreviewed_deliveries;
         let unreviewed_deliveries = cache.unreviewed_deliveries;
-        let urgent_human = open_requests_count + paused_count;
+        let urgent_human = open_requests_count + paused_count + complete_unreviewed_deliveries;
         let outcomes_total = cache.outcomes_gap + cache.outcomes_active + cache.outcomes_complete;
 
+        let mut open_first_complete_unreviewed = false;
         let mut open_first_unreviewed = false;
         let mut open_first_request = false;
         let mut jump_inbox = false;
@@ -838,22 +869,41 @@ impl App {
                             .add(req_btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_ui(|ui| {
-                                ui.label(format!(
-                                    "{} · {}",
-                                    counted(
+                                let mut parts = Vec::new();
+                                if open_requests_count > 0 {
+                                    parts.push(counted(
                                         open_requests_count as u64,
                                         "open request",
-                                        "open requests"
-                                    ),
-                                    counted(paused_count as u64, "paused hold", "paused holds"),
-                                ));
+                                        "open requests",
+                                    ));
+                                }
+                                if paused_count > 0 {
+                                    parts.push(counted(
+                                        paused_count as u64,
+                                        "paused hold",
+                                        "paused holds",
+                                    ));
+                                }
+                                if complete_unreviewed_deliveries > 0 {
+                                    parts.push(format!(
+                                        "{} awaiting review",
+                                        counted(
+                                            complete_unreviewed_deliveries as u64,
+                                            "complete delivery",
+                                            "complete deliveries",
+                                        )
+                                    ));
+                                }
+                                ui.label(parts.join(" · "));
                             })
                             .clicked()
                         {
                             if open_requests_count > 0 {
                                 open_first_request = true;
-                            } else {
+                            } else if paused_count > 0 {
                                 jump_inbox = true;
+                            } else {
+                                open_first_complete_unreviewed = true;
                             }
                         }
                     } else if unreviewed_deliveries > 0 {
@@ -934,7 +984,7 @@ impl App {
                 if outcomes_total > 0 {
                     ui.add_space(6.0_f32);
                     egui::Sides::new()
-                        .height(16.0_f32)
+                        .height(18.0_f32)
                         .shrink_left()
                         .spacing(10.0_f32)
                         .show(
@@ -1052,6 +1102,15 @@ impl App {
             dark,
         );
 
+        if open_first_complete_unreviewed {
+            if let Some(reference) = cache.first_complete_unreviewed_delivery.as_deref() {
+                let work = self.work.clone();
+                self.open_home_delivery(reference, &work);
+            } else {
+                self.browse_editions();
+            }
+            return;
+        }
         if open_first_unreviewed {
             if let Some(reference) = cache.first_unreviewed_delivery.as_deref() {
                 let work = self.work.clone();
@@ -1429,7 +1488,19 @@ impl App {
         });
         ui.add_space(6.0_f32);
         if cache.deliveries.is_empty() {
-            ui.weak("No package has been delivered in this activity yet.");
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 11))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("No deliveries yet.")
+                            .size(12.5_f32)
+                            .color(p.muted),
+                    );
+                });
         }
         let inline_limit = 2usize;
         for d in cache.deliveries.iter().take(inline_limit) {
@@ -1453,7 +1524,7 @@ impl App {
                 },
             );
         }
-        ui.add_space(16.0_f32);
+        ui.add_space(24.0_f32);
     }
 
     fn brief_amendments(&mut self, ui: &mut Ui, cache: &OverviewWorkCache, focus_files: bool) {

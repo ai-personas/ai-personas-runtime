@@ -88,6 +88,29 @@ pub(super) fn current_messages(
     Ok(out)
 }
 
+fn push_message_respecting_alternation(
+    messages: &mut Vec<Value>,
+    msg: Value,
+    strict_alternation: bool,
+) {
+    if strict_alternation
+        && msg["role"] == "user"
+        && messages.last().is_some_and(|prev| prev["role"] == "user")
+    {
+        if let (Some(prev_text), Some(next_text)) = (
+            messages.last().and_then(|m| m["content"].as_str()),
+            msg["content"].as_str(),
+        ) {
+            let merged = format!("{prev_text}\n\n{next_text}");
+            if let Some(last) = messages.last_mut() {
+                last["content"] = Value::String(merged);
+                return;
+            }
+        }
+    }
+    messages.push(msg);
+}
+
 pub(super) fn append_turn(
     messages: &mut Vec<Value>,
     profile: &WireProfile,
@@ -97,6 +120,7 @@ pub(super) fn append_turn(
     stable_user_prefix_bytes: Option<usize>,
     images: &[ImageInput],
 ) -> Result<(), Failure> {
+    let strict_alternation = !supports_consecutive_user_messages(model);
     let mut current = current_messages(
         profile,
         model,
@@ -113,17 +137,25 @@ pub(super) fn append_turn(
         }
         let system = current.remove(0);
         messages.insert(0, system);
-        messages.extend(current);
+        for msg in current {
+            push_message_respecting_alternation(messages, msg, strict_alternation);
+        }
     } else if messages[0] == current[0] {
         if current.len() < 2 {
             return Err(Failure::Configuration);
         }
-        messages.extend(current.into_iter().skip(1));
+        for msg in current.into_iter().skip(1) {
+            push_message_respecting_alternation(messages, msg, strict_alternation);
+        }
     } else {
         // System prompt or reusable prefix changed since turn 0: keep messages[0]
         // intact for KV cache reuse and send the full prompt in this user turn so
         // prompt[..boundary] is never dropped.
-        messages.push(user_message(prompt, images));
+        push_message_respecting_alternation(
+            messages,
+            user_message(prompt, images),
+            strict_alternation,
+        );
     }
     Ok(())
 }
@@ -654,8 +686,23 @@ fn classify_chat_error(err: &Value, is_colab: bool) -> error_classify::RemoteErr
     let mut classified =
         error_classify::classify_remote_error(err.get("type"), err.get("code"), raw_msg);
     match raw_type {
-        Some("ServiceUnavailableError" | "EngineDeadError") => {
+        Some(
+            "ServiceUnavailableError"
+            | "EngineDeadError"
+            | "TimeoutError"
+            | "ReadTimeout"
+            | "GatewayTimeout"
+            | "APITimeoutError"
+            | "RequestTimeout"
+            | "ConnectionError"
+            | "APIConnectionError"
+            | "BadGateway",
+        ) => {
             classified.error_type = Some("service_unavailable_error");
+            classified.error_type_sha256 = None;
+        }
+        Some("OverloadedError") => {
+            classified.error_type = Some("overloaded_error");
             classified.error_type_sha256 = None;
         }
         Some("runtime_disconnected" | "colab_runtime_disconnected" | "proxy_error")
@@ -701,8 +748,22 @@ fn classify_chat_error(err: &Value, is_colab: bool) -> error_classify::RemoteErr
         }
     }
 
+    if classified.error_type == Some("unrecognized")
+        && classified.error_code != Some("insufficient_quota")
+        && classified.error_code != Some("rate_limit_exceeded")
+        && raw_msg.is_some_and(http_error::is_transient_transport_error_message)
+    {
+        classified.error_type = Some("service_unavailable_error");
+        classified.error_type_sha256 = None;
+    }
+
     classified
 }
+
+/// Cap on SSE keepalive comments (`: keep-alive`) allowed to refresh the
+/// stream idle timer during long prompt evaluations (120 * 15s = 30 min,
+/// still bounded by the outer total request timeout).
+const MAX_KEEPALIVE_PROGRESS_BUMPS: u64 = 120;
 
 pub(super) struct ChatCompletions {
     profile_id: &'static str,
@@ -712,6 +773,7 @@ pub(super) struct ChatCompletions {
     frame: sse_frame::SseFrameParser,
     events: u64,
     substantive_events: u64,
+    keepalive_bumps: u64,
     content: String,
     reasoning: String,
     finish_reason: Option<String>,
@@ -742,6 +804,7 @@ impl ChatCompletions {
             frame: sse_frame::SseFrameParser::new(),
             events: 0,
             substantive_events: 0,
+            keepalive_bumps: 0,
             content: String::new(),
             reasoning: String::new(),
             finish_reason: None,
@@ -813,6 +876,7 @@ impl ChatCompletions {
     }
 
     pub(super) fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        let comments_before = self.frame.comment_count();
         self.frame
             .observe_chunk(bytes.len())
             .map_err(|err| self.map_frame_error(err))?;
@@ -823,6 +887,15 @@ impl ChatCompletions {
             .map_err(|err| self.map_frame_error(err))?
         {
             self.consume_frame(event)?;
+        }
+        // Reset the upstream idle read timer when SSE keepalive comments arrive
+        // (e.g. `: keep-alive` from kernel_proxy.py during a long T4 prefill),
+        // without altering `self.events` or bypassing `MAX_KEEPALIVE_PROGRESS_BUMPS`.
+        let new_comments = self.frame.comment_count().saturating_sub(comments_before);
+        if new_comments > 0 && self.keepalive_bumps < MAX_KEEPALIVE_PROGRESS_BUMPS {
+            let bump = new_comments.min(MAX_KEEPALIVE_PROGRESS_BUMPS - self.keepalive_bumps);
+            self.keepalive_bumps += bump;
+            self.substantive_events = self.substantive_events.saturating_add(bump);
         }
         Ok(())
     }
@@ -893,6 +966,13 @@ impl ChatCompletions {
                             self.reasoning.push_str(piece);
                         }
                     }
+                    if delta
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| !calls.is_empty())
+                    {
+                        made_progress = true;
+                    }
                     if let Some(piece) = delta["content"].as_str() {
                         if !piece.is_empty() {
                             made_progress = true;
@@ -957,6 +1037,9 @@ impl ChatCompletions {
                 self.usage.total_tokens = Some(n);
             }
             if let Some(n) = usage["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                merge_max(&mut self.usage.cached_input_tokens, n);
+            }
+            if let Some(n) = usage["prompt_cache_hit_tokens"].as_u64() {
                 merge_max(&mut self.usage.cached_input_tokens, n);
             }
             if let Some(n) = usage["completion_tokens_details"]["reasoning_tokens"].as_u64() {

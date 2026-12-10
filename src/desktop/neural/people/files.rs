@@ -502,26 +502,19 @@ fn fast_author_catalog(db: &Connection, person: &str) -> Result<FastAuthoredCata
     }
 
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum WsSuccess {
-        Bool(bool),
-        Int(i64),
-        #[allow(dead_code)]
-        Other(serde::de::IgnoredAny),
-    }
-
-    #[derive(Deserialize)]
     struct WsResultLite {
         #[serde(default)]
         path: Option<String>,
         #[serde(default)]
         sha256: Option<String>,
         #[serde(default)]
+        object: Option<String>,
+        #[serde(default)]
         bytes: Option<u64>,
         #[serde(default)]
         error: Option<serde::de::IgnoredAny>,
         #[serde(default)]
-        success: Option<WsSuccess>,
+        success: Option<Value>,
     }
 
     struct WsGroup {
@@ -593,7 +586,8 @@ fn fast_author_catalog(db: &Connection, person: &str) -> Result<FastAuthoredCata
                 continue;
             };
             let failed = res.error.is_some()
-                || matches!(res.success, Some(WsSuccess::Bool(false) | WsSuccess::Int(0)));
+                || matches!(res.success.as_ref(), Some(Value::Bool(false)))
+                || res.success.as_ref().and_then(Value::as_i64) == Some(0);
             if failed {
                 continue;
             }
@@ -605,6 +599,12 @@ fn fast_author_catalog(db: &Connection, person: &str) -> Result<FastAuthoredCata
                 .as_deref()
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
+                .or_else(|| {
+                    res.object
+                        .as_deref()
+                        .and_then(|o| o.trim().strip_prefix("object:"))
+                        .filter(|d| !d.is_empty())
+                })
             else {
                 continue;
             };

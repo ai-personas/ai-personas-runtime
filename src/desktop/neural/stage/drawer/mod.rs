@@ -309,6 +309,8 @@ pub(crate) fn show(
         }
         state.last_focus = Some(focus.clone());
     }
+    let drawer_w = ui.available_width().max(80.0_f32);
+    ui.set_max_width(drawer_w);
     match focus.clone() {
         Focus::None => overview::overview(
             ui,
@@ -333,58 +335,78 @@ pub(crate) fn show(
             focus,
             actions,
         ),
-        other => {
-            ui.scope(|ui| {
-                ui.visuals_mut().clip_rect_margin = 0.0_f32;
-                let clip_r = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-                ui.set_clip_rect(clip_r);
-                egui::ScrollArea::vertical()
-                    .id_salt("stage-drawer")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin {
-                                left: 0,
-                                right: 10,
-                                top: 0,
-                                bottom: 20,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width().max(0.0_f32));
-                                match other {
-                                    Focus::Work(id) => {
-                                        work::work(ui, view, state, &id, focus, actions);
-                                    }
-                                    Focus::Outcome(r) => {
-                                        work::outcome(ui, view, state, ledger, &r, focus, actions);
-                                    }
-                                    Focus::Delivery(r) => delivery::delivery(
-                                        ui,
-                                        view,
-                                        state,
-                                        ledger,
-                                        delta_service,
-                                        delta_view,
-                                        &r,
-                                        focus,
-                                        actions,
-                                    ),
-                                    Focus::Event(seq) => event(ui, view, state, seq, focus, actions),
-                                    Focus::Request(r) => {
-                                        request(ui, view, state, &r, focus, actions);
-                                    }
-                                    Focus::None | Focus::Persona(_) => {}
-                                }
-                                ui.add_space(4.0_f32);
-                            });
-                    });
-            });
+        Focus::Work(id) => {
+            work::work(ui, view, state, &id, focus, actions);
+        }
+        Focus::Outcome(r) => {
+            work::outcome(ui, view, state, ledger, &r, focus, actions);
+        }
+        Focus::Delivery(r) => delivery::delivery(
+            ui,
+            view,
+            state,
+            ledger,
+            delta_service,
+            delta_view,
+            &r,
+            focus,
+            actions,
+        ),
+        Focus::Event(seq) => event(ui, view, state, seq, focus, actions),
+        Focus::Request(r) => {
+            request(ui, view, state, &r, focus, actions);
         }
     }
     if state.last_focus.as_ref() != Some(&*focus) {
         delta_service.bump_viewport_epoch();
         state.last_focus = Some(focus.clone());
     }
+}
+
+/// Strictly bounded vertical scroll body occupying the remaining height below a
+/// drawer's pinned header/tab bar without ever pushing the side panel wider.
+pub(super) fn drawer_scroll_body(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    top_margin: i8,
+    bottom_margin: i8,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let avail = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let body_w = avail.width().max(80.0_f32);
+    let body_h = avail.height().max(80.0_f32);
+    ui.allocate_ui_with_layout(
+        vec2(body_w, body_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(body_w);
+            ui.set_max_width(body_w);
+            ui.visuals_mut().clip_rect_margin = 0.0_f32;
+            let clip_r = ui.max_rect().intersect(ui.clip_rect());
+            ui.set_clip_rect(clip_r);
+            egui::ScrollArea::vertical()
+                .id_salt(id_salt)
+                .max_width(body_w)
+                .max_height(body_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let inner_w = (body_w - 10.0_f32).max(40.0_f32);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 10,
+                            top: top_margin,
+                            bottom: bottom_margin,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            add_contents(ui);
+                            ui.add_space(4.0_f32);
+                        });
+                });
+        },
+    );
 }
 
 fn format_elapsed_ms(ms: Option<u64>) -> Option<String> {
@@ -645,14 +667,17 @@ pub(super) fn sanitize_diagnostic_text(raw: &str) -> (String, bool) {
         None => s.lines().next().unwrap_or(s),
     };
     let lead = clean_inline_noise(lead_raw)
-        .trim_end_matches([':', '·', '-', '—', '–', ' '])
+        .trim_end_matches([':', '·', '-', '—', '–', '(', '[', ' '])
         .trim()
         .to_owned();
 
     let mut root_cause: Option<String> = None;
     for line in s.lines().rev() {
         if looks_like_python_exception_line(line) {
-            let cleaned = clean_inline_noise(line);
+            let cleaned = clean_inline_noise(line)
+                .trim_end_matches([')', ']'])
+                .trim()
+                .to_owned();
             if !cleaned.is_empty() {
                 root_cause = Some(cleaned);
                 break;
@@ -667,7 +692,7 @@ pub(super) fn sanitize_diagnostic_text(raw: &str) -> (String, bool) {
             .find(|&(_, c)| is_box_drawing_char(c) || c == '|')
             .map(|(i, c)| i + c.len_utf8())
         {
-            let tail = s[last_box_end..].trim();
+            let tail = s[last_box_end..].trim().trim_end_matches([')', ']']).trim();
             if looks_like_python_exception_line(tail) {
                 let cleaned = clean_inline_noise(tail);
                 if !cleaned.is_empty() {
@@ -2108,7 +2133,9 @@ fn event(
         actions,
         true,
     );
+    hairline_divider(ui);
 
+    drawer_scroll_body(ui, ("stage-drawer-event", seq), 4, 24, |ui| {
     // Actor → Target and Work chips
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
@@ -2345,6 +2372,7 @@ fn event(
             actions.push(Action::OpenTool(Tool::Activity));
         }
     }
+    });
 }
 
 fn paint_tool_or_raw_body(ui: &mut Ui, body: &str, p: theme::Palette) {
@@ -2418,7 +2446,9 @@ fn request(
         actions,
         true,
     );
+    hairline_divider(ui);
 
+    drawer_scroll_body(ui, ("stage-drawer-request", reference), 4, 24, |ui| {
     // Persona & Work chips
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
@@ -2487,5 +2517,6 @@ fn request(
             });
             state.request_reply.clear();
         }
+    });
     });
 }

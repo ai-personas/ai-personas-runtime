@@ -397,6 +397,17 @@ const FAMILIES: &[FamilySpec] = &[
         output_per_m: 1.80,
     },
     FamilySpec {
+        needles: &["qwen3.5-9b", "qwen-3.5-9b"],
+        token_boundary: false,
+        closed_weights_only: false,
+        label: "Qwen3.5 9B Open-Weights API tier",
+        input_per_m: 0.085,
+        cached_read_per_m: 0.0765,
+        cache_write_per_m: 0.085,
+        cache_write_1h_per_m: None,
+        output_per_m: 0.125,
+    },
+    FamilySpec {
         needles: &["qwen"],
         token_boundary: false,
         closed_weights_only: false,

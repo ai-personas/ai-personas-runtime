@@ -334,16 +334,9 @@ impl CallRecord {
     }
 
     /// True only for dispatched/completed/provider-failed calls that actually executed
-    /// against a provider (excludes live/in-flight rows, never-dispatched
-    /// `abandoned_preparation` waits, and unmeasured abandoned/interrupted rows).
+    /// against a provider (excludes live/in-flight rows and all abandoned/canceled/interrupted rows).
     pub fn counts_for_inference_timing(&self) -> bool {
-        if self.is_live || self.state == "abandoned_preparation" {
-            return false;
-        }
-        if self.is_abandoned {
-            return self.elapsed_ms > 0;
-        }
-        true
+        !self.is_live && !self.is_abandoned
     }
 
     pub fn effective_output_tok_s(&self) -> Option<f64> {
@@ -697,6 +690,15 @@ fn is_abandoned_invocation_state(state: &str) -> bool {
     )
 }
 
+fn default_colab_account_sha256() -> String {
+    let normalized = ai_personas::colab_cli::normalize_colab_endpoint_base(
+        "http://127.0.0.1:18081/v1",
+    )
+    .unwrap_or_else(|_| "http://127.0.0.1:18081/v1".to_owned());
+    let binding = ai_personas::provider::colab_cli_binding(&normalized);
+    ai_personas::store::sha256_bytes(binding.as_bytes())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_invocation_row(
     dir: &Path,
@@ -721,6 +723,16 @@ fn parse_invocation_row(
         .map(ToOwned::to_owned)
         .or_else(|| heads.actor_profiles.get(&actor).cloned())
         .or_else(|| heads.default_profile.clone())
+        .or_else(|| {
+            heads
+                .is_colab_cli_configured
+                .then(|| "colab_cli_chat_v1".to_owned())
+        })
+        .or_else(|| {
+            heads
+                .is_local_llm_configured
+                .then(|| "local_llm_chat_v1".to_owned())
+        })
         .unwrap_or_else(|| "unknown".to_owned());
 
     let lower_tp = transport_profile.to_ascii_lowercase();
@@ -770,14 +782,24 @@ fn parse_invocation_row(
                 .cloned()
         })
         .or_else(|| {
-            rec["audit"]["configuration_sha256"]
+            rec["audit"]["account_sha256"]
                 .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
         .or_else(|| {
-            is_colab_call
-                .then(|| heads.colab_account_sha256.clone())
-                .flatten()
+            is_colab_call.then(|| {
+                heads
+                    .colab_account_sha256
+                    .clone()
+                    .unwrap_or_else(default_colab_account_sha256)
+            })
+        })
+        .or_else(|| {
+            rec["audit"]["configuration_sha256"]
+                .as_str()
+                .map(ToOwned::to_owned)
         })
         .unwrap_or_default();
     let account_short = if account_sha256.is_empty() {
@@ -863,6 +885,10 @@ fn parse_invocation_row(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
+    let is_daily_free_limit = http_status == Some(429)
+        && (lower_err.contains("free-models-per-day")
+            || lower_err.contains("daily limit")
+            || lower_err.contains("per-day"));
     let is_colab_cu_exhausted = is_colab_call
         && (lower_err.contains("compute unit")
             || lower_err.contains("usage limit")
@@ -871,23 +897,6 @@ fn parse_invocation_row(
             || lower_err.contains("out of compute")
             || lower_err.contains("cannot connect to gpu backend")
             || lower_err.contains("colab quota"));
-    let is_colab_disconnect = is_colab_call
-        && !is_colab_cu_exhausted
-        && http_status != Some(429)
-        && (lower_err.contains("runtime disconnected")
-            || lower_err.contains("tunnel closed")
-            || lower_err.contains("ssh tunnel")
-            || lower_err.contains("kernel proxy")
-            || lower_err.contains("colab kernel")
-            || lower_err.contains("session expired")
-            || lower_err.contains("too many sessions")
-            || lower_err.contains("backend unavailable")
-            || http_status == Some(502)
-            || http_status == Some(503));
-    let is_daily_free_limit = http_status == Some(429)
-        && (lower_err.contains("free-models-per-day")
-            || lower_err.contains("daily limit")
-            || lower_err.contains("per-day"));
     let is_quota_error = is_daily_free_limit
         || is_colab_cu_exhausted
         || http_status == Some(402)
@@ -896,12 +905,29 @@ fn parse_invocation_row(
         || lower_err.contains("insufficient_quota")
         || lower_err.contains("insufficient credits")
         || lower_err.contains("quota exceeded");
-    let is_rate_limit = http_status == Some(429)
-        || http_diag["error_type"] == "rate_limit_error"
-        || http_diag["error_code"] == "rate_limit_exceeded"
-        || lower_err.contains("rate_limit_exceeded")
-        || lower_err.contains("rate limit exceeded")
-        || lower_err.contains("too many requests");
+    let is_colab_disconnect = is_colab_call
+        && !is_quota_error
+        && http_status != Some(429)
+        && (http_status == Some(502)
+            || http_status == Some(503)
+            || lower_err.contains("runtime disconnected")
+            || lower_err.contains("bridge disconnected")
+            || lower_err.contains("tunnel closed")
+            || lower_err.contains("ssh tunnel")
+            || lower_err.contains("kernel proxy")
+            || lower_err.contains("colab kernel")
+            || lower_err.contains("colab bridge")
+            || lower_err.contains("connection was lost")
+            || lower_err.contains("session expired")
+            || lower_err.contains("too many sessions")
+            || lower_err.contains("backend unavailable"));
+    let is_rate_limit = !(is_colab_disconnect && http_status != Some(429))
+        && (http_status == Some(429)
+            || http_diag["error_type"] == "rate_limit_error"
+            || http_diag["error_code"] == "rate_limit_exceeded"
+            || lower_err.contains("rate_limit_exceeded")
+            || lower_err.contains("rate limit exceeded")
+            || lower_err.contains("too many requests"));
 
     let rate_limit: Option<RateLimitDiagnostic> = rec
         .get("rate_limit")
@@ -1698,7 +1724,9 @@ pub struct MetricBucket {
     pub appraisals: u64,
     pub rejected: u64,
     pub provider_failed: u64,
+    pub abandoned: u64,
     pub rate_limited_429: u64,
+    pub colab_disconnects: u64,
     pub quota_hits: u64,
     pub in_flight: u64,
     pub input_tokens: u64,
@@ -1726,6 +1754,7 @@ pub struct MetricBucket {
     pub wasted_rejected_tokens: u64,
     pub wasted_rejected_market_usd: f64,
     pub elapsed_ms_total: u64,
+    pub latency_samples: u64,
 }
 
 impl MetricBucket {
@@ -1770,8 +1799,7 @@ impl MetricBucket {
     }
 
     pub fn avg_latency_ms(&self) -> Option<u64> {
-        let done = self.calls.saturating_sub(self.in_flight);
-        (done > 0).then_some(self.elapsed_ms_total / done)
+        (self.latency_samples > 0).then_some(self.elapsed_ms_total / self.latency_samples)
     }
 
     fn accumulate(
@@ -1783,27 +1811,47 @@ impl MetricBucket {
     ) {
         self.calls += 1;
         let mut is_in_flight = false;
+        let mut is_abandoned = c.is_abandoned;
         match c.state.as_str() {
-            "accepted" => self.accepted += 1,
+            "accepted" | "completed" => self.accepted += 1,
             "probe_complete" => self.appraisals += 1,
-            "rejected" | "probe_invalid" => {
+            "rejected" | "probe_invalid" | "unverified_response" => {
                 self.rejected += 1;
                 self.wasted_rejected_tokens =
                     self.wasted_rejected_tokens.saturating_add(c.total_tokens);
                 self.wasted_rejected_market_usd += breakdown.market_equiv_usd;
             }
-            "provider_failed" => self.provider_failed += 1,
-            "dispatched" | "prepared" | "probe_dispatched" | "probe_prepared" => {
+            "provider_failed" | "failed" => self.provider_failed += 1,
+            "prepared" | "dispatched" | "responded" | "probe_prepared" | "probe_dispatched" => {
                 self.in_flight += 1;
                 is_in_flight = true;
             }
-            _ => {}
+            "abandoned_preparation"
+            | "probe_canceled"
+            | "canceled_response"
+            | "interrupted"
+            | "uncertain" => {
+                self.abandoned += 1;
+                is_abandoned = true;
+            }
+            _ => {
+                if c.is_abandoned {
+                    self.abandoned += 1;
+                } else if c.is_live {
+                    self.in_flight += 1;
+                    is_in_flight = true;
+                }
+            }
         }
-        if c.is_rate_limit {
-            self.rate_limited_429 += 1;
-        }
-        if c.is_quota_error {
-            self.quota_hits += 1;
+        if c.is_colab_disconnect {
+            self.colab_disconnects += 1;
+        } else {
+            if c.is_rate_limit {
+                self.rate_limited_429 += 1;
+            }
+            if c.is_quota_error {
+                self.quota_hits += 1;
+            }
         }
         self.input_tokens = self.input_tokens.saturating_add(c.input_tokens);
         self.cached_input_tokens = self
@@ -1828,8 +1876,9 @@ impl MetricBucket {
         self.cache_write_surcharge_usd += breakdown.cache_write_surcharge_usd;
         // Maintain exact aggregate identity: uncached_equiv_usd - market_equiv_usd == net_cache_savings_usd.
         self.net_cache_savings_usd = self.uncached_equiv_usd - self.market_equiv_usd;
-        if !is_in_flight {
+        if !is_in_flight && !is_abandoned && c.elapsed_ms > 0 {
             self.elapsed_ms_total = self.elapsed_ms_total.saturating_add(c.elapsed_ms);
+            self.latency_samples += 1;
         }
     }
 }
@@ -1892,6 +1941,7 @@ pub struct DayBucket {
     pub actual_usd: f64,
     pub market_usd: f64,
     pub rate_limited: u64,
+    pub colab_disconnects: u64,
     pub accounts: Vec<String>,
     pub primary_purpose: String,
     pub purposes_count: usize,
@@ -2015,6 +2065,7 @@ pub struct SeriesPoint {
     pub market_usd: f64,
     pub calls: u64,
     pub rate_limited: u64,
+    pub colab_disconnects: u64,
     pub accounts_summary: String,
     pub purposes_summary: String,
 }
@@ -2274,11 +2325,151 @@ fn match_openrouter_quota<'a>(
         .find(|q| q.matched_account_hashes.iter().any(|h| h == account_sha256))
 }
 
+#[derive(Clone, Debug, Default)]
+struct ColabSessionHint {
+    email: Option<String>,
+    session_label: Option<String>,
+}
+
+/// Read non-secret metadata (`name`, `accelerator`, optional `email`) from
+/// `colab-sessions.json` with `(len, mtime)` memoization so repeated rollups do
+/// zero disk I/O and never access or store session auth tokens.
+fn load_colab_session_hint() -> Option<ColabSessionHint> {
+    static CACHE: OnceLock<Mutex<Option<(u64, u64, Option<ColabSessionHint>)>>> = OnceLock::new();
+    let path = state_base()?.join("ai-personas/colab-cli/colab-sessions.json");
+    let (len, mtime) = file_meta_stamp(&path);
+    if len == 0 && mtime == 0 {
+        return None;
+    }
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((prev_len, prev_mtime, ref cached)) = *guard {
+            if prev_len == len && prev_mtime == mtime {
+                return cached.clone();
+            }
+        }
+    }
+    let parsed = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|val| {
+            let map = val.as_object()?;
+            let mut email: Option<String> = None;
+            let mut session_label: Option<String> = None;
+            for (key, entry) in map {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                if email.is_none() {
+                    email = obj
+                        .get("email")
+                        .or_else(|| obj.get("account_email"))
+                        .or_else(|| obj.get("account"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                if session_label.is_none() {
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(key.as_str());
+                    let accel = obj
+                        .get("accelerator")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    session_label = Some(match accel {
+                        Some(a) => format!("{name} · {a}"),
+                        None => name.to_owned(),
+                    });
+                }
+                if email.is_some() && session_label.is_some() {
+                    break;
+                }
+            }
+            (email.is_some() || session_label.is_some()).then_some(ColabSessionHint {
+                email,
+                session_label,
+            })
+        });
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((len, mtime, parsed.clone()));
+    }
+    parsed
+}
+
+fn resolve_colab_email(
+    account_sha256: &str,
+    plan_store: &AccountPlanStore,
+    colab_live: Option<&ColabLiveSnapshot>,
+    colab_session_hint: Option<&ColabSessionHint>,
+) -> Option<String> {
+    let live_email = colab_live
+        .filter(|s| {
+            s.connected
+                || account_sha256.is_empty()
+                || s.account_hashes.is_empty()
+                || s.account_hashes.iter().any(|h| h == account_sha256)
+        })
+        .and_then(|s| s.email.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if live_email.is_some() {
+        return live_email;
+    }
+
+    plan_store
+        .latest_for_account(account_sha256, "google_colab")
+        .or_else(|| plan_store.latest_for_account("", "google_colab"))
+        .and_then(|s| s.account_identity.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            plan_store
+                .latest
+                .values()
+                .filter(|s| {
+                    s.provider_kind == "google_colab"
+                        && s.account_identity
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                })
+                .max_by_key(|s| s.retrieved_unix)
+                .and_then(|s| s.account_identity.as_deref())
+                .map(str::trim)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            plan_store
+                .monthly
+                .values()
+                .filter(|s| {
+                    s.provider_kind == "google_colab"
+                        && s.account_identity
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                })
+                .max_by_key(|s| s.retrieved_unix)
+                .and_then(|s| s.account_identity.as_deref())
+                .map(str::trim)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| colab_session_hint.and_then(|h| h.email.clone()))
+}
+
 fn resolve_account_display(
     c: &CallRecord,
     config: &EconomicsConfig,
     plan_store: &AccountPlanStore,
     openrouter_quotas: &[OpenRouterKeyQuota],
+    colab_live: Option<&ColabLiveSnapshot>,
+    colab_session_hint: Option<&ColabSessionHint>,
 ) -> (String, Option<String>) {
     let pkind = provider_kind_for_call(c);
     let matched_or_label = (pkind == Some("openrouter"))
@@ -2303,10 +2494,20 @@ fn resolve_account_display(
 
     let matched_colab_email = (pkind == Some("google_colab"))
         .then(|| {
-            plan_store
-                .latest_for_account(&c.account_sha256, "google_colab")
-                .or_else(|| plan_store.latest_for_account("", "google_colab"))
-                .and_then(|s| s.account_identity.clone())
+            resolve_colab_email(
+                &c.account_sha256,
+                plan_store,
+                colab_live,
+                colab_session_hint,
+            )
+        })
+        .flatten();
+    let matched_colab_session = (pkind == Some("google_colab") && matched_colab_email.is_none())
+        .then(|| {
+            c.colab_runtime
+                .as_ref()
+                .and_then(|rt| rt.session_name.clone())
+                .or_else(|| colab_session_hint.and_then(|h| h.session_label.clone()))
         })
         .flatten();
 
@@ -2322,6 +2523,7 @@ fn resolve_account_display(
             matched_or_label
                 .or(matched_chatgpt_email)
                 .or(matched_colab_email)
+                .or(matched_colab_session)
                 .or_else(|| c.local_endpoint.clone()),
         );
     }
@@ -2333,6 +2535,9 @@ fn resolve_account_display(
     }
     if let Some(email) = &matched_colab_email {
         return (format!("Google Colab ({email})"), Some(email.clone()));
+    }
+    if let Some(sess) = &matched_colab_session {
+        return (format!("Google Colab ({sess})"), Some(sess.clone()));
     }
     if let Some(ep) = &c.local_endpoint {
         return (format!("{} ({ep})", c.provider_label), Some(ep.clone()));
@@ -2346,7 +2551,7 @@ fn resolve_account_display(
 fn estimate_local_inference_hours(calls: &[&CallRecord]) -> f64 {
     let mut intervals: Vec<(u64, u64)> = calls
         .iter()
-        .filter(|c| !c.is_in_flight() && c.elapsed_ms > 0)
+        .filter(|c| c.counts_for_inference_timing() && c.elapsed_ms > 0)
         .map(|c| {
             let start_ms = c.created_unix.saturating_mul(1000);
             let end_ms = start_ms.saturating_add(c.elapsed_ms);
@@ -2374,11 +2579,9 @@ fn estimate_local_inference_hours(calls: &[&CallRecord]) -> f64 {
 }
 
 fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
-    if calls.is_empty() {
-        return 0.0;
-    }
     let mut intervals: Vec<(u64, u64)> = calls
         .iter()
+        .filter(|c| c.counts_for_inference_timing() && c.created_unix > 0)
         .map(|c| {
             let start = c.created_unix;
             let dur_s = (c.elapsed_ms / 1000).max(1);
@@ -2386,6 +2589,9 @@ fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
             (start, end)
         })
         .collect();
+    if intervals.is_empty() {
+        return 0.0;
+    }
     intervals.sort_by_key(|&(s, _)| s);
     let mut total_secs: u64 = 0;
     let mut cur_s = intervals[0].0;
@@ -2430,7 +2636,7 @@ type FlowAcctModelMap = BTreeMap<(String, (String, String)), FlowLinkAcc>;
 type FlowModelPurposeMap = BTreeMap<((String, String), (PathBuf, String)), FlowLinkAcc>;
 type FlowTripleSet = BTreeSet<(String, (String, String), (PathBuf, String))>;
 type QuotaTrailEntry<'a> = (u64, u64, BTreeSet<String>, Option<(&'a CallRecord, String)>);
-type QuotaTrailMap<'a> = BTreeMap<String, QuotaTrailEntry<'a>>;
+type QuotaTrailMap<'a> = BTreeMap<(String, bool), QuotaTrailEntry<'a>>;
 
 struct PersonaAcc {
     row: PersonaRow,
@@ -2449,6 +2655,7 @@ struct RollupContext<'a> {
     plan_store: &'a AccountPlanStore,
     openrouter_quotas: &'a [OpenRouterKeyQuota],
     colab_live: Option<&'a ColabLiveSnapshot>,
+    colab_session_hint: Option<ColabSessionHint>,
     now: u64,
 }
 
@@ -2488,6 +2695,7 @@ pub fn compute_rollup(
     colab_live: Option<&ColabLiveSnapshot>,
 ) -> TrackerRollup {
     let now = now_unix();
+    let colab_session_hint = load_colab_session_hint();
     let ctx = RollupContext {
         all_workspaces,
         scope,
@@ -2499,6 +2707,7 @@ pub fn compute_rollup(
         plan_store,
         openrouter_quotas,
         colab_live,
+        colab_session_hint,
         now,
     };
     let cutoff = ctx.window.cutoff_unix(ctx.now);
@@ -2546,6 +2755,7 @@ pub fn compute_rollup(
         ctx.filter_day_utc,
         ctx.plan_store,
         ctx.colab_live,
+        ctx.colab_session_hint.as_ref(),
     );
     populate_per_account_colab_cu(
         &mut dims.accounts,
@@ -2704,8 +2914,18 @@ fn precompute_scope_calls<'a>(
     let mut rate_list: Vec<ResolvedRate> = Vec::new();
     let mut rate_map: HashMap<&'a str, usize> = HashMap::new();
     let mut acct_list: Vec<(String, Option<String>)> = Vec::new();
-    let mut acct_map: HashMap<(&'a str, &'a str, &'a str, &'a str, &'a str, Option<&'a str>), usize> =
-        HashMap::new();
+    let mut acct_map: HashMap<
+        (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+        ),
+        usize,
+    > = HashMap::new();
     let mut precomputed: Vec<PrecomputedCall<'a>> = Vec::with_capacity(scope_calls.len());
 
     for &c in scope_calls {
@@ -2760,6 +2980,9 @@ fn precompute_scope_calls<'a>(
                 c.provider_label.as_str(),
                 c.account_short.as_str(),
                 c.local_endpoint.as_deref(),
+                c.colab_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.session_name.as_deref()),
             ))
             .or_insert_with(|| {
                 let idx = acct_list.len();
@@ -2768,6 +2991,8 @@ fn precompute_scope_calls<'a>(
                     ctx.config,
                     ctx.plan_store,
                     ctx.openrouter_quotas,
+                    ctx.colab_live,
+                    ctx.colab_session_hint.as_ref(),
                 ));
                 idx
             });
@@ -2867,10 +3092,14 @@ fn accumulate_account_row(
     if c_end >= acct_entry.row.last_used_unix {
         acct_entry.row.last_used_unix = c_end;
         acct_entry.row.billing_mode = billing;
-        if c.state == "provider_failed" {
-            acct_entry.row.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
+        if matches!(c.state.as_str(), "provider_failed" | "failed") {
+            acct_entry.row.quota_blocked_now =
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
             acct_entry.row.last_error = c.error_message.clone();
-        } else if matches!(c.state.as_str(), "accepted" | "probe_complete" | "rejected") {
+        } else if matches!(
+            c.state.as_str(),
+            "accepted" | "completed" | "probe_complete" | "rejected"
+        ) {
             acct_entry.row.quota_blocked_now = false;
             acct_entry.row.last_error = None;
         }
@@ -2962,10 +3191,14 @@ fn accumulate_provider_row(
         if c.http_status.is_some() {
             prow.last_status = c.http_status;
         }
-        if c.state == "provider_failed" {
+        if matches!(c.state.as_str(), "provider_failed" | "failed") {
             prow.last_error = c.error_message.clone();
-            prow.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
-        } else if matches!(c.state.as_str(), "accepted" | "probe_complete" | "rejected") {
+            prow.quota_blocked_now =
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+        } else if matches!(
+            c.state.as_str(),
+            "accepted" | "completed" | "probe_complete" | "rejected"
+        ) {
             prow.quota_blocked_now = false;
             prow.last_error = None;
         }
@@ -3030,9 +3263,10 @@ fn accumulate_task_row(
         .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
     if c_end >= trow.last_call_unix {
         trow.last_call_unix = c_end;
-        if c.state == "provider_failed" {
-            trow.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
-        } else if matches!(c.state.as_str(), "accepted" | "probe_complete") {
+        if matches!(c.state.as_str(), "provider_failed" | "failed") {
+            trow.quota_blocked_now =
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+        } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
             trow.quota_blocked_now = false;
         }
     }
@@ -3110,9 +3344,10 @@ fn accumulate_workspace_row(
         .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
     if c_end >= wrow.last_call_unix {
         wrow.last_call_unix = c_end;
-        if c.state == "provider_failed" {
-            wrow.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
-        } else if matches!(c.state.as_str(), "accepted" | "probe_complete") {
+        if matches!(c.state.as_str(), "provider_failed" | "failed") {
+            wrow.quota_blocked_now =
+                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect;
+        } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
             wrow.quota_blocked_now = false;
         }
     }
@@ -3123,16 +3358,24 @@ fn update_quota_trail<'a>(
     c: &'a CallRecord,
     acct_display: &str,
 ) {
-    let entry = trail_state
-        .entry(c.account_key.clone())
-        .or_insert_with(|| (0, 0, BTreeSet::new(), None));
-    if c.state == "provider_failed" && (c.is_quota_error || c.is_rate_limit) {
-        entry.0 += 1;
-        entry.1 += 1;
-        entry.2.insert(c.model.clone());
-        entry.3 = Some((c, acct_display.to_owned()));
-    } else if matches!(c.state.as_str(), "accepted" | "probe_complete") {
-        entry.0 = 0;
+    if matches!(c.state.as_str(), "provider_failed" | "failed") {
+        let is_dc = c.is_colab_disconnect;
+        if is_dc || c.is_quota_error || c.is_rate_limit {
+            let entry = trail_state
+                .entry((c.account_key.clone(), is_dc))
+                .or_insert_with(|| (0, 0, BTreeSet::new(), None));
+            entry.0 += 1;
+            entry.1 += 1;
+            entry.2.insert(c.model.clone());
+            entry.3 = Some((c, acct_display.to_owned()));
+        }
+    } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
+        if let Some(entry) = trail_state.get_mut(&(c.account_key.clone(), false)) {
+            entry.0 = 0;
+        }
+        if let Some(entry) = trail_state.get_mut(&(c.account_key.clone(), true)) {
+            entry.0 = 0;
+        }
     }
 }
 
@@ -3178,14 +3421,35 @@ fn finalize_account_rows(
                     .for_account_month(&acc.account_sha256, pk, &usage_month)
                     .or_else(|| {
                         (pk == "google_colab")
-                            .then(|| plan_store.for_account_month("", pk, &usage_month))
+                            .then(|| {
+                                plan_store
+                                    .for_account_month("", pk, &usage_month)
+                                    .or_else(|| {
+                                        plan_store
+                                            .monthly
+                                            .values()
+                                            .filter(|s| {
+                                                s.provider_kind == "google_colab"
+                                                    && s.billing_month == usage_month
+                                            })
+                                            .max_by_key(|s| s.retrieved_unix)
+                                    })
+                            })
                             .flatten()
                     });
                 let latest_snap = plan_store
                     .latest_for_account(&acc.account_sha256, pk)
                     .or_else(|| {
                         (pk == "google_colab")
-                            .then(|| plan_store.latest_for_account("", pk))
+                            .then(|| {
+                                plan_store.latest_for_account("", pk).or_else(|| {
+                                    plan_store
+                                        .latest
+                                        .values()
+                                        .filter(|s| s.provider_kind == "google_colab")
+                                        .max_by_key(|s| s.retrieved_unix)
+                                })
+                            })
                             .flatten()
                     });
                 if let Some(snap) = month_snap {
@@ -3265,18 +3529,21 @@ fn finalize_account_rows(
     accounts
 }
 
-/// Build quota alerts (grouped per account so total 429s across all models are visible).
+/// Build quota & Colab disconnect alerts (grouped per account and alert kind so
+/// Colab 502 disconnects are never conflated with true HTTP 429 / quota lockouts).
 fn build_quota_alerts(trail_state: QuotaTrailMap<'_>) -> Vec<QuotaAlert> {
     let mut quota_alerts: Vec<QuotaAlert> = Vec::new();
-    for (_acct, (consec, total_hits, models_hit, maybe_call)) in trail_state {
+    for ((_acct, is_dc_trail), (consec, total_hits, models_hit, maybe_call)) in trail_state {
         if let Some((c, acct_display)) = maybe_call {
             let is_colab = provider_kind_for_call(c) == Some("google_colab");
+            let is_colab_disconnect =
+                is_dc_trail || (c.is_colab_disconnect && c.http_status != Some(429));
             let msg = c.error_message.clone().unwrap_or_else(|| {
                 if c.is_daily_free_limit {
                     "Daily free-model request quota reached (HTTP 429)".to_owned()
                 } else if is_colab && c.is_quota_error {
                     "Google Colab Compute Units or accelerator quota exhausted".to_owned()
-                } else if is_colab {
+                } else if is_colab_disconnect || is_colab {
                     "Google Colab runtime session or bridge disconnected".to_owned()
                 } else if c.is_quota_error {
                     "Provider quota or credit balance exhausted".to_owned()
@@ -3292,25 +3559,26 @@ fn build_quota_alerts(trail_state: QuotaTrailMap<'_>) -> Vec<QuotaAlert> {
                 model: c.model.clone(),
                 models_count: models_hit.len().max(1),
                 work_title: c.work_title.clone(),
-                http_status: if is_colab {
+                http_status: if is_colab_disconnect || is_colab {
                     c.http_status.unwrap_or(0)
                 } else {
                     c.http_status.unwrap_or(429)
                 },
-                is_daily_free_limit: c.is_daily_free_limit,
-                is_quota_exhausted: c.is_quota_error,
-                is_colab_disconnect: c.is_colab_disconnect && c.http_status != Some(429),
+                is_daily_free_limit: !is_colab_disconnect && c.is_daily_free_limit,
+                is_quota_exhausted: !is_colab_disconnect && c.is_quota_error,
+                is_colab_disconnect,
                 active_now: consec > 0,
                 total_hits: total_hits.max(consec).max(1),
                 message: msg,
                 last_seen_unix: c.updated_unix.max(c.created_unix),
-                rate_limit: c.rate_limit.clone(),
+                rate_limit: (!is_colab_disconnect).then(|| c.rate_limit.clone()).flatten(),
             });
         }
     }
     quota_alerts.sort_by(|a, b| {
         b.active_now
             .cmp(&a.active_now)
+            .then_with(|| a.is_colab_disconnect.cmp(&b.is_colab_disconnect))
             .then_with(|| b.last_seen_unix.cmp(&a.last_seen_unix))
     });
     quota_alerts
@@ -3941,6 +4209,7 @@ fn compute_actual_colab_usage(
     filter_day_utc: Option<u64>,
     plan_store: &AccountPlanStore,
     colab_live: Option<&ColabLiveSnapshot>,
+    colab_session_hint: Option<&ColabSessionHint>,
 ) -> ColabUsageSummary {
     struct ColabRtAcc<'a> {
         usage: ColabRuntimeUsage,
@@ -3997,16 +4266,16 @@ fn compute_actual_colab_usage(
                 cache_reported_input_tokens.saturating_add(c.input_tokens);
         }
         output_tokens = output_tokens.saturating_add(c.output_tokens);
-        if !c.is_in_flight() {
+        if c.counts_for_inference_timing() {
             elapsed_ms_total = elapsed_ms_total.saturating_add(c.elapsed_ms);
             if c.output_tokens > 0 && c.elapsed_ms > 0 {
                 eff_output_tokens = eff_output_tokens.saturating_add(c.output_tokens);
                 eff_elapsed_ms = eff_elapsed_ms.saturating_add(c.elapsed_ms);
             }
-        }
-        if let Some(tps) = c.measured_decode_tok_s {
-            measured_tok_s_sum += tps;
-            measured_tok_s_count += 1;
+            if let Some(tps) = c.measured_decode_tok_s {
+                measured_tok_s_sum += tps;
+                measured_tok_s_count += 1;
+            }
         }
         hypothetical_api_usd += ec.market_equiv_usd;
         net_cache_savings_usd += ec.net_cache_savings_usd;
@@ -4150,17 +4419,17 @@ fn compute_actual_colab_usage(
                 .saturating_add(c.input_tokens);
         }
         entry.usage.output_tokens = entry.usage.output_tokens.saturating_add(c.output_tokens);
-        if !c.is_in_flight() {
+        if c.counts_for_inference_timing() {
             entry.usage.elapsed_ms_total =
                 entry.usage.elapsed_ms_total.saturating_add(c.elapsed_ms);
             if c.output_tokens > 0 && c.elapsed_ms > 0 {
                 entry.eff_output_tokens = entry.eff_output_tokens.saturating_add(c.output_tokens);
                 entry.eff_elapsed_ms = entry.eff_elapsed_ms.saturating_add(c.elapsed_ms);
             }
-        }
-        if let Some(tps) = c.measured_decode_tok_s {
-            entry.measured_tok_s_sum += tps;
-            entry.measured_tok_s_count += 1;
+            if let Some(tps) = c.measured_decode_tok_s {
+                entry.measured_tok_s_sum += tps;
+                entry.measured_tok_s_count += 1;
+            }
         }
         if let Some(rate) = cu_rate.filter(|r| r.is_finite() && *r > 0.0) {
             if cu_rate_is_live {
@@ -4180,17 +4449,30 @@ fn compute_actual_colab_usage(
             plan_store
                 .latest
                 .values()
-                .find(|s| s.provider_kind == "google_colab")
+                .filter(|s| s.provider_kind == "google_colab")
+                .max_by_key(|s| s.retrieved_unix)
+        })
+        .or_else(|| {
+            plan_store
+                .monthly
+                .values()
+                .filter(|s| s.provider_kind == "google_colab")
+                .max_by_key(|s| s.retrieved_unix)
         });
 
     let actively_disconnected = colab_live.is_some_and(|s| !s.connected);
+    let actively_signed_out = colab_live.is_some_and(|s| {
+        !s.connected && s.status_summary.to_ascii_lowercase().contains("signed out")
+    });
     let live_connected = colab_live.filter(|s| s.connected);
-    let live_account_email = if actively_disconnected {
+    let live_account_email = if actively_signed_out {
         colab_live.and_then(|s| s.email.clone())
     } else {
         live_connected
             .and_then(|s| s.email.clone())
+            .or_else(|| colab_live.and_then(|s| s.email.clone()))
             .or_else(|| persisted_snap.and_then(|s| s.account_identity.clone()))
+            .or_else(|| colab_session_hint.and_then(|h| h.email.clone()))
     };
     let live_balance_cu = if actively_disconnected {
         None
@@ -4577,16 +4859,16 @@ fn accumulate_local_model_call(entry: &mut LocalModelAcc, c: &CallRecord, market
             .saturating_add(c.input_tokens);
     }
     entry.usage.output_tokens = entry.usage.output_tokens.saturating_add(c.output_tokens);
-    if !c.is_in_flight() {
+    if c.counts_for_inference_timing() {
         entry.usage.elapsed_ms_total = entry.usage.elapsed_ms_total.saturating_add(c.elapsed_ms);
         if c.output_tokens > 0 && c.elapsed_ms > 0 {
             entry.eff_output_tokens = entry.eff_output_tokens.saturating_add(c.output_tokens);
             entry.eff_elapsed_ms = entry.eff_elapsed_ms.saturating_add(c.elapsed_ms);
         }
-    }
-    if let Some(tps) = c.measured_decode_tok_s {
-        entry.measured_tok_s_sum += tps;
-        entry.measured_tok_s_count += 1;
+        if let Some(tps) = c.measured_decode_tok_s {
+            entry.measured_tok_s_sum += tps;
+            entry.measured_tok_s_count += 1;
+        }
     }
     entry.usage.hypothetical_api_usd += market_equiv_usd;
 }
@@ -4628,16 +4910,16 @@ fn aggregate_local_hosting(
                 cache_reported_input_tokens.saturating_add(c.input_tokens);
         }
         output_tokens = output_tokens.saturating_add(c.output_tokens);
-        if !c.is_in_flight() {
+        if c.counts_for_inference_timing() {
             elapsed_ms_total = elapsed_ms_total.saturating_add(c.elapsed_ms);
             if c.output_tokens > 0 && c.elapsed_ms > 0 {
                 eff_output_tokens = eff_output_tokens.saturating_add(c.output_tokens);
                 eff_elapsed_ms = eff_elapsed_ms.saturating_add(c.elapsed_ms);
             }
-        }
-        if let Some(tps) = c.measured_decode_tok_s {
-            measured_tok_s_sum += tps;
-            measured_tok_s_count += 1;
+            if let Some(tps) = c.measured_decode_tok_s {
+                measured_tok_s_sum += tps;
+                measured_tok_s_count += 1;
+            }
         }
         hypothetical_api_usd += ec.market_equiv_usd;
         net_cache_savings_usd += ec.net_cache_savings_usd;
@@ -4718,6 +5000,7 @@ fn aggregate_daily_series(
         actual_usd: f64,
         market_usd: f64,
         rl: u64,
+        colab_dc: u64,
         accounts: BTreeSet<String>,
         purpose_tokens: BTreeMap<String, u64>,
     }
@@ -4740,6 +5023,7 @@ fn aggregate_daily_series(
             actual_usd: 0.0,
             market_usd: 0.0,
             rl: 0,
+            colab_dc: 0,
             accounts: BTreeSet::new(),
             purpose_tokens: BTreeMap::new(),
         });
@@ -4750,7 +5034,9 @@ fn aggregate_daily_series(
         acc.cached = acc.cached.saturating_add(c.cached_input_tokens);
         acc.actual_usd += pc.effective_actual;
         acc.market_usd += pc.breakdown.market_equiv_usd;
-        if c.is_rate_limit || c.is_quota_error {
+        if c.is_colab_disconnect {
+            acc.colab_dc += 1;
+        } else if c.is_rate_limit || c.is_quota_error {
             acc.rl += 1;
         }
         acc.accounts.insert(acct_disp.clone());
@@ -4777,6 +5063,7 @@ fn aggregate_daily_series(
                 actual_usd: d.actual_usd,
                 market_usd: d.market_usd,
                 rate_limited: d.rl,
+                colab_disconnects: d.colab_dc,
                 accounts: d.accounts.into_iter().collect(),
                 primary_purpose,
                 purposes_count,
@@ -5016,6 +5303,7 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
         let mut actual_usd = 0.0_f64;
         let mut usd = 0.0_f64;
         let mut rl = 0_u64;
+        let mut colab_dc = 0_u64;
         let mut accts = BTreeSet::new();
         let mut purposes = BTreeSet::new();
         for item in slice {
@@ -5027,7 +5315,9 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             out_tok = out_tok.saturating_add(item.raw.output_tokens);
             actual_usd += item.actual_usd;
             usd += item.market_equiv_usd;
-            if item.raw.is_rate_limit || item.raw.is_quota_error {
+            if item.raw.is_colab_disconnect {
+                colab_dc += 1;
+            } else if item.raw.is_rate_limit || item.raw.is_quota_error {
                 rl += 1;
             }
             accts.insert(item.account_display.clone());
@@ -5068,6 +5358,7 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             market_usd: usd,
             calls: slice.len() as u64,
             rate_limited: rl,
+            colab_disconnects: colab_dc,
             accounts_summary,
             purposes_summary,
         });
@@ -5078,13 +5369,14 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
 fn build_latency_histogram(calls: &[&CallRecord]) -> LatencyHistogram {
     let mut latencies: Vec<u64> = calls
         .iter()
-        .filter(|c| !c.is_in_flight() && c.elapsed_ms > 0)
+        .filter(|c| c.counts_for_inference_timing() && c.elapsed_ms > 0)
         .map(|c| c.elapsed_ms)
         .collect();
     latencies.sort_unstable();
 
     let mut decode_speeds: Vec<f64> = calls
         .iter()
+        .filter(|c| c.counts_for_inference_timing())
         .filter_map(|c| c.measured_decode_tok_s.or_else(|| c.effective_output_tok_s()))
         .filter(|v| v.is_finite() && *v > 0.0)
         .collect();

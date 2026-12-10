@@ -10,7 +10,7 @@ mod flow_dock;
 mod mind_card;
 mod prose;
 
-pub(crate) use dock::show_live_dock;
+pub(crate) use dock::{paint_hscroll_overflow_controls, show_live_dock, HScrollOverflowSpec};
 pub(crate) use prose::{
     paint_cadence_wave, paint_live_snippet_line, paint_micro_cadence_spark, paint_phase_stepper,
     paint_streaming_draft_well, paint_tool_trail,
@@ -29,8 +29,8 @@ use crate::desktop::{
     theme,
 };
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, RichText, Sense, Stroke,
-    StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, RichText, Sense, Stroke, StrokeKind,
+    TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use std::{
     cell::Cell,
@@ -1022,6 +1022,8 @@ pub(super) fn humanize_work_status(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("ongoing") {
         "Ongoing"
+    } else if trimmed.eq_ignore_ascii_case("paused") {
+        "Paused"
     } else if trimmed.eq_ignore_ascii_case("partial") {
         "Partial"
     } else if trimmed.eq_ignore_ascii_case("blocked") {
@@ -1033,6 +1035,24 @@ pub(super) fn humanize_work_status(raw: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+/// Resolve the display label & tone for a persona's `work_status` badge.
+/// When a persona is currently paused (`NowState::Paused`), never show a misleading
+/// teal `"Ongoing"` badge from its last pre-pause turn — surface an amber `"Paused"` badge instead.
+pub(super) fn resolve_work_status_chip(
+    raw: &str,
+    persona_paused: bool,
+    p: theme::Palette,
+) -> Option<(&str, Color32)> {
+    let st = raw.trim();
+    if persona_paused && (st.is_empty() || st.eq_ignore_ascii_case("ongoing")) {
+        return Some(("Paused", p.amber));
+    }
+    if st.is_empty() {
+        return None;
+    }
+    Some((humanize_work_status(st), flow_dock::work_status_tone(st, p)))
 }
 
 fn actor_display_name(view: &View, actor: &str, is_operator: bool) -> String {
@@ -1247,18 +1267,42 @@ fn sanitize_preview_body(body: &str) -> String {
     let has_box = body.chars().any(is_box_drawing_char);
     let has_closing_box = body.contains(['╰', '╯', '└', '┘']);
 
-    // 1. If a Rich traceback box closes before the actual exception line, prefer the exception tail.
-    if has_closing_box {
-        if let Some((last_idx, last_ch)) = body
+    // 1. If a Rich traceback box appears (complete or truncated mid-box), preserve any clean
+    //    prose lead before the first box char alongside any trailing exception line after box close.
+    if has_box {
+        let first_box_idx = body
             .char_indices()
-            .rev()
             .find(|&(_, c)| is_box_drawing_char(c))
-        {
-            let tail = &body[last_idx + last_ch.len_utf8()..];
-            let cleaned_tail = clean_inline_fragments(tail);
-            if cleaned_tail.chars().any(char::is_alphanumeric) {
-                return cleaned_tail;
+            .map(|(i, _)| i);
+        let lead = first_box_idx
+            .map(|i| {
+                clean_inline_fragments(&body[..i])
+                    .trim_end_matches([':', '·', '-', '—', '–', '(', '[', ' '])
+                    .trim()
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        if has_closing_box {
+            if let Some((last_idx, last_ch)) = body
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| is_box_drawing_char(c))
+            {
+                let tail = &body[last_idx + last_ch.len_utf8()..];
+                let cleaned_tail = clean_inline_fragments(tail)
+                    .trim_end_matches([')', ']'])
+                    .trim()
+                    .to_owned();
+                if cleaned_tail.chars().any(char::is_alphanumeric) {
+                    if !lead.is_empty() && !lead.contains(&cleaned_tail) {
+                        return format!("{lead} — {cleaned_tail}");
+                    }
+                    return cleaned_tail;
+                }
             }
+        }
+        if !lead.is_empty() && lead.chars().any(char::is_alphanumeric) {
+            return lead;
         }
     }
 
@@ -1383,83 +1427,4 @@ pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> S
     let prefix_raw: String = chars.iter().take(take_n).collect();
     let prefix = trim_before_ellipsis(&prefix_raw);
     format!("{prefix}…")
-}
-
-/// Pixel-accurate middle elision for filenames inside bounded UI slots:
-/// preserves the extension (`.py`, `.json`, `.mp3`, etc.) plus 1–2 trailing stem chars
-/// before the dot so `extract_instrumental.py` elides to `extract_inst…al.py` rather
-/// than `extract_instrumental....`.
-pub(crate) fn elide_filename_middle(
-    ui: &Ui,
-    filename: &str,
-    font: &FontId,
-    max_w: f32,
-) -> String {
-    let max_w = max_w.max(16.0_f32);
-    let measure = |text: &str| -> f32 {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
-            .size()
-            .x
-    };
-    if measure(filename) <= max_w + 0.5_f32 {
-        return filename.to_owned();
-    }
-    let (stem, ext) = split_filename_ext(filename);
-    let stem_chars: Vec<char> = stem.chars().collect();
-
-    if !ext.is_empty() && stem_chars.len() >= 3 {
-        let tail_candidates: &[usize] = if stem_chars.len() >= 6 {
-            &[2, 1]
-        } else {
-            &[1]
-        };
-        for &tail_n in tail_candidates {
-            let max_prefix = stem_chars.len().saturating_sub(tail_n + 1);
-            if max_prefix == 0 {
-                continue;
-            }
-            let tail: String = stem_chars[stem_chars.len() - tail_n..].iter().collect();
-            let suffix = format!("{tail}{ext}");
-            let min_cand = {
-                let p1: String = stem_chars.iter().take(1).collect();
-                format!("{}…{suffix}", trim_before_ellipsis(&p1))
-            };
-            if measure(&min_cand) > max_w + 0.5_f32 {
-                continue;
-            }
-            let mut best = min_cand;
-            let mut lo = 1usize;
-            let mut hi = max_prefix;
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let pref_raw: String = stem_chars.iter().take(mid).collect();
-                let cand = format!("{}…{suffix}", trim_before_ellipsis(&pref_raw));
-                if measure(&cand) <= max_w + 0.5_f32 {
-                    best = cand;
-                    lo = mid + 1;
-                } else {
-                    hi = mid.saturating_sub(1);
-                }
-            }
-            return best;
-        }
-    }
-
-    let chars: Vec<char> = filename.chars().collect();
-    let mut best = format!("{}…", chars.first().copied().unwrap_or(' '));
-    let mut lo = 1usize;
-    let mut hi = chars.len().saturating_sub(1);
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let pref_raw: String = chars.iter().take(mid).collect();
-        let cand = format!("{}…", trim_before_ellipsis(&pref_raw));
-        if measure(&cand) <= max_w + 0.5_f32 {
-            best = cand;
-            lo = mid + 1;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-    best
 }

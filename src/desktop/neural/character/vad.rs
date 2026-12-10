@@ -362,6 +362,48 @@ pub(super) fn estimate_vad_meter_height(
     (if compact { 120.0_f32 } else { 138.0_f32 }) + coupled_h
 }
 
+fn vad_wired_in_model(
+    model: &ai_personas::persona_model::ModelPackage,
+    contract: &FeatureContract,
+) -> [bool; 3] {
+    const KEYS: [&str; 3] = ["valence", "arousal", "dominance"];
+    let n_out = contract.outputs.len();
+    let mut wired_hidden: BTreeSet<usize> = BTreeSet::new();
+    for param in &model.parameters {
+        if param.tensor == Tensor::Output
+            && param.value != 0.0_f64
+            && param.value.is_finite()
+            && param.row < n_out
+        {
+            wired_hidden.insert(param.column);
+        }
+    }
+    let key_indices: [Option<usize>; 3] = std::array::from_fn(|k| {
+        contract.inputs.iter().position(|ax| ax.id == KEYS[k])
+    });
+    let mut wired = [false; 3];
+    for param in &model.parameters {
+        if param.value == 0.0_f64 || !param.value.is_finite() {
+            continue;
+        }
+        let in_idx = param.column / 2;
+        let reaches_output = match param.tensor {
+            Tensor::Direct => param.row < n_out,
+            Tensor::Hidden => wired_hidden.contains(&param.row),
+            _ => false,
+        };
+        if !reaches_output {
+            continue;
+        }
+        for (slot_idx, key_idx) in key_indices.iter().enumerate() {
+            if *key_idx == Some(in_idx) {
+                wired[slot_idx] = true;
+            }
+        }
+    }
+    wired
+}
+
 /// Compact 3-dial VAD Tri-Meter for the Persistent Left Mind Stage.
 /// Renders bipolar chronometer dials strictly from real finite values (from recorded
 /// evaluation / modeled_affect or explicit live What-If VAD inputs) — ZERO fake `0.0` defaults!
@@ -370,21 +412,25 @@ pub(super) fn show_mind_stage_vad_meter(
     evaluation: &Evaluation,
     character_state: Option<&Value>,
     contract: &FeatureContract,
+    model_epoch: (&ai_personas::persona_model::ModelPackage, u64),
     is_what_if: bool,
     compact: bool,
-    p: theme::Palette,
 ) {
     const VAD_AXES: [(&str, &str, &str, &str); 3] = [
         ("valence", "Valence", "Unpleasant", "Pleasant"),
         ("arousal", "Arousal", "Low activation", "High activation"),
         ("dominance", "Dominance", "Low control", "High control"),
     ];
+    let p = theme::palette(ui);
+    let (model, epoch) = model_epoch;
+    let wired = vad_wired_in_model(model, contract);
     let affect = character_state
         .and_then(|st| st.get("modeled_affect"))
         .and_then(Value::as_object);
     let slots: Vec<VadSlot<'_>> = VAD_AXES
         .iter()
-        .map(|&(key, label, low, high)| {
+        .enumerate()
+        .map(|(idx, &(key, label, low, high))| {
             let entry = affect.and_then(|obj| obj.get(key));
             let eval_val = evaluation
                 .appraisal
@@ -403,7 +449,8 @@ pub(super) fn show_mind_stage_vad_meter(
             };
             let coupled_flag = entry
                 .and_then(|e| e.get("network_coupled"))
-                .and_then(Value::as_bool);
+                .and_then(Value::as_bool)
+                .or(Some(wired[idx]));
             let coupled_outputs = entry
                 .and_then(|e| e.get("coupled_outputs"))
                 .and_then(Value::as_array)
@@ -465,27 +512,80 @@ pub(super) fn show_mind_stage_vad_meter(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0_f32;
+            let recorded = slots.iter().filter(|s| s.value.is_some()).count();
+            let wired_active = slots
+                .iter()
+                .enumerate()
+                .filter(|(idx, s)| {
+                    s.value.is_some()
+                        && (wired[*idx]
+                            || s.coupled_flag == Some(true)
+                            || !s.coupled_outputs.is_empty())
+                })
+                .count();
+            let ep_lbl = if epoch > 0 {
+                format!("E{epoch}")
+            } else if model.predecessor.is_none() {
+                "E1".to_owned()
+            } else {
+                "model".to_owned()
+            };
+            let (status_text, status_color, status_tip) = if wired_active == 0 {
+                let text = if is_what_if {
+                    format!("{recorded}/3 preview · unwired in {ep_lbl}")
+                } else {
+                    format!("{recorded}/3 recorded · unwired in {ep_lbl}")
+                };
+                let tip = format!(
+                    "Valence, Arousal, and Dominance values are present, but {ep_lbl} has zero outgoing weights from VAD inputs into behavioral inclinations."
+                );
+                (text, p.ink(p.amber), Some(tip))
+            } else if wired_active < recorded {
+                let text = if is_what_if {
+                    format!("{recorded}/3 set · {wired_active} wired")
+                } else {
+                    format!("{recorded}/3 recorded · {wired_active} wired")
+                };
+                let tip = format!(
+                    "{wired_active} of {recorded} present VAD channels have nonzero outgoing weights in {ep_lbl}."
+                );
+                (text, p.muted, Some(tip))
+            } else {
+                (format!("{recorded}/3 active"), p.muted, None)
+            };
+            let heading = if is_what_if {
+                "What-If affect (VAD)"
+            } else {
+                "Recorded affect (VAD)"
+            };
             ui.scope(|ui| {
                 ui.spacing_mut().interact_size.y = 16.0_f32;
-                ui.horizontal(|ui| {
-                    eyebrow(
-                        ui,
-                        if is_what_if {
-                            "What-If affect (VAD)"
-                        } else {
-                            "Recorded affect (VAD)"
-                        },
+                let paint_status = |ui: &mut Ui| {
+                    let resp = ui.label(
+                        RichText::new(status_text.as_str())
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(status_color),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let count = slots.iter().filter(|s| s.value.is_some()).count();
-                        ui.label(
-                            RichText::new(format!("{count}/3 active"))
-                                .monospace()
-                                .size(10.0_f32)
-                                .color(p.muted),
-                        );
+                    if let Some(tip) = status_tip.as_deref() {
+                        resp.on_hover_text(tip);
+                    }
+                };
+                if ui.available_width() >= 348.0_f32 {
+                    ui.horizontal(|ui| {
+                        eyebrow(ui, heading);
+                        ui.add_space(8.0_f32);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            paint_status(ui);
+                        });
                     });
-                });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 2.0_f32);
+                        eyebrow(ui, heading);
+                        paint_status(ui);
+                    });
+                }
             });
             ui.add_space(if compact { 1.0_f32 } else { 2.0_f32 });
             if ui.available_width() >= 260.0_f32 {

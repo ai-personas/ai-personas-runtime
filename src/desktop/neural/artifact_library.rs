@@ -1487,14 +1487,10 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                design::semibold(name, 13.0_f32).color(text_ink),
-                            )
-                            .truncate()
-                            .selectable(false)
-                            .sense(egui::Sense::hover()),
-                        );
+                        let name_cap = ui.available_width();
+                        theme::filename_label(ui, name, name_cap, |s| {
+                            design::semibold(s, 13.0_f32).color(text_ink)
+                        });
                     });
                 });
             },
@@ -1698,14 +1694,10 @@ impl App {
                 if let Some(sub) = &sub_line {
                     ui.horizontal(|ui| {
                         ui.set_height(small_h);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(sub).size(11.0_f32).color(muted_ink),
-                            )
-                            .truncate()
-                            .selectable(false)
-                            .sense(egui::Sense::hover()),
-                        );
+                        let sub_cap = ui.available_width();
+                        theme::filename_label(ui, sub, sub_cap, |s| {
+                            RichText::new(s).size(11.0_f32).color(muted_ink)
+                        });
                     });
                 }
 

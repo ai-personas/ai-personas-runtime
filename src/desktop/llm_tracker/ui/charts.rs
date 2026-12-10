@@ -3,9 +3,8 @@
 use super::{
     compact_tokens,
     fmt::{
-        badge, billing_color, cache_color, clip_str, is_colab_disconnect_call,
-        is_true_rate_limit_or_quota, layout_truncated, legend_dot, legend_line, persona_hue,
-        persona_key, plural, show_instrument_card, HERO_CARD_INNER_MIN_H,
+        badge, billing_color, cache_color, clip_str, layout_truncated, legend_dot, legend_line,
+        persona_hue, persona_key, plural, show_instrument_card, HERO_CARD_INNER_MIN_H,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_short,
 };
@@ -22,7 +21,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, Ui,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf};
 
 // ───────────────────────────── Unified Sparkline Painter ─────────────────────────────
 
@@ -314,11 +313,16 @@ pub(super) fn paint_cache_arc_dial_instrument(
             resp.on_hover_ui(|ui| {
                 if let Some(r) = ratio_opt {
                     ui.label(format!(
-                        "Prompt cache hit rate: {:.1}%\n{} cached tokens served out of {} prompt tokens across {} cache-reporting calls.\nGross read savings: {}\nCache write surcharge: -{}\nNet cache efficiency: {} (uncached - market)",
+                        "Prompt cache hit rate: {:.1}%\n{} cached tokens served out of {} prompt tokens across {} {}.\nGross read savings: {}\nCache write surcharge: -{}\nNet cache efficiency: {} (uncached - market)",
                         r * 100.0,
                         fmt_int(t.cached_input_tokens),
                         fmt_int(t.cache_reported_input_tokens),
                         fmt_int(t.cache_reported_calls),
+                        plural(
+                            t.cache_reported_calls,
+                            "cache-reporting call",
+                            "cache-reporting calls",
+                        ),
                         fmt_usd(t.gross_cache_read_savings_usd),
                         fmt_usd(t.cache_write_surcharge_usd),
                         fmt_usd(t.net_cache_savings_usd),
@@ -499,6 +503,21 @@ pub(super) fn show_sankey_flow_ribbon_card(
     p: theme::Palette,
 ) {
     show_instrument_card(ui, p, Some(p.accent), |ui| {
+        let valid_triples: BTreeSet<(usize, usize, usize)> = flow
+            .triples
+            .iter()
+            .copied()
+            .filter(|&(ai, mi, pi)| {
+                ai < flow.accounts.len() && mi < flow.models.len() && pi < flow.purposes.len()
+            })
+            .collect();
+        let edge_count = flow.acct_to_model.len() + flow.model_to_purpose.len();
+        let active_paths = if !valid_triples.is_empty() {
+            valid_triples.len()
+        } else {
+            flow.acct_to_model.len().max(flow.model_to_purpose.len())
+        };
+
         ui.horizontal_wrapped(|ui| {
             ui.label(design::semibold("Attribution Flow", 15.0_f32).color(p.text));
             ui.label(
@@ -506,6 +525,30 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     .size(11.5)
                     .color(p.muted),
             );
+            if active_paths > 0 {
+                badge(
+                    ui,
+                    &format!(
+                        "{active_paths} {}",
+                        plural(active_paths as u64, "path", "paths")
+                    ),
+                    p.accent,
+                    p,
+                )
+                .on_hover_text(format!(
+                    "{} {} → {} {} → {} {}\n{} end-to-end {} ({} ribbon {})",
+                    flow.accounts.len(),
+                    plural(flow.accounts.len() as u64, "account", "accounts"),
+                    flow.models.len(),
+                    plural(flow.models.len() as u64, "model", "models"),
+                    flow.purposes.len(),
+                    plural(flow.purposes.len() as u64, "purpose", "purposes"),
+                    active_paths,
+                    plural(active_paths as u64, "path", "paths"),
+                    edge_count,
+                    plural(edge_count as u64, "edge", "edges"),
+                ));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Hover any node to trace path · Click Account or Purpose to filter")
@@ -846,12 +889,14 @@ pub(super) fn show_sankey_flow_ribbon_card(
                         paint_bezier_ribbon(
                             ui.painter(),
                             pts,
-                            thicks[i],
-                            base_col,
-                            p.green,
-                            cache_frac,
-                            lit,
-                            p.dark,
+                            RibbonStyle {
+                                thickness: thicks[i],
+                                color: base_col,
+                                cache_color: p.green,
+                                cache_frac,
+                                lit,
+                                dark: p.dark,
+                            },
                         );
                     }
                 };
@@ -922,8 +967,9 @@ pub(super) fn show_sankey_flow_ribbon_card(
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "{} calls · {} tok{cache_note}{fail_note}",
+                                    "{} {} · {} tok{cache_note}{fail_note}",
                                     fmt_int(link.calls),
+                                    plural(link.calls, "call", "calls"),
                                     compact_tokens(link.tokens),
                                 ))
                                 .monospace()
@@ -948,10 +994,12 @@ pub(super) fn show_sankey_flow_ribbon_card(
                         ("flow-acct", i),
                         r,
                         node,
-                        tone,
-                        lit,
-                        active_filter,
-                        true,
+                        FlowNodeStyle {
+                            tone,
+                            lit,
+                            selected: active_filter,
+                            clickable: true,
+                        },
                         p,
                     );
                     if resp.clicked() {
@@ -966,8 +1014,19 @@ pub(super) fn show_sankey_flow_ribbon_card(
                         .billing_mode
                         .map(|m| billing_color(m, p))
                         .unwrap_or(p.teal);
-                    let _ =
-                        paint_flow_node(ui, ("flow-mod", i), r, node, tone, lit, false, false, p);
+                    let _ = paint_flow_node(
+                        ui,
+                        ("flow-mod", i),
+                        r,
+                        node,
+                        FlowNodeStyle {
+                            tone,
+                            lit,
+                            selected: false,
+                            clickable: false,
+                        },
+                        p,
+                    );
                 }
 
                 for (i, node) in flow.purposes.iter().enumerate() {
@@ -983,10 +1042,12 @@ pub(super) fn show_sankey_flow_ribbon_card(
                         ("flow-purp", i),
                         r,
                         node,
-                        tone,
-                        lit,
-                        false,
-                        true,
+                        FlowNodeStyle {
+                            tone,
+                            lit,
+                            selected: false,
+                            clickable: true,
+                        },
                         p,
                     );
                     if resp.clicked() {
@@ -1022,11 +1083,12 @@ pub(super) fn show_sankey_flow_ribbon_card(
         let story = if let Some(ai) = hovered_acct {
             let a = &flow.accounts[ai];
             format!(
-                "ACCOUNT: {} ({})  ·  Used {}  ·  {} calls  ·  {} tok{}  ·  Actual {} / Market ~{}  ·  Click to filter",
+                "ACCOUNT: {} ({})  ·  Used {}  ·  {} {}  ·  {} tok{}  ·  Actual {} / Market ~{}  ·  Click to filter",
                 a.title,
                 a.subtitle,
                 a.span_label,
                 fmt_int(a.calls),
+                plural(a.calls, "call", "calls"),
                 compact_tokens(a.tokens),
                 fmt_cache_share(a),
                 fmt_usd(a.actual_usd),
@@ -1035,11 +1097,12 @@ pub(super) fn show_sankey_flow_ribbon_card(
         } else if let Some(mi) = hovered_mod {
             let m = &flow.models[mi];
             format!(
-                "MODEL: {} ({})  ·  Used {}  ·  {} calls  ·  {} tok{}  ·  Actual {} / Market ~{}",
+                "MODEL: {} ({})  ·  Used {}  ·  {} {}  ·  {} tok{}  ·  Actual {} / Market ~{}",
                 m.title,
                 m.subtitle,
                 m.span_label,
                 fmt_int(m.calls),
+                plural(m.calls, "call", "calls"),
                 compact_tokens(m.tokens),
                 fmt_cache_share(m),
                 fmt_usd(m.actual_usd),
@@ -1048,11 +1111,12 @@ pub(super) fn show_sankey_flow_ribbon_card(
         } else if let Some(pi) = hovered_purp {
             let t = &flow.purposes[pi];
             format!(
-                "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} calls  ·  {} tok{}  ·  Market ~{}  ·  Click to open task scope",
+                "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} {}  ·  {} tok{}  ·  Market ~{}  ·  Click to open task scope",
                 clip_str(&t.title, 48),
                 t.subtitle,
                 t.span_label,
                 fmt_int(t.calls),
+                plural(t.calls, "call", "calls"),
                 compact_tokens(t.tokens),
                 fmt_cache_share(t),
                 fmt_usd(t.market_usd)
@@ -1079,7 +1143,7 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     clip_str(from_t, 32),
                     clip_str(to_t, 40),
                     fmt_int(l.failed_calls),
-                    if l.failed_calls == 1 { "call" } else { "calls" },
+                    plural(l.failed_calls, "call", "calls"),
                 )
             } else {
                 let cache_note = if l.cache_reported_input_tokens > 0 && l.cached_tokens > 0 {
@@ -1091,20 +1155,16 @@ pub(super) fn show_sankey_flow_ribbon_card(
                     String::new()
                 };
                 format!(
-                    "PATH: {} → {}  ·  {} calls  ·  {} tok{}",
+                    "PATH: {} → {}  ·  {} {}  ·  {} tok{}",
                     clip_str(from_t, 32),
                     clip_str(to_t, 40),
                     fmt_int(l.calls),
+                    plural(l.calls, "call", "calls"),
                     compact_tokens(l.tokens),
                     cache_note,
                 )
             }
         } else {
-            let active_paths = if !flow.triples.is_empty() {
-                flow.triples.len()
-            } else {
-                flow.acct_to_model.len().max(flow.model_to_purpose.len())
-            };
             let acct_n = flow.accounts.len();
             let mod_n = flow.models.len();
             let purp_n = flow.purposes.len();
@@ -1294,61 +1354,67 @@ fn paint_failed_dashed_link(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_bezier_ribbon(
-    painter: &egui::Painter,
-    center_pts: &[Pos2],
+struct RibbonStyle {
     thickness: f32,
     color: Color32,
     cache_color: Color32,
     cache_frac: f32,
     lit: bool,
     dark: bool,
-) {
-    let alpha = if lit {
-        if dark { 0.34 } else { 0.28 }
-    } else if dark {
+}
+
+fn paint_bezier_ribbon(painter: &egui::Painter, center_pts: &[Pos2], style: RibbonStyle) {
+    let alpha = if style.lit {
+        if style.dark { 0.34 } else { 0.28 }
+    } else if style.dark {
         0.07
     } else {
         0.06
     };
     painter.add(Shape::line(
         center_pts.to_vec(),
-        Stroke::new(thickness, color.gamma_multiply(alpha)),
+        Stroke::new(style.thickness, style.color.gamma_multiply(alpha)),
     ));
     // Explicit crisp inner `p.green` stroke for prompt cache reuse core!
-    if cache_frac > 0.01 {
-        let core_w = (thickness * cache_frac * 0.55)
-            .clamp(1.6_f32, (thickness - 1.5_f32).max(1.6_f32));
-        let core_alpha = if lit { 0.92 } else { 0.18 };
+    if style.cache_frac > 0.01 {
+        let core_w = (style.thickness * style.cache_frac * 0.55)
+            .clamp(1.6_f32, (style.thickness - 1.5_f32).max(1.6_f32));
+        let core_alpha = if style.lit { 0.92 } else { 0.18 };
         painter.add(Shape::line(
             center_pts.to_vec(),
-            Stroke::new(core_w, cache_color.gamma_multiply(core_alpha)),
+            Stroke::new(core_w, style.cache_color.gamma_multiply(core_alpha)),
         ));
     } else {
-        let spine_alpha = if lit { 0.55 } else { 0.12 };
+        let spine_alpha = if style.lit { 0.55 } else { 0.12 };
         painter.add(Shape::line(
             center_pts.to_vec(),
             Stroke::new(
-                if lit { 1.1_f32 } else { 0.8_f32 },
-                color.gamma_multiply(spine_alpha),
+                if style.lit { 1.1_f32 } else { 0.8_f32 },
+                style.color.gamma_multiply(spine_alpha),
             ),
         ));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FlowNodeStyle {
+    tone: Color32,
+    lit: bool,
+    selected: bool,
+    clickable: bool,
+}
+
 fn paint_flow_node(
     ui: &mut Ui,
     id_salt: (&str, usize),
     rect: Rect,
     node: &FlowNode,
-    tone: Color32,
-    lit: bool,
-    selected: bool,
-    clickable: bool,
+    style: FlowNodeStyle,
     p: theme::Palette,
 ) -> egui::Response {
+    let tone = style.tone;
+    let lit = style.lit;
+    let selected = style.selected;
+    let clickable = style.clickable;
     let sense = if clickable {
         Sense::click()
     } else {
@@ -1992,8 +2058,9 @@ pub(super) fn show_latency_histogram_card(
             (((1.0 + ms as f64).ln()) / denom).clamp(0.0, 1.0) as f32
         };
 
-        // Merge nearly coincident P50/P90/P99 markers (within 4px) so we never draw
-        // duplicate smeared dashed lines, then horizontally repel labels cleanly on 1 row.
+        // Merge truly coincident P50/P90/P99 markers (< 3px apart) so we never draw
+        // duplicate smeared dashed lines; otherwise detect pill collisions and gently repel
+        // horizontally or stagger vertically onto distinct non-overlapping tiers with leader lines.
         struct RefMarkerGroup {
             label: String,
             x: f32,
@@ -2002,7 +2069,9 @@ pub(super) fn show_latency_histogram_card(
             col: Color32,
             tier: usize,
         }
-        let marker_font = FontId::monospace(10.5);
+        let marker_font = FontId::monospace(10.0);
+        let pill_pad_x = 4.0_f32;
+        let pill_h = 13.5_f32;
         let raw_markers = [
             ("P50", rect.left() + pad_l + usable_w * log_x_frac(hist.p50_ms), p.teal),
             ("P90", rect.left() + pad_l + usable_w * log_x_frac(hist.p90_ms), p.amber),
@@ -2011,7 +2080,7 @@ pub(super) fn show_latency_histogram_card(
         let mut ref_groups: Vec<RefMarkerGroup> = Vec::with_capacity(3);
         for (lbl, x, col) in raw_markers {
             if let Some(prev) = ref_groups.last_mut() {
-                if (x - prev.x).abs() < 4.5_f32 {
+                if (x - prev.x).abs() < 3.0_f32 {
                     prev.label.push('/');
                     prev.label.push_str(lbl);
                     prev.x = (prev.x + x) * 0.5_f32;
@@ -2023,7 +2092,7 @@ pub(super) fn show_latency_histogram_card(
                 label: lbl.to_owned(),
                 x,
                 lx: x,
-                half_w: 12.0_f32,
+                half_w: 14.0_f32,
                 col,
                 tier: 0,
             });
@@ -2031,61 +2100,73 @@ pub(super) fn show_latency_histogram_card(
         let min_lbl_left = rect.left() + pad_l;
         let max_lbl_right = rect.right() - pad_r;
         let lbl_gap = 6.0_f32;
-        let mut total_lbl_w = 0.0_f32;
         for g in &mut ref_groups {
-            let w = ui
+            let text_w = ui
                 .painter()
                 .layout_no_wrap(g.label.clone(), marker_font.clone(), p.text)
                 .size()
                 .x;
-            g.half_w = w * 0.5_f32;
-            total_lbl_w += w;
-            g.lx = g
-                .x
-                .clamp(min_lbl_left + g.half_w, (max_lbl_right - g.half_w).max(min_lbl_left + g.half_w));
+            g.half_w = text_w * 0.5_f32 + pill_pad_x;
+            g.lx = g.x.clamp(
+                min_lbl_left + g.half_w,
+                (max_lbl_right - g.half_w).max(min_lbl_left + g.half_w),
+            );
         }
-        total_lbl_w += lbl_gap * ref_groups.len().saturating_sub(1) as f32;
 
-        let mut max_tier = 0usize;
-        if total_lbl_w <= usable_w {
-            // Single-row horizontal repel so labels never overlap and stay on one crisp strip.
+        // First attempt a small bounded horizontal repel (<= 14px shift from marker x) on tier 0.
+        let mut single_row_ok = true;
+        if ref_groups.len() > 1 {
+            let max_shift = 14.0_f32;
+            let mut trial: Vec<f32> = ref_groups.iter().map(|g| g.lx).collect();
             for _ in 0..8 {
-                for i in 1..ref_groups.len() {
-                    let prev_right = ref_groups[i - 1].lx + ref_groups[i - 1].half_w;
-                    let cur_left = ref_groups[i].lx - ref_groups[i].half_w;
+                for i in 1..trial.len() {
+                    let prev_right = trial[i - 1] + ref_groups[i - 1].half_w;
+                    let cur_left = trial[i] - ref_groups[i].half_w;
                     let overlap = (prev_right + lbl_gap) - cur_left;
                     if overlap > 0.0_f32 {
                         let shift = overlap * 0.5_f32;
-                        ref_groups[i - 1].lx -= shift;
-                        ref_groups[i].lx += shift;
+                        trial[i - 1] -= shift;
+                        trial[i] += shift;
                     }
                 }
-                for g in &mut ref_groups {
-                    g.lx = g.lx.clamp(
-                        min_lbl_left + g.half_w,
-                        (max_lbl_right - g.half_w).max(min_lbl_left + g.half_w),
-                    );
-                }
-                // Forward & backward clamp pass so edge-pinned labels still preserve minimum gap.
-                for i in 1..ref_groups.len() {
-                    let min_center =
-                        ref_groups[i - 1].lx + ref_groups[i - 1].half_w + lbl_gap + ref_groups[i].half_w;
-                    if ref_groups[i].lx < min_center {
-                        ref_groups[i].lx = min_center.min(max_lbl_right - ref_groups[i].half_w);
-                    }
-                }
-                for i in (0..ref_groups.len().saturating_sub(1)).rev() {
-                    let max_center =
-                        ref_groups[i + 1].lx - ref_groups[i + 1].half_w - lbl_gap - ref_groups[i].half_w;
-                    if ref_groups[i].lx > max_center {
-                        ref_groups[i].lx = max_center.max(min_lbl_left + ref_groups[i].half_w);
-                    }
+                for (i, g) in ref_groups.iter().enumerate() {
+                    let lo = (min_lbl_left + g.half_w).max(g.x - max_shift);
+                    let hi = (max_lbl_right - g.half_w).min(g.x + max_shift);
+                    trial[i] = if lo <= hi {
+                        trial[i].clamp(lo, hi)
+                    } else {
+                        g.x.clamp(
+                            min_lbl_left + g.half_w,
+                            (max_lbl_right - g.half_w).max(min_lbl_left + g.half_w),
+                        )
+                    };
                 }
             }
-        } else {
-            // Ultra-narrow viewport fallback: assign non-overlapping rows with generous 15px pitch.
+            for i in 1..trial.len() {
+                let prev_right = trial[i - 1] + ref_groups[i - 1].half_w;
+                let cur_left = trial[i] - ref_groups[i].half_w;
+                if prev_right + lbl_gap > cur_left + 0.25_f32 {
+                    single_row_ok = false;
+                    break;
+                }
+            }
+            if single_row_ok {
+                for (i, g) in ref_groups.iter_mut().enumerate() {
+                    g.lx = trial[i];
+                }
+            }
+        }
+
+        let mut max_tier = 0usize;
+        if !single_row_ok {
+            // Stagger colliding markers cleanly across vertical tiers so labels stay anchored
+            // right above their vertical dashed lines and NEVER overlap.
             let mut tier_right = [f32::NEG_INFINITY; 3];
             for g in &mut ref_groups {
+                g.lx = g.x.clamp(
+                    min_lbl_left + g.half_w,
+                    (max_lbl_right - g.half_w).max(min_lbl_left + g.half_w),
+                );
                 let mut assigned = 2usize;
                 for (t, last_r) in tier_right.iter_mut().enumerate() {
                     if g.lx - g.half_w >= *last_r + lbl_gap {
@@ -2099,11 +2180,8 @@ pub(super) fn show_latency_histogram_card(
             }
         }
 
-        let pad_top = match max_tier {
-            0 => 22.0_f32,
-            1 => 37.0_f32,
-            _ => 52.0_f32,
-        };
+        let tier_pitch = 16.0_f32;
+        let pad_top = 24.0_f32 + (max_tier as f32) * tier_pitch;
         let usable_h = (rect.height() - pad_top - pad_bot).max(20.0);
         let base_y = rect.bottom() - pad_bot;
 
@@ -2212,11 +2290,12 @@ pub(super) fn show_latency_histogram_card(
             }
         }
 
-        // Paint vertical P50 / P90 / P99 reference markers (deduplicated) with contrasting halo.
+        // Paint vertical P50 / P90 / P99 reference markers (deduplicated) with crisp pill tags and leader lines.
         let halo_col = p.plinth.gamma_multiply(0.92);
+        let plot_top_y = rect.top() + pad_top;
         for g in &ref_groups {
             let ink = p.ink_on(g.col, p.plinth);
-            let mut y = rect.top() + pad_top;
+            let mut y = plot_top_y;
             while y < base_y {
                 let y2 = (y + 3.5).min(base_y);
                 ui.painter().line_segment(
@@ -2229,22 +2308,49 @@ pub(super) fn show_latency_histogram_card(
                 );
                 y += 6.5;
             }
-            let ly = rect.top() + 9.0 + (g.tier as f32) * 15.0;
+            let ly = rect.top() + 9.5 + (g.tier as f32) * tier_pitch;
+            let pill_rect =
+                Rect::from_center_size(pos2(g.lx, ly), vec2(g.half_w * 2.0, pill_h));
+            let tick_y0 = pill_rect.bottom();
+            let tick_y1 = plot_top_y - 1.0;
+            if tick_y1 > tick_y0 {
+                if (g.lx - g.x).abs() > 1.0_f32 {
+                    let elbow_y = (tick_y0 + tick_y1) * 0.5_f32;
+                    ui.painter().add(Shape::line(
+                        vec![
+                            pos2(g.lx, tick_y0),
+                            pos2(g.lx, elbow_y),
+                            pos2(g.x, elbow_y),
+                            pos2(g.x, tick_y1),
+                        ],
+                        Stroke::new(0.85_f32, ink.gamma_multiply(0.70)),
+                    ));
+                } else {
+                    ui.painter().line_segment(
+                        [pos2(g.x, tick_y0), pos2(g.x, tick_y1)],
+                        Stroke::new(0.85_f32, ink.gamma_multiply(0.70)),
+                    );
+                }
+            }
+            let pill_fill = p
+                .plinth
+                .lerp_to_gamma(g.col, if p.dark { 0.18 } else { 0.12 });
+            let pill_ink = p.ink_on(g.col, pill_fill);
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(4), pill_fill);
+            ui.painter().rect_stroke(
+                pill_rect,
+                CornerRadius::same(4),
+                Stroke::new(0.75_f32, g.col.gamma_multiply(0.55)),
+                StrokeKind::Inside,
+            );
             ui.painter().text(
-                pos2(g.lx, ly),
+                pill_rect.center(),
                 Align2::CENTER_CENTER,
                 &g.label,
                 marker_font.clone(),
-                ink,
+                pill_ink,
             );
-            let tick_y0 = ly + 6.0;
-            let tick_y1 = rect.top() + pad_top - 1.0;
-            if tick_y1 > tick_y0 {
-                ui.painter().line_segment(
-                    [pos2(g.lx, tick_y0), pos2(g.x, tick_y1)],
-                    Stroke::new(0.85_f32, ink.gamma_multiply(0.65)),
-                );
-            }
         }
 
         // X-axis log-spaced bucket labels (with overlap guard for ultra-narrow panes)
@@ -2417,21 +2523,37 @@ pub(super) fn show_latency_histogram_card(
             ui.painter()
                 .galley(pos2(max_left, by - max_g.size().y * 0.5), max_g, base_muted);
 
+            // Merge coincident decode P50/P90 labels (< 4px apart) and gently repel when close
+            // so both labels display cleanly whenever room exists between `min` and `max`.
+            let mut dec_markers: Vec<(String, f32, Color32)> = Vec::with_capacity(2);
             for (lbl, val_opt, col) in [
                 ("P50", hist.decode_p50_tok_s, p.green),
                 ("P90", hist.decode_p90_tok_s, p.teal),
             ] {
                 if let Some(v) = val_opt {
-                    let ink = p.ink_on(col, p.panel);
-                    let g = ui
-                        .painter()
-                        .layout_no_wrap(lbl.to_owned(), base_font.clone(), ink);
-                    let w = g.size().x;
-                    let lx = (tps_x(v) - w * 0.5).clamp(base_rect.left() + 2.0, max_left - w - 4.0);
-                    if lx >= last_right + 6.0 && lx + w + 4.0 <= max_left {
-                        ui.painter().galley(pos2(lx, by - g.size().y * 0.5), g, ink);
-                        last_right = lx + w;
+                    let x = tps_x(v);
+                    if let Some(prev) = dec_markers.last_mut() {
+                        if (x - prev.1).abs() < 4.0_f32 {
+                            prev.0.push('/');
+                            prev.0.push_str(lbl);
+                            prev.1 = (prev.1 + x) * 0.5_f32;
+                            prev.2 = col;
+                            continue;
+                        }
                     }
+                    dec_markers.push((lbl.to_owned(), x, col));
+                }
+            }
+            for (lbl, x, col) in dec_markers {
+                let ink = p.ink_on(col, p.panel);
+                let g = ui.painter().layout_no_wrap(lbl, base_font.clone(), ink);
+                let w = g.size().x;
+                let lo = last_right + 5.0;
+                let hi = max_left - w - 5.0;
+                if lo <= hi {
+                    let lx = (x - w * 0.5).clamp(lo, hi);
+                    ui.painter().galley(pos2(lx, by - g.size().y * 0.5), g, ink);
+                    last_right = lx + w;
                 }
             }
         }
@@ -2448,48 +2570,10 @@ pub(super) fn show_daily_and_timeline_card(
 ) {
     let show_daily_strip = r.daily.len() > 1 || ctrl.filter_day_utc.is_some();
 
-    // Separate true HTTP 429 / Quota events from HTTP 502 / Colab disconnects directly from `recent_calls`
-    // (which holds all matched scope calls in reverse-chronological order).
-    let total_calls_n = r.recent_calls.len();
-    let series_bins = r.series.len();
-    let mut series_events: Vec<(u64, u64)> = vec![(0, 0); series_bins];
-    if series_bins > 0 && total_calls_n > 0 {
-        for b in 0..series_bins {
-            let lo = (b * total_calls_n) / series_bins;
-            let hi = (((b + 1) * total_calls_n) / series_bins)
-                .max(lo + 1)
-                .min(total_calls_n);
-            let mut n_429 = 0_u64;
-            let mut n_dc = 0_u64;
-            for chrono_idx in lo..hi {
-                let rev_idx = total_calls_n - 1 - chrono_idx;
-                let raw = &r.recent_calls[rev_idx].raw;
-                if is_colab_disconnect_call(raw) {
-                    n_dc += 1;
-                } else if is_true_rate_limit_or_quota(raw) {
-                    n_429 += 1;
-                }
-            }
-            series_events[b] = (n_429, n_dc);
-        }
-    }
-    let mut day_events: HashMap<u64, (u64, u64)> = HashMap::new();
-    for ec in &r.recent_calls {
-        let raw = &ec.raw;
-        if raw.created_unix == 0 {
-            continue;
-        }
-        let day_start = raw.created_unix - (raw.created_unix % 86_400);
-        if is_colab_disconnect_call(raw) {
-            day_events.entry(day_start).or_default().1 += 1;
-        } else if is_true_rate_limit_or_quota(raw) {
-            day_events.entry(day_start).or_default().0 += 1;
-        }
-    }
-    let has_true_quota_events = series_events.iter().any(|&(q, _)| q > 0)
-        || day_events.values().any(|&(q, _)| q > 0);
-    let has_colab_disconnects = series_events.iter().any(|&(_, dc)| dc > 0)
-        || day_events.values().any(|&(_, dc)| dc > 0);
+    let has_true_quota_events = r.series.iter().any(|pt| pt.rate_limited > 0)
+        || r.daily.iter().any(|d| d.rate_limited > 0);
+    let has_colab_disconnects = r.series.iter().any(|pt| pt.colab_disconnects > 0)
+        || r.daily.iter().any(|d| d.colab_disconnects > 0);
 
     show_instrument_card(ui, p, Some(p.teal), |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -2537,11 +2621,8 @@ pub(super) fn show_daily_and_timeline_card(
                 ui.columns(per_row, |cols| {
                     for (col_ui, d) in cols.iter_mut().zip(chunk.iter()) {
                         let selected = ctrl.filter_day_utc == Some(d.day_start_unix);
-                        let (d_429, d_dc) = if ctrl.filter_day_utc.is_none() || selected {
-                            day_events.get(&d.day_start_unix).copied().unwrap_or((0, 0))
-                        } else {
-                            (d.rate_limited, 0)
-                        };
+                        let d_429 = d.rate_limited;
+                        let d_dc = d.colab_disconnects;
                         let intensity = (d.tokens as f32 / max_day_tok as f32).clamp(0.18, 1.0);
                         let tint = if d_429 > 0 {
                             p.coral
@@ -2594,7 +2675,19 @@ pub(super) fn show_daily_and_timeline_card(
                                             badge(ui, &format!("{d_429}× 429"), p.coral, p);
                                         }
                                         if d_dc > 0 {
-                                            badge(ui, &format!("{d_dc}× 502"), p.amber, p);
+                                            badge(
+                                                ui,
+                                                &format!(
+                                                    "{d_dc} {}",
+                                                    plural(
+                                                        d_dc,
+                                                        "502 disconnect",
+                                                        "502 disconnects",
+                                                    )
+                                                ),
+                                                p.amber,
+                                                p,
+                                            );
                                         }
                                         if d_429 == 0 && d_dc == 0 {
                                             ui.label(
@@ -2639,8 +2732,23 @@ pub(super) fn show_daily_and_timeline_card(
                             .interact(Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_ui(|ui| {
+                                let mut day_err_notes = String::new();
+                                if d_429 > 0 {
+                                    day_err_notes.push_str(&format!(
+                                        "\nRate-limited / quota: {} {}",
+                                        d_429,
+                                        plural(d_429, "hit", "hits"),
+                                    ));
+                                }
+                                if d_dc > 0 {
+                                    day_err_notes.push_str(&format!(
+                                        "\nColab / HTTP 502: {} {}",
+                                        d_dc,
+                                        plural(d_dc, "disconnect", "disconnects"),
+                                    ));
+                                }
                                 ui.label(format!(
-                                    "{} ({})\nAccounts: {}\nPrimary purpose: {} ({} {})\nCalls: {} · Tokens: {} ({} cached)\nActual billed: {} · Market API equiv: ~{}\n\nClick to filter Observatory to this day",
+                                    "{} ({})\nAccounts: {}\nPrimary purpose: {} ({} {})\nCalls: {} · Tokens: {} ({} cached)\nActual billed: {} · Market API equiv: ~{}{day_err_notes}\n\nClick to filter Observatory to this day",
                                     d.day_label,
                                     fmt_span(d.first_unix, d.last_unix),
                                     d.accounts.join(", "),
@@ -2802,7 +2910,8 @@ pub(super) fn show_daily_and_timeline_card(
                 cur_y = top_y;
             }
 
-            let (bin_429, bin_dc) = series_events.get(i).copied().unwrap_or((0, 0));
+            let bin_429 = pt.rate_limited;
+            let bin_dc = pt.colab_disconnects;
             if bin_429 > 0 && bin_dc > 0 {
                 ui.painter()
                     .circle_filled(pos2(cx - 3.5, rect.top() + 7.0), 3.2, p.coral);

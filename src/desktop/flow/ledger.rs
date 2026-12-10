@@ -738,73 +738,10 @@ struct DecisionNextContextLite {
     working_note: Option<String>,
 }
 
-/// Summary-mode operation parser: skips giant `workspace.write` / `asset.write`
-/// `input` payloads via `IgnoredAny` or bounded preview slicing, regardless of JSON key order.
+/// Summary-mode operation parser: extracts `tool` while skipping giant
+/// `workspace.write` / `asset.write` `input` payloads via `IgnoredAny`.
 struct DecisionOpSummaryLite {
     tool: String,
-    peer_to: Option<String>,
-    peer_text: Option<String>,
-}
-
-#[derive(Default)]
-struct PeerMsgInputLite {
-    to: Option<String>,
-    text: Option<String>,
-    has_path: bool,
-}
-
-impl<'de> Deserialize<'de> for PeerMsgInputLite {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct InputVisitor;
-        impl<'de> Visitor<'de> for InputVisitor {
-            type Value = PeerMsgInputLite;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("operation input object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = PeerMsgInputLite::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "to" => {
-                            let val: BoundedPreview<128> = map.next_value()?;
-                            if !val.0.is_empty() {
-                                out.to = Some(val.0);
-                            }
-                        }
-                        "text" => {
-                            if out.has_path {
-                                let _: IgnoredAny = map.next_value()?;
-                            } else {
-                                let val: BoundedPreview<220> = map.next_value()?;
-                                if !val.0.is_empty() {
-                                    out.text = Some(val.0);
-                                }
-                            }
-                        }
-                        "path" => {
-                            out.has_path = true;
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                        _ => {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(out)
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(PeerMsgInputLite::default())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(PeerMsgInputLite::default())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(PeerMsgInputLite::default())
-            }
-        }
-        deserializer.deserialize_any(InputVisitor)
-    }
 }
 
 impl<'de> Deserialize<'de> for DecisionOpSummaryLite {
@@ -817,44 +754,14 @@ impl<'de> Deserialize<'de> for DecisionOpSummaryLite {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut tool = String::new();
-                let mut tool_seen = false;
-                let mut input: Option<PeerMsgInputLite> = None;
-
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "tool" => {
-                            let val: BoundedPreview<128> = map.next_value()?;
-                            tool = val.0;
-                            tool_seen = true;
-                        }
-                        "input" => {
-                            if tool_seen && tool != "peer.message" {
-                                let _: IgnoredAny = map.next_value()?;
-                            } else {
-                                input = Some(map.next_value::<PeerMsgInputLite>()?);
-                            }
-                        }
-                        _ => {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
+                    if key == "tool" {
+                        tool = map.next_value::<BoundedPreview<128>>()?.0;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
                     }
                 }
-
-                let (peer_to, peer_text) = if tool == "peer.message" {
-                    if let Some(inp) = input {
-                        (inp.to, inp.text)
-                    } else {
-                        (None, None)
-                    }
-                } else {
-                    (None, None)
-                };
-
-                Ok(DecisionOpSummaryLite {
-                    tool,
-                    peer_to,
-                    peer_text,
-                })
+                Ok(DecisionOpSummaryLite { tool })
             }
         }
         deserializer.deserialize_map(OpVisitor)
@@ -1703,7 +1610,6 @@ struct DeliveryMeta {
     supported_use: String,
     artifacts: Vec<String>,
     created: i64,
-    invocation_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1718,7 +1624,6 @@ struct PackageReviewMeta {
     subject_delivery: Option<String>,
     subject_artifacts: Vec<String>,
     created: i64,
-    invocation_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2262,14 +2167,14 @@ impl FlowEngine {
             return Ok(());
         }
         let sql = if total <= limit {
-            "SELECT v.rowid, v.id, v.revision, v.invocation, v.created,
+            "SELECT v.rowid, v.id, v.revision, v.created,
                     CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END
              FROM versions v
              JOIN objects o ON o.digest = v.digest
              WHERE v.kind = 'delivery'
              LIMIT ?1"
         } else {
-            "SELECT v.rowid, v.id, v.revision, v.invocation, v.created,
+            "SELECT v.rowid, v.id, v.revision, v.created,
                     CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END
              FROM versions v
              JOIN objects o ON o.digest = v.digest
@@ -2285,30 +2190,27 @@ impl FlowEngine {
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
             ));
         }
         drop(rows);
         drop(stmt);
 
-        for (rowid, id, rev, inv, created, bytes) in pending {
+        for (rowid, id, rev, created, bytes) in pending {
             if let Some(raw) = bytes {
-                self.ingest_delivery_bytes(conn, rowid, &id, rev, inv, created, &raw);
+                self.ingest_delivery_bytes(conn, rowid, &id, rev, created, &raw);
             }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ingest_delivery_bytes(
         &mut self,
         conn: &Connection,
         rowid: i64,
         id: &str,
         rev: i64,
-        invocation_id: Option<String>,
         created: i64,
         raw: &[u8],
     ) {
@@ -2330,7 +2232,6 @@ impl FlowEngine {
             supported_use: non_empty_trimmed(body.supported_use.as_deref()).unwrap_or_default(),
             artifacts: body.artifacts,
             created,
-            invocation_id,
         };
         self.deliveries_by_handle.insert(handle, meta.clone());
         self.delivery_versions.insert(rowid, meta);
@@ -2343,7 +2244,7 @@ impl FlowEngine {
         let (id, rev) = parse_typed_handle(handle, "delivery")?;
         let row = conn
             .prepare_cached(
-                "SELECT v.rowid, v.invocation, v.created,
+                "SELECT v.rowid, v.created,
                         CASE WHEN length(o.bytes) <= ?3 THEN o.bytes ELSE NULL END
                  FROM versions v
                  JOIN objects o ON o.digest = v.digest
@@ -2353,16 +2254,15 @@ impl FlowEngine {
             .query_row(params![id, rev, MAX_SUMMARY_OBJECT_BYTES], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
                 ))
             })
             .optional()
             .ok()
             .flatten();
-        if let Some((rowid, inv, created, Some(raw))) = row {
-            self.ingest_delivery_bytes(conn, rowid, id, rev, inv, created, &raw);
+        if let Some((rowid, created, Some(raw))) = row {
+            self.ingest_delivery_bytes(conn, rowid, id, rev, created, &raw);
             return self.deliveries_by_handle.get(handle).cloned();
         }
         None
@@ -2461,7 +2361,6 @@ impl FlowEngine {
             subject_delivery,
             subject_artifacts,
             created,
-            invocation_id,
         };
         self.reviews_by_handle.insert(handle, meta.clone());
         self.review_versions.insert(rowid, meta);
@@ -2633,7 +2532,7 @@ impl FlowEngine {
 
     fn load_turns_initial(&mut self, conn: &Connection, limit: usize) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare_cached(
-            "SELECT i.id, i.work, i.actor, i.created, i.updated, i.response,
+            "SELECT i.id, i.actor, i.created, i.updated, i.response,
                     CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END
              FROM invocations i
              JOIN objects o ON o.digest = i.response
@@ -2649,7 +2548,7 @@ impl FlowEngine {
                 self.has_older_turns = true;
                 break;
             }
-            let updated: i64 = row.get(4)?;
+            let updated: i64 = row.get(3)?;
             self.min_turn_updated = Some(
                 self.min_turn_updated
                     .map_or(updated, |prev| prev.min(updated)),
@@ -2664,7 +2563,7 @@ impl FlowEngine {
     /// latest accepted turn loaded on startup even if quiet for thousands of global turns.
     fn load_head_persona_turns(&mut self, conn: &Connection) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare_cached(
-            "SELECT i.id, i.work, i.actor, i.created, i.updated, i.response,
+            "SELECT i.id, i.actor, i.created, i.updated, i.response,
                     CASE WHEN length(o.bytes) <= ?1 THEN o.bytes ELSE NULL END
              FROM heads h
              CROSS JOIN versions v ON v.kind = h.kind AND v.id = h.id AND v.revision = h.revision
@@ -2692,7 +2591,7 @@ impl FlowEngine {
         since_updated: i64,
     ) -> rusqlite::Result<bool> {
         let mut stmt = conn.prepare_cached(
-            "SELECT i.id, i.work, i.actor, i.created, i.updated, i.response,
+            "SELECT i.id, i.actor, i.created, i.updated, i.response,
                     CASE WHEN length(o.bytes) <= ?2 THEN o.bytes ELSE NULL END
              FROM invocations i
              JOIN objects o ON o.digest = i.response
@@ -2721,7 +2620,7 @@ impl FlowEngine {
         limit: usize,
     ) -> rusqlite::Result<bool> {
         let mut stmt = conn.prepare_cached(
-            "SELECT i.id, i.work, i.actor, i.created, i.updated, i.response,
+            "SELECT i.id, i.actor, i.created, i.updated, i.response,
                     CASE WHEN length(o.bytes) <= ?3 THEN o.bytes ELSE NULL END
              FROM invocations i
              JOIN objects o ON o.digest = i.response
@@ -2740,7 +2639,7 @@ impl FlowEngine {
                 saw_more = true;
                 break;
             }
-            let updated: i64 = row.get(4)?;
+            let updated: i64 = row.get(3)?;
             self.min_turn_updated = Some(
                 self.min_turn_updated
                     .map_or(updated, |prev| prev.min(updated)),
@@ -2759,13 +2658,12 @@ impl FlowEngine {
         if self.turns_by_inv.contains_key(&invocation_id) {
             return Ok(false);
         }
-        let work_id: String = row.get(1)?;
-        let actor: String = row.get(2)?;
-        let created: i64 = row.get(3)?;
-        let updated: i64 = row.get(4)?;
-        let response_digest_raw: String = row.get(5)?;
+        let actor: String = row.get(1)?;
+        let created: i64 = row.get(2)?;
+        let updated: i64 = row.get(3)?;
+        let response_digest_raw: String = row.get(4)?;
         let response_digest = strip_object_prefix(&response_digest_raw).to_owned();
-        let bytes: Option<Vec<u8>> = row.get(6)?;
+        let bytes: Option<Vec<u8>> = row.get(5)?;
 
         let summary = if let Some(raw) = bytes {
             if let Ok(parsed) = serde_json::from_slice::<DecisionSummaryLite>(&raw) {
@@ -2793,18 +2691,9 @@ impl FlowEngine {
                     .and_then(|nc| non_empty_trimmed(nc.working_note.as_deref()))
                     .map(|n| truncate_chars(&n, WORKING_NOTE_PREVIEW_MAX_CHARS));
                 let mut op_tools = Vec::with_capacity(parsed.operations.len());
-                let mut outbound_peers = Vec::new();
                 for op in parsed.operations {
                     if !op.tool.is_empty() {
                         op_tools.push(op.tool);
-                    }
-                    if let Some(to) = op.peer_to {
-                        let snippet = op
-                            .peer_text
-                            .as_deref()
-                            .map(|t| collapse_single_line(t, 160))
-                            .unwrap_or_default();
-                        outbound_peers.push((to, snippet));
                     }
                 }
                 let headline = derive_headline(
@@ -2815,9 +2704,7 @@ impl FlowEngine {
                     &work_status,
                 );
                 TurnResponseSummary {
-                    id: stable_id("turn", &invocation_id),
                     invocation_id: invocation_id.clone(),
-                    work_id,
                     actor,
                     created,
                     updated,
@@ -2831,12 +2718,10 @@ impl FlowEngine {
                     stance_effect,
                     working_note,
                     op_tools,
-                    outbound_peers,
                 }
             } else {
                 self.fallback_turn_summary(
                     invocation_id.clone(),
-                    work_id,
                     actor,
                     created,
                     updated,
@@ -2846,7 +2731,6 @@ impl FlowEngine {
         } else {
             self.fallback_turn_summary(
                 invocation_id.clone(),
-                work_id,
                 actor,
                 created,
                 updated,
@@ -2861,7 +2745,6 @@ impl FlowEngine {
     fn fallback_turn_summary(
         &self,
         invocation_id: String,
-        work_id: String,
         actor: String,
         created: i64,
         updated: i64,
@@ -2889,9 +2772,7 @@ impl FlowEngine {
             &work_status,
         );
         TurnResponseSummary {
-            id: stable_id("turn", &invocation_id),
             invocation_id,
-            work_id,
             actor,
             created,
             updated,
@@ -2905,7 +2786,6 @@ impl FlowEngine {
             stance_effect: None,
             working_note: None,
             op_tools: Vec::new(),
-            outbound_peers: Vec::new(),
         }
     }
 
@@ -3059,7 +2939,7 @@ impl FlowEngine {
                     self.ingest_asset_bytes(&vid, rev, inv_actor.as_deref(), &raw);
                 }
                 "delivery" => {
-                    self.ingest_delivery_bytes(conn, rowid, &vid, rev, inv, created, &raw);
+                    self.ingest_delivery_bytes(conn, rowid, &vid, rev, created, &raw);
                     changed = true;
                 }
                 "package_review" => {
@@ -4023,7 +3903,6 @@ impl FlowEngine {
                 seq: cmd_arc.seq,
                 created: raw.created,
                 work_id: raw.work_id.clone(),
-                invocation_id: raw.invocation_id.clone(),
                 from_actor: raw.actor.clone(),
                 from_is_operator: raw.from_is_operator,
                 to,
@@ -4096,7 +3975,6 @@ impl FlowEngine {
                     seq: cmd_arc.seq,
                     created: raw.created,
                     work_id: raw.work_id.clone(),
-                    invocation_id: raw.invocation_id.clone(),
                     from_actor: author.clone(),
                     from_is_operator: false,
                     to: RelayTarget::Peer(raw.actor.clone()),
@@ -4171,7 +4049,6 @@ impl FlowEngine {
                 seq: None,
                 created: cmd_arc.created,
                 work_id: cmd_arc.work_id.clone(),
-                invocation_id: cmd_arc.invocation_id.clone(),
                 from_actor: cmd_arc.actor.clone(),
                 from_is_operator: false,
                 to,
@@ -4224,7 +4101,6 @@ impl FlowEngine {
                     seq: None,
                     created: del.created,
                     work_id: del.work_id.clone(),
-                    invocation_id: del.invocation_id.clone(),
                     from_actor: author,
                     from_is_operator: false,
                     to: RelayTarget::Peer(del.owner.clone()),
@@ -4325,7 +4201,6 @@ impl FlowEngine {
                     seq: None,
                     created: rev.created,
                     work_id: rev.work_id.clone(),
-                    invocation_id: rev.invocation_id.clone(),
                     from_actor: author.clone(),
                     from_is_operator: false,
                     to,
@@ -4379,7 +4254,6 @@ impl FlowEngine {
         // 6. Post-pass: compute per-persona self-iteration streaks, indexes, PersonaFlowSummary,
         //    HottestHandoff, and counters.
         let mut relays: Vec<FlowRelay> = Vec::with_capacity(sortable.len());
-        let mut relay_index_by_id: HashMap<u64, usize> = HashMap::with_capacity(sortable.len());
         let mut relay_index_by_seq: HashMap<i64, usize> = HashMap::new();
         let mut relay_indices_by_persona: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut relay_indices_by_work: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -4420,7 +4294,6 @@ impl FlowEngine {
                 total_passing += 1;
             }
 
-            relay_index_by_id.insert(item.relay.id, idx);
             if let Some(seq) = item.relay.seq {
                 if item.is_primary_seq_owner {
                     relay_index_by_seq.insert(seq, idx);
@@ -4437,10 +4310,7 @@ impl FlowEngine {
 
                 let summary = by_persona
                     .entry(item.relay.from_actor.clone())
-                    .or_insert_with(|| PersonaFlowSummary {
-                        actor: item.relay.from_actor.clone(),
-                        ..Default::default()
-                    });
+                    .or_default();
                 summary.last_passed_to = Some(item.relay.to.clone());
                 summary.last_passed_relay_id = Some(item.relay.id);
                 summary.last_passed_seq = item.relay.seq;
@@ -4474,12 +4344,7 @@ impl FlowEngine {
                             .or_default()
                             .push(idx);
                     }
-                    by_persona
-                        .entry(peer.to_owned())
-                        .or_insert_with(|| PersonaFlowSummary {
-                            actor: peer.to_owned(),
-                            ..Default::default()
-                        });
+                    by_persona.entry(peer.to_owned()).or_default();
                     if from_is_persona && !item.relay.is_self_loop && peer != item.relay.from_actor
                     {
                         if let Some(sender_sum) = by_persona.get_mut(&item.relay.from_actor) {
@@ -4577,12 +4442,7 @@ impl FlowEngine {
                     .then_with(|| b.invocation_id.cmp(&a.invocation_id))
             });
             list.truncate(RECENT_PER_PERSONA_CAP);
-            let summary = by_persona
-                .entry(actor.to_owned())
-                .or_insert_with(|| PersonaFlowSummary {
-                    actor: actor.to_owned(),
-                    ..Default::default()
-                });
+            let summary = by_persona.entry(actor.to_owned()).or_default();
             summary.last_response = list.first().cloned();
             summary.recent_responses = list;
         }
@@ -4609,12 +4469,7 @@ impl FlowEngine {
                 .take(RECENT_PER_PERSONA_CAP)
                 .map(|(_, c)| c)
                 .collect();
-            let summary = by_persona
-                .entry(actor.to_owned())
-                .or_insert_with(|| PersonaFlowSummary {
-                    actor: actor.to_owned(),
-                    ..Default::default()
-                });
+            let summary = by_persona.entry(actor.to_owned()).or_default();
             summary.last_command = recent.first().cloned();
             summary.recent_commands = recent;
         }
@@ -4627,12 +4482,7 @@ impl FlowEngine {
                 }
             }
             if is_persona_actor(&cmd_arc.actor, false) {
-                let summary = by_persona
-                    .entry(cmd_arc.actor.clone())
-                    .or_insert_with(|| PersonaFlowSummary {
-                        actor: cmd_arc.actor.clone(),
-                        ..Default::default()
-                    });
+                let summary = by_persona.entry(cmd_arc.actor.clone()).or_default();
                 summary.live_command = Some(Arc::clone(cmd_arc));
             }
         }
@@ -4698,9 +4548,6 @@ impl FlowEngine {
 
         Arc::new(FlowLedger {
             generation: self.generation,
-            max_version_rowid: self.max_version_rowid,
-            max_event_seq: self.max_event_seq,
-            max_accepted_updated: self.max_accepted_updated,
             has_older: self.has_older_cmds || self.has_older_events || self.has_older_turns,
             relays: Arc::new(relays),
             by_persona,
@@ -4713,8 +4560,6 @@ impl FlowEngine {
             hottest_peer_handoff_by_work,
             total_commands,
             total_passing,
-            total_responses: self.turns_by_inv.len(),
-            relay_index_by_id: Arc::new(relay_index_by_id),
             relay_index_by_seq: Arc::new(relay_index_by_seq),
         })
     }
@@ -5337,7 +5182,6 @@ impl FlowEngine {
             seq: Some(ev.seq),
             created: ev.created,
             work_id: ev.work_id.clone(),
-            invocation_id: ev.invocation_id.clone(),
             from_actor,
             from_is_operator,
             to,

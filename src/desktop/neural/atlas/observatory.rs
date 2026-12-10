@@ -1,5 +1,7 @@
 //! Ensemble Constellation Observatory radar canvas, identity chips, and auto-probe badge.
-use super::super::radar::{radar_dir, radar_label_align, vernier_dirs_36, RADAR_ZERO_RATIO};
+use super::super::radar::{
+    layout_radar_perimeter_labels, radar_axis_code, radar_dir, vernier_dirs_36, RADAR_ZERO_RATIO,
+};
 use super::super::{
     counted, design, theme, widgets, Color32, FeatureContract, FontId, RichText, Stroke, Ui,
 };
@@ -24,42 +26,6 @@ pub(super) struct ConstellationSeries<'a> {
     pub(super) values: &'a Values,
     pub(super) e1_ghost: Option<&'a Values>,
     pub(super) shifts: Vec<ConstellationShift>,
-}
-
-fn observatory_axis_label(id: &str, compact: bool) -> &str {
-    if compact {
-        match id {
-            "exploration" => "Expl",
-            "verification" => "Verf",
-            "clarification" => "Clar",
-            "collaboration" => "Coll",
-            "challenge" => "Chal",
-            "revision" => "Rev",
-            "integration" => "Intg",
-            "persistence" => "Pers",
-            "initiative" => "Init",
-            "warmth" => "Warm",
-            "assertiveness" => "Asst",
-            "detail" => "Det",
-            other => other,
-        }
-    } else {
-        match id {
-            "exploration" => "Explore",
-            "verification" => "Verify",
-            "clarification" => "Clarify",
-            "collaboration" => "Collab",
-            "challenge" => "Challenge",
-            "revision" => "Revise",
-            "integration" => "Integrate",
-            "persistence" => "Persist",
-            "initiative" => "Initiative",
-            "warmth" => "Warmth",
-            "assertiveness" => "Assert",
-            "detail" => "Detail",
-            other => other,
-        }
-    }
 }
 
 /// Atomic high-contrast pill labelling an auto-selected high-divergence probe
@@ -857,9 +823,10 @@ pub(super) fn paint_constellation_observatory(
     };
     paint_meridian_tag(one_angle, radius - 4.5_f32, "+1");
 
-    // ── Layer 8: 12 calibrated rim axis labels with spotlight underline & gold reversal pips ──
-    let compact_labels = rect.width() < 368.0_f32;
-    let safe_bounds = rect.shrink2(egui::vec2(8.0_f32, 5.0_f32));
+    // ── Layer 8: 12 calibrated rim axis-code labels with collision separation & reversal pips ──
+    let safe_bounds = rect.shrink2(egui::vec2(6.0_f32, 4.0_f32));
+    let mut prepared_labels = Vec::with_capacity(n);
+    let mut layout_items = Vec::with_capacity(n);
     for (i, axis) in contract.outputs.iter().enumerate() {
         let dir = dir_for(i);
         let is_focus = i == focus_idx;
@@ -882,12 +849,10 @@ pub(super) fn paint_constellation_observatory(
         }
 
         let label_pad = if dir.x.abs() < 0.22_f32 {
-            10.5_f32
+            10.0_f32
         } else {
-            12.0_f32
+            11.0_f32
         };
-        let label_pos = center + dir * (radius + label_pad);
-        let align = radar_label_align(dir.x, dir.y);
         let label_color = if is_focus {
             accent_ink
         } else if is_reversed {
@@ -897,18 +862,17 @@ pub(super) fn paint_constellation_observatory(
         } else {
             p.muted
         };
-        let label = observatory_axis_label(&axis.id, compact_labels);
+        let label = radar_axis_code(&axis.id);
         let font = FontId::monospace(if is_focus { 10.5_f32 } else { 10.0_f32 });
         let galley = painter.layout_no_wrap(label.to_owned(), font, label_color);
-        let gsz = galley.size();
-        let raw_min = align.anchor_size(label_pos, gsz).min;
-        let min_x = safe_bounds.left();
-        let max_x = (safe_bounds.right() - gsz.x).max(min_x);
-        let min_y = safe_bounds.top();
-        let max_y = (safe_bounds.bottom() - gsz.y).max(min_y);
-        let clamped_min = egui::pos2(raw_min.x.clamp(min_x, max_x), raw_min.y.clamp(min_y, max_y));
-        let text_rect = egui::Rect::from_min_size(clamped_min, gsz);
-        painter.galley(clamped_min, galley, label_color);
+        layout_items.push((dir, label_pad, galley.size()));
+        prepared_labels.push((galley, label_color, is_focus));
+    }
+    let placed_rects = layout_radar_perimeter_labels(center, radius, safe_bounds, &layout_items);
+    for ((galley, label_color, is_focus), text_rect) in
+        prepared_labels.into_iter().zip(placed_rects)
+    {
+        painter.galley(text_rect.min, galley, label_color);
         if is_focus {
             painter.line_segment(
                 [

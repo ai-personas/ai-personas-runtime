@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::storage_view;
-use view::{activity_view, draw_activity_picker, pill};
+use view::{activity_view, draw_activity_picker, pill, ActivityViewCtx, ActivityViewState};
 
 const MAX_CACHED_REPORTS: usize = 16;
 const STAMP_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
@@ -713,21 +713,23 @@ impl Panel {
                         if self.storage {
                             storage_view(ui, &report, verifying)
                         } else if let Some(stats) = stats.as_deref() {
-                            open = activity_view(
-                                ui,
-                                work.as_str(),
-                                &report,
+                            let view_ctx = ActivityViewCtx {
+                                work: work.as_str(),
+                                report: &report,
                                 report_ptr,
                                 stats,
                                 verifying,
-                                &self.persona_cache.index,
+                                personas: &self.persona_cache.index,
                                 sigils,
                                 workspace_assessments,
-                                &mut self.selected_call,
-                                &mut self.gaps_only,
-                                &mut self.call_filter,
-                                &mut self.filter_cache,
-                            );
+                            };
+                            let mut view_state = ActivityViewState {
+                                selected_call: &mut self.selected_call,
+                                gaps_only: &mut self.gaps_only,
+                                call_filter: &mut self.call_filter,
+                                filter_cache: &mut self.filter_cache,
+                            };
+                            open = activity_view(ui, &view_ctx, &mut view_state);
                         }
                     });
             });

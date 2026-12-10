@@ -147,18 +147,15 @@ pub(super) fn is_true_rate_limit_or_quota(c: &CallRecord) -> bool {
 }
 
 /// Format call outcome sub-counts so every non-zero state (including `abandoned` and `live`)
-/// is explicitly accounted for and always adds up to `total`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn format_call_subcounts(
-    total: u64,
-    accepted: u64,
-    appraisals: u64,
-    rejected: u64,
-    failed: u64,
-    abandoned: u64,
-    live: u64,
-    compact: bool,
-) -> String {
+/// is explicitly accounted for and always adds up to `m.calls`.
+pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
+    let total = m.calls;
+    let accepted = m.accepted;
+    let appraisals = m.appraisals;
+    let rejected = m.rejected;
+    let failed = m.provider_failed;
+    let abandoned = m.abandoned;
+    let live = m.in_flight;
     let accounted = accepted
         .saturating_add(appraisals)
         .saturating_add(rejected)

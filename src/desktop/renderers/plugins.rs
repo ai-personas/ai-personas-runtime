@@ -2829,7 +2829,6 @@ fn stream_ffmpeg_audio_wave(
         ));
     }
 
-    let view = wave_res?;
     if let Some(status) = exit_status {
         if !status.success() {
             let diag = String::from_utf8_lossy(&err_bytes).trim().to_owned();
@@ -2840,7 +2839,7 @@ fn stream_ffmpeg_audio_wave(
             });
         }
     }
-    Ok(view)
+    wave_res
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2947,10 +2946,10 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
             return None;
         }
         if matches!(
-            probe.format_id.as_str(),
+            probe.format_id.to_ascii_lowercase().as_str(),
             "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
         ) || matches!(
-            probe.ext.as_str(),
+            probe.ext.to_ascii_lowercase().as_str(),
             "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
         ) {
             return self.resolved_ffmpeg().is_some().then_some(84);
@@ -3270,6 +3269,25 @@ fn probe_media_info(source: &Path, sandbox_dir: &Path) -> Option<MediaProbeInfo>
     )
     .ok()?;
     parse_ffprobe_json(&stdout)
+}
+
+pub(crate) fn probe_media_file(
+    path: &Path,
+    filename: &str,
+    size: u64,
+) -> Option<MediaProbeInfo> {
+    if let Some(cached) = cached_media_probe_info(filename, size) {
+        return Some(cached);
+    }
+    let stage = tempfile::Builder::new()
+        .prefix("personas-ffprobe-")
+        .tempdir()
+        .ok()?;
+    let canonical =
+        ai_personas::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let info = probe_media_info(&canonical, stage.path())?;
+    record_media_probe_info(filename, size, info.clone());
+    Some(info)
 }
 
 fn format_video_duration(secs: f64) -> String {

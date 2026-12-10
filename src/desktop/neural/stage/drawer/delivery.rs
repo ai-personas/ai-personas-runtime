@@ -1,10 +1,10 @@
 //! `Focus::Delivery` delivery inspection, inline review controls, and artifact
 //! rows for the right Focus drawer.
 use super::{
-    compact_action_button, count_label, delivery_verdict, drawer_message_markdown, editorial_card,
-    hairline_divider, heading, humanize_token, mono_badge, non_empty, persona_chip,
-    quick_peek::paint_quick_peek_card, secondary_link, section, section_with_meta, status_pill,
-    timeline_section_if_any, work_chip, State, CORAL, TEAL,
+    compact_action_button, count_label, delivery_verdict, drawer_message_markdown,
+    drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
+    non_empty, persona_chip, quick_peek::paint_quick_peek_card, secondary_link, section,
+    section_with_meta, status_pill, timeline_section_if_any, work_chip, State, CORAL, TEAL,
 };
 use super::super::{
     canvas::StageDeltaView,
@@ -39,8 +39,18 @@ pub(super) fn delivery(
 ) {
     let model = view.model;
     let Some(d) = model.delivery(reference) else {
+        let p = theme::palette(ui);
         heading(ui, "Delivery", None, None, reference, focus, actions, true);
-        ui.weak("Delivery not found.");
+        hairline_divider(ui);
+        ui.add_space(4.0_f32);
+        editorial_card(ui, None, |ui| {
+            let msg = if model.deliveries.is_empty() {
+                "No deliveries yet."
+            } else {
+                "Delivery not found."
+            };
+            ui.label(RichText::new(msg).size(12.0_f32).color(p.muted));
+        });
         return;
     };
     let p = theme::palette(ui);
@@ -76,7 +86,9 @@ pub(super) fn delivery(
         actions,
         true,
     );
+    hairline_divider(ui);
 
+    drawer_scroll_body(ui, ("stage-drawer-delivery", reference), 4, 24, |ui| {
     // Owner + Work chips
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
@@ -393,7 +405,13 @@ pub(super) fn delivery(
     // Files & Artifacts ({count}) with inline quick-peek preview
     section_with_meta(ui, &format!("Files & artifacts ({})", d.artifacts.len()), None);
     if d.artifacts.is_empty() {
-        ui.label(RichText::new("No artifacts attached.").size(12.0_f32).color(p.muted));
+        editorial_card(ui, None, |ui| {
+            ui.label(
+                RichText::new("No artifacts attached.")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+        });
     } else {
         editorial_card(ui, None, |ui| {
             for (idx, artifact) in d.artifacts.iter().enumerate() {
@@ -482,6 +500,7 @@ pub(super) fn delivery(
         focus,
         25,
     );
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -399,6 +399,19 @@ impl App {
                         .is_some_and(|a| a.phase == "open")
             })
             .count();
+        let paused_open_activities = participations
+            .iter()
+            .filter(|part| {
+                part["departure"].is_null()
+                    && part["declined"] != true
+                    && part["closed_by_activity"].is_null()
+                    && self
+                        .home_index
+                        .activity(s(part, "work"))
+                        .is_some_and(|a| a.phase == "open")
+                    && self.membership_summary(part).contains("  ·  ")
+            })
+            .count();
         let live_activities = projects.len();
         let total_activities = live_activities + other_count;
         let package_count = snap.owned_delivery_indices.len();
@@ -535,7 +548,14 @@ impl App {
             };
             (format!("{live_activities} live"), sub)
         } else if open_activities > 0 {
-            (format!("{open_activities} open"), "idle".to_owned())
+            let sub = if paused_open_activities == open_activities {
+                "paused".to_owned()
+            } else if paused_open_activities > 0 {
+                format!("{paused_open_activities} paused")
+            } else {
+                "idle".to_owned()
+            };
+            (format!("{open_activities} open"), sub)
         } else if total_activities > 0 {
             (number(total_activities as u64), "settled".to_owned())
         } else {
@@ -562,6 +582,8 @@ impl App {
         };
         let activities_tint = if live_activities > 0 {
             TEAL
+        } else if open_activities > 0 && paused_open_activities > 0 {
+            p.amber
         } else if open_activities > 0 {
             hue
         } else {
@@ -1033,9 +1055,17 @@ impl App {
         let now = ai_personas::neural::now();
 
         if projects.is_empty() {
-            let any_paused = other
-                .iter()
-                .any(|part| self.membership_summary(part).contains("  ·  "));
+            let mut any_paused = false;
+            let mut all_canceled = true;
+            for part in &other {
+                let summary = self.membership_summary(part);
+                if let Some((_, note)) = summary.split_once("  ·  ") {
+                    any_paused = true;
+                    if !note.to_ascii_lowercase().contains("cancel") {
+                        all_canceled = false;
+                    }
+                }
+            }
             let (badge_label, badge_tint, badge_tip) = if matches!(
                 self.runner_observation,
                 RunnerObservation::Unavailable { .. }
@@ -1050,6 +1080,12 @@ impl App {
                     "No invitations yet",
                     p.muted,
                     "This persona has not been invited to an activity yet",
+                )
+            } else if any_paused && all_canceled {
+                (
+                    "Canceled",
+                    theme::ACCENT,
+                    "Scheduling is currently canceled on this persona’s active scope",
                 )
             } else if any_paused {
                 (
@@ -1079,28 +1115,6 @@ impl App {
                 matches!(obs, home_live::Observation::UnresolvedCall(_))
                     || matches!(obs, home_live::Observation::Tool(tool) if tool["state"] == "uncertain")
             });
-            let (status_label, status_tint, show_dot, status_hover) = if live_worker {
-                (
-                    "Live now",
-                    TEAL,
-                    true,
-                    "A runner worker is actively executing for this persona on this activity",
-                )
-            } else if has_unresolved {
-                (
-                    "Needs attention",
-                    theme::ACCENT,
-                    false,
-                    "An unresolved call or uncertain tool outcome is recorded on this activity",
-                )
-            } else {
-                (
-                    "Recorded work",
-                    theme::BLUE,
-                    false,
-                    "Recorded calls or queued tools on this activity without an active worker",
-                )
-            };
             let kind_label = self
                 .home_index
                 .activity(work)
@@ -1109,6 +1123,53 @@ impl App {
                 .iter()
                 .copied()
                 .find(|part| s(part, "work") == *work);
+            let part_meta = part_opt.map(|part| {
+                let m_state = self.home_membership_state(part);
+                let summary = self.membership_summary(part);
+                let control_note = summary
+                    .split_once("  ·  ")
+                    .map(|(_, note)| note.to_owned());
+                (m_state, control_note)
+            });
+            let paused_primary = !live_worker
+                && !has_unresolved
+                && part_meta
+                    .as_ref()
+                    .and_then(|(_, note)| note.as_deref())
+                    .is_some();
+            let (status_label, status_tint, show_dot, status_hover) = if live_worker {
+                (
+                    "Live now",
+                    TEAL,
+                    true,
+                    "A runner worker is actively executing for this persona on this activity"
+                        .to_owned(),
+                )
+            } else if has_unresolved {
+                (
+                    "Needs attention",
+                    theme::ACCENT,
+                    false,
+                    "An unresolved call or uncertain tool outcome is recorded on this activity"
+                        .to_owned(),
+                )
+            } else if let Some((m_state, Some(control_note))) = part_meta.as_ref() {
+                let (unified_label, is_canceled) = unified_paused_badge(m_state, control_note);
+                let badge_tint = if is_canceled { theme::ACCENT } else { p.amber };
+                let reason_tip = self
+                    .active_control_reason(work, id)
+                    .map(|r| format!("{control_note}: {r}"))
+                    .unwrap_or_else(|| "Scheduling control is active on this scope".to_owned());
+                (unified_label, badge_tint, false, reason_tip)
+            } else {
+                (
+                    "Recorded work",
+                    theme::BLUE,
+                    false,
+                    "Recorded calls or queued tools on this activity without an active worker"
+                        .to_owned(),
+                )
+            };
             let stripe_ink = p.ink_on(status_tint, p.panel);
 
             ui.push_id(("profile-current", work), |ui| {
@@ -1130,51 +1191,60 @@ impl App {
                         self.profile_activity_header(ui, work, id, &mut action);
                         ui.add_space(4.0_f32);
                         ui.horizontal_wrapped(|ui| {
-                            status_pill(ui, status_label, status_tint, show_dot, status_hover);
+                            status_pill(ui, status_label, status_tint, show_dot, &status_hover);
                             if let Some(kind) = kind_label {
                                 status_pill(ui, kind, p.muted, false, "Activity type");
                             }
-                            if let Some(part) = part_opt {
-                                let m_state = self.home_membership_state(part);
-                                let summary = self.membership_summary(part);
-                                if let Some((_, control_note)) = summary.split_once("  ·  ") {
-                                    let reason_tip = self
-                                        .active_control_reason(work, id)
-                                        .map(|r| format!("{control_note}: {r}"))
-                                        .unwrap_or_else(|| {
-                                            "Scheduling control is active on this scope".to_owned()
-                                        });
-                                    if !live_worker {
-                                        let (unified_label, is_canceled) =
-                                            unified_paused_badge(m_state, control_note);
-                                        let badge_tint = if is_canceled {
-                                            theme::ACCENT
+                            if let Some((m_state, control_note)) = part_meta.as_ref() {
+                                if !paused_primary {
+                                    if let Some(control_note) = control_note.as_deref() {
+                                        let reason_tip = self
+                                            .active_control_reason(work, id)
+                                            .map(|r| format!("{control_note}: {r}"))
+                                            .unwrap_or_else(|| {
+                                                "Scheduling control is active on this scope"
+                                                    .to_owned()
+                                            });
+                                        if !live_worker {
+                                            let (unified_label, is_canceled) =
+                                                unified_paused_badge(m_state, control_note);
+                                            let badge_tint = if is_canceled {
+                                                theme::ACCENT
+                                            } else {
+                                                p.amber
+                                            };
+                                            status_pill(
+                                                ui,
+                                                unified_label,
+                                                badge_tint,
+                                                false,
+                                                &reason_tip,
+                                            );
                                         } else {
-                                            p.amber
-                                        };
+                                            status_pill(
+                                                ui,
+                                                control_note,
+                                                p.amber,
+                                                false,
+                                                &reason_tip,
+                                            );
+                                        }
+                                    } else if !live_worker
+                                        && matches!(
+                                            *m_state,
+                                            "Resume requested"
+                                                | "Chose to wait"
+                                                | "Ready to continue"
+                                        )
+                                    {
                                         status_pill(
                                             ui,
-                                            unified_label,
-                                            badge_tint,
+                                            m_state,
+                                            membership_status_tint(m_state, p.muted),
                                             false,
-                                            &reason_tip,
+                                            "Current participation state",
                                         );
-                                    } else {
-                                        status_pill(ui, control_note, p.amber, false, &reason_tip);
                                     }
-                                } else if !live_worker
-                                    && matches!(
-                                        m_state,
-                                        "Resume requested" | "Chose to wait" | "Ready to continue"
-                                    )
-                                {
-                                    status_pill(
-                                        ui,
-                                        m_state,
-                                        membership_status_tint(m_state, p.muted),
-                                        false,
-                                        "Current participation state",
-                                    );
                                 }
                             }
                         });

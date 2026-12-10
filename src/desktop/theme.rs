@@ -1356,26 +1356,49 @@ fn build_elided_filename(stem_chars: &[char], kept_stem: usize, ext: &str) -> St
         out.push_str(ext);
         return out;
     }
-    let min_tail = if ext.is_empty() {
-        2
-    } else {
-        2.min(kept_stem.saturating_sub(1))
-    };
     let tail_len = if kept_stem <= 2 {
-        usize::from(!ext.is_empty() && kept_stem == 2)
+        usize::from(kept_stem >= 2)
     } else {
-        (kept_stem / 3).clamp(min_tail, 6).min(kept_stem - 1)
+        (kept_stem / 3).clamp(2, 6).min(kept_stem - 1)
     };
     let head_len = kept_stem.saturating_sub(tail_len).max(1);
 
-    let mut head_end = head_len.min(n);
-    while head_end > 1 && stem_chars[head_end - 1] == '.' {
+    let mut tail_start = n.saturating_sub(tail_len);
+    let mut tail_end = n;
+    while tail_start < tail_end
+        && (stem_chars[tail_start] == '.' || stem_chars[tail_start].is_whitespace())
+    {
+        tail_start += 1;
+    }
+    if !ext.is_empty() {
+        while tail_end > tail_start && stem_chars[tail_end - 1] == '.' {
+            tail_end -= 1;
+        }
+    }
+
+    let mut head_end = head_len.min(tail_start);
+    while head_end > 0
+        && (stem_chars[head_end - 1] == '.' || stem_chars[head_end - 1].is_whitespace())
+    {
         head_end -= 1;
     }
-    let mut tail_start = n.saturating_sub(tail_len);
-    if tail_start < n {
-        while tail_start + 1 < n && stem_chars[tail_start] == '.' {
-            tail_start += 1;
+    if head_end == 0 && head_len > 0 {
+        if let Some(first_non_dot) = stem_chars[..tail_start]
+            .iter()
+            .position(|c| *c != '.' && !c.is_whitespace())
+        {
+            head_end = first_non_dot + 1;
+        }
+    }
+
+    let mut fallback_tail_char: Option<char> = None;
+    if tail_start >= tail_end && !ext.is_empty() {
+        for idx in (head_end..n).rev() {
+            let c = stem_chars[idx];
+            if c != '.' && !c.is_whitespace() {
+                fallback_tail_char = Some(c);
+                break;
+            }
         }
     }
 
@@ -1384,13 +1407,65 @@ fn build_elided_filename(stem_chars: &[char], kept_stem: usize, ext: &str) -> St
         out.push(c);
     }
     out.push('…');
-    if tail_len > 0 && tail_start < n {
-        for &c in &stem_chars[tail_start..] {
+    if tail_len > 0 && tail_start < tail_end {
+        for &c in &stem_chars[tail_start..tail_end] {
             out.push(c);
         }
+    } else if let Some(c) = fallback_tail_char {
+        out.push(c);
     }
     out.push_str(ext);
     out
+}
+
+fn elide_prefix_no_dot_run(
+    ui: &Ui,
+    text: &str,
+    cap_w: f32,
+    build_rich: &impl Fn(&str) -> RichText,
+) -> (String, Arc<egui::Galley>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 1_usize;
+    let mut hi = chars.len().saturating_sub(1);
+    let mut best: Option<(String, Arc<egui::Galley>)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut end = mid;
+        while end > 0 && (chars[end - 1] == '.' || chars[end - 1].is_whitespace()) {
+            end -= 1;
+        }
+        let mut cand = String::with_capacity(end * 4 + 4);
+        for &c in &chars[..end] {
+            cand.push(c);
+        }
+        cand.push('…');
+        let galley = egui::WidgetText::from(build_rich(&cand)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        if galley.size().x <= cap_w {
+            best = Some((cand, galley));
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    if let Some(found) = best {
+        return found;
+    }
+    let ellipsis = "…".to_owned();
+    let galley = egui::WidgetText::from(build_rich(&ellipsis)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    (ellipsis, galley)
 }
 
 fn fit_filename_inner<'a>(
@@ -1413,13 +1488,8 @@ fn fit_filename_inner<'a>(
     let (stem, ext) = split_filename_ext(text);
     let stem_chars: Vec<char> = stem.chars().collect();
     if stem_chars.len() <= 2 {
-        let truncated = egui::WidgetText::from(build_rich(text)).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            cap_w,
-            egui::FontSelection::Default,
-        );
-        return (Cow::Borrowed(text), truncated);
+        let (cand, galley) = elide_prefix_no_dot_run(ui, text, cap_w, &build_rich);
+        return (Cow::Owned(cand), galley);
     }
 
     let mut lo = 2_usize;
@@ -1449,13 +1519,8 @@ fn fit_filename_inner<'a>(
         return (Cow::Owned(cand), galley);
     }
 
-    let truncated = egui::WidgetText::from(build_rich(text)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        cap_w,
-        egui::FontSelection::Default,
-    );
-    (Cow::Borrowed(text), truncated)
+    let (cand, galley) = elide_prefix_no_dot_run(ui, text, cap_w, &build_rich);
+    (Cow::Owned(cand), galley)
 }
 
 /// Fit a filename or path into `max_width` using extension-preserving

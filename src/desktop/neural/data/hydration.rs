@@ -538,7 +538,7 @@ fn phase0_initial_fast(
         .unwrap_or(0);
     let events_complete = loaded_events >= total_events || oldest_loaded_seq <= 1;
     let seeds = load_event_seeds(db)?;
-    let (assets, assets_version, assets_complete, assets_replaced) =
+    let (assets, assets_version, assets_complete, _) =
         load_assets_delivery_only(db, &status, cache)?;
     let (characters, inference_recovery, characters_complete) =
         load_characters_and_recovery(db, &status, cache, true)?;
@@ -578,7 +578,6 @@ fn phase0_initial_fast(
             event_seeds: Some(seeds),
             hydration,
             is_backfill_only: false,
-            assets_replaced,
             cursor,
             assets,
             assets_version,
@@ -630,7 +629,7 @@ fn phase1_heavy_metadata(
     enrich_status(db, &mut status)?;
     let events = load_events_after(db, after)?;
     let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
-    let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
+    let (assets, assets_version, _) = load_assets_full(db, &status, cache)?;
     let (characters, inference_recovery, _) =
         load_characters_and_recovery(db, &status, cache, false)?;
     let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, false)?;
@@ -682,7 +681,6 @@ fn phase1_heavy_metadata(
             event_seeds: None,
             hydration,
             is_backfill_only: false,
-            assets_replaced,
             cursor,
             assets,
             assets_version,
@@ -804,7 +802,6 @@ fn phase2_backfill_chunk(
             event_seeds: None,
             hydration,
             is_backfill_only: true,
-            assets_replaced: false,
             cursor: last_cursor,
             assets: cache.cached_assets.clone(),
             assets_version: cache.assets_version,
@@ -877,7 +874,7 @@ fn steady_state_snapshot(
         }
     }
     let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
-    let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
+    let (assets, assets_version, _) = load_assets_full(db, &status, cache)?;
     let (characters, inference_recovery, _) =
         load_characters_and_recovery(db, &status, cache, false)?;
     let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, false)?;
@@ -984,7 +981,6 @@ fn steady_state_snapshot(
             event_seeds: None,
             hydration,
             is_backfill_only: false,
-            assets_replaced,
             cursor,
             assets,
             assets_version,

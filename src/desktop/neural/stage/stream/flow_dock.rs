@@ -3,14 +3,21 @@
 //! next-turn callout, and exchange response inspector.
 
 use super::super::super::{widgets, TEAL};
-use super::super::{clock, model::clip, Action, Actions, Focus, View};
+use super::super::{
+    clock,
+    model::{clip, NowState},
+    Action, Actions, Focus, View,
+};
 use super::{
-    actor_display_name, actor_tone, clock_hms, format_bytes, format_duration_ms,
-    humanize_work_status, paint_filter_chip, paint_persona_filter_chips,
+    actor_display_name, actor_tone, clock_hms,
+    dock::{paint_hscroll_overflow_controls, HScrollOverflowSpec},
+    elide_filename_middle_chars, format_bytes, format_duration_ms, paint_filter_chip,
+    paint_persona_filter_chips,
     prose::fit_docked_prose_job,
-    scoped_flow_count, short_target_leaf, theater_pill_btn, CachedTermRow, CommandStreamTab,
-    DockOutput, DockSize, FlowCountsCache, FlowKindFilter, FlowRelaysCache, StreamMonitorState,
-    TermRowsCache, CORAL, INDIGO_AGREEMENT,
+    resolve_work_status_chip, sanitize_single_line_preview, scoped_flow_count, short_target_leaf,
+    strip_workspace_prefixes, theater_pill_btn, CachedTermRow, CommandStreamTab, DockOutput,
+    DockSize, FlowCountsCache, FlowKindFilter, FlowRelaysCache, StreamMonitorState, TermRowsCache,
+    CORAL, INDIGO_AGREEMENT,
 };
 use crate::desktop::{
     delta::{FileRevision, FileRevisionLedger},
@@ -112,18 +119,21 @@ pub(super) fn command_status_pill_spec(cmd: &CommandRunSummary, p: theme::Palett
 
 pub(super) fn command_output_preview_line(
     cmd: &CommandRunSummary,
+    root: &std::path::Path,
     well_fill: Color32,
     p: theme::Palette,
 ) -> (String, Color32) {
     let stderr = cmd.stderr_preview.trim();
     let stdout = cmd.stdout_preview.trim();
     if (cmd.problem || !stderr.is_empty()) && !stderr.is_empty() {
+        let stripped = strip_workspace_prefixes(stderr, root);
         (
-            meaningful_output_preview(stderr, 120),
+            meaningful_output_preview(&stripped, 120),
             p.ink_on(CORAL, well_fill),
         )
     } else if !stdout.is_empty() {
-        (meaningful_output_preview(stdout, 120), p.muted)
+        let stripped = strip_workspace_prefixes(stdout, root);
+        (meaningful_output_preview(&stripped, 120), p.muted)
     } else if !cmd.outputs.is_empty() {
         let n = cmd.outputs.len();
         (
@@ -136,10 +146,19 @@ pub(super) fn command_output_preview_line(
             p.ink_on(TEAL, well_fill),
         )
     } else if let Some(err) = cmd.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        (clip(err, 96), p.ink_on(CORAL, well_fill))
+        let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(err, root));
+        (clip(&cleaned, 96), p.ink_on(CORAL, well_fill))
     } else {
         ("(no output)".to_owned(), p.muted_subtle())
     }
+}
+
+fn actor_is_paused(view: &View, actor: &str) -> bool {
+    !actor.is_empty()
+        && view
+            .model
+            .persona(actor)
+            .is_some_and(|pr| pr.state == NowState::Paused)
 }
 
 /// True when a line is empty or contains only structural braces/punctuation/dividers
@@ -234,6 +253,14 @@ fn looks_like_pretty_json(text: &str) -> bool {
 /// (e.g. `clearance: 74 · silk_over_copper: 1 · lib_footprint_issues: 199`).
 pub(super) fn meaningful_output_preview(text: &str, max_chars: usize) -> String {
     let max_chars = max_chars.max(16);
+    let has_box_or_gutter = text.contains(['╭', '╰', '│', '┌', '└', '─'])
+        || text.contains("Traceback (most recent call last)");
+    if has_box_or_gutter {
+        let sanitized = sanitize_single_line_preview(text);
+        if !sanitized.is_empty() {
+            return clip(&sanitized, max_chars);
+        }
+    }
     if looks_like_pretty_json(text) {
         let mut primary_leaves: Vec<String> = Vec::new();
         let mut secondary_leaves: Vec<String> = Vec::new();
@@ -659,6 +686,7 @@ pub(super) fn show_mode_flow_and_outputs(
                 ui.set_min_height(20.0_f32);
                 ui.set_max_height(20.0_f32);
                 ui.spacing_mut().item_spacing.x = if compact_flow_bar { 4.0_f32 } else { 5.0_f32 };
+                ui.add_space(2.0_f32);
 
                 for kind in FlowKindFilter::ALL {
                     let active = state.flow_kind_filter == kind;
@@ -892,8 +920,10 @@ fn show_flow_docked_ribbon(
     let slot_h = (rail_h + rail_gap + card_h).min(avail_h);
     let card_w = 290.0_f32;
     let gap = 18.0_f32;
+    let edge_pad_x = 6.0_f32;
     let stride = card_w + gap;
-    let total_w = (total as f32) * card_w + (total.saturating_sub(1) as f32) * gap;
+    let total_w =
+        edge_pad_x * 2.0_f32 + (total as f32) * card_w + (total.saturating_sub(1) as f32) * gap;
 
     let display_index_of = |chrono_idx: usize| -> usize {
         if newest_first {
@@ -911,8 +941,13 @@ fn show_flow_docked_ribbon(
     };
 
     let mut picked: Option<(u64, String, bool, bool)> = None;
-
-    egui::ScrollArea::horizontal()
+    let nudge_id = egui::Id::new((
+        "stage-flow-docked-ribbon-nudge",
+        state.persona_filter.as_deref(),
+        state.flow_kind_filter as u8,
+        newest_first,
+    ));
+    let mut ribbon_scroll = egui::ScrollArea::horizontal()
         .id_salt((
             "stage-flow-docked-ribbon",
             state.persona_filter.as_deref(),
@@ -920,8 +955,12 @@ fn show_flow_docked_ribbon(
             newest_first,
         ))
         .max_height(avail_h)
-        .auto_shrink([false, false])
-        .show_viewport(ui, |ui, viewport| {
+        .auto_shrink([false, false]);
+    if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+        ribbon_scroll = ribbon_scroll.horizontal_scroll_offset(off);
+    }
+
+    let scroll_out = ribbon_scroll.show_viewport(ui, |ui, viewport| {
             let (content_rect, _) =
                 ui.allocate_exact_size(vec2(total_w.max(1.0_f32), slot_h), Sense::hover());
 
@@ -933,7 +972,7 @@ fn show_flow_docked_ribbon(
                     .and_then(|id| filtered.iter().position(|r| r.id == id))
                     .map(display_index_of)
                 {
-                    let sel_x = content_rect.left() + (sel_disp as f32) * stride;
+                    let sel_x = content_rect.left() + edge_pad_x + (sel_disp as f32) * stride;
                     let sel_rect = Rect::from_min_size(
                         pos2(sel_x, content_rect.top()),
                         vec2(card_w, slot_h),
@@ -943,14 +982,14 @@ fn show_flow_docked_ribbon(
                     } else {
                         None
                     };
-                    ui.scroll_to_rect(sel_rect.expand2(vec2(16.0_f32, 0.0_f32)), align);
+                    ui.scroll_to_rect(sel_rect.expand2(vec2(edge_pad_x, 0.0_f32)), align);
                 }
             }
 
-            let vis_start = ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
+            let vis_start = (((viewport.min.x - edge_pad_x) / stride).floor().max(0.0_f32) as usize)
                 .saturating_sub(1)
                 .min(total);
-            let vis_end = (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
+            let vis_end = ((((viewport.max.x - edge_pad_x) / stride).ceil().max(0.0_f32) as usize)
                 .saturating_add(2))
             .max(vis_start)
             .min(total);
@@ -961,7 +1000,7 @@ fn show_flow_docked_ribbon(
                 let step_no = chrono_idx.saturating_add(1);
                 let is_selected = active_flow_id == Some(relay.id);
                 let from_hue = actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
-                let slot_x = content_rect.left() + (disp_idx as f32) * stride;
+                let slot_x = content_rect.left() + edge_pad_x + (disp_idx as f32) * stride;
 
                 // Top 15px sequence connector rail painted directly on ScrollArea painter so arrows span the 18px gap
                 let rail_rect = Rect::from_min_size(
@@ -1049,6 +1088,24 @@ fn show_flow_docked_ribbon(
                 }
             }
         });
+
+    paint_hscroll_overflow_controls(
+        ui,
+        HScrollOverflowSpec {
+            viewport: scroll_out.inner_rect,
+            offset_x: scroll_out.state.offset.x,
+            content_w: scroll_out.content_size.x,
+            item_count: total,
+            card_w,
+            gap,
+            edge_pad_x,
+            nudge_id,
+            tone: p.blue,
+            bg: p.panel,
+        },
+        p,
+        dark,
+    );
 
     if let Some((rid, actor, is_op, expand)) = picked {
         state.selected_flow_id = Some(rid);
@@ -1224,7 +1281,7 @@ fn paint_docked_flow_relay_card(
                 );
 
             // Payload Well (flex, recessed, clipped strictly to exact height)
-            paint_flow_payload_well(ui, relay, inner_w, well_h, false, p, dark);
+            paint_flow_payload_well(ui, view, relay, inner_w, well_h, false, p, dark);
 
             // Footer (17px): bytes / elapsed / file | Inspect ↗
             if show_footer {
@@ -1351,11 +1408,11 @@ fn flow_card_footer_meta(view: &View, relay: &FlowRelay) -> String {
         parts.push(clip(v, 22));
     }
     if let Some(first_file) = relay.file_paths.first() {
-        let leaf = short_target_leaf(first_file);
+        let leaf = elide_filename_middle_chars(short_target_leaf(first_file), 24);
         if relay.file_paths.len() > 1 {
             parts.push(format!("{leaf} +{}", relay.file_paths.len().saturating_sub(1)));
         } else {
-            parts.push(leaf.to_owned());
+            parts.push(leaf);
         }
     }
     if parts.is_empty() && !relay.work_id.is_empty() {
@@ -1372,6 +1429,7 @@ fn flow_card_footer_meta(view: &View, relay: &FlowRelay) -> String {
 /// Relay Card or an Expanded Tri-Stage Signal-Flow Card.
 fn paint_flow_payload_well(
     ui: &mut Ui,
+    view: &View,
     relay: &FlowRelay,
     well_w: f32,
     well_h: f32,
@@ -1384,7 +1442,9 @@ fn paint_flow_payload_well(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let painter = ui.painter().with_clip_rect(rect);
+    let base_clip = ui.clip_rect().intersect(rect);
+    let painter = ui.painter().with_clip_rect(base_clip);
+    let actor_paused = actor_is_paused(view, &relay.from_actor);
     painter.rect(
         rect,
         CornerRadius::same(6),
@@ -1453,8 +1513,9 @@ fn paint_flow_payload_well(
             };
 
             // Line 1: `$ <command_line>`
+            let cmd_clean = strip_workspace_prefixes(&cmd.command_line, view.root);
             let cmd_g = WidgetText::from(
-                design::mono_bold(format!("$ {}", cmd.command_line), 10.0_f32).color(p.text),
+                design::mono_bold(format!("$ {cmd_clean}"), 10.0_f32).color(p.text),
             )
             .into_galley(ui, Some(TextWrapMode::Truncate), cmd_max_w, TextStyle::Small);
             let cmd_h = cmd_g.size().y;
@@ -1520,9 +1581,25 @@ fn paint_flow_payload_well(
                             };
                             let clip_r = Rect::from_min_max(pos2(pad_l, y), pos2(pad_r, clip_max_y));
                             ui.painter()
-                                .with_clip_rect(clip_r.intersect(rect))
+                                .with_clip_rect(base_clip.intersect(clip_r))
                                 .galley(pos2(pad_l, y), pg, line_col);
                         }
+                    }
+                } else if raw_stream.contains(['╭', '╰', '│', '┌', '└', '─'])
+                    || raw_stream.contains("Traceback (most recent call last)")
+                {
+                    let cleaned = sanitize_single_line_preview(&strip_workspace_prefixes(
+                        raw_stream, view.root,
+                    ));
+                    if !cleaned.is_empty() && y + 11.0_f32 <= body_bottom {
+                        let lg = WidgetText::from(
+                            RichText::new(&cleaned)
+                                .monospace()
+                                .size(10.0_f32)
+                                .color(line_col),
+                        )
+                        .into_galley(ui, Some(TextWrapMode::Truncate), text_w, TextStyle::Small);
+                        painter.galley(pos2(pad_l, y), lg, line_col);
                     }
                 } else {
                     let mut shown = 0usize;
@@ -1535,7 +1612,8 @@ fn paint_flow_payload_well(
                         if shown >= max_lines || y + 11.0_f32 > body_bottom {
                             break;
                         }
-                        let clean_line = normalize_ellipsis(line);
+                        let stripped = strip_workspace_prefixes(line, view.root);
+                        let clean_line = normalize_ellipsis(&stripped);
                         let lg = WidgetText::from(
                             RichText::new(clean_line.as_ref())
                                 .monospace()
@@ -1553,7 +1631,8 @@ fn paint_flow_payload_well(
                         shown = shown.saturating_add(1);
                     }
                     if shown == 0 && y + 11.0_f32 <= body_bottom {
-                        let preview = meaningful_output_preview(raw_stream, 120);
+                        let stripped = strip_workspace_prefixes(raw_stream, view.root);
+                        let preview = meaningful_output_preview(&stripped, 120);
                         let clean_preview = normalize_ellipsis(&preview);
                         if !clean_preview.is_empty() {
                             let lg = WidgetText::from(
@@ -1568,7 +1647,8 @@ fn paint_flow_payload_well(
                     }
                 }
             } else if y + 11.0_f32 <= body_bottom {
-                let (fallback_txt, fallback_col) = command_output_preview_line(cmd, well_fill, p);
+                let (fallback_txt, fallback_col) =
+                    command_output_preview_line(cmd, view.root, well_fill, p);
                 let clean_fallback = normalize_ellipsis(&fallback_txt);
                 let fg = WidgetText::from(
                     RichText::new(clean_fallback.as_ref())
@@ -1595,7 +1675,8 @@ fn paint_flow_payload_well(
                     } else if !nt.continuation_detail.trim().is_empty() {
                         nt.continuation_detail.trim()
                     } else {
-                        humanize_work_status(&nt.work_status)
+                        resolve_work_status_chip(&nt.work_status, actor_paused, p)
+                            .map_or("", |(lbl, _)| lbl)
                     };
                     let excerpt = document::excerpt(reason, 90);
                     let nt_txt = format!("↻ Next turn: {}", normalize_ellipsis(&excerpt));
@@ -1669,12 +1750,17 @@ fn paint_flow_payload_well(
         );
 
         let leaf = short_target_leaf(primary_path);
-        let ng = WidgetText::from(design::semibold(leaf, 10.5_f32).color(p.text)).into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            (act_x - name_x - 5.0_f32).max(24.0_f32),
-            TextStyle::Small,
-        );
+        let leaf_max_w = (act_x - name_x - 5.0_f32).max(24.0_f32);
+        let fitted_leaf = theme::elide_filename_to_width(ui, leaf, leaf_max_w, |s| {
+            design::semibold(s, 10.5_f32).color(p.text)
+        });
+        let ng = WidgetText::from(design::semibold(fitted_leaf.as_ref(), 10.5_f32).color(p.text))
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                leaf_max_w,
+                TextStyle::Small,
+            );
         painter.galley(
             pos2(name_x, tr.center().y - ng.size().y * 0.5_f32),
             ng,
@@ -1718,7 +1804,7 @@ fn paint_flow_payload_well(
                 ),
             );
             ui.painter()
-                .with_clip_rect(sub_clip.intersect(rect))
+                .with_clip_rect(base_clip.intersect(sub_clip))
                 .galley(pos2(pad_l, y), sg, p.muted);
         }
         return;
@@ -1778,16 +1864,20 @@ fn paint_flow_payload_well(
             ),
         );
         ui.painter()
-            .with_clip_rect(snapped_clip.intersect(rect))
+            .with_clip_rect(base_clip.intersect(snapped_clip))
             .galley(pos2(pad_l, y), bg, p.text);
     }
 
     if has_files {
         let file_leaf = short_target_leaf(&relay.file_paths[0]);
         let chip_txt = if relay.file_paths.len() > 1 {
-            format!("{} +{}", clip(file_leaf, 24), relay.file_paths.len().saturating_sub(1))
+            format!(
+                "{} +{}",
+                elide_filename_middle_chars(file_leaf, 24),
+                relay.file_paths.len().saturating_sub(1)
+            )
         } else {
-            clip(file_leaf, 30)
+            elide_filename_middle_chars(file_leaf, 30)
         };
         let chip_fill = widgets::dual_wash(p, dark, p.blue);
         let chip_ink = p.ink_on(p.blue, chip_fill);
@@ -1837,8 +1927,10 @@ fn show_flow_expanded_diagram(
     let card_w = 348.0_f32;
     let card_h = EXPANDED_TRI_STAGE_CARD_H;
     let gap = 22.0_f32;
+    let edge_pad_x = 8.0_f32;
     let stride = card_w + gap;
-    let total_w = (total as f32) * card_w + (total.saturating_sub(1) as f32) * gap;
+    let total_w =
+        edge_pad_x * 2.0_f32 + (total as f32) * card_w + (total.saturating_sub(1) as f32) * gap;
 
     let display_index_of = |chrono_idx: usize| -> usize {
         if newest_first {
@@ -1878,7 +1970,7 @@ fn show_flow_expanded_diagram(
                     let canvas_rect =
                         Rect::from_min_size(ui.cursor().min, vec2(inner_w, inner_h));
                     design::paint_cached_dot_grid(
-                        &ui.painter().with_clip_rect(canvas_rect),
+                        &ui.painter().with_clip_rect(ui.clip_rect().intersect(canvas_rect)),
                         canvas_rect,
                         p,
                         22.0_f32,
@@ -1891,8 +1983,13 @@ fn show_flow_expanded_diagram(
 
                     let top_pad = ((inner_h - card_h - 14.0_f32) * 0.5_f32).clamp(3.0_f32, 8.0_f32);
                     let content_h = (top_pad + card_h + 4.0_f32).min(inner_h);
-
-                    egui::ScrollArea::horizontal()
+                    let nudge_id = egui::Id::new((
+                        "stage-flow-expanded-diagram-nudge",
+                        state.persona_filter.as_deref(),
+                        state.flow_kind_filter as u8,
+                        newest_first,
+                    ));
+                    let mut diag_scroll = egui::ScrollArea::horizontal()
                         .id_salt((
                             "stage-flow-expanded-diagram",
                             state.persona_filter.as_deref(),
@@ -1901,8 +1998,12 @@ fn show_flow_expanded_diagram(
                         ))
                         .max_height(inner_h)
                         .min_scrolled_height(inner_h)
-                        .auto_shrink([false, false])
-                        .show_viewport(ui, |ui, viewport| {
+                        .auto_shrink([false, false]);
+                    if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+                        diag_scroll = diag_scroll.horizontal_scroll_offset(off);
+                    }
+
+                    let scroll_out = diag_scroll.show_viewport(ui, |ui, viewport| {
                             let (content_rect, _) = ui.allocate_exact_size(
                                 vec2(total_w.max(1.0_f32), content_h),
                                 Sense::hover(),
@@ -1917,7 +2018,9 @@ fn show_flow_expanded_diagram(
                                     .and_then(|id| filtered.iter().position(|r| r.id == id))
                                     .map(display_index_of)
                                 {
-                                    let sel_x = content_rect.left() + (sel_disp as f32) * stride;
+                                    let sel_x = content_rect.left()
+                                        + edge_pad_x
+                                        + (sel_disp as f32) * stride;
                                     let sel_rect = Rect::from_min_size(
                                         pos2(sel_x, content_rect.top() + top_pad),
                                         vec2(card_w, card_h),
@@ -1928,21 +2031,25 @@ fn show_flow_expanded_diagram(
                                         Some(Align::Center)
                                     };
                                     ui.scroll_to_rect(
-                                        sel_rect.expand2(vec2(24.0_f32, 0.0_f32)),
+                                        sel_rect.expand2(vec2(edge_pad_x, 0.0_f32)),
                                         align,
                                     );
                                 }
                             }
 
-                            let vis_start =
-                                ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
-                                    .saturating_sub(1)
-                                    .min(total);
-                            let vis_end =
-                                (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
-                                    .saturating_add(2))
-                                .max(vis_start)
+                            let vis_start = (((viewport.min.x - edge_pad_x) / stride)
+                                .floor()
+                                .max(0.0_f32)
+                                as usize)
+                                .saturating_sub(1)
                                 .min(total);
+                            let vis_end = ((((viewport.max.x - edge_pad_x) / stride)
+                                .ceil()
+                                .max(0.0_f32)
+                                as usize)
+                                .saturating_add(2))
+                            .max(vis_start)
+                            .min(total);
 
                             for disp_idx in vis_start..vis_end {
                                 let chrono_idx = chrono_index_of(disp_idx);
@@ -1951,7 +2058,8 @@ fn show_flow_expanded_diagram(
                                 let is_selected = active_flow_id == Some(relay.id);
                                 let from_hue =
                                     actor_tone(view, &relay.from_actor, relay.from_is_operator, p);
-                                let card_x = content_rect.left() + (disp_idx as f32) * stride;
+                                let card_x =
+                                    content_rect.left() + edge_pad_x + (disp_idx as f32) * stride;
                                 let card_y = content_rect.top() + top_pad;
                                 let card_rect = Rect::from_min_size(
                                     pos2(card_x, card_y),
@@ -2020,6 +2128,23 @@ fn show_flow_expanded_diagram(
                                 }
                             }
                         });
+                    paint_hscroll_overflow_controls(
+                        ui,
+                        HScrollOverflowSpec {
+                            viewport: scroll_out.inner_rect,
+                            offset_x: scroll_out.state.offset.x,
+                            content_w: scroll_out.content_size.x,
+                            item_count: total,
+                            card_w,
+                            gap,
+                            edge_pad_x,
+                            nudge_id,
+                            tone: p.blue,
+                            bg: canvas_bg,
+                        },
+                        p,
+                        dark,
+                    );
                 });
             let _ = frame_r;
         },
@@ -2115,7 +2240,8 @@ fn paint_expanded_tri_stage_card(
                     p,
                     dark,
                 );
-                let painter = ui.painter().with_clip_rect(bridge_rect);
+                let bridge_clip = ui.clip_rect().intersect(bridge_rect);
+                let painter = ui.painter().with_clip_rect(bridge_clip);
                 let from_name = clip(
                     &actor_display_name(view, &relay.from_actor, relay.from_is_operator),
                     13,
@@ -2163,7 +2289,7 @@ fn paint_expanded_tri_stage_card(
                             vec2(22.0_f32, 22.0_f32),
                         );
                         paint_actor_avatar(ui, view, to_sigil, pid, false, p, dark);
-                        let painter = ui.painter().with_clip_rect(bridge_rect);
+                        let painter = ui.painter().with_clip_rect(bridge_clip);
                         painter.galley(
                             pos2(to_sigil.right() + 6.0_f32, cy - tn_g.size().y * 0.5_f32),
                             tn_g,
@@ -2200,7 +2326,7 @@ fn paint_expanded_tri_stage_card(
                 };
 
                 // Center painted vector signal bridge (straight arrow + badge OR curved amber self-loop arc)
-                let painter = ui.painter().with_clip_rect(bridge_rect);
+                let painter = ui.painter().with_clip_rect(bridge_clip);
                 if right_start > left_end + 14.0_f32 {
                     let (badge_txt, badge_tone) = relay_badge_spec(relay, p);
                     let max_badge_w = (right_start - left_end - 8.0_f32).max(24.0_f32);
@@ -2289,7 +2415,7 @@ fn paint_expanded_tri_stage_card(
             }
 
             // Stage 2: Center Recessed Payload Capsule
-            paint_flow_payload_well(ui, relay, inner_w, stage2_h, true, p, dark);
+            paint_flow_payload_well(ui, view, relay, inner_w, stage2_h, true, p, dark);
 
             // Stage 3 (17px): Footer metadata + active indicator
             egui::Sides::new()
@@ -2902,9 +3028,10 @@ fn paint_command_terminal_inspector(
             ui.set_width((avail_w - 22.0_f32).max(160.0_f32));
             ui.spacing_mut().item_spacing.y = 4.0_f32;
 
+            let display_cmd = strip_workspace_prefixes(full_cmd_line, view.root);
             ui.add(
                 egui::Label::new(
-                    design::mono_bold(format!("$ {full_cmd_line}"), 11.2_f32).color(p.text),
+                    design::mono_bold(format!("$ {display_cmd}"), 11.2_f32).color(p.text),
                 )
                 .wrap()
                 .selectable(true),
@@ -3074,6 +3201,7 @@ fn paint_command_terminal_inspector(
     let rem_h = ui.available_height().max(96.0_f32).min(avail_h);
     let side_by_side = cmd.next_turn.is_some() && avail_w >= 860.0_f32;
 
+    let actor_paused = actor_is_paused(view, &cmd.actor);
     if side_by_side {
         let gap_x = 10.0_f32;
         let term_w = ((avail_w - gap_x) * 0.65_f32).floor().max(320.0_f32);
@@ -3098,7 +3226,7 @@ fn paint_command_terminal_inspector(
                     dark,
                 );
                 if let Some(rx) = &cmd.next_turn {
-                    paint_next_turn_callout_card(ui, rx, rx_w, rem_h, p, dark);
+                    paint_next_turn_callout_card(ui, rx, actor_paused, rx_w, rem_h, p, dark);
                 }
             },
         );
@@ -3119,7 +3247,7 @@ fn paint_command_terminal_inspector(
             p,
             dark,
         );
-        paint_next_turn_callout_card(ui, rx, avail_w, rx_h, p, dark);
+        paint_next_turn_callout_card(ui, rx, actor_paused, avail_w, rx_h, p, dark);
     } else {
         paint_monospace_terminal_box(
             ui,
@@ -3399,6 +3527,7 @@ fn stream_message_markdown(ui: &mut Ui, text: &str, body_size: f32) {
 fn paint_next_turn_callout_card(
     ui: &mut Ui,
     rx: &NextTurnReaction,
+    actor_paused: bool,
     card_w: f32,
     card_h: f32,
     p: theme::Palette,
@@ -3449,20 +3578,17 @@ fn paint_next_turn_callout_card(
                                 );
                             },
                             |ui| {
-                                let st = rx.work_status.trim();
-                                let turn_meta = if st.is_empty() {
-                                    format!("Turn #{}", rx.turn_no)
-                                } else {
-                                    format!("Turn #{} · {}", rx.turn_no, humanize_work_status(st))
-                                };
-                                paint_micro_tag(
-                                    ui,
-                                    &turn_meta,
-                                    work_status_tone(st, p),
-                                    10.0_f32,
+                                let (turn_meta, tone) = match resolve_work_status_chip(
+                                    &rx.work_status,
+                                    actor_paused,
                                     p,
-                                    dark,
-                                );
+                                ) {
+                                    Some((lbl, tone)) => {
+                                        (format!("Turn #{} · {lbl}", rx.turn_no), tone)
+                                    }
+                                    None => (format!("Turn #{}", rx.turn_no), p.muted),
+                                };
+                                paint_micro_tag(ui, &turn_meta, tone, 10.0_f32, p, dark);
                             },
                         );
 
@@ -3690,16 +3816,12 @@ fn paint_exchange_response_inspector(
                                             .extra_letter_spacing(0.6_f32)
                                             .color(p.ink(p.blue)),
                                     );
-                                    let st = status.trim();
-                                    if !st.is_empty() {
-                                        paint_micro_tag(
-                                            ui,
-                                            humanize_work_status(st),
-                                            work_status_tone(st, p),
-                                            10.0_f32,
-                                            p,
-                                            dark,
-                                        );
+                                    if let Some((lbl, tone)) = resolve_work_status_chip(
+                                        status,
+                                        actor_is_paused(view, &relay.from_actor),
+                                        p,
+                                    ) {
+                                        paint_micro_tag(ui, lbl, tone, 10.0_f32, p, dark);
                                     }
                                 });
                                 if !reason.trim().is_empty() && reason.trim() != main_body {
@@ -3970,7 +4092,10 @@ fn paint_clickable_file_or_ref_chip(
         format!("{} ↗", clip(item, 32))
     } else {
         let (tag, _) = widgets::format_pill(item);
-        format!("{tag} · {} ↗", clip(short_target_leaf(item), 26))
+        format!(
+            "{tag} · {} ↗",
+            elide_filename_middle_chars(short_target_leaf(item), 26)
+        )
     };
 
     let resp = theater_pill_btn(ui, &label, has_direct_target, tone, p, dark);

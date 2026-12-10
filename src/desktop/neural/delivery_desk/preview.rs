@@ -2210,9 +2210,7 @@ impl Inline {
                         ShellAction::Toast(msg) => {
                             state.toast = Some((msg, now + 2.2_f64));
                         }
-                        ShellAction::OpenMember { .. }
-                        | ShellAction::OpenExternal
-                        | ShellAction::NavigateLink(_) => {}
+                        ShellAction::OpenMember { .. } => {}
                     }
                 }
             }

@@ -940,13 +940,17 @@ impl Document {
 
 #[derive(Default)]
 pub(in crate::desktop) struct Cancellation {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     process: Mutex<Option<Child>>,
 }
 
 impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     pub fn cancel(&self) {
@@ -1652,16 +1656,34 @@ pub(super) fn prepare(
                 "-protocol_whitelist",
                 "file,pipe",
                 "-show_entries",
-                "format=duration",
+                "stream=codec_type,codec_name,sample_rate,channels,bit_rate,width,height,duration:stream_disposition=attached_pic:format=duration,bit_rate",
                 "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                "json",
+                "-i",
             ]);
             command.push(input.as_os_str().into());
             let output = run("ffprobe", &command, folder, cancel)?;
-            let duration = output
-                .trim()
-                .parse::<f64>()
-                .ok()
+            let json_bytes = output
+                .find('{')
+                .map(|i| &output.as_bytes()[i..])
+                .unwrap_or_else(|| output.as_bytes());
+            let info = crate::desktop::renderers::plugins::parse_ffprobe_json(json_bytes)
+                .ok_or("Media stream metadata was unavailable.")?;
+            let source_size = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
+            crate::desktop::renderers::plugins::record_media_probe_info(
+                &source.name(),
+                source_size,
+                info.clone(),
+            );
+            if !info.has_video {
+                return Err(if info.has_audio {
+                    "Audio-only media container (no video stream).".into()
+                } else {
+                    "No video stream found in this media container.".into()
+                });
+            }
+            let duration = info
+                .duration_secs
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("Video duration was unavailable. No frame timeline was inferred.")?;
             let labels = (0..8)
@@ -1670,7 +1692,7 @@ pub(super) fn prepare(
             (
                 Pages::Video(input, duration),
                 labels,
-                format!("Video inspection: eight sampled timestamps across {duration:.2} seconds, rendered on demand. This is not playback and does not show every frame or play audio."),
+                format!("Video inspection: eight sampled timestamps across {duration:.2} seconds, rendered on demand. Sampled preview frames only; use ▶ Play for full media playback."),
             )
         }
         Kind::Font => {
@@ -1840,7 +1862,7 @@ pub(super) fn prepare(
         Kind::Audio => (
             Pages::Audio(input),
             vec!["Whole-file waveform".into()],
-            "Audio waveform rendered by FFmpeg. Amplitude is a visual summary; this view does not play audio, transcribe speech, or assess audio quality.".into(),
+            "Audio waveform rendered by FFmpeg. Amplitude is a visual summary and does not transcribe speech or assess audio quality.".into(),
         ),
     };
     Ok(Arc::new(Document {

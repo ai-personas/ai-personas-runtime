@@ -391,7 +391,7 @@ fn prepare_board(
         match s(m, "state") {
             "accepted" => {
                 accepted_personas += 1;
-                if s(&m["continuation"], "kind") == "stop" {
+                if matches!(s(&m["continuation"], "kind"), "stop" | "stopped") {
                     stopped_personas += 1;
                 } else if member_controls.contains_key(actor) {
                     paused_personas += 1;

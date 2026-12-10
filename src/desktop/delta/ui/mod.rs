@@ -623,10 +623,17 @@ pub fn paint_delta_inspector(
                                         measure_micro_pill_w(ui, &rev_badge, true) + 6.0_f32;
                                     let path_cap =
                                         (ui.available_width() - badge_reserve).max(40.0_f32);
+                                    let fitted_name = theme::elide_filename_to_width(
+                                        ui,
+                                        rev.short_name(),
+                                        path_cap,
+                                        |s| design::semibold(s, 12.0_f32).color(p.text),
+                                    );
                                     let lbl = paint_bounded_label(
                                         ui,
-                                        design::semibold(rev.short_name(), 12.0_f32).color(p.text),
-                                        path_cap,
+                                        design::semibold(fitted_name.as_ref(), 12.0_f32)
+                                            .color(p.text),
+                                        path_cap + 1.0_f32,
                                         row1_h,
                                     );
                                     let tip = match headline_tip {
@@ -726,17 +733,23 @@ pub fn paint_delta_inspector(
                                         measure_micro_pill_w(ui, &rev_badge, true) + 6.0_f32;
                                     let path_cap =
                                         (ui.available_width() - badge_reserve).max(40.0_f32);
+                                    let path_sz = if compact { 12.0_f32 } else { 12.8_f32 };
+                                    let fitted_path = theme::elide_filename_to_width(
+                                        ui,
+                                        path_text,
+                                        path_cap,
+                                        |s| design::semibold(s, path_sz).color(p.text),
+                                    );
+                                    let was_elided = fitted_path.as_ref() != path_text;
                                     let lbl = paint_bounded_label(
                                         ui,
-                                        design::semibold(
-                                            path_text,
-                                            if compact { 12.0_f32 } else { 12.8_f32 },
-                                        )
-                                        .color(p.text),
-                                        path_cap,
+                                        design::semibold(fitted_path.as_ref(), path_sz)
+                                            .color(p.text),
+                                        path_cap + 1.0_f32,
                                         header_h,
                                     );
                                     if compact
+                                        || was_elided
                                         || rev.current.path.len() > 36
                                         || headline_tip.is_some()
                                     {

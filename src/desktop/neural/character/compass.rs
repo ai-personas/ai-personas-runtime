@@ -1,6 +1,6 @@
 use super::super::radar::{
-    radar_dir, radar_label_align, radar_val_radius, vernier_dirs_36, RADAR_MIN_RATIO,
-    RADAR_ZERO_RATIO,
+    layout_radar_perimeter_labels, radar_axis_code, radar_dir, radar_val_radius, vernier_dirs_36,
+    RADAR_MIN_RATIO, RADAR_ZERO_RATIO,
 };
 use super::super::*;
 use super::GHOST_BRONZE;
@@ -79,12 +79,12 @@ pub(super) fn paint_hero_compass(
     let amber_ink = p.ink(p.amber);
 
     let (min_r, max_r, pad_h, min_well_h) = if compact {
-        (56.0_f32, 76.0_f32, 52.0_f32, 164.0_f32)
+        (52.0_f32, 72.0_f32, 58.0_f32, 166.0_f32)
     } else {
-        (68.0_f32, 84.0_f32, 58.0_f32, 196.0_f32)
+        (60.0_f32, 82.0_f32, 64.0_f32, 196.0_f32)
     };
     let well_w = ui.available_width().max(220.0_f32);
-    let width_radius = ((well_w * 0.5_f32) - 46.0_f32).clamp(min_r, max_r);
+    let width_radius = ((well_w * 0.5_f32) - 54.0_f32).clamp(min_r, max_r);
     let radius = match max_well_h {
         Some(budget_h) => {
             let height_radius = ((budget_h - pad_h) * 0.5_f32).clamp(min_r, max_r);
@@ -530,17 +530,13 @@ pub(super) fn paint_hero_compass(
         }
     }
 
-    // 9. Calibrated perimeter axis labels
-    let label_r = radius + 10.5_f32;
-    let safe_bounds = well_rect.shrink(5.0_f32);
+    // 9. Calibrated perimeter axis-code labels with 2D collision separation
+    let safe_bounds = well_rect.shrink2(egui::vec2(6.0_f32, 4.0_f32));
+    let mut prepared_labels = Vec::with_capacity(spokes.len());
+    let mut layout_items = Vec::with_capacity(spokes.len());
     for (i, sp) in spokes.iter().enumerate() {
         let is_hi = hovered_spoke == Some(i);
         let is_sel = selected_spoke == Some(i);
-        let raw_pos = center + egui::vec2(sp.cos_a * label_r, sp.sin_a * label_r);
-        let pos = egui::pos2(
-            raw_pos.x.clamp(safe_bounds.left(), safe_bounds.right()),
-            raw_pos.y.clamp(safe_bounds.top(), safe_bounds.bottom()),
-        );
         let label_col = if is_sel {
             accent_ink
         } else if is_hi {
@@ -550,25 +546,30 @@ pub(super) fn paint_hero_compass(
         } else {
             p.muted
         };
-        let align = radar_label_align(sp.cos_a, sp.sin_a);
         let font = FontId::monospace(if is_sel || is_hi { 10.5_f32 } else { 10.0_f32 });
         let galley = painter.layout_no_wrap(
-            widgets::short_axis_label(sp.id).to_owned(),
+            radar_axis_code(sp.id).to_owned(),
             font,
             label_col,
         );
-        let gsz = galley.size();
-        let text_min = align.anchor_size(pos, gsz).min;
-        let clamped_min = egui::pos2(
-            text_min.x.clamp(safe_bounds.left(), (safe_bounds.right() - gsz.x).max(safe_bounds.left())),
-            text_min.y.clamp(safe_bounds.top(), (safe_bounds.bottom() - gsz.y).max(safe_bounds.top())),
-        );
-        painter.galley(clamped_min, galley, label_col);
+        let pad = if sp.cos_a.abs() < 0.22_f32 {
+            10.0_f32
+        } else {
+            11.0_f32
+        };
+        layout_items.push((egui::vec2(sp.cos_a, sp.sin_a), pad, galley.size()));
+        prepared_labels.push((galley, label_col, is_sel));
+    }
+    let placed_rects = layout_radar_perimeter_labels(center, radius, safe_bounds, &layout_items);
+    for ((galley, label_col, is_sel), text_rect) in
+        prepared_labels.into_iter().zip(placed_rects)
+    {
+        painter.galley(text_rect.min, galley, label_col);
         if is_sel {
             painter.line_segment(
                 [
-                    egui::pos2(clamped_min.x, clamped_min.y + gsz.y + 1.0_f32),
-                    egui::pos2(clamped_min.x + gsz.x, clamped_min.y + gsz.y + 1.0_f32),
+                    egui::pos2(text_rect.left(), text_rect.bottom() + 1.0_f32),
+                    egui::pos2(text_rect.right(), text_rect.bottom() + 1.0_f32),
                 ],
                 Stroke::new(1.3_f32, accent_ink),
             );

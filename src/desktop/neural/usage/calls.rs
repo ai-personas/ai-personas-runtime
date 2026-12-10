@@ -67,21 +67,52 @@ fn estimate_receipt_row_height(
     h
 }
 
-fn call_state_tone(state: &str, muted: Color32) -> Color32 {
+fn call_state_badge(call: &Value, p: theme::Palette) -> (String, Color32) {
+    let state = s(call, "state");
+    let is_abandoned =
+        call["is_abandoned"].as_bool().unwrap_or(false) || state == "abandoned_preparation";
+    let abandoned_tone = p.amber.lerp_to_gamma(p.muted, 0.25);
     match state {
-        "completed" | "accepted" | "recorded" | "probe_complete" | "probe_completed" => {
-            theme::GREEN
+        "abandoned_preparation" => ("ABANDONED".to_owned(), abandoned_tone),
+        "completed" | "accepted" | "recorded" => ("Accepted".to_owned(), theme::GREEN),
+        "probe_complete" | "probe_completed" => ("Appraisal".to_owned(), theme::GREEN),
+        "provider_failed" | "failed" | "error" | "probe_failed" => {
+            let http = call["http_status"].as_u64();
+            let is_dc = call["is_colab_disconnect"].as_bool().unwrap_or(false) || http == Some(502);
+            if is_dc {
+                ("502 disconnect".to_owned(), p.amber)
+            } else if http == Some(429) {
+                ("429 rate limit".to_owned(), theme::CORAL)
+            } else {
+                ("Provider failed".to_owned(), theme::CORAL)
+            }
         }
-        "provider_failed" | "probe_invalid" | "failed" | "rejected" | "error" | "probe_failed" => {
-            theme::CORAL
-        }
+        "rejected" | "probe_invalid" => ("Rejected".to_owned(), p.amber),
+        "probe_canceled" | "canceled_response" => ("Canceled".to_owned(), p.muted),
+        "interrupted" => ("Interrupted".to_owned(), p.amber),
+        "unverified_response" | "uncertain" => ("Unverified".to_owned(), p.amber),
+        _ if is_abandoned => ("ABANDONED".to_owned(), abandoned_tone),
         "probe_dispatched" | "probe_prepared" | "running" | "dispatched" | "pending"
-        | "prepared" | "responded" => theme::ACCENT,
-        _ => muted,
+        | "prepared" | "responded" => ("LIVE".to_owned(), theme::ACCENT),
+        _ => (title(state), p.muted),
     }
 }
 
-fn paint_call_row_tooltip(ui: &mut Ui, id: &str, usage: &Value, chartable: bool) {
+fn table_cell(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    layout: egui::Layout,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let (_, cell_rect) = ui.allocate_space(egui::vec2(width, height));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect).layout(layout));
+    child.set_clip_rect(ui.clip_rect().intersect(cell_rect));
+    add_contents(&mut child);
+}
+
+fn paint_call_row_tooltip(ui: &mut Ui, id: &str, call: &Value, chartable: bool) {
+    let usage = &call["usage"];
     if chartable {
         let reasoning = reasoning_note(&usage["reasoning_tokens"])
             .map(|n| format!(" ({n})"))
@@ -92,25 +123,56 @@ fn paint_call_row_tooltip(ui: &mut Ui, id: &str, usage: &Value, chartable: bool)
             value(&usage["cached_input_tokens"]),
             counted_value(&usage["output_tokens"], "output token", "output tokens"),
         ));
+    } else if s(call, "state") == "abandoned_preparation"
+        || call["is_abandoned"].as_bool().unwrap_or(false)
+    {
+        ui.label(format!(
+            "{id}\nAbandoned before provider completion (no token usage)\nClick to inspect details"
+        ));
+    } else if call["is_colab_disconnect"].as_bool().unwrap_or(false)
+        || call["http_status"].as_u64() == Some(502)
+    {
+        ui.label(format!(
+            "{id}\nHTTP 502 · Colab runtime disconnect (not a 429 rate limit)\nClick to inspect details"
+        ));
     } else {
-        ui.label(format!("{id}\nToken breakdown unreported\nClick to inspect details"));
+        ui.label(format!(
+            "{id}\nToken breakdown unreported\nClick to inspect details"
+        ));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CallListData<'a> {
+    pub(super) calls: &'a [Value],
+    pub(super) report_ptr: usize,
+    pub(super) stats: &'a ActivityStats,
+    pub(super) verifying: bool,
+    pub(super) personas: &'a PersonaIndex,
+    pub(super) sigils: &'a BTreeMap<String, design::PersonaSigilSpec>,
+    pub(super) gaps_only: bool,
+}
+
+pub(super) struct CallListState<'a> {
+    pub(super) selected_call: &'a mut Option<String>,
+    pub(super) call_filter: &'a mut String,
+    pub(super) filter_cache: &'a mut CallFilterCache,
+}
+
 pub(super) fn call_list(
     ui: &mut Ui,
-    calls: &[Value],
-    report_ptr: usize,
-    stats: &ActivityStats,
-    verifying: bool,
-    personas: &PersonaIndex,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    selected_call: &mut Option<String>,
-    gaps_only: bool,
-    call_filter: &mut String,
-    filter_cache: &mut CallFilterCache,
+    data: &CallListData<'_>,
+    state: &mut CallListState<'_>,
 ) -> Option<String> {
+    let calls = data.calls;
+    let report_ptr = data.report_ptr;
+    let stats = data.stats;
+    let verifying = data.verifying;
+    let personas = data.personas;
+    let sigils = data.sigils;
+    let gaps_only = data.gaps_only;
+    let selected_call = &mut *state.selected_call;
+    let call_filter = &mut *state.call_filter;
+    let filter_cache = &mut *state.filter_cache;
     let mut open = None;
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
@@ -250,17 +312,17 @@ pub(super) fn call_list(
 
             let total_matching = filter_cache.indices.len();
             let inner_w = ui.available_width();
-            let wide_table = inner_w >= 620.0_f32;
+            let wide_table = inner_w >= 640.0_f32;
             let col_gap = 8.0_f32;
             let num_w = if stats.call_count >= 1_000 {
                 48.0_f32
             } else {
                 38.0_f32
             };
-            let persona_w = (inner_w * 0.22_f32).clamp(116.0_f32, 172.0_f32);
-            let total_w = 72.0_f32;
-            let status_w = 124.0_f32;
-            let actions_w = 114.0_f32;
+            let persona_w = (inner_w * 0.21_f32).clamp(112.0_f32, 168.0_f32);
+            let total_w = 68.0_f32;
+            let status_w = 130.0_f32;
+            let actions_w = 116.0_f32;
             let bar_w = (inner_w
                 - num_w
                 - persona_w
@@ -269,7 +331,7 @@ pub(super) fn call_list(
                 - actions_w
                 - col_gap * 5.0_f32
                 - 8.0_f32)
-                .max(80.0_f32);
+                .max(76.0_f32);
 
             if wide_table && total_matching > 0 {
                 egui::Frame::NONE
@@ -277,43 +339,55 @@ pub(super) fn call_list(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = col_gap;
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(num_w, 16.0_f32),
+                            table_cell(
+                                ui,
+                                num_w,
+                                16.0_f32,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(design::caption("#", p.muted));
                                 },
                             );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(persona_w, 16.0_f32),
+                            table_cell(
+                                ui,
+                                persona_w,
+                                16.0_f32,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(design::caption("Persona", p.muted));
                                 },
                             );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(bar_w, 16.0_f32),
+                            table_cell(
+                                ui,
+                                bar_w,
+                                16.0_f32,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(design::caption("Token mix", p.muted));
                                 },
                             );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(total_w, 16.0_f32),
+                            table_cell(
+                                ui,
+                                total_w,
+                                16.0_f32,
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(design::caption("Total", p.muted));
                                 },
                             );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(status_w, 16.0_f32),
+                            table_cell(
+                                ui,
+                                status_w,
+                                16.0_f32,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(design::caption("Status", p.muted));
                                 },
                             );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(actions_w, 16.0_f32),
+                            table_cell(
+                                ui,
+                                actions_w,
+                                16.0_f32,
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(design::caption("Records", p.muted));
@@ -410,9 +484,7 @@ pub(super) fn call_list(
                             let actor = s(call, "actor");
                             let actor_name = persona_name(personas, actor);
                             let call_num = base_offset + i + 1;
-                            let state_raw = s(call, "state");
-                            let state_label = title(state_raw);
-                            let state_tone = call_state_tone(state_raw, p.muted);
+                            let (state_label, state_tone) = call_state_badge(call, p);
                             let total_str = call["usage"]["total_tokens"]
                                 .as_u64()
                                 .map(number)
@@ -446,8 +518,10 @@ pub(super) fn call_list(
                                                 let click_group = ui
                                                     .horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = col_gap;
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(num_w, row_h),
+                                                        table_cell(
+                                                            ui,
+                                                            num_w,
+                                                            row_h,
                                                             egui::Layout::left_to_right(
                                                                 egui::Align::Center,
                                                             ),
@@ -475,8 +549,10 @@ pub(super) fn call_list(
                                                                 );
                                                             },
                                                         );
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(persona_w, row_h),
+                                                        table_cell(
+                                                            ui,
+                                                            persona_w,
+                                                            row_h,
                                                             egui::Layout::left_to_right(
                                                                 egui::Align::Center,
                                                             ),
@@ -513,8 +589,10 @@ pub(super) fn call_list(
                                                                 );
                                                             },
                                                         );
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(bar_w, row_h),
+                                                        table_cell(
+                                                            ui,
+                                                            bar_w,
+                                                            row_h,
                                                             egui::Layout::left_to_right(
                                                                 egui::Align::Center,
                                                             ),
@@ -524,8 +602,10 @@ pub(super) fn call_list(
                                                                 );
                                                             },
                                                         );
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(total_w, row_h),
+                                                        table_cell(
+                                                            ui,
+                                                            total_w,
+                                                            row_h,
                                                             egui::Layout::right_to_left(
                                                                 egui::Align::Center,
                                                             ),
@@ -541,8 +621,10 @@ pub(super) fn call_list(
                                                                 );
                                                             },
                                                         );
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(status_w, row_h),
+                                                        table_cell(
+                                                            ui,
+                                                            status_w,
+                                                            row_h,
                                                             egui::Layout::left_to_right(
                                                                 egui::Align::Center,
                                                             ),
@@ -571,7 +653,7 @@ pub(super) fn call_list(
                                                         paint_call_row_tooltip(
                                                             ui,
                                                             id,
-                                                            &call["usage"],
+                                                            call,
                                                             bar_mix.chartable,
                                                         );
                                                     });
@@ -581,8 +663,10 @@ pub(super) fn call_list(
                                                     toggled = true;
                                                 }
 
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(actions_w, row_h),
+                                                table_cell(
+                                                    ui,
+                                                    actions_w,
+                                                    row_h,
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
                                                     ),
@@ -694,7 +778,7 @@ pub(super) fn call_list(
                                                     paint_call_row_tooltip(
                                                         ui,
                                                         id,
-                                                        &call["usage"],
+                                                        call,
                                                         bar_mix.chartable,
                                                     );
                                                 });
@@ -752,7 +836,7 @@ pub(super) fn call_list(
                                                                     max,
                                                                     narrow_bar_w,
                                                                     id,
-                                                                    &call["usage"],
+                                                                    call,
                                                                 ) {
                                                                     toggled = true;
                                                                 }
@@ -1081,7 +1165,7 @@ fn token_bar(
     max: u64,
     width: f32,
     id: &str,
-    usage: &Value,
+    call: &Value,
 ) -> bool {
     let resp = paint_token_bar_aligned(ui, mix, max, width);
     ui.interact(
@@ -1090,6 +1174,6 @@ fn token_bar(
         egui::Sense::click(),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .on_hover_ui(|ui| paint_call_row_tooltip(ui, id, usage, mix.chartable))
+    .on_hover_ui(|ui| paint_call_row_tooltip(ui, id, call, mix.chartable))
     .clicked()
 }

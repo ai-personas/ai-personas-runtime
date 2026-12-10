@@ -419,7 +419,10 @@ fn paint_persona_card(
                             {
                                 let char_budget =
                                     ((content_w / 7.2_f32).floor() as usize).clamp(24, 96);
-                                let line = format!("Rejected: {}", clip(reason, char_budget));
+                                let cleaned = stream::sanitize_single_line_preview(
+                                    &stream::strip_workspace_prefixes(reason, view.root),
+                                );
+                                let line = format!("Rejected: {}", clip(&cleaned, char_budget));
                                 let rej_col = p.ink_on(CORAL_ISSUE, fill);
                                 ui.add(
                                     egui::Label::new(
@@ -434,9 +437,12 @@ fn paint_persona_card(
                                 } else {
                                     person.last_line.as_deref().unwrap_or("Quiet on the Stage")
                                 };
+                                let doing_clean = stream::sanitize_single_line_preview(
+                                    &stream::strip_workspace_prefixes(doing_src, view.root),
+                                );
                                 let char_budget =
                                     (((content_w / 7.4_f32).floor() as usize).clamp(24, 68)) * 2;
-                                let doing_text = clip(doing_src, char_budget);
+                                let doing_text = clip(&doing_clean, char_budget);
                                 let doing_col = match person.state {
                                     NowState::Thinking | NowState::Acting | NowState::Ready => p.text,
                                     NowState::Waiting | NowState::Invited | NowState::Paused => {
@@ -552,6 +558,7 @@ fn paint_persona_card(
                                 let badge_rect = paint_command_result_badge(
                                     ui,
                                     cmd,
+                                    view.root,
                                     content_w,
                                     time,
                                     animating,
@@ -1171,6 +1178,7 @@ pub(super) fn format_handoff_tooltip(view: &View, h: &HottestHandoff) -> String 
 fn paint_command_result_badge(
     ui: &mut Ui,
     cmd: &CommandRunSummary,
+    root: &std::path::Path,
     content_w: f32,
     time: f64,
     animating: bool,
@@ -1209,7 +1217,7 @@ fn paint_command_result_badge(
         widgets::dual_border(p, dark, tone)
     };
 
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     painter.rect_filled(rect, CornerRadius::same(6), fill);
     painter.rect_stroke(
         rect,
@@ -1341,7 +1349,11 @@ fn paint_command_result_badge(
                 .map(|s| clip_mono(s, 64))
                 .or_else(|| meaningful_cmd_line(&cmd.stderr_preview))
                 .or_else(|| meaningful_cmd_line(&cmd.stdout_preview))
-        };
+        }
+        .map(|raw| {
+            stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(&raw, root))
+        })
+        .filter(|s| !s.is_empty());
         match tail {
             Some(t) => {
                 let avail = max_chars.saturating_sub(7);
@@ -1402,7 +1414,8 @@ fn paint_persona_change_strip(
         p.hairline
     };
 
-    let painter = ui.painter().with_clip_rect(rect);
+    let strip_clip = ui.clip_rect().intersect(rect);
+    let painter = ui.painter().with_clip_rect(strip_clip);
     painter.rect_filled(rect, CornerRadius::same(6), fill);
     painter.rect_stroke(
         rect,
@@ -1437,7 +1450,7 @@ fn paint_persona_change_strip(
         let tsz = tag_g.size();
         let pill_w = (tsz.x + 8.0_f32).clamp(22.0_f32, 42.0_f32);
         let pill_rect = Rect::from_min_size(pos2(left_x, cy - 8.0_f32), vec2(pill_w, 16.0_f32));
-        let clip_p = ui.painter().with_clip_rect(rect);
+        let clip_p = ui.painter().with_clip_rect(strip_clip);
         clip_p.rect_filled(pill_rect, CornerRadius::same(4), pill_fill);
         clip_p.rect_stroke(
             pill_rect,
@@ -1456,7 +1469,7 @@ fn paint_persona_change_strip(
         left_x = pill_rect.right() + 6.0_f32;
     }
 
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(strip_clip);
     let mut right_x = rect.right() - 6.0_f32;
 
     if hovered {
@@ -1526,7 +1539,13 @@ fn paint_persona_change_strip(
         } else {
             name_avail
         };
-        let name_g = WidgetText::from(design::medium(rev.short_name(), 10.8_f32).color(p.text))
+        let fitted_name = theme::elide_filename_to_width(
+            ui,
+            rev.short_name(),
+            name_max_w,
+            |s| design::medium(s, 10.8_f32).color(p.text),
+        );
+        let name_g = WidgetText::from(design::medium(fitted_name.as_ref(), 10.8_f32).color(p.text))
             .into_galley(ui, Some(TextWrapMode::Truncate), name_max_w, TextStyle::Small);
         let nsz = name_g.size();
         painter.galley(pos2(left_x, cy - nsz.y * 0.5_f32), name_g, p.text);
@@ -1561,7 +1580,7 @@ fn paint_docked_handoff_callout(
         p.hairline
     };
 
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     painter.rect_filled(rect, CornerRadius::same(6), fill);
     painter.rect_stroke(
         rect,

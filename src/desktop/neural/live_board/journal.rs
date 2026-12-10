@@ -565,8 +565,14 @@ impl App {
     }
 
     pub(super) fn decision_journal(&mut self, ui: &mut Ui) {
+        let scroll_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let scroll_h = scroll_rect.height().max(80.0_f32);
+        ui.scope(|ui| {
+        ui.visuals_mut().clip_rect_margin = 0.0_f32;
+        ui.set_clip_rect(scroll_rect);
         egui::ScrollArea::vertical()
             .id_salt(("decision-journal", &self.work))
+            .max_height(scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let p = theme::palette(ui);
@@ -1366,5 +1372,6 @@ impl App {
                     None => {}
                 }
             });
+        });
     }
 }

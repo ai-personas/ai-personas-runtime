@@ -835,9 +835,14 @@ impl App {
                             top_bar_divider(ui, p);
                             let api_compact =
                                 viewport_w < 1480.0_f32 || ui.available_width() < 260.0_f32;
+                            let route_is_colab = model_for_tips
+                                .and_then(|m| m.workspace_route_label.as_deref())
+                                .is_some_and(is_colab_route);
                             if paint_stage_tracker_pill(
                                 ui,
-                                tracker_summary,
+                                &self.llm_tracker,
+                                &self.root,
+                                route_is_colab,
                                 api_compact,
                                 p,
                                 dark,
@@ -1827,7 +1832,15 @@ impl App {
                         self.stage.delta_view.collapse();
                     } else {
                         if self.stage.delta_view.selected_rev_id.is_none() {
-                            if let Some(latest) = self.delta_ledger.revisions.last() {
+                            let latest = match self.stage.scope_work.as_deref() {
+                                Some(wid) => self
+                                    .delta_ledger
+                                    .latest_for_work(wid, 1)
+                                    .into_iter()
+                                    .next(),
+                                None => self.delta_ledger.revisions.last(),
+                            };
+                            if let Some(latest) = latest {
                                 self.stage.delta_view.selected_rev_id = Some(latest.id);
                             }
                         }
@@ -2601,26 +2614,146 @@ fn format_colab_cu_burned(cu: f64) -> String {
     }
 }
 
+struct StageColabUsage {
+    is_colab: bool,
+    estimated_cu_burned: Option<f64>,
+    observed_cu_delta: Option<f64>,
+    used_cu: Option<f64>,
+    remaining_cu: Option<f64>,
+    live_rate_hourly: Option<f64>,
+    accelerator_label: Option<String>,
+    colab_tok_s: Option<f64>,
+}
+
+fn resolve_stage_colab_usage(
+    tracker: &crate::desktop::llm_tracker::TrackerController,
+    root: &std::path::Path,
+    route_is_colab: bool,
+    colab_hint: Option<&crate::desktop::llm_tracker::store::TopBarColabHint>,
+) -> StageColabUsage {
+    let ws_match = tracker
+        .workspaces
+        .iter()
+        .find(|w| w.dir.as_path() == root)
+        .or_else(|| {
+            let canon = std::fs::canonicalize(root).ok()?;
+            tracker.workspaces.iter().find(|w| w.dir == canon)
+        });
+
+    let ws_is_colab = ws_match.is_some_and(|w| w.is_colab_cli_configured);
+    let mut earliest_bal: Option<(u64, f64)> = None;
+    let mut latest_bal: Option<(u64, f64)> = None;
+    if let Some(ws) = ws_match {
+        for call in &ws.calls {
+            let Some(bal) = call
+                .colab_runtime
+                .as_ref()
+                .and_then(|rt| rt.cu_balance_snapshot)
+                .filter(|b| b.is_finite() && *b >= 0.0_f64)
+            else {
+                continue;
+            };
+            let ts = call.updated_unix.max(call.created_unix);
+            if earliest_bal.is_none_or(|(t0, _)| ts < t0) {
+                earliest_bal = Some((ts, bal));
+            }
+            if latest_bal.is_none_or(|(t1, _)| ts >= t1) {
+                latest_bal = Some((ts, bal));
+            }
+        }
+    }
+    let receipt_delta = match (earliest_bal, latest_bal) {
+        (Some((t0, first)), Some((t1, last))) if t1 > t0 && first >= last => Some(first - last),
+        _ => None,
+    };
+    let receipt_last_bal = latest_bal.map(|(_, b)| b);
+
+    let rollup_colab = tracker
+        .rollup
+        .as_deref()
+        .filter(|r| match &r.scope {
+            crate::desktop::llm_tracker::store::TrackerScope::Workspace(dir) => {
+                dir.as_path() == root || ws_match.is_some_and(|w| &w.dir == dir)
+            }
+            crate::desktop::llm_tracker::store::TrackerScope::Task { workspace, .. } => {
+                workspace.as_path() == root || ws_match.is_some_and(|w| &w.dir == workspace)
+            }
+            crate::desktop::llm_tracker::store::TrackerScope::Global => false,
+        })
+        .map(|r| &r.colab_summary);
+
+    let estimated_cu_burned = colab_hint
+        .map(|h| h.estimated_cu_burned)
+        .filter(|cu| cu.is_finite() && *cu > 0.005_f64)
+        .or_else(|| {
+            rollup_colab
+                .map(|c| c.estimated_cu_burned)
+                .filter(|cu| cu.is_finite() && *cu > 0.005_f64)
+        });
+    let observed_cu_delta = rollup_colab
+        .and_then(|c| c.observed_cu_delta)
+        .or(receipt_delta)
+        .filter(|d| d.is_finite() && *d > 0.005_f64);
+    let used_cu = match (estimated_cu_burned, observed_cu_delta) {
+        (Some(est), Some(obs)) => Some(est.max(obs)),
+        (Some(est), None) => Some(est),
+        (None, Some(obs)) => Some(obs),
+        (None, None) => None,
+    };
+
+    let live_connected = tracker.colab_live.as_ref().filter(|s| s.connected);
+    let remaining_cu = colab_hint
+        .and_then(|h| h.live_balance_cu)
+        .or_else(|| rollup_colab.and_then(|c| c.live_balance_cu))
+        .or_else(|| rollup_colab.and_then(|c| c.cu_balance_last))
+        .or(receipt_last_bal)
+        .or_else(|| live_connected.and_then(|s| s.balance_compute_units))
+        .filter(|b| b.is_finite());
+
+    let live_rate_hourly = colab_hint
+        .and_then(|h| h.live_consumption_rate_hourly)
+        .or_else(|| rollup_colab.and_then(|c| c.live_consumption_rate_hourly))
+        .or_else(|| live_connected.and_then(|s| s.consumption_rate_hourly))
+        .filter(|r| r.is_finite() && *r > 0.0_f64);
+
+    let is_colab = colab_hint.is_some_and(|h| h.colab_only || h.colab_configured_empty)
+        || route_is_colab
+        || ws_is_colab;
+
+    StageColabUsage {
+        is_colab,
+        estimated_cu_burned,
+        observed_cu_delta,
+        used_cu,
+        remaining_cu,
+        live_rate_hourly,
+        accelerator_label: colab_hint.and_then(|h| h.accelerator_label.clone()),
+        colab_tok_s: colab_hint.and_then(|h| h.colab_tok_s),
+    }
+}
+
 /// Topbar LLM/Colab pill for Stage: when running on Google Colab without a quota alert,
-/// clearly separates this workspace's estimated CU spend from the remaining account balance
-/// (`Colab · 2.67M · ~3.1 CU · 2455.5 left` / `Colab · 2455.5 CU left`), never rendering a
-/// bare remaining balance right next to consumed tokens.
+/// clearly separates this workspace's estimated/observed CU spend from the remaining account
+/// balance (`Colab · 2.67M · ~3.1 CU · 2455.5 left` / `Colab · 2455.5 CU left`), never
+/// rendering a bare remaining balance like `"2455.5 CU"` right next to consumed tokens.
 fn paint_stage_tracker_pill(
     ui: &mut Ui,
-    summary: &crate::desktop::llm_tracker::TopBarSummary,
+    tracker: &crate::desktop::llm_tracker::TrackerController,
+    root: &std::path::Path,
+    route_is_colab: bool,
     compact: bool,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
+    let summary = &tracker.workspace_summary;
     let has_alert = summary.active_quota_alert.is_some();
     let colab_hint = crate::desktop::llm_tracker::store::topbar_colab_hint(
         false,
         summary.calls,
         summary.total_tokens,
     );
-    let is_colab_only = colab_hint.as_ref().is_some_and(|h| h.colab_only);
-    let is_colab_empty = colab_hint.as_ref().is_some_and(|h| h.colab_configured_empty);
-    if has_alert || (!is_colab_only && !is_colab_empty) {
+    let colab = resolve_stage_colab_usage(tracker, root, route_is_colab, colab_hint.as_ref());
+    if has_alert || !colab.is_colab {
         return crate::desktop::llm_tracker::ui::paint_topbar_pill(
             ui,
             summary,
@@ -2632,20 +2765,15 @@ fn paint_stage_tracker_pill(
     }
 
     crate::desktop::llm_tracker::register_repaint_ctx(ui.ctx());
-    let burned = colab_hint
-        .as_ref()
-        .map(|h| h.estimated_cu_burned)
-        .filter(|cu| cu.is_finite() && *cu > 0.005_f64)
-        .map(format_colab_cu_burned);
-    let live_bal = colab_hint
-        .as_ref()
-        .and_then(|h| h.live_balance_cu)
-        .filter(|b| b.is_finite());
+    let burned = colab.used_cu.map(format_colab_cu_burned);
+    let live_bal = colab.remaining_cu;
 
     let text = if !summary.has_data {
-        match live_bal {
-            Some(bal) => format!("Colab · {bal:.1} CU left"),
-            None => "Colab · 0 tok".to_owned(),
+        match (burned.as_deref(), live_bal) {
+            (Some(b), Some(bal)) => format!("Colab · ~{b} CU · {bal:.1} left"),
+            (None, Some(bal)) => format!("Colab · {bal:.1} CU left"),
+            (Some(b), None) => format!("Colab · ~{b} CU"),
+            (None, None) => "Colab · 0 tok".to_owned(),
         }
     } else {
         let tok = crate::desktop::llm_tracker::ui::compact_tokens(summary.total_tokens);
@@ -2738,28 +2866,23 @@ fn paint_stage_tracker_pill(
                 crate::desktop::llm_tracker::ui::fmt_usd(summary.actual_usd),
                 crate::desktop::llm_tracker::ui::fmt_usd(summary.market_equiv_usd),
             );
-            if let Some(h) = &colab_hint {
-                if let Some(accel) = &h.accelerator_label {
-                    tip.push_str(&format!("\nColab runtime: {accel}"));
-                }
-                if h.estimated_cu_burned.is_finite() && h.estimated_cu_burned > 0.001_f64 {
-                    tip.push_str(&format!(
-                        "\nEstimated workspace spend: ~{:.2} CU",
-                        h.estimated_cu_burned
-                    ));
-                }
-                if let Some(bal) = live_bal {
-                    tip.push_str(&format!("\nRemaining Colab CU balance: {bal:.1} CU left"));
-                }
-                if let Some(rate) = h
-                    .live_consumption_rate_hourly
-                    .filter(|r| r.is_finite() && *r > 0.0_f64)
-                {
-                    tip.push_str(&format!("\nLive Colab burn rate: {rate:.2} CU/hr"));
-                }
-                if let Some(tps) = h.colab_tok_s {
-                    tip.push_str(&format!("\nColab throughput: {tps:.1} tok/s"));
-                }
+            if let Some(accel) = &colab.accelerator_label {
+                tip.push_str(&format!("\nColab runtime: {accel}"));
+            }
+            if let Some(est) = colab.estimated_cu_burned {
+                tip.push_str(&format!("\nEstimated inference spend: ~{est:.2} CU"));
+            }
+            if let Some(obs) = colab.observed_cu_delta {
+                tip.push_str(&format!("\nObserved receipt CU delta: {obs:.2} CU"));
+            }
+            if let Some(bal) = live_bal {
+                tip.push_str(&format!("\nRemaining Colab CU balance: {bal:.1} CU left"));
+            }
+            if let Some(rate) = colab.live_rate_hourly {
+                tip.push_str(&format!("\nLive Colab burn rate: {rate:.2} CU/hr"));
+            }
+            if let Some(tps) = colab.colab_tok_s {
+                tip.push_str(&format!("\nColab throughput: {tps:.1} tok/s"));
             }
             if let Some(pct) = summary.cache_hit_pct {
                 tip.push_str(&format!("\nPrompt cache hit: {pct:.1}%"));

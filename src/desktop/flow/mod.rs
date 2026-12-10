@@ -118,9 +118,7 @@ impl CommandRunSummary {
 /// Grounded summary of an accepted `DecisionV4` turn (`invocations WHERE state='accepted'`).
 #[derive(Clone, Debug)]
 pub struct TurnResponseSummary {
-    pub id: u64,
     pub invocation_id: String,
-    pub work_id: String,
     pub actor: String,
     pub created: i64,
     pub updated: i64,
@@ -134,7 +132,6 @@ pub struct TurnResponseSummary {
     pub stance_effect: Option<String>,
     pub working_note: Option<String>,
     pub op_tools: Vec<String>,
-    pub outbound_peers: Vec<(String, String)>,
 }
 
 impl TurnResponseSummary {
@@ -153,7 +150,6 @@ pub struct FlowRelay {
     pub seq: Option<i64>,
     pub created: i64,
     pub work_id: String,
-    pub invocation_id: Option<String>,
     pub from_actor: String,
     pub from_is_operator: bool,
     pub to: RelayTarget,
@@ -218,7 +214,6 @@ pub struct HottestHandoff {
 /// (index 0 matches `last_response` / `last_command`).
 #[derive(Clone, Debug, Default)]
 pub struct PersonaFlowSummary {
-    pub actor: String,
     pub last_response: Option<Arc<TurnResponseSummary>>,
     pub recent_responses: Vec<Arc<TurnResponseSummary>>,
     pub last_command: Option<Arc<CommandRunSummary>>,
@@ -260,9 +255,6 @@ pub struct PairFlowEdge {
 #[derive(Clone, Debug, Default)]
 pub struct FlowLedger {
     pub generation: u64,
-    pub max_version_rowid: i64,
-    pub max_event_seq: i64,
-    pub max_accepted_updated: i64,
     pub has_older: bool,
     pub relays: Arc<Vec<FlowRelay>>,
     pub by_persona: BTreeMap<String, PersonaFlowSummary>,
@@ -275,8 +267,6 @@ pub struct FlowLedger {
     pub hottest_peer_handoff_by_work: BTreeMap<String, HottestHandoff>,
     pub total_commands: usize,
     pub total_passing: usize,
-    pub total_responses: usize,
-    pub(crate) relay_index_by_id: Arc<HashMap<u64, usize>>,
     pub(crate) relay_index_by_seq: Arc<HashMap<i64, usize>>,
 }
 

@@ -251,7 +251,8 @@ pub(super) fn show(
             let actor = s(m, "actor");
             let label = member_label(&member_labels, actor);
             let hue = persona_color(actor);
-            let is_stopped = m["state"] == "accepted" && s(&m["continuation"], "kind") == "stop";
+            let is_stopped = m["state"] == "accepted"
+                && matches!(s(&m["continuation"], "kind"), "stop" | "stopped");
             let hold = (m["state"] == "accepted" && !is_stopped)
                 .then(|| member_controls.get(actor))
                 .flatten();
@@ -447,7 +448,7 @@ pub(super) fn show(
                 });
             });
             let active_hold = (member["state"] == "accepted"
-                && s(&member["continuation"], "kind") != "stop")
+                && !matches!(s(&member["continuation"], "kind"), "stop" | "stopped"))
                 .then(|| member_controls.get(&p.actor))
                 .flatten();
             ui.horizontal_wrapped(|ui| {

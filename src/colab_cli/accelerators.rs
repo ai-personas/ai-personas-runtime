@@ -117,6 +117,79 @@ impl ColabAccelerator {
         )
     }
 
+    /// Ordered fallback `(accelerator, high_mem)` tiers when the requested
+    /// accelerator times out on Google Colab's assign endpoint or lacks capacity.
+    /// Steps sideways or down in compute-unit cost so fallback never unexpectedly
+    /// escalates billing to a much pricier tier.
+    pub fn fallback_candidates(self, high_mem: bool) -> Vec<(Self, bool)> {
+        let hm = high_mem && self.supports_high_mem();
+        match (self, hm) {
+            (Self::TpuV6e1, _) => vec![
+                (Self::L4, false),
+                (Self::TpuV5e1, false),
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+                (Self::Cpu, false),
+            ],
+            (Self::TpuV5e1, _) => vec![
+                (Self::T4, false),
+                (Self::L4, false),
+                (Self::Cpu, true),
+                (Self::Cpu, false),
+            ],
+            (Self::H100, _) => vec![
+                (Self::A100, true),
+                (Self::A100, false),
+                (Self::G4, false),
+                (Self::L4, false),
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+            ],
+            (Self::G4, _) => vec![
+                (Self::A100, true),
+                (Self::A100, false),
+                (Self::L4, false),
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+            ],
+            (Self::A100, true) => vec![
+                (Self::A100, false),
+                (Self::L4, false),
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+            ],
+            (Self::A100, false) => vec![
+                (Self::L4, false),
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+            ],
+            (Self::L4, _) => vec![
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+                (Self::Cpu, false),
+            ],
+            (Self::T4, true) => vec![
+                (Self::T4, false),
+                (Self::L4, false),
+                (Self::Cpu, true),
+                (Self::Cpu, false),
+            ],
+            (Self::T4, false) => vec![
+                (Self::L4, false),
+                (Self::Cpu, true),
+                (Self::Cpu, false),
+            ],
+            (Self::Cpu, true) => vec![(Self::Cpu, false)],
+            (Self::Cpu, false) => Vec::new(),
+        }
+    }
+
     pub fn display_label(self, high_mem: bool) -> &'static str {
         let hm = high_mem && self.supports_high_mem();
         match (self, hm) {

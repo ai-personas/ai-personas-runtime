@@ -20,10 +20,7 @@ pub use fmt::{
     fmt_usd_short,
 };
 
-use self::fmt::{
-    badge, clip_str, is_colab_disconnect_call, is_true_rate_limit_or_quota, plural,
-    segmented_tabs_tagged,
-};
+use self::fmt::{badge, clip_str, plural, segmented_tabs_tagged};
 use super::{
     pricing::now_unix,
     store::{
@@ -65,6 +62,11 @@ pub fn paint_topbar_pill(
 ) -> bool {
     super::register_repaint_ctx(ui.ctx());
     let has_alert = summary.active_quota_alert.is_some();
+    let alert_is_disconnect = summary.active_quota_alert.as_deref().is_some_and(|msg| {
+        let low = msg.to_ascii_lowercase();
+        low.contains("502") || low.contains("disconnect")
+    });
+    let alert_tone = if alert_is_disconnect { p.amber } else { p.coral };
     let local_hint = topbar_local_hint(global_label, summary.calls, summary.total_tokens);
     let colab_hint = topbar_colab_hint(global_label, summary.calls, summary.total_tokens);
     let is_local_only = local_hint.is_some_and(|h| h.local_only);
@@ -72,7 +74,7 @@ pub fn paint_topbar_pill(
     let is_colab_only = colab_hint.as_ref().is_some_and(|h| h.colab_only);
     let is_colab_empty = colab_hint.as_ref().is_some_and(|h| h.colab_configured_empty);
     let tone = if has_alert {
-        p.coral
+        alert_tone
     } else if summary.has_data && is_colab_only {
         p.blue
     } else if summary.has_data {
@@ -84,11 +86,16 @@ pub fn paint_topbar_pill(
     };
 
     let text = if has_alert {
+        let alert_prefix = if alert_is_disconnect {
+            "502 disconnect"
+        } else {
+            "Quota alert"
+        };
         if compact {
-            format!("Quota alert · {}", compact_tokens(summary.total_tokens))
+            format!("{alert_prefix} · {}", compact_tokens(summary.total_tokens))
         } else {
             format!(
-                "Quota alert · {} tok · ~{} eq",
+                "{alert_prefix} · {} tok · ~{} eq",
                 compact_tokens(summary.total_tokens),
                 fmt_usd_short(summary.market_equiv_usd)
             )
@@ -196,7 +203,7 @@ pub fn paint_topbar_pill(
 
     let fill = if has_alert {
         p.panel
-            .lerp_to_gamma(p.coral, if dark { 0.22 } else { 0.14 })
+            .lerp_to_gamma(alert_tone, if dark { 0.22 } else { 0.14 })
     } else if summary.has_data && is_colab_only {
         p.panel
             .lerp_to_gamma(p.blue, if dark { 0.14 } else { 0.09 })
@@ -207,7 +214,7 @@ pub fn paint_topbar_pill(
         p.field
     };
     let border = if has_alert {
-        p.coral.gamma_multiply(0.72)
+        alert_tone.gamma_multiply(0.72)
     } else if summary.has_data && is_colab_only {
         p.blue.gamma_multiply(0.55)
     } else if summary.has_data {
@@ -235,13 +242,13 @@ pub fn paint_topbar_pill(
         fill
     };
     let ink = if has_alert {
-        p.ink_on(p.coral, bg)
+        p.ink_on(alert_tone, bg)
     } else if summary.has_data {
         p.ink_on(p.text, bg)
     } else {
         p.ink_on(p.muted, bg)
     };
-    let dot_col = p.ink_on(if has_alert { p.coral } else { tone }, bg);
+    let dot_col = p.ink_on(if has_alert { alert_tone } else { tone }, bg);
     ui.painter().rect(
         rect,
         CornerRadius::same(11),
@@ -273,9 +280,15 @@ pub fn paint_topbar_pill(
             } else {
                 "Live LLM API Tracker"
             };
+            let spend_label = if is_colab_only || is_colab_empty {
+                "Direct API billed"
+            } else {
+                "Actual paid"
+            };
             let mut tip = format!(
-                "{title} ({} calls)\nTokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
+                "{title} ({} {})\nTokens: {}\n{spend_label}: {}\nCommercial API market value: ~{}",
                 fmt_int(summary.calls),
+                plural(summary.calls, "call", "calls"),
                 fmt_int(summary.total_tokens),
                 fmt_usd(summary.actual_usd),
                 fmt_usd(summary.market_equiv_usd),
@@ -338,7 +351,12 @@ pub fn paint_topbar_pill(
                     .active_quota_provider
                     .as_deref()
                     .unwrap_or("Account");
-                tip.push_str(&format!("\n\nACTIVE QUOTA ALERT ({prov}):\n{alert}"));
+                let heading = if alert_is_disconnect {
+                    "ACTIVE COLAB DISCONNECT"
+                } else {
+                    "ACTIVE QUOTA ALERT"
+                };
+                tip.push_str(&format!("\n\n{heading} ({prov}):\n{alert}"));
             }
             tip.push_str("\n\nClick to inspect Accounts, Purposes, Timelines & Economics");
             ui.label(tip);
@@ -362,16 +380,11 @@ pub fn show_console(
         .rollup
         .as_ref()
         .map(|r| {
-            let mut q429 = 0_u64;
-            let mut dc = 0_u64;
-            for ec in &r.recent_calls {
-                if is_colab_disconnect_call(&ec.raw) {
-                    dc += 1;
-                } else if is_true_rate_limit_or_quota(&ec.raw) {
-                    q429 += 1;
-                }
-            }
-            (q429, dc, r.total.provider_failed)
+            (
+                r.total.rate_limited_429.max(r.total.quota_hits),
+                r.total.colab_disconnects,
+                r.total.provider_failed,
+            )
         })
         .unwrap_or((0, 0, 0));
     let call_err_count = failed_count.max(true_429_count.saturating_add(colab_dc_count));

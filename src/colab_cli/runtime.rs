@@ -136,6 +136,12 @@ pub struct ManagedColabState {
     pub remote_gpu_name: Option<String>,
     #[serde(default)]
     pub remote_vram_gb: Option<f64>,
+    #[serde(default)]
+    pub requested_accelerator: Option<ColabAccelerator>,
+    #[serde(default)]
+    pub requested_high_mem: Option<bool>,
+    #[serde(default)]
+    pub fallback_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -734,6 +740,8 @@ pub fn live_receipt_metadata(endpoint_url: Option<&str>) -> Option<Value> {
         "cu_rate_is_live": cu_rate_is_live,
         "cu_balance_snapshot": state.cu_balance_snapshot,
         "gpu_name": state.remote_gpu_name,
+        "requested_accelerator": state.requested_accelerator.map(|a| a.colab_name()),
+        "fallback_note": state.fallback_note,
         "started_unix": state.started_unix,
         "uptime_secs": uptime_secs,
     }))
@@ -2232,9 +2240,12 @@ fn compute_colab_ctx_and_slots(
         accelerator.accelerator_memory_gb(high_mem)
     };
 
-    // Enable >= 2 parallel slots when memory >= 16 GB so 2 personas run cleanly in parallel.
+    // Enable parallel slots scaled to available VRAM/RAM while preserving at least
+    // 24K-32K context per slot so multi-persona 30K-token prompts never truncate.
     let mut parallel_slots: u32 = if effective_mem_gb >= 64.0 && !uses_host_ram {
         4
+    } else if effective_mem_gb >= 36.0 && !uses_host_ram {
+        3
     } else if effective_mem_gb >= 16.0 {
         2
     } else {
@@ -2243,12 +2254,20 @@ fn compute_colab_ctx_and_slots(
 
     if let Some(spec) = local_spec {
         let est = synthetic_hw.estimate_spec(spec);
-        let max_model_ctx = spec.context_length.clamp(2_048, 65_536);
+        let max_model_ctx = spec.context_length.clamp(2_048, 131_072);
         let min_desired = 16_384u32.min(max_model_ctx);
-        let desired_per_slot = est.recommended_ctx_size.clamp(min_desired, max_model_ctx);
+        let desired_per_slot = est
+            .recommended_ctx_size
+            .max(32_768u32.min(max_model_ctx))
+            .clamp(min_desired, max_model_ctx.min(65_536));
 
         if engine == ColabServingEngine::LlamaServer {
-            let weights_gb = spec.size_gb();
+            let raw_weights_gb = spec.size_gb();
+            let weights_gb = if raw_weights_gb > 0.1 {
+                raw_weights_gb
+            } else {
+                (spec.total_params_b * 0.65).max(4.5)
+            };
             let headroom_ratio = if uses_host_ram { 0.72 } else { 0.88 };
             let usable_gb = (effective_mem_gb * headroom_ratio - weights_gb * 1.10 - 0.6).max(0.5);
             let f16_bpt = if spec.kv_bytes_per_token_f16 > 0 {
@@ -2263,33 +2282,27 @@ fn compute_colab_ctx_and_slots(
             let pool_cap = if uses_host_ram { 65_536 } else { 131_072 };
             let max_rounded = (((max_tokens / 4096) * 4096).min(pool_cap)) as u32;
             let min_slot_ctx = 8_192u32.min(max_model_ctx);
+            // In llama-server, `--ctx-size` is divided across `--parallel` slots.
+            // Never split VRAM into <24K per slot just to enable multi-slot concurrency;
+            // 1 slot with 32K+ context beats 2 slots with 16K that fail on 30K prompts.
+            let min_parallel_per_slot = 24_576u32.min(max_model_ctx);
 
-            if parallel_slots >= 2 {
-                let desired_pool = desired_per_slot
-                    .saturating_mul(parallel_slots)
-                    .min(pool_cap as u32);
-                let pool = desired_pool.min(max_rounded);
-                if pool >= min_desired.saturating_mul(parallel_slots) {
-                    return (pool, parallel_slots);
-                }
-                if parallel_slots > 2 && max_rounded >= min_desired.saturating_mul(2) {
-                    let pool2 = desired_per_slot
-                        .saturating_mul(2)
-                        .min(max_rounded)
-                        .min(65_536);
-                    if pool2 >= min_desired.saturating_mul(2) {
-                        return (pool2, 2);
+            for slots in (2..=parallel_slots).rev() {
+                if max_rounded >= min_parallel_per_slot.saturating_mul(slots) {
+                    let per_slot_raw = (max_rounded / slots).min(desired_per_slot);
+                    let per_slot = ((per_slot_raw / 4_096) * 4_096)
+                        .max(min_parallel_per_slot)
+                        .min(max_model_ctx);
+                    let pool = per_slot.saturating_mul(slots).min(pool_cap as u32);
+                    if pool >= min_parallel_per_slot.saturating_mul(slots) {
+                        return (pool, slots);
                     }
                 }
-                if pool >= min_slot_ctx.saturating_mul(parallel_slots) {
-                    return (pool, parallel_slots);
-                }
-                parallel_slots = 1;
             }
             let single_ctx = desired_per_slot
                 .min(max_rounded.max(min_slot_ctx))
                 .clamp(2_048, max_model_ctx);
-            return (single_ctx, parallel_slots);
+            return (single_ctx, 1);
         }
 
         let mut ctx_size = desired_per_slot.clamp(min_desired, 32_768u32.min(max_model_ctx));
@@ -3052,6 +3065,7 @@ fn spawn_kernel_proxy(
     local_port: u16,
     remote_port: u16,
     max_kernels: u32,
+    default_model: &str,
     log_path: &Path,
     append_log: bool,
 ) -> Result<Child, String> {
@@ -3088,8 +3102,11 @@ fn spawn_kernel_proxy(
         .arg("--idle-timeout")
         .arg("900")
         .arg("--colab-bin")
-        .arg(colab_bin)
-        .env("PYTHONUNBUFFERED", "1")
+        .arg(colab_bin);
+    if !default_model.trim().is_empty() {
+        cmd.arg("--default-model").arg(default_model.trim());
+    }
+    cmd.env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
@@ -3160,16 +3177,23 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
     } else {
         req.port
     };
+    let accel_matches = (state.accelerator == req.accelerator && state.high_mem == high_mem)
+        || (state.requested_accelerator == Some(req.accelerator)
+            && state.requested_high_mem.unwrap_or(state.high_mem) == high_mem);
     if !state.auth_enabled
         || state.port != port
-        || state.accelerator != req.accelerator
-        || state.high_mem != high_mem
+        || !accel_matches
         || state.colab_session_name != session_name
         || state.auth_mode != req.auth_mode
     {
         return false;
     }
-    if req.engine != ColabServingEngine::Auto && state.engine != req.engine {
+    let engine_matches = req.engine == ColabServingEngine::Auto
+        || state.engine == req.engine
+        || (state.requested_accelerator == Some(req.accelerator)
+            && !req.engine.supports_accelerator(state.accelerator)
+            && state.engine.supports_accelerator(state.accelerator));
+    if !engine_matches {
         return false;
     }
 
@@ -3351,6 +3375,91 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
     false
 }
 
+fn candidate_fits_launch(
+    cand_accel: ColabAccelerator,
+    cand_hm: bool,
+    launch: &ResolvedColabLaunch,
+) -> bool {
+    match launch.engine {
+        ColabServingEngine::Ollama | ColabServingEngine::Auto => true,
+        ColabServingEngine::LlamaServer => {
+            if let Some(spec) = find_curated_model(&launch.model_id)
+                .or_else(|| find_curated_model(&launch.hf_repo))
+            {
+                let mut hw = cand_accel.synthetic_hardware_profile(cand_hm);
+                if cand_accel.is_tpu() {
+                    hw.gpus.clear();
+                    hw.total_vram_gb = 0.0;
+                    hw.gpu_bandwidth_gb_s = 0.0;
+                    hw.accelerator = crate::local_llm::AcceleratorKind::Cpu;
+                }
+                hw.estimate_spec(&spec).fit.runnable()
+            } else if cand_accel.is_gpu() {
+                cand_accel.accelerator_memory_gb(cand_hm) >= 12.0
+            } else {
+                cand_accel.system_ram_gb(cand_hm) >= 12.0
+            }
+        }
+        ColabServingEngine::Vllm | ColabServingEngine::VllmTpu => {
+            if cand_accel.is_cpu() {
+                return false;
+            }
+            if (super::accelerators::model_looks_fp8(&launch.hf_repo, None)
+                || super::accelerators::model_looks_fp8(&launch.model_id, None))
+                && !cand_accel.supports_fp8()
+            {
+                return false;
+            }
+            if let Some(preset) =
+                find_matching_preset(&launch.model_id, Some(&launch.hf_repo))
+            {
+                super::accelerators::preset_compatible_with_accelerator(&preset, cand_accel)
+                    && cand_accel.accelerator_memory_gb(cand_hm) >= preset.min_memory_gb * 0.85
+            } else {
+                true
+            }
+        }
+    }
+}
+
+fn request_for_fallback(
+    req: &ColabStartRequest,
+    accel: ColabAccelerator,
+    high_mem: bool,
+) -> ColabStartRequest {
+    let mut adapted = req.clone();
+    adapted.accelerator = accel;
+    adapted.high_mem = high_mem && accel.supports_high_mem();
+    if !adapted.engine.supports_accelerator(accel) {
+        adapted.engine = ColabServingEngine::Auto;
+    }
+    adapted
+}
+
+fn parse_remote_probe_alive(stdout: &str) -> Option<u32> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let alive = val["alive"].as_bool().unwrap_or(false);
+            let model_match = val["model_match"].as_bool().unwrap_or(false);
+            let key_match = val["key_match"].as_bool().unwrap_or(false);
+            if alive && model_match && key_match {
+                let pid = val["remote_pid"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(1);
+                return Some(pid);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// Ensure a Google Colab runtime, remote OpenAI-compatible inference server, and
 /// authenticated local loopback bridge (`127.0.0.1:<port>/v1`) are running and ready.
 pub async fn ensure_colab_running<F>(
@@ -3466,15 +3575,19 @@ where
         .map(|u| u.consumption_rate_hourly)
         .filter(|r| r.is_finite() && *r > 0.0);
     let cu_rate_is_live = live_cu_rate.is_some();
-    let cu_rate_hourly =
+    let mut cu_rate_hourly =
         live_cu_rate.or_else(|| Some(req.accelerator.ref_cu_per_hour(high_mem)));
     // Remember the prior managed bridge (if any) before teardown/re-provisioning so a
-    // restart on the same Colab VM keeps the VM's true start time.
+    // restart on the same Colab VM keeps the VM's true start time and can re-attach
+    // cleanly if the remote inference server is still warm.
     let prior_state = load_colab_state();
 
     // 5. Resolve serving engine, model spec, context window, and parallel slots BEFORE
     //    stopping or provisioning any billable remote Colab VM.
-    let launch = resolve_colab_launch(req, high_mem, &mut on_progress, &cancel).await?;
+    let mut launch = resolve_colab_launch(req, high_mem, &mut on_progress, &cancel).await?;
+    let mut actual_accel = req.accelerator;
+    let mut actual_high_mem = high_mem;
+    let mut accel_fallback_note: Option<String> = None;
 
     // 6. Session discovery, reuse, or provisioning on isolated sessions_config_path().
     let raw_state_dir =
@@ -3514,7 +3627,32 @@ where
             s.name == session_name && session_matches_request(s, req.accelerator, high_mem, false)
         })
         .cloned();
-    let adoptable_orphan = if matching_existing.is_none() {
+    // If a prior run already fell back from the requested accelerator (e.g. TPU v6e-1 -> T4)
+    // and that fallback session is still active under `session_name`, reuse it instead of
+    // tearing it down and hitting the same Google capacity timeout again.
+    let matching_prior_fallback = if matching_existing.is_none() {
+        prior_state
+            .as_ref()
+            .filter(|p| {
+                p.colab_session_name == session_name
+                    && p.requested_accelerator == Some(req.accelerator)
+                    && p.requested_high_mem.unwrap_or(p.high_mem) == high_mem
+                    && candidate_fits_launch(p.accelerator, p.high_mem, &launch)
+            })
+            .and_then(|p| {
+                existing_sessions
+                    .iter()
+                    .find(|s| {
+                        s.name == session_name
+                            && session_matches_request(s, p.accelerator, p.high_mem, false)
+                    })
+                    .cloned()
+                    .map(|entry| (entry, p.accelerator, p.high_mem, p.fallback_note.clone()))
+            })
+    } else {
+        None
+    };
+    let adoptable_orphan = if matching_existing.is_none() && matching_prior_fallback.is_none() {
         existing_sessions
             .iter()
             .find(|s| {
@@ -3526,11 +3664,13 @@ where
     } else {
         None
     };
-    let same_name_mismatched = existing_sessions.iter().any(|s| {
-        s.name == session_name && !session_matches_request(s, req.accelerator, high_mem, false)
-    });
+    let same_name_mismatched = matching_existing.is_none()
+        && matching_prior_fallback.is_none()
+        && existing_sessions.iter().any(|s| s.name == session_name);
 
+    let mut reused_existing_session = false;
     let colab_endpoint_id = if let Some(entry) = matching_existing {
+        reused_existing_session = true;
         emit_progress(
             &mut on_progress,
             "session",
@@ -3541,6 +3681,30 @@ where
             ),
             Some(0.32),
             None,
+        );
+        let ep = entry.endpoint.trim();
+        (!ep.is_empty()).then(|| ep.to_owned())
+    } else if let Some((entry, fb_accel, fb_hm, fb_note)) = matching_prior_fallback {
+        reused_existing_session = true;
+        actual_accel = fb_accel;
+        actual_high_mem = fb_hm;
+        accel_fallback_note = fb_note.or_else(|| {
+            Some(format!(
+                "Reused active fallback Colab {} session (originally requested {})",
+                fb_accel.short_label(fb_hm),
+                req.accelerator.short_label(high_mem)
+            ))
+        });
+        emit_progress(
+            &mut on_progress,
+            "session",
+            format!(
+                "Reusing active fallback Colab {} session '{}'…",
+                actual_accel.short_label(actual_high_mem),
+                session_name
+            ),
+            Some(0.32),
+            accel_fallback_note.clone(),
         );
         let ep = entry.endpoint.trim();
         (!ep.is_empty()).then(|| ep.to_owned())
@@ -3658,26 +3822,260 @@ where
                 Some(0.25),
                 None,
             );
+
+            let viable_fallbacks: Vec<(ColabAccelerator, bool)> = req
+                .accelerator
+                .fallback_candidates(high_mem)
+                .into_iter()
+                .filter(|&(cand_accel, cand_hm)| candidate_fits_launch(cand_accel, cand_hm, &launch))
+                .take(4)
+                .collect();
+
             let bin_for_create = bin_str.clone();
             let cfg_for_create = config_path.clone();
             let sess_for_create = session_name.clone();
-            let accel = req.accelerator;
-            let created_out = run_cancellable_blocking_task(
+            let primary_budget = cli_bridge::ColabAssignBudget {
+                accelerator: req.accelerator,
+                high_mem,
+                req_timeout_secs: if viable_fallbacks.is_empty() {
+                    None
+                } else {
+                    Some(if req.accelerator.is_tpu() { 75 } else { 60 })
+                },
+                assign_retries: if viable_fallbacks.is_empty() {
+                    None
+                } else {
+                    Some(if req.accelerator.is_tpu() { 0 } else { 1 })
+                },
+            };
+            let primary_res = run_cancellable_blocking_task(
                 &cancel,
                 "provisioning Google Colab session",
                 move |cancel_flag| {
-                    cli_bridge::create_session_cancellable(
+                    Ok(cli_bridge::create_session_with_budget(
                         Some(bin_for_create.as_str()),
                         auth_mode,
                         &cfg_for_create,
                         &sess_for_create,
-                        accel,
-                        high_mem,
+                        primary_budget,
                         Some(&cancel_flag),
-                    )
+                    ))
                 },
             )
             .await?;
+
+            let mut provisioned_out: Option<String> = None;
+            match primary_res {
+                Ok(out) => {
+                    provisioned_out = Some(out);
+                }
+                Err(primary_err) => {
+                    check_cancelled(&cancel, "provisioning Google Colab session")?;
+                    // After a timeout, Google may have still completed the assignment
+                    // server-side right after our HTTP client timed out. Check before
+                    // falling back so we never orphan a billable runtime.
+                    let err_low = primary_err.to_ascii_lowercase();
+                    if err_low.contains("timed out") || err_low.contains("readtimeout") {
+                        let bin_chk = bin_str.clone();
+                        let cfg_chk = config_path.clone();
+                        let post_sessions = run_blocking_cancellable(
+                            &cancel,
+                            "checking for completed Colab assignment after timeout",
+                            move || {
+                                Ok(cli_bridge::list_sessions(
+                                    Some(bin_chk.as_str()),
+                                    auth_mode,
+                                    Some(&cfg_chk),
+                                )
+                                .unwrap_or_default())
+                            },
+                        )
+                        .await?;
+                        if let Some(entry) = post_sessions.iter().find(|s| {
+                            s.name == session_name
+                                && session_matches_request(s, req.accelerator, high_mem, false)
+                        }) {
+                            provisioned_out = Some(entry.endpoint.clone());
+                        } else if let Some(orphan) = post_sessions.iter().find(|s| {
+                            s.is_orphan
+                                && !s.endpoint.trim().is_empty()
+                                && session_matches_request(s, req.accelerator, high_mem, true)
+                        }) {
+                            let bin_ad = bin_str.clone();
+                            let cfg_ad = config_path.clone();
+                            let sess_ad = session_name.clone();
+                            let ep_ad = orphan.endpoint.clone();
+                            if let Ok(Ok(ep)) = run_cancellable_blocking_task(
+                                &cancel,
+                                "adopting timed-out Colab assignment",
+                                move |cancel_flag| {
+                                    Ok(cli_bridge::adopt_orphan_session(
+                                        Some(bin_ad.as_str()),
+                                        auth_mode,
+                                        &cfg_ad,
+                                        &sess_ad,
+                                        &ep_ad,
+                                        Some(&cancel_flag),
+                                    ))
+                                },
+                            )
+                            .await
+                            {
+                                provisioned_out = Some(ep);
+                            }
+                        }
+                    }
+
+                    if provisioned_out.is_none() {
+                        if !viable_fallbacks.is_empty()
+                            && cli_bridge::is_assign_capacity_or_timeout_error(&primary_err)
+                        {
+                            emit_progress(
+                                &mut on_progress,
+                                "session_fallback",
+                                format!(
+                                    "Colab {} allocation unavailable/timed out; trying fallback accelerators…",
+                                    req.accelerator.short_label(high_mem)
+                                ),
+                                Some(0.26),
+                                Some(primary_err.clone()),
+                            );
+
+                            // Prefer adopting an already-running orphan on any viable fallback tier.
+                            for &(cand_accel, cand_hm) in &viable_fallbacks {
+                                if let Some(orphan) = existing_sessions.iter().find(|s| {
+                                    s.is_orphan
+                                        && !s.endpoint.trim().is_empty()
+                                        && session_matches_request(s, cand_accel, cand_hm, true)
+                                }) {
+                                    let bin_ad = bin_str.clone();
+                                    let cfg_ad = config_path.clone();
+                                    let sess_ad = session_name.clone();
+                                    let ep_ad = orphan.endpoint.clone();
+                                    if let Ok(Ok(ep)) = run_cancellable_blocking_task(
+                                        &cancel,
+                                        "adopting fallback Colab orphan session",
+                                        move |cancel_flag| {
+                                            Ok(cli_bridge::adopt_orphan_session(
+                                                Some(bin_ad.as_str()),
+                                                auth_mode,
+                                                &cfg_ad,
+                                                &sess_ad,
+                                                &ep_ad,
+                                                Some(&cancel_flag),
+                                            ))
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        actual_accel = cand_accel;
+                                        actual_high_mem = cand_hm;
+                                        accel_fallback_note = Some(format!(
+                                            "{} assign timed out / lacked capacity; attached to active fallback {}",
+                                            req.accelerator.short_label(high_mem),
+                                            cand_accel.short_label(cand_hm)
+                                        ));
+                                        provisioned_out = Some(ep);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let mut tried_labels: Vec<String> = Vec::new();
+                            if provisioned_out.is_none() {
+                                for &(cand_accel, cand_hm) in &viable_fallbacks {
+                                    check_cancelled(&cancel, "falling back to alternative Colab accelerator")?;
+                                    tried_labels.push(cand_accel.short_label(cand_hm).to_owned());
+                                    emit_progress(
+                                        &mut on_progress,
+                                        "session_fallback",
+                                        format!(
+                                            "Trying fallback Google Colab {} runtime '{}'…",
+                                            cand_accel.display_label(cand_hm),
+                                            session_name
+                                        ),
+                                        Some(0.28),
+                                        None,
+                                    );
+                                    let bin_fb = bin_str.clone();
+                                    let cfg_fb = config_path.clone();
+                                    let sess_fb = session_name.clone();
+                                    let fb_budget = cli_bridge::ColabAssignBudget {
+                                        accelerator: cand_accel,
+                                        high_mem: cand_hm,
+                                        req_timeout_secs: Some(if cand_accel.is_tpu() {
+                                            60
+                                        } else {
+                                            45
+                                        }),
+                                        assign_retries: Some(0),
+                                    };
+                                    let fb_res = run_cancellable_blocking_task(
+                                        &cancel,
+                                        "provisioning fallback Colab session",
+                                        move |cancel_flag| {
+                                            Ok(cli_bridge::create_session_with_budget(
+                                                Some(bin_fb.as_str()),
+                                                auth_mode,
+                                                &cfg_fb,
+                                                &sess_fb,
+                                                fb_budget,
+                                                Some(&cancel_flag),
+                                            ))
+                                        },
+                                    )
+                                    .await?;
+                                    match fb_res {
+                                        Ok(out) => {
+                                            actual_accel = cand_accel;
+                                            actual_high_mem = cand_hm;
+                                            accel_fallback_note = Some(format!(
+                                                "{} assign unavailable/timed out; fell back to {}",
+                                                req.accelerator.short_label(high_mem),
+                                                cand_accel.short_label(cand_hm)
+                                            ));
+                                            provisioned_out = Some(out);
+                                            break;
+                                        }
+                                        Err(fb_err) => {
+                                            check_cancelled(
+                                                &cancel,
+                                                "provisioning fallback Colab session",
+                                            )?;
+                                            if !cli_bridge::is_assign_capacity_or_timeout_error(
+                                                &fb_err,
+                                            ) {
+                                                return Err(fb_err);
+                                            }
+                                            emit_progress(
+                                                &mut on_progress,
+                                                "session_fallback",
+                                                format!(
+                                                    "Fallback {} unavailable; continuing…",
+                                                    cand_accel.short_label(cand_hm)
+                                                ),
+                                                Some(0.29),
+                                                Some(fb_err),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            if provisioned_out.is_none() {
+                                return Err(format!(
+                                    "{primary_err} (Automatic fallback tiers also unavailable: {})",
+                                    tried_labels.join(", ")
+                                ));
+                            }
+                        } else {
+                            return Err(primary_err);
+                        }
+                    }
+                }
+            }
+
+            let created_out = provisioned_out.unwrap_or_default();
 
             // Refresh session metadata to capture the authoritative Colab endpoint ID.
             let bin_for_refresh = bin_str.clone();
@@ -3706,11 +4104,11 @@ where
                 "session",
                 format!(
                     "Colab {} runtime '{}' provisioned.",
-                    req.accelerator.short_label(high_mem),
+                    actual_accel.short_label(actual_high_mem),
                     session_name
                 ),
                 Some(0.34),
-                None,
+                accel_fallback_note.clone(),
             );
 
             refreshed_ep.or_else(|| {
@@ -3728,153 +4126,297 @@ where
         }
     };
 
-    // 7. Stop any prior local bridge BEFORE overwriting server.key and arming StateCleanupGuard
-    //    so a failure/cancellation during Steps 8-9 never corrupts or orphans an existing bridge.
-    let _ = run_blocking_cancellable(&cancel, "stopping previous local Colab bridge", || {
-        Ok(stop_local_bridge_process_only())
-    })
-    .await?;
-
-    let mut state_cleanup = StateCleanupGuard::new();
-    let api_key = generate_colab_api_key()?;
-    let key_path = absolutize_path(&save_server_key(&api_key)?)?;
-    state_cleanup.arm();
-
-    // 8. For TPU vLLM, restart the Colab kernel first to release any libtpu device lock.
-    if launch.engine == ColabServingEngine::VllmTpu {
-        emit_progress(
-            &mut on_progress,
-            "tpu_prepare",
-            "Restarting Colab TPU kernel to release any libtpu device lock…",
-            Some(0.38),
-            None,
-        );
-        let bin_for_restart = bin_str.clone();
-        let cfg_for_restart = config_path.clone();
-        let sess_for_restart = session_name.clone();
-        let restart_res = run_cancellable_blocking_task(
-            &cancel,
-            "restarting Colab TPU kernel",
-            move |cancel_flag| {
-                check_cancelled(&cancel_flag, "restarting Colab TPU kernel")?;
-                Ok(cli_bridge::restart_kernel(
-                    Some(bin_for_restart.as_str()),
-                    auth_mode,
-                    &cfg_for_restart,
-                    &sess_for_restart,
-                ))
-            },
-        )
-        .await?;
-        if let Err(err) = restart_res {
-            emit_progress(
-                &mut on_progress,
-                "tpu_prepare",
-                "TPU kernel restart reported a notice; continuing bootstrap…",
-                Some(0.40),
-                Some(err),
-            );
+    // If we fell back to a different accelerator (e.g., TPU v6e-1 -> L4 or T4),
+    // re-resolve serving engine, context window, and parallel slots for the ACTUAL
+    // assigned hardware so we never launch TPU settings on a T4 or OOM the fallback GPU.
+    if actual_accel != req.accelerator || actual_high_mem != high_mem {
+        let adapted_req = request_for_fallback(req, actual_accel, actual_high_mem);
+        launch = resolve_colab_launch(&adapted_req, actual_high_mem, &mut on_progress, &cancel)
+            .await?;
+        if !cu_rate_is_live {
+            cu_rate_hourly = Some(actual_accel.ref_cu_per_hour(actual_high_mem));
         }
     }
 
-    // 9. Build bootstrap Python script and launch the remote LLM server on Colab 127.0.0.1:<remote_port>.
-    let hf_token = effective_hf_token();
-    let launch_spec = RemoteServerLaunchSpec {
-        engine: launch.engine,
-        accelerator: req.accelerator,
-        high_mem,
-        model_id: launch.model_id.clone(),
-        hf_repo: launch.hf_repo.clone(),
-        hf_file: launch.hf_file.clone(),
-        hf_extra_files: launch.hf_extra_files.clone(),
-        sha256: launch.sha256.clone(),
-        remote_port: DEFAULT_COLAB_REMOTE_PORT,
-        api_key: api_key.clone(),
-        ctx_size: launch.ctx_size,
-        parallel_slots: launch.parallel_slots,
-        hf_token,
-    };
-    let bootstrap_script = remote_server::build_bootstrap_python_script(&launch_spec)?;
-    let bootstrap_timeout_secs: u64 = match launch.engine {
-        ColabServingEngine::LlamaServer => 900,
-        ColabServingEngine::Vllm | ColabServingEngine::Ollama => 1200,
-        ColabServingEngine::VllmTpu => 1500,
-        ColabServingEngine::Auto => 1200,
-    };
+    // 7-9. Fast-path bridge re-attach: if we reused an existing session whose remote
+    //      inference server is still alive and serving our exact model with our existing
+    //      server.key, skip killing/reloading the remote server and preserve its warm KV cache.
+    let mut reattached_report: Option<(
+        String,
+        PathBuf,
+        ColabServingEngine,
+        u16,
+        u32,
+        u32,
+        String,
+        Option<String>,
+        Option<f64>,
+        Option<String>,
+    )> = None;
 
-    emit_progress(
-        &mut on_progress,
-        "remote_bootstrap",
-        format!(
-            "Installing runtime & loading {} with {} on Colab {}…",
-            launch.model_id,
-            launch.engine.label(),
-            req.accelerator.short_label(high_mem)
-        ),
-        Some(0.45),
-        Some(format!(
-            "Remote port {}, {}K ctx, {} parallel slot(s)",
-            DEFAULT_COLAB_REMOTE_PORT,
-            launch.ctx_size / 1024,
-            launch.parallel_slots
-        )),
-    );
+    if reused_existing_session {
+        if let Some(ref prior) = prior_state {
+            let same_endpoint = prior.colab_endpoint_id.is_some()
+                && prior.colab_endpoint_id == colab_endpoint_id;
+            let same_runtime = prior.accelerator == actual_accel
+                && prior.high_mem == actual_high_mem
+                && prior.engine == launch.engine
+                && prior.model_id.eq_ignore_ascii_case(&launch.model_id);
+            if same_endpoint && same_runtime {
+                if let (Some(existing_key), Some(existing_key_path)) =
+                    (load_server_key(), server_key_path())
+                {
+                    if let Ok(probe_script) = remote_server::build_remote_probe_script(
+                        prior.remote_port,
+                        &prior.model_id,
+                        &existing_key,
+                    ) {
+                        emit_progress(
+                            &mut on_progress,
+                            "remote_probe",
+                            format!(
+                                "Checking if remote {} server on Colab {} is still warm…",
+                                prior.engine.label(),
+                                actual_accel.short_label(actual_high_mem)
+                            ),
+                            Some(0.42),
+                            None,
+                        );
+                        let bin_probe = bin_str.clone();
+                        let cfg_probe = config_path.clone();
+                        let sess_probe = session_name.clone();
+                        if let Ok(Ok(probe_stdout)) = run_cancellable_blocking_task(
+                            &cancel,
+                            "probing existing remote Colab server",
+                            move |cancel_flag| {
+                                Ok(cli_bridge::exec_python_cancellable(
+                                    Some(bin_probe.as_str()),
+                                    auth_mode,
+                                    &cfg_probe,
+                                    &sess_probe,
+                                    &probe_script,
+                                    20,
+                                    Some(cancel_flag.as_ref()),
+                                ))
+                            },
+                        )
+                        .await
+                        {
+                            if parse_remote_probe_alive(&probe_stdout).is_some() {
+                                if let Ok(abs_key) = absolutize_path(&existing_key_path) {
+                                    let _ = run_blocking_cancellable(
+                                        &cancel,
+                                        "stopping previous local Colab bridge",
+                                        || Ok(stop_local_bridge_process_only()),
+                                    )
+                                    .await?;
+                                    emit_progress(
+                                        &mut on_progress,
+                                        "remote_ready",
+                                        format!(
+                                            "Remote {} server is still warm; re-attaching local bridge…",
+                                            prior.engine.label()
+                                        ),
+                                        Some(0.75),
+                                        None,
+                                    );
+                                    reattached_report = Some((
+                                        existing_key,
+                                        abs_key,
+                                        prior.engine,
+                                        prior.remote_port,
+                                        prior.ctx_size,
+                                        prior.parallel_slots,
+                                        prior.model_id.clone(),
+                                        prior.remote_gpu_name.clone(),
+                                        prior.remote_vram_gb,
+                                        prior.fallback_note.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    let bin_for_exec = bin_str.clone();
-    let cfg_for_exec = config_path.clone();
-    let sess_for_exec = session_name.clone();
-    let exec_stdout = run_cancellable_blocking_task(
-        &cancel,
-        "bootstrapping remote Colab server",
-        move |cancel_flag| {
-            cli_bridge::exec_python_cancellable(
-                Some(bin_for_exec.as_str()),
-                auth_mode,
-                &cfg_for_exec,
-                &sess_for_exec,
-                &bootstrap_script,
-                bootstrap_timeout_secs,
-                Some(cancel_flag.as_ref()),
+    let mut state_cleanup = StateCleanupGuard::new();
+    let (
+        api_key,
+        key_path,
+        actual_engine,
+        actual_remote_port,
+        actual_ctx_size,
+        actual_parallel_slots,
+        final_model_id,
+        remote_gpu_name,
+        remote_vram_gb,
+        report_fallback_note,
+    ) = if let Some(reattached) = reattached_report {
+        state_cleanup.arm();
+        reattached
+    } else {
+        // 7. Stop any prior local bridge BEFORE overwriting server.key and arming StateCleanupGuard
+        //    so a failure/cancellation during Steps 8-9 never corrupts or orphans an existing bridge.
+        let _ = run_blocking_cancellable(&cancel, "stopping previous local Colab bridge", || {
+            Ok(stop_local_bridge_process_only())
+        })
+        .await?;
+
+        let api_key = generate_colab_api_key()?;
+        let key_path = absolutize_path(&save_server_key(&api_key)?)?;
+        state_cleanup.arm();
+
+        // 8. For TPU vLLM, restart the Colab kernel first to release any libtpu device lock.
+        if launch.engine == ColabServingEngine::VllmTpu {
+            emit_progress(
+                &mut on_progress,
+                "tpu_prepare",
+                "Restarting Colab TPU kernel to release any libtpu device lock…",
+                Some(0.38),
+                None,
+            );
+            let bin_for_restart = bin_str.clone();
+            let cfg_for_restart = config_path.clone();
+            let sess_for_restart = session_name.clone();
+            let restart_res = run_cancellable_blocking_task(
+                &cancel,
+                "restarting Colab TPU kernel",
+                move |cancel_flag| {
+                    check_cancelled(&cancel_flag, "restarting Colab TPU kernel")?;
+                    Ok(cli_bridge::restart_kernel(
+                        Some(bin_for_restart.as_str()),
+                        auth_mode,
+                        &cfg_for_restart,
+                        &sess_for_restart,
+                    ))
+                },
             )
-        },
-    )
-    .await?;
+            .await?;
+            if let Err(err) = restart_res {
+                emit_progress(
+                    &mut on_progress,
+                    "tpu_prepare",
+                    "TPU kernel restart reported a notice; continuing bootstrap…",
+                    Some(0.40),
+                    Some(err),
+                );
+            }
+        }
 
-    let report = remote_server::parse_bootstrap_report(&exec_stdout)?;
-    let actual_engine = ColabServingEngine::parse(&report.engine)
-        .filter(|e| *e != ColabServingEngine::Auto)
-        .unwrap_or(launch.engine);
-    let actual_remote_port = if report.remote_port > 0 {
-        report.remote_port
-    } else {
-        DEFAULT_COLAB_REMOTE_PORT
-    };
-    let actual_ctx_size = if report.ctx_size > 0 {
-        report.ctx_size
-    } else {
-        launch.ctx_size
-    };
-    let actual_parallel_slots = if report.parallel_slots > 0 {
-        report.parallel_slots
-    } else {
-        launch.parallel_slots
-    };
-    let final_model_id = if !report.model_id.trim().is_empty() {
-        report.model_id.trim().to_owned()
-    } else {
-        launch.model_id.clone()
-    };
+        // 9. Build bootstrap Python script and launch the remote LLM server on Colab 127.0.0.1:<remote_port>.
+        let hf_token = effective_hf_token();
+        let launch_spec = RemoteServerLaunchSpec {
+            engine: launch.engine,
+            accelerator: actual_accel,
+            high_mem: actual_high_mem,
+            model_id: launch.model_id.clone(),
+            hf_repo: launch.hf_repo.clone(),
+            hf_file: launch.hf_file.clone(),
+            hf_extra_files: launch.hf_extra_files.clone(),
+            sha256: launch.sha256.clone(),
+            remote_port: DEFAULT_COLAB_REMOTE_PORT,
+            api_key: api_key.clone(),
+            ctx_size: launch.ctx_size,
+            parallel_slots: launch.parallel_slots,
+            hf_token,
+        };
+        let bootstrap_script = remote_server::build_bootstrap_python_script(&launch_spec)?;
+        let bootstrap_timeout_secs: u64 = match launch.engine {
+            ColabServingEngine::LlamaServer => 900,
+            ColabServingEngine::Vllm | ColabServingEngine::Ollama => 1200,
+            ColabServingEngine::VllmTpu => 1500,
+            ColabServingEngine::Auto => 1200,
+        };
 
-    emit_progress(
-        &mut on_progress,
-        "remote_ready",
-        format!(
-            "Remote {} server ready on Colab 127.0.0.1:{actual_remote_port}.",
-            actual_engine.label()
-        ),
-        Some(0.75),
-        report.fallback_note.clone(),
-    );
+        emit_progress(
+            &mut on_progress,
+            "remote_bootstrap",
+            format!(
+                "Installing runtime & loading {} with {} on Colab {}…",
+                launch.model_id,
+                launch.engine.label(),
+                actual_accel.short_label(actual_high_mem)
+            ),
+            Some(0.45),
+            Some(format!(
+                "Remote port {}, {}K ctx, {} parallel slot(s)",
+                DEFAULT_COLAB_REMOTE_PORT,
+                launch.ctx_size / 1024,
+                launch.parallel_slots
+            )),
+        );
+
+        let bin_for_exec = bin_str.clone();
+        let cfg_for_exec = config_path.clone();
+        let sess_for_exec = session_name.clone();
+        let exec_stdout = run_cancellable_blocking_task(
+            &cancel,
+            "bootstrapping remote Colab server",
+            move |cancel_flag| {
+                cli_bridge::exec_python_cancellable(
+                    Some(bin_for_exec.as_str()),
+                    auth_mode,
+                    &cfg_for_exec,
+                    &sess_for_exec,
+                    &bootstrap_script,
+                    bootstrap_timeout_secs,
+                    Some(cancel_flag.as_ref()),
+                )
+            },
+        )
+        .await?;
+
+        let report = remote_server::parse_bootstrap_report(&exec_stdout)?;
+        let actual_engine = ColabServingEngine::parse(&report.engine)
+            .filter(|e| *e != ColabServingEngine::Auto)
+            .unwrap_or(launch.engine);
+        let actual_remote_port = if report.remote_port > 0 {
+            report.remote_port
+        } else {
+            DEFAULT_COLAB_REMOTE_PORT
+        };
+        let actual_ctx_size = if report.ctx_size > 0 {
+            report.ctx_size
+        } else {
+            launch.ctx_size
+        };
+        let actual_parallel_slots = if report.parallel_slots > 0 {
+            report.parallel_slots
+        } else {
+            launch.parallel_slots
+        };
+        let final_model_id = if !report.model_id.trim().is_empty() {
+            report.model_id.trim().to_owned()
+        } else {
+            launch.model_id.clone()
+        };
+
+        emit_progress(
+            &mut on_progress,
+            "remote_ready",
+            format!(
+                "Remote {} server ready on Colab 127.0.0.1:{actual_remote_port}.",
+                actual_engine.label()
+            ),
+            Some(0.75),
+            report.fallback_note.clone(),
+        );
+
+        (
+            api_key,
+            key_path,
+            actual_engine,
+            actual_remote_port,
+            actual_ctx_size,
+            actual_parallel_slots,
+            final_model_id,
+            report.gpu_name,
+            report.vram_gb,
+            report.fallback_note,
+        )
+    };
 
     // 10. Wait for local port availability and start the authenticated loopback bridge.
     wait_for_port_available(port, Some(&cancel)).await?;
@@ -4076,6 +4618,7 @@ where
             port,
             actual_remote_port,
             actual_parallel_slots.max(2),
+            &final_model_id,
             &log_path,
             tried_ssh,
         )?;
@@ -4118,6 +4661,14 @@ where
         )
     };
 
+    let combined_fallback_note = match (accel_fallback_note, report_fallback_note) {
+        (Some(a), Some(b)) if a != b => Some(format!("{a}; {b}")),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let fell_back_hw = actual_accel != req.accelerator || actual_high_mem != high_mem;
+
     let mut state = ManagedColabState {
         bridge_pid: child_guard.pid(),
         bridge_kind,
@@ -4126,8 +4677,8 @@ where
         colab_config_path: config_path.to_string_lossy().into_owned(),
         colab_binary: bin_str,
         auth_mode,
-        accelerator: req.accelerator,
-        high_mem,
+        accelerator: actual_accel,
+        high_mem: actual_high_mem,
         engine: actual_engine,
         host: "127.0.0.1".into(),
         port,
@@ -4149,8 +4700,11 @@ where
         cu_rate_hourly,
         cu_rate_is_live,
         cu_balance_snapshot,
-        remote_gpu_name: report.gpu_name,
-        remote_vram_gb: report.vram_gb,
+        remote_gpu_name,
+        remote_vram_gb,
+        requested_accelerator: fell_back_hw.then_some(req.accelerator),
+        requested_high_mem: fell_back_hw.then_some(high_mem),
+        fallback_note: combined_fallback_note,
     };
 
     // Persist starting state immediately so crashes/restarts can always reclaim the bridge PID.
@@ -4188,7 +4742,25 @@ where
                     true
                 }
                 Ok(resp) => {
-                    last_verify_err = format!("/health returned HTTP {}", resp.status().as_u16());
+                    let code = resp.status().as_u16();
+                    let body_snippet = resp
+                        .text()
+                        .await
+                        .ok()
+                        .map(|t| {
+                            let s = t.trim();
+                            if api_key.is_empty() {
+                                s.to_owned()
+                            } else {
+                                s.replace(&api_key, "[REDACTED]")
+                            }
+                        })
+                        .map(|t| t.chars().take(280).collect::<String>())
+                        .filter(|t| !t.is_empty());
+                    last_verify_err = match body_snippet {
+                        Some(body) => format!("/health returned HTTP {code}: {body}"),
+                        None => format!("/health returned HTTP {code}"),
+                    };
                     false
                 }
                 Err(e) => {
@@ -4273,4 +4845,55 @@ where
     );
 
     Ok(state)
+}
+
+/// Re-probe a managed Google Colab loopback endpoint after a transient transport
+/// failure (502/503/504/connection reset/timeout). If the local bridge dropped
+/// while the remote Colab runtime is still alive (or needs re-provisioning),
+/// attempts a bounded, cancellable recovery via `ensure_colab_running` so the
+/// caller's next retry hits a healthy bridge.
+pub(crate) async fn recover_colab_bridge_if_degraded(
+    endpoint_base: &str,
+    cancel: Arc<AtomicBool>,
+) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let normalized = match normalize_colab_endpoint_base(endpoint_base) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let status = probe_colab_server(&normalized).await;
+    if status.healthy {
+        return true;
+    }
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(saved) = load_colab_state().filter(|s| endpoint_matches_managed(s, &normalized))
+    else {
+        return false;
+    };
+    let target_accel = saved.requested_accelerator.unwrap_or(saved.accelerator);
+    let target_high_mem = saved.requested_high_mem.unwrap_or(saved.high_mem);
+    let target_engine = if saved.engine.supports_accelerator(target_accel) {
+        saved.engine
+    } else {
+        ColabServingEngine::Auto
+    };
+    let req = ColabStartRequest {
+        model_id: saved.model_id.clone(),
+        hf_repo: (!saved.hf_repo.trim().is_empty()).then_some(saved.hf_repo.clone()),
+        hf_file: saved.hf_file.clone(),
+        accelerator: target_accel,
+        high_mem: target_high_mem,
+        engine: target_engine,
+        auth_mode: saved.auth_mode,
+        session_name: saved.colab_session_name.clone(),
+        colab_binary: (!saved.colab_binary.trim().is_empty())
+            .then_some(saved.colab_binary.clone()),
+        port: saved.port,
+        auto_stop_on_exit: saved.auto_stop_on_exit,
+    };
+    ensure_colab_running(&req, |_| {}, cancel).await.is_ok()
 }

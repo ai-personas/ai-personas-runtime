@@ -59,7 +59,14 @@ pub(super) fn known_label(value: Option<&str>, labels: &[&'static str]) -> Optio
 /// Map a raw provider error type string to a canonical static label.
 pub(super) fn classify_error_type_str(raw: Option<&str>) -> Option<&'static str> {
     match raw {
-        Some("unavailable_error") => Some("service_unavailable_error"),
+        Some(
+            "unavailable_error"
+            | "timeout_error"
+            | "gateway_timeout"
+            | "bad_gateway"
+            | "connection_error"
+            | "proxy_error",
+        ) => Some("service_unavailable_error"),
         other => known_label(other, ERROR_TYPES),
     }
 }
@@ -90,7 +97,17 @@ pub(super) fn sanitize_error_type(
     value: Option<&Value>,
 ) -> (Option<&'static str>, Option<String>) {
     match value {
-        Some(Value::String(s)) if s == "unavailable_error" => {
+        Some(Value::String(s))
+            if matches!(
+                s.as_str(),
+                "unavailable_error"
+                    | "timeout_error"
+                    | "gateway_timeout"
+                    | "bad_gateway"
+                    | "connection_error"
+                    | "proxy_error"
+            ) =>
+        {
             (Some("service_unavailable_error"), None)
         }
         other => sanitize_label(other, ERROR_TYPES),
@@ -107,9 +124,9 @@ pub(super) fn classify_http_status(code: u64) -> Option<(&'static str, Option<&'
         402 => Some(("billing_error", Some("insufficient_quota"))),
         403 => Some(("permission_error", None)),
         404 => Some(("not_found_error", None)),
+        408 | 502 | 503 | 504 | 520..=530 => Some(("service_unavailable_error", None)),
         413 => Some(("request_too_large", None)),
         429 => Some(("rate_limit_error", Some("rate_limit_exceeded"))),
-        502 | 503 => Some(("service_unavailable_error", None)),
         500..=599 => Some(("server_error", None)),
         _ => None,
     }

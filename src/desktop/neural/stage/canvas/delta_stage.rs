@@ -4,7 +4,7 @@ use super::super::super::{widgets, TEAL};
 use super::super::{
     clock,
     model::{clip, DeliveryNode, Node, PersonaNow},
-    stream::StreamMonitorState,
+    stream::{self, paint_hscroll_overflow_controls, HScrollOverflowSpec, StreamMonitorState},
     Actions, Focus, View,
 };
 use super::{
@@ -590,22 +590,27 @@ fn ensure_delta_surface_cache(
         }
     }
 
-    // 1. Collect chronological revision indices filtered by work scope and persona_filter,
-    //    matching `drawer/overview.rs` and `stream/mind_card.rs` counts exactly.
+    // 1. Collect newest-first revision indices filtered by work scope and persona_filter,
+    //    matching `LATEST CHANGES` and `Delta Sequence` ordering and counts consistently.
     let persona_indices: Vec<usize> = match (view.scope_work, delta_view.persona_filter.as_deref()) {
-        (None, None) => (0..ledger.revisions.len()).collect(),
-        (None, Some(pid)) => ledger.by_persona.get(pid).cloned().unwrap_or_default(),
+        (None, None) => (0..ledger.revisions.len()).rev().collect(),
+        (None, Some(pid)) => ledger
+            .by_persona
+            .get(pid)
+            .map(|idxs| idxs.iter().rev().copied().collect())
+            .unwrap_or_default(),
         (Some(wid), Some(pid)) => ledger
             .by_persona
             .get(pid)
             .map(|idxs| {
                 idxs.iter()
+                    .rev()
                     .copied()
                     .filter(|&idx| ledger.revisions.get(idx).is_some_and(|rev| rev.work_id == wid))
                     .collect()
             })
             .unwrap_or_default(),
-        (Some(wid), None) => ledger.work_revision_indices(wid).to_vec(),
+        (Some(wid), None) => ledger.work_revision_indices(wid).iter().rev().copied().collect(),
     };
 
     // 2. Identify top 3 highest-signal file paths before applying file_filter
@@ -686,21 +691,21 @@ fn paint_delta_surface(
     let mut selected_idx = if total == 0 {
         0
     } else if delta_view.follow_live && !delta_view.playing {
-        total.saturating_sub(1)
+        0
     } else {
         delta_view
             .selected_rev_id
             .and_then(|id| {
                 let &rev_idx = ledger.by_id.get(&id)?;
                 filtered_indices
-                    .binary_search(&rev_idx)
+                    .binary_search_by(|&i| rev_idx.cmp(&i))
                     .ok()
                     .or_else(|| filtered_indices.iter().position(|&i| i == rev_idx))
             })
-            .unwrap_or_else(|| total.saturating_sub(1))
+            .unwrap_or(0)
     };
 
-    // Keyboard stepping (`←` / `→`) when no text box or popup has focus
+    // Keyboard stepping (`←` newer / `→` older) matching visual newest-first filmstrip order
     if keyboard_free && total > 1 {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
             && selected_idx > 0
@@ -723,7 +728,7 @@ fn paint_delta_surface(
         }
     }
 
-    // Auto-play stepping every 1.5s (strictly stops at final step -> 0.0 Hz idle)
+    // Auto-play stepping chronologically oldest → newest every 1.5s (stops at newest idx 0 -> 0.0 Hz idle)
     if total <= 1 {
         delta_view.playing = false;
     } else if delta_view.playing {
@@ -732,8 +737,8 @@ fn paint_delta_surface(
         }
         let elapsed = ui_now - delta_view.last_step_at;
         if elapsed >= DELTA_PLAY_INTERVAL_SECS {
-            if selected_idx.saturating_add(1) < total {
-                selected_idx = selected_idx.saturating_add(1);
+            if selected_idx > 0 {
+                selected_idx = selected_idx.saturating_sub(1);
                 if let Some(rev) = ledger.revisions.get(filtered_indices[selected_idx]) {
                     delta_view.selected_rev_id = Some(rev.id);
                 }
@@ -1278,7 +1283,7 @@ fn paint_delta_micro_header(
                     for f in top_files {
                         let is_sel =
                             cur_file_filter.as_deref() == Some(f.full_path.as_str());
-                        let label = clip(&f.short_name, 18);
+                        let label = stream::elide_filename_middle_chars(&f.short_name, 18);
                         let (galley, est_w) = shape_delta_chip(ui, &label);
                         if est_w > ui.available_width() {
                             if !is_sel {
@@ -1364,8 +1369,8 @@ fn paint_delta_micro_header(
                     if delta_view.follow_live {
                         delta_view.playing = false;
                         if total > 0 {
-                            *selected_idx = total.saturating_sub(1);
-                            if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
+                            *selected_idx = 0;
+                            if let Some(rev) = ledger.revisions.get(filtered_indices[0]) {
                                 delta_view.selected_rev_id = Some(rev.id);
                             }
                         }
@@ -1401,28 +1406,29 @@ fn paint_delta_micro_header(
                         delta_view.playing = true;
                         delta_view.follow_live = false;
                         delta_view.last_step_at = ui_now;
-                        if selected_idx.saturating_add(1) >= total {
-                            *selected_idx = 0;
-                            if let Some(rev) = ledger.revisions.get(filtered_indices[0]) {
+                        if *selected_idx == 0 {
+                            *selected_idx = total.saturating_sub(1);
+                            if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx])
+                            {
                                 delta_view.selected_rev_id = Some(rev.id);
                             }
                         }
                     }
                 }
 
-                // `[▶]` step next
-                let can_next = total > 0 && selected_idx.saturating_add(1) < total;
+                // `[▶]` step right (older revision)
+                let can_older = total > 0 && selected_idx.saturating_add(1) < total;
                 if paint_delta_chip_btn(
                     ui,
                     "▶",
-                    "Next revision (→)",
+                    "Older revision (→)",
                     p.muted,
                     false,
-                    can_next,
+                    can_older,
                     allow_tooltips,
                     p,
                     dark,
-                ) && can_next
+                ) && can_older
                 {
                     *selected_idx = selected_idx.saturating_add(1);
                     if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
@@ -1432,11 +1438,12 @@ fn paint_delta_micro_header(
                     delta_view.playing = false;
                 }
 
-                // `Step K/N` readout
+                // `Step K/N` readout (chronological step number; newest = N/N)
                 let step_txt = if total == 0 {
                     "Step 0/0".to_owned()
                 } else {
-                    format!("Step {}/{total}", selected_idx.saturating_add(1))
+                    let chrono_step = total.saturating_sub(*selected_idx);
+                    format!("Step {chrono_step}/{total}")
                 };
                 ui.add(
                     egui::Label::new(
@@ -1449,19 +1456,19 @@ fn paint_delta_micro_header(
                     .selectable(false),
                 );
 
-                // `[◀]` step prev
-                let can_prev = total > 0 && *selected_idx > 0;
+                // `[◀]` step left (newer revision)
+                let can_newer = total > 0 && *selected_idx > 0;
                 if paint_delta_chip_btn(
                     ui,
                     "◀",
-                    "Previous revision (←)",
+                    "Newer revision (←)",
                     p.muted,
                     false,
-                    can_prev,
+                    can_newer,
                     allow_tooltips,
                     p,
                     dark,
-                ) && can_prev
+                ) && can_newer
                 {
                     *selected_idx = selected_idx.saturating_sub(1);
                     if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
@@ -1609,15 +1616,22 @@ fn paint_delta_filmstrip(
             ui.set_min_height(scroll_h);
             ui.set_max_height(scroll_h);
 
+            let edge_pad_x = 4.0_f32;
             let stride = DELTA_STEP_W + DELTA_STEP_GAP;
             let total_w = if total == 0 {
                 1.0_f32
             } else {
-                (total as f32) * DELTA_STEP_W
+                edge_pad_x * 2.0_f32
+                    + (total as f32) * DELTA_STEP_W
                     + (total.saturating_sub(1) as f32) * DELTA_STEP_GAP
             };
 
-            egui::ScrollArea::horizontal()
+            let nudge_id = egui::Id::new((
+                "stage-delta-filmstrip-nudge",
+                delta_view.persona_filter.as_deref(),
+                delta_view.file_filter.as_deref(),
+            ));
+            let mut film_scroll = egui::ScrollArea::horizontal()
                 .id_salt((
                     "stage-delta-filmstrip",
                     delta_view.persona_filter.as_deref(),
@@ -1625,8 +1639,12 @@ fn paint_delta_filmstrip(
                 ))
                 .max_height(scroll_h)
                 .min_scrolled_height(scroll_h)
-                .auto_shrink([false, false])
-                .show_viewport(ui, |ui, viewport| {
+                .auto_shrink([false, false]);
+            if let Some(off) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(nudge_id)) {
+                film_scroll = film_scroll.horizontal_scroll_offset(off);
+            }
+
+            let scroll_out = film_scroll.show_viewport(ui, |ui, viewport| {
                     let (content_rect, _) =
                         ui.allocate_exact_size(vec2(total_w, DELTA_STEP_H), Sense::hover());
 
@@ -1641,33 +1659,40 @@ fn paint_delta_filmstrip(
                         state.last_filmstrip_expanded = true;
                         state.last_filmstrip_rev_id = active_rev_id;
                         if total > 0 {
-                            let sel_x = content_rect.left() + (*selected_idx as f32) * stride;
+                            let sel_x =
+                                content_rect.left() + edge_pad_x + (*selected_idx as f32) * stride;
                             let sel_rect = Rect::from_min_size(
                                 pos2(sel_x, content_rect.top()),
                                 vec2(DELTA_STEP_W, DELTA_STEP_H),
                             );
                             let align = if delta_view.follow_live {
-                                Some(Align::Max)
+                                Some(Align::Min)
                             } else {
                                 None
                             };
-                            ui.scroll_to_rect(sel_rect.expand2(vec2(12.0_f32, 0.0_f32)), align);
+                            ui.scroll_to_rect(
+                                sel_rect.expand2(vec2(edge_pad_x, 0.0_f32)),
+                                align,
+                            );
                         }
                     }
 
-                    let vis_start = ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
-                        .saturating_sub(1)
+                    let vis_start =
+                        (((viewport.min.x - edge_pad_x) / stride).floor().max(0.0_f32) as usize)
+                            .saturating_sub(1)
+                            .min(total);
+                    let vis_end =
+                        ((((viewport.max.x - edge_pad_x) / stride).ceil().max(0.0_f32) as usize)
+                            .saturating_add(2))
+                        .max(vis_start)
                         .min(total);
-                    let vis_end = (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
-                        .saturating_add(2))
-                    .max(vis_start)
-                    .min(total);
 
                     for i in vis_start..vis_end {
                         let Some(rev) = ledger.revisions.get(filtered_indices[i]) else {
                             continue;
                         };
-                        let card_x = content_rect.left() + (i as f32) * stride;
+                        let chrono_step = total.saturating_sub(i);
+                        let card_x = content_rect.left() + edge_pad_x + (i as f32) * stride;
                         let card_rect = Rect::from_min_size(
                             pos2(card_x, content_rect.top()),
                             vec2(DELTA_STEP_W, DELTA_STEP_H),
@@ -1724,7 +1749,7 @@ fn paint_delta_filmstrip(
                         let time_w = time_g.size().x;
                         let time_h = time_g.size().y;
                         let left_max = (DELTA_STEP_W - 12.0_f32 - time_w - 4.0_f32).max(28.0_f32);
-                        let step_hdr = format!("#{} · {}", i.saturating_add(1), rev.rev_badge());
+                        let step_hdr = format!("#{chrono_step} · {}", rev.rev_badge());
                         let step_col = if is_selected {
                             p.ink_on(person_col, card_fill)
                         } else {
@@ -1782,10 +1807,22 @@ fn paint_delta_filmstrip(
                         );
                         let name_x = card_rect.left() + 14.0_f32;
                         let name_max_w = (card_rect.right() - 6.0_f32 - name_x).max(24.0_f32);
+                        let fitted_name = theme::elide_filename_to_width(
+                            ui,
+                            rev.short_name(),
+                            name_max_w,
+                            |s| {
+                                if is_selected {
+                                    design::semibold(s, 10.2_f32).color(p.text)
+                                } else {
+                                    design::medium(s, 10.2_f32).color(p.text)
+                                }
+                            },
+                        );
                         let name_rt = if is_selected {
-                            design::semibold(rev.short_name(), 10.2_f32).color(p.text)
+                            design::semibold(fitted_name.as_ref(), 10.2_f32).color(p.text)
                         } else {
-                            design::medium(rev.short_name(), 10.2_f32).color(p.text)
+                            design::medium(fitted_name.as_ref(), 10.2_f32).color(p.text)
                         };
                         let name_g = WidgetText::from(name_rt).into_galley(
                             ui,
@@ -1819,8 +1856,7 @@ fn paint_delta_filmstrip(
                             };
                             let headline = revision_headline(rev, delta.as_deref());
                             let tip = format!(
-                                "#{} {} ({} · {source_desc})\nBy {who} · {time_txt}\n{headline}",
-                                i.saturating_add(1),
+                                "#{chrono_step} {} ({} · {source_desc})\nBy {who} · {time_txt}\n{headline}",
                                 rev.current.path,
                                 rev.rev_badge(),
                             );
@@ -1835,6 +1871,23 @@ fn paint_delta_filmstrip(
                         }
                     }
                 });
+            paint_hscroll_overflow_controls(
+                ui,
+                HScrollOverflowSpec {
+                    viewport: scroll_out.inner_rect,
+                    offset_x: scroll_out.state.offset.x,
+                    content_w: scroll_out.content_size.x,
+                    item_count: total,
+                    card_w: DELTA_STEP_W,
+                    gap: DELTA_STEP_GAP,
+                    edge_pad_x,
+                    nudge_id,
+                    tone: TEAL,
+                    bg: p.plinth,
+                },
+                p,
+                dark,
+            );
         });
 }
 

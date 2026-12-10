@@ -1006,6 +1006,10 @@ impl Form {
                     || self.colab.is_stopping()
                     || self.colab.is_probing()
                     || (self.colab_active && self.key_file_rx.is_some())
+                    || self.colab.action_required_summary().is_some()
+                    || self.colab.has_error()
+                    || self.colab.selected_model_id().is_empty()
+                    || (!self.colab.is_selected_running() && !self.colab.is_signed_in())
                 {
                     return None;
                 }
@@ -1321,6 +1325,20 @@ impl Form {
                 let has_model = !self.colab.selected_model_id().is_empty();
                 let probing = self.colab.is_probing()
                     || (self.colab_active && self.key_file_rx.is_some());
+                if probing && !self.colab.is_starting() && !self.colab.is_stopping() {
+                    ui.add_space(6.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        design::inline_calm_spinner(ui, 13.0_f32, palette.teal);
+                        ui.label(
+                            RichText::new(
+                                "Checking Google Colab CLI authentication, active sessions, and loopback bridge…",
+                            )
+                            .size(theme::SMALL_TEXT)
+                            .color(palette.muted),
+                        );
+                    });
+                }
                 let auth_ok = self.colab.is_selected_running() || self.colab.is_signed_in();
                 let will_auto_start = !self.colab.is_selected_running();
                 colab_action_required = self.colab.action_required_summary();
@@ -1347,17 +1365,52 @@ impl Form {
                     && !action_needed
                     && !self.colab.is_starting()
                     && !self.colab.is_stopping();
-                let mut hover = if will_auto_start {
-                    "Provision the selected Google Colab GPU/TPU runtime, boot the inference server over a loopback bridge, and connect this workspace."
-                        .to_owned()
+                let (cu_rate, cu_live) = self
+                    .colab
+                    .active_cu_rate()
+                    .unwrap_or_else(|| self.colab.selected_cu_rate());
+                let cu_rate_desc = if cu_rate.is_finite() && cu_rate > 0.0 {
+                    Some(if cu_live {
+                        format!("{cu_rate:.2} CU/hr live")
+                    } else {
+                        format!("~{cu_rate:.2} CU/hr ref")
+                    })
                 } else {
-                    "Save this Google Colab CLI endpoint, accelerator, and model selection for this workspace."
-                        .to_owned()
+                    None
                 };
+                let mut hover = if will_auto_start {
+                    match cu_rate_desc.as_deref() {
+                        Some(rate) => format!(
+                            "Provision the selected Google Colab GPU/TPU runtime ({rate}), boot the inference server over a loopback bridge, and connect this workspace."
+                        ),
+                        None => "Provision the selected Google Colab GPU/TPU runtime, boot the inference server over a loopback bridge, and connect this workspace."
+                            .to_owned(),
+                    }
+                } else {
+                    match cu_rate_desc.as_deref() {
+                        Some(rate) => format!(
+                            "Save this Google Colab CLI endpoint, accelerator ({rate}), and model selection for this workspace."
+                        ),
+                        None => "Save this Google Colab CLI endpoint, accelerator, and model selection for this workspace."
+                            .to_owned(),
+                    }
+                };
+                if let Some(fb) = self.colab.active_fallback_summary() {
+                    hover.push(' ');
+                    hover.push_str(&fb);
+                    if !fb.ends_with('.') {
+                        hover.push('.');
+                    }
+                }
                 if !self.colab.auto_stop_on_exit() {
-                    hover.push_str(
-                        " Note: VM stays running & billing CU after Studio closes — remember to stop when idle.",
-                    );
+                    match cu_rate_desc.as_deref() {
+                        Some(rate) => hover.push_str(&format!(
+                            " Warning: Auto-stop is OFF — Colab VM stays running & burning compute units ({rate}) after Studio exits."
+                        )),
+                        None => hover.push_str(
+                            " Warning: Auto-stop is OFF — Colab VM stays running & burning compute units after Studio exits.",
+                        ),
+                    }
                 }
                 primary_hover = Some(hover);
                 primary_disabled_hover = if self.colab.is_starting() {

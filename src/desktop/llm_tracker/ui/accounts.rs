@@ -5,7 +5,8 @@ use super::{
     compact_tokens,
     fmt::{
         badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone, fmt_cache_pct,
-        is_colab_disconnect_call, mini_metric_bar, normalize_colab_hw_label, section_card,
+        format_call_subcounts, is_colab_disconnect_call, mini_metric_bar,
+        normalize_colab_hw_label, plural, section_card,
     },
     fmt_int, fmt_usd, fmt_usd_short,
 };
@@ -54,10 +55,16 @@ pub(super) fn show_accounts_and_purposes_tab(
         let tone = billing_color(acct.billing_mode, p);
         let is_filtered = ctrl.filter_account.as_deref() == Some(acct.account_key.as_str());
         let latest_is_colab_dc = acct.quota_blocked_now
-            && r.recent_calls
+            && (r
+                .recent_calls
                 .iter()
                 .find(|ec| ec.raw.account_key == acct.account_key)
-                .is_some_and(|ec| ec.raw.state == "provider_failed" && is_colab_disconnect_call(&ec.raw));
+                .is_some_and(|ec| {
+                    ec.raw.state == "provider_failed" && is_colab_disconnect_call(&ec.raw)
+                })
+                || (acct.metrics.colab_disconnects > 0
+                    && acct.metrics.rate_limited_429 == 0
+                    && acct.metrics.quota_hits == 0));
         let is_true_quota_block = acct.quota_blocked_now && !latest_is_colab_dc;
         let card_accent = if is_true_quota_block {
             Some(p.coral)
@@ -83,85 +90,26 @@ pub(super) fn show_accounts_and_purposes_tab(
             ))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    badge(ui, acct.billing_mode.short_badge(), tone, p);
-                    ui.label(design::semibold(&acct.display_name, 15.0_f32).color(p.text));
-                    badge(ui, &format!("acct:{}", acct.short_hash), p.muted, p).on_hover_text(
-                        "Safe one-way credential fingerprint (never stores raw API keys or tokens).",
-                    );
-                    if let Some(sk) = &acct.safe_key_label {
-                        if !acct.display_name.contains(sk.as_str()) {
-                            badge(ui, sk, p.teal, p);
-                        }
-                    }
-                    if let Some(plan_lbl) = &acct.verified_plan_label {
-                        let price_tag = match acct.verified_monthly_usd {
-                            Some(m) if m > 0.0 => format!(" ({}/mo)", fmt_usd_short(m)),
-                            Some(_) => " ($0)".to_owned(),
-                            None => String::new(),
-                        };
-                        let plan_tone = match acct.verified_monthly_usd {
-                            Some(m) if m > 0.0 => p.purple,
-                            Some(_) => p.green,
-                            None => p.teal,
-                        };
-                        badge(ui, &format!("{plan_lbl}{price_tag}"), plan_tone, p).on_hover_ui(
-                            |ui| {
-                                let tip = if acct.billing_mode == BillingMode::ColabCompute
-                                    && ctrl.config.colab_hosting.has_explicit_plan()
-                                {
-                                    match (&acct.verified_source, acct.verified_at_unix) {
-                                        (Some(src), Some(ts)) => format!(
-                                            "Selected Colab plan tier · live balance via {src} on {}",
-                                            fmt_utc_datetime(ts)
-                                        ),
-                                        (Some(src), None) => format!(
-                                            "Selected Colab plan tier · live balance via {src}"
-                                        ),
-                                        _ => "Selected Colab plan tier (configured in Economics → Cloud & Credits)"
-                                            .to_owned(),
-                                    }
-                                } else {
-                                    match (&acct.verified_source, acct.verified_at_unix) {
-                                        (Some(src), Some(ts)) => {
-                                            format!(
-                                                "Verified live via {src} on {}",
-                                                fmt_utc_datetime(ts)
-                                            )
-                                        }
-                                        (Some(src), None) => format!("Verified live via {src}"),
-                                        _ => "Live retrieved account plan".to_owned(),
-                                    }
-                                };
-                                ui.label(tip);
-                            },
-                        );
-                    }
-                    if let Some(rem_cu) = acct.verified_remaining_cu {
-                        let cu_txt = match acct.verified_included_cu.filter(|&v| v > 0.0) {
-                            Some(inc) => format!("{rem_cu:.1}/{inc:.0} CU left"),
-                            None => format!("{rem_cu:.1} CU left"),
-                        };
-                        let is_free_plan = acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
-                        let cu_tone = colab_cu_balance_tone(rem_cu, is_free_plan, p);
-                        badge(ui, &cu_txt, cu_tone, p)
-                            .on_hover_text("Live remaining Google Colab Compute Units balance.");
-                    }
-                    for hw_lbl in &acct.colab_accelerators {
-                        let clean_hw = normalize_colab_hw_label(hw_lbl);
-                        badge(ui, &clean_hw, p.teal, p)
-                            .on_hover_text("Observed remote Google Colab accelerator hardware.");
-                    }
-                    if is_true_quota_block {
-                        badge(ui, "QUOTA BLOCKED NOW", p.coral, p);
-                    } else if latest_is_colab_dc {
-                        badge(ui, "502 DISCONNECT", p.amber, p).on_hover_text(
-                            "Google Colab runtime/bridge disconnect (HTTP 502) — not a 429 rate limit.",
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            badge(ui, acct.billing_mode.short_badge(), tone, p);
+                            ui.label(design::semibold(&acct.display_name, 15.0_f32).color(p.text));
+                            badge(ui, &format!("acct:{}", acct.short_hash), p.muted, p)
+                                .on_hover_text(
+                                    "Safe one-way credential fingerprint (never stores raw API keys or tokens).",
+                                );
+                            if let Some(sk) = &acct.safe_key_label {
+                                if !acct.display_name.contains(sk.as_str()) {
+                                    badge(ui, sk, p.teal, p);
+                                }
+                            }
+                        });
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let filter_lbl = if is_filtered {
                             "Clear filter"
                         } else {
@@ -174,8 +122,108 @@ pub(super) fn show_accounts_and_purposes_tab(
                             ctrl.renaming_account = Some(acct.account_key.clone());
                             ctrl.rename_account_buf = acct.display_name.clone();
                         }
+                    },
+                );
+
+                let has_meta_pills = acct.verified_plan_label.is_some()
+                    || acct.verified_remaining_cu.is_some()
+                    || !acct.colab_accelerators.is_empty()
+                    || is_true_quota_block
+                    || latest_is_colab_dc
+                    || acct.metrics.colab_disconnects > 0;
+                if has_meta_pills {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if let Some(plan_lbl) = &acct.verified_plan_label {
+                            let price_tag = match acct.verified_monthly_usd {
+                                Some(m) if m > 0.0 => format!(" ({}/mo)", fmt_usd_short(m)),
+                                Some(_) => " ($0)".to_owned(),
+                                None => String::new(),
+                            };
+                            let plan_tone = match acct.verified_monthly_usd {
+                                Some(m) if m > 0.0 => p.purple,
+                                Some(_) => p.green,
+                                None => p.teal,
+                            };
+                            badge(ui, &format!("{plan_lbl}{price_tag}"), plan_tone, p).on_hover_ui(
+                                |ui| {
+                                    let tip = if acct.billing_mode == BillingMode::ColabCompute
+                                        && ctrl.config.colab_hosting.has_explicit_plan()
+                                    {
+                                        match (&acct.verified_source, acct.verified_at_unix) {
+                                            (Some(src), Some(ts)) => format!(
+                                                "Selected Colab plan tier · live balance via {src} on {}",
+                                                fmt_utc_datetime(ts)
+                                            ),
+                                            (Some(src), None) => format!(
+                                                "Selected Colab plan tier · live balance via {src}"
+                                            ),
+                                            _ => "Selected Colab plan tier (configured in Economics → Cloud & Credits)"
+                                                .to_owned(),
+                                        }
+                                    } else {
+                                        match (&acct.verified_source, acct.verified_at_unix) {
+                                            (Some(src), Some(ts)) => {
+                                                format!(
+                                                    "Verified live via {src} on {}",
+                                                    fmt_utc_datetime(ts)
+                                                )
+                                            }
+                                            (Some(src), None) => {
+                                                format!("Verified live via {src}")
+                                            }
+                                            _ => "Live retrieved account plan".to_owned(),
+                                        }
+                                    };
+                                    ui.label(tip);
+                                },
+                            );
+                        }
+                        if let Some(rem_cu) = acct.verified_remaining_cu {
+                            let cu_txt = match acct.verified_included_cu.filter(|&v| v > 0.0) {
+                                Some(inc) => format!("{rem_cu:.1}/{inc:.0} CU left"),
+                                None => format!("{rem_cu:.1} CU left"),
+                            };
+                            let is_free_plan = acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
+                            let cu_tone = colab_cu_balance_tone(rem_cu, is_free_plan, p);
+                            badge(ui, &cu_txt, cu_tone, p).on_hover_text(
+                                "Live remaining Google Colab Compute Units balance.",
+                            );
+                        }
+                        for hw_lbl in &acct.colab_accelerators {
+                            let clean_hw = normalize_colab_hw_label(hw_lbl);
+                            badge(ui, &clean_hw, p.teal, p).on_hover_text(
+                                "Observed remote Google Colab accelerator hardware.",
+                            );
+                        }
+                        if is_true_quota_block {
+                            badge(ui, "QUOTA BLOCKED NOW", p.coral, p);
+                        } else if latest_is_colab_dc {
+                            badge(ui, "502 DISCONNECT", p.amber, p).on_hover_text(
+                                "Google Colab runtime/bridge disconnect (HTTP 502) — not a 429 rate limit.",
+                            );
+                        } else if acct.metrics.colab_disconnects > 0 {
+                            badge(
+                                ui,
+                                &format!(
+                                    "{} {}",
+                                    acct.metrics.colab_disconnects,
+                                    plural(
+                                        acct.metrics.colab_disconnects,
+                                        "502 disconnect",
+                                        "502 disconnects",
+                                    ),
+                                ),
+                                p.amber,
+                                p,
+                            )
+                            .on_hover_text(
+                                "Google Colab runtime/bridge disconnect (HTTP 502) — not a 429 rate limit.",
+                            );
+                        }
                     });
-                });
+                }
 
                 // Inline nickname editor for this account
                 if ctrl.renaming_account.as_deref() == Some(acct.account_key.as_str()) {
@@ -209,6 +257,24 @@ pub(super) fn show_accounts_and_purposes_tab(
                 // When & Volumes summary line
                 let cache_str = format!("{} cache", fmt_cache_pct(acct.metrics.cache_hit_ratio()));
                 let billed_tag = billed_spend_tag(&acct.metrics, "Est. API", "Actual");
+                let acct_calls_str = if acct.metrics.abandoned > 0
+                    || acct.metrics.provider_failed > 0
+                    || acct.metrics.rejected > 0
+                    || acct.metrics.in_flight > 0
+                {
+                    format!(
+                        "{} {} ({})",
+                        fmt_int(acct.metrics.calls),
+                        plural(acct.metrics.calls, "call", "calls"),
+                        format_call_subcounts(&acct.metrics, true),
+                    )
+                } else {
+                    format!(
+                        "{} {}",
+                        fmt_int(acct.metrics.calls),
+                        plural(acct.metrics.calls, "call", "calls"),
+                    )
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     ui.label(
@@ -223,8 +289,7 @@ pub(super) fn show_accounts_and_purposes_tab(
                     );
                     ui.label(
                         RichText::new(format!(
-                            "{} calls · {} tok · {cache_str} · {billed_tag} {} · Market ~{}",
-                            fmt_int(acct.metrics.calls),
+                            "{acct_calls_str} · {} tok · {cache_str} · {billed_tag} {} · Market ~{}",
                             compact_tokens(acct.metrics.total_tokens),
                             fmt_usd(acct.metrics.actual_billed_usd),
                             fmt_usd(acct.metrics.market_equiv_usd)
@@ -243,11 +308,12 @@ pub(super) fn show_accounts_and_purposes_tab(
                 );
                 if let Some(err) = &acct.last_error {
                     ui.add_space(3.0);
+                    let err_tone = if latest_is_colab_dc { p.amber } else { p.coral };
                     ui.label(
                         RichText::new(format!("Latest provider error: {}", clip_str(err, 140)))
                             .monospace()
                             .size(11.0)
-                            .color(p.ink_on(p.coral, p.panel)),
+                            .color(p.ink_on(err_tone, p.panel)),
                     );
                 }
 
@@ -334,16 +400,33 @@ pub(super) fn show_accounts_and_purposes_tab(
                                 });
                             }
                             ui.add_space(3.0);
+                            let purp_calls_str = if purp.metrics.abandoned > 0
+                                || purp.metrics.provider_failed > 0
+                                || purp.metrics.rejected > 0
+                                || purp.metrics.in_flight > 0
+                            {
+                                format!(
+                                    "{} {} ({})",
+                                    fmt_int(purp.metrics.calls),
+                                    plural(purp.metrics.calls, "call", "calls"),
+                                    format_call_subcounts(&purp.metrics, true),
+                                )
+                            } else {
+                                format!(
+                                    "{} {}",
+                                    fmt_int(purp.metrics.calls),
+                                    plural(purp.metrics.calls, "call", "calls"),
+                                )
+                            };
                             mini_metric_bar(
                                 ui,
                                 purp.metrics.total_tokens,
                                 max_p_tok,
                                 purp.metrics.cache_hit_ratio(),
                                 &format!(
-                                    "When: {}  ·  Studio: {}  ·  {} calls  ·  {} cache",
+                                    "When: {}  ·  Studio: {}  ·  {purp_calls_str}  ·  {} cache",
                                     fmt_span(purp.first_unix, purp.last_unix),
                                     purp.workspace_name,
-                                    fmt_int(purp.metrics.calls),
                                     fmt_cache_pct(purp.metrics.cache_hit_ratio()),
                                 ),
                                 p,

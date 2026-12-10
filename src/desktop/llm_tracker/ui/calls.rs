@@ -22,7 +22,10 @@ fn estimate_call_row_height(item: &EnrichedCall, avail_w: f32) -> f32 {
     let header_h = if avail_w < 640.0 { 42.0_f32 } else { 22.0_f32 };
     let purpose_h = 16.0_f32;
     let tokens_h = if c.tokens_reported { 16.0_f32 } else { 0.0_f32 };
-    let abandoned_h = if c.state == "abandoned_preparation" && c.error_message.is_none() {
+    let abandoned_h = if (c.is_abandoned || c.state == "abandoned_preparation")
+        && !c.tokens_reported
+        && c.error_message.is_none()
+    {
         16.0_f32
     } else {
         0.0_f32
@@ -254,12 +257,13 @@ pub(super) fn show_calls_tab(
 
 fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
     let c = &item.raw;
-    let is_abandoned = c.state == "abandoned_preparation";
+    let is_abandoned_prep = c.state == "abandoned_preparation";
+    let is_abandoned = c.is_abandoned || is_abandoned_prep;
     let is_colab_dc = is_colab_disconnect_call(c);
     let is_quota_or_429 = is_true_rate_limit_or_quota(c);
     let abandoned_tone = p.amber.lerp_to_gamma(p.muted, 0.25);
 
-    let (st_label, st_tone): (Cow<'static, str>, egui::Color32) = if is_abandoned {
+    let (st_label, st_tone): (Cow<'static, str>, egui::Color32) = if is_abandoned_prep {
         (Cow::Borrowed("ABANDONED"), abandoned_tone)
     } else if c.is_daily_free_limit {
         (Cow::Borrowed("429 DAILY LIMIT"), p.coral)
@@ -267,7 +271,7 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
         (Cow::Borrowed("QUOTA HIT"), p.coral)
     } else if is_colab_dc {
         if let Some(code) = c.http_status {
-            (Cow::Owned(format!("{code} · DISCONNECT")), p.amber)
+            (Cow::Owned(format!("{code} DISCONNECT")), p.amber)
         } else {
             (Cow::Borrowed("COLAB DISCONNECT"), p.amber)
         }
@@ -291,7 +295,9 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
         (Cow::Borrowed("INTERRUPTED"), p.amber)
     } else if matches!(c.state.as_str(), "unverified_response" | "uncertain") {
         (Cow::Borrowed("UNVERIFIED"), p.amber)
-    } else if c.is_in_flight() || c.state == "responded" {
+    } else if is_abandoned {
+        (Cow::Borrowed("ABANDONED"), abandoned_tone)
+    } else if c.is_in_flight() {
         (Cow::Borrowed("LIVE"), p.teal)
     } else {
         (Cow::Owned(c.state.to_ascii_uppercase()), p.muted)
@@ -310,15 +316,17 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
     } else {
         String::new()
     };
-    let speed_part = if is_abandoned {
+    let speed_part = if is_abandoned_prep || (is_abandoned && c.elapsed_ms == 0) {
         String::new()
     } else {
         fmt_tok_s(c.measured_decode_tok_s, c.effective_output_tok_s())
             .map(|s| format!(" · {s}"))
             .unwrap_or_default()
     };
-    let duration_str = if is_abandoned {
+    let duration_str = if is_abandoned_prep {
         "Timed out".to_owned()
+    } else if is_abandoned && c.elapsed_ms == 0 {
+        "Abandoned".to_owned()
     } else {
         fmt_duration_ms(c.elapsed_ms)
     };
@@ -352,8 +360,10 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                         .color(p.muted),
                 );
                 let st_resp = badge(ui, st_label.as_ref(), st_tone, p);
-                if is_abandoned {
+                if is_abandoned_prep {
                     st_resp.on_hover_text("Preparation timed out before provider dispatch.");
+                } else if is_abandoned && st_label == "ABANDONED" {
+                    st_resp.on_hover_text("Invocation abandoned before provider completion.");
                 } else if is_colab_dc {
                     st_resp.on_hover_text(
                         "Google Colab runtime or tunnel disconnect (not a 429 rate limit).",
@@ -540,13 +550,16 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                     });
                 }
             } else if is_abandoned && c.error_message.is_none() {
+                let note = if is_abandoned_prep {
+                    "Timed out before dispatch · preparation abandoned before reaching provider"
+                } else {
+                    "Abandoned before completion · no provider token usage recorded"
+                };
                 ui.label(
-                    RichText::new(
-                        "Timed out before dispatch · preparation abandoned before reaching provider",
-                    )
-                    .monospace()
-                    .size(11.0)
-                    .color(p.ink_on(abandoned_tone, p.panel)),
+                    RichText::new(note)
+                        .monospace()
+                        .size(11.0)
+                        .color(p.ink_on(abandoned_tone, p.panel)),
                 );
             }
             if let Some(err) = &c.error_message {

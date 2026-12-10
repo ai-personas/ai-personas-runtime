@@ -97,7 +97,6 @@ pub(super) struct Snapshot {
     pub event_seeds: Option<EventSeeds>,
     pub hydration: HydrationState,
     pub is_backfill_only: bool,
-    pub assets_replaced: bool,
     pub cursor: i64,
     pub assets: SharedVec<Value>,
     pub assets_version: u64,

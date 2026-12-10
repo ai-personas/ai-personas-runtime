@@ -1628,7 +1628,7 @@ impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
         *self.sender.borrow()
     }
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let mut receiver = self.sender.subscribe();
         loop {
             if *receiver.borrow_and_update() {

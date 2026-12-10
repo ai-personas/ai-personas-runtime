@@ -54,6 +54,7 @@ pub(super) struct ActivityStats {
     pub(super) appraisals: KindStats,
     pub(super) comparisons: KindStats,
     pub(super) init_calls: u64,
+    pub(super) abandoned_count: u64,
     pub(super) gaps: usize,
     pub(super) gap_indices: Vec<usize>,
     pub(super) max_tokens: u64,
@@ -74,6 +75,17 @@ fn is_local_non_caching_transport(transport_profile: Option<&str>) -> bool {
         || lower.contains("ollama")
         || lower.contains("llama")
         || lower.contains("vllm")
+}
+
+pub(super) fn is_abandoned_state(state: &str) -> bool {
+    matches!(
+        state,
+        "abandoned_preparation"
+            | "probe_canceled"
+            | "canceled_response"
+            | "interrupted"
+            | "uncertain"
+    )
 }
 
 fn call_kind_from_data(c: &CallData) -> CallKind {
@@ -112,6 +124,7 @@ impl ActivityStats {
         let mut appraisals = KindStats::default();
         let mut comparisons = KindStats::default();
         let mut init_calls = 0_u64;
+        let mut abandoned_count = 0_u64;
         let mut gap_indices: Vec<usize> = Vec::new();
         let mut max_tokens = 1_u64;
         let mut any_chartable_all = false;
@@ -163,6 +176,9 @@ impl ActivityStats {
             if c.mode == "initialization" {
                 init_calls += 1;
             }
+            if c.is_abandoned {
+                abandoned_count += 1;
+            }
             let bucket = match call_kind_from_data(c) {
                 CallKind::Decision => &mut decisions,
                 CallKind::Appraisal => &mut appraisals,
@@ -190,6 +206,7 @@ impl ActivityStats {
             appraisals,
             comparisons,
             init_calls,
+            abandoned_count,
             gaps,
             gap_indices,
             max_tokens,
@@ -536,7 +553,6 @@ pub(super) enum CompactContextResource {
         start: u64,
         end: u64,
     },
-    #[allow(dead_code)]
     Other(serde::de::IgnoredAny),
 }
 
@@ -576,6 +592,9 @@ pub(super) struct CallData {
     pub(super) prompt_sha256: Option<String>,
     pub(super) response_completed: bool,
     pub(super) is_failed_connect: bool,
+    pub(super) is_abandoned: bool,
+    pub(super) http_status: Option<u16>,
+    pub(super) is_colab_disconnect: bool,
     pub(super) receipt_problem: Option<String>,
     pub(super) input_evidence: &'static str,
     pub(super) images: Vec<Value>,
@@ -623,6 +642,9 @@ impl CallData {
             "prompt_bytes": self.prompt_bytes,
             "request_bytes": self.request_bytes,
             "elapsed_ms": self.elapsed_ms,
+            "is_abandoned": self.is_abandoned,
+            "http_status": self.http_status,
+            "is_colab_disconnect": self.is_colab_disconnect,
             "input_evidence": self.input_evidence,
             "sources": [],
             "images": self.images,

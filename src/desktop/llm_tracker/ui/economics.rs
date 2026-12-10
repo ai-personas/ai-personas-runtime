@@ -5,7 +5,7 @@ use super::{
     compact_tokens,
     fmt::{
         badge, billed_spend_tag, billing_color, clip_str, colab_cu_balance_tone,
-        colab_live_status_badge, fmt_tok_s, frameless_link, legend_dot, responsive_grid_4,
+        colab_live_status_badge, fmt_tok_s, frameless_link, legend_dot, plural, responsive_grid_4,
         responsive_two_col, responsive_two_col_mut, show_instrument_card, show_section_card,
     },
     fmt_duration_ms, fmt_int, fmt_usd, fmt_usd_rate, fmt_usd_short,
@@ -104,7 +104,10 @@ pub(super) fn show_economics_tab(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let cat_count = ctrl.catalog.models.len();
             let cat_text = if cat_count > 0 {
-                format!("{cat_count} live rates")
+                format!(
+                    "{cat_count} {}",
+                    plural(cat_count as u64, "live rate", "live rates")
+                )
             } else {
                 "Built-in rates".to_owned()
             };
@@ -268,13 +271,16 @@ fn show_economics_verdict_ribbon(
             }
         }
     }
+    let colab_active = colab.calls > 0 || colab.estimated_cu_burned > 0.005;
     if r.total.actual_billed_usd > 0.0001 {
         spend_parts.push(format!("{} API", fmt_usd(r.total.actual_billed_usd)));
+    } else if colab_active {
+        spend_parts.push("$0 API".to_owned());
     }
     if cs.total_net_cash_usd > 0.0001 {
         spend_parts.push(format!("{} cloud cash", fmt_usd(cs.total_net_cash_usd)));
     }
-    let colab_spend_usd = if colab.calls > 0 || colab.estimated_cu_burned > 0.005 {
+    let colab_spend_usd = if colab_active {
         let plan_lbl = colab
             .plan_label
             .as_deref()
@@ -303,7 +309,14 @@ fn show_economics_verdict_ribbon(
                 m + overage_usd
             }
             Some(_) => {
-                spend_parts.push(format!("{plan_lbl} ($0)"));
+                if colab.estimated_cu_burned > 0.005 {
+                    spend_parts.push(format!(
+                        "{plan_lbl} ($0 · ~{:.2} CU)",
+                        colab.estimated_cu_burned,
+                    ));
+                } else {
+                    spend_parts.push(format!("{plan_lbl} ($0)"));
+                }
                 0.0
             }
             None => {
@@ -326,14 +339,19 @@ fn show_economics_verdict_ribbon(
                     colab.estimated_cu_cost_usd
                 } else {
                     if colab.estimated_cu_burned > 0.005 {
+                        let est_note = if colab.estimated_cu_cost_usd > 0.0001 {
+                            format!(" · ~{} est.", fmt_usd(colab.estimated_cu_cost_usd))
+                        } else {
+                            String::new()
+                        };
                         if ctrl.config.colab_hosting.has_explicit_plan() {
                             spend_parts.push(format!(
-                                "{plan_lbl} (~{:.2} CU)",
+                                "{plan_lbl} (~{:.2} CU{est_note})",
                                 colab.estimated_cu_burned,
                             ));
                         } else {
                             spend_parts.push(format!(
-                                "~{:.2} CU Colab",
+                                "~{:.2} CU Colab{est_note}",
                                 colab.estimated_cu_burned,
                             ));
                         }
@@ -354,10 +372,60 @@ fn show_economics_verdict_ribbon(
         + colab_spend_usd
         + ls.actual_power_usd;
     let real_sub = if spend_parts.is_empty() {
-        format!("Across {} observed accounts", r.accounts.len())
+        format!(
+            "Across {} observed {}",
+            r.accounts.len(),
+            plural(r.accounts.len() as u64, "account", "accounts"),
+        )
     } else {
-        spend_parts.join(" + ")
+        spend_parts.join(" · ")
     };
+    let mut spend_hover_lines = vec![format!(
+        "Direct API billed: {} (measured {}, est. {})",
+        fmt_usd(r.total.actual_billed_usd),
+        fmt_usd(r.total.measured_billed_usd),
+        fmt_usd(r.total.estimated_billed_usd),
+    )];
+    if sub_monthly_total > 0.0001 {
+        spend_hover_lines.push(format!(
+            "Verified OAuth subscriptions: {}/mo",
+            fmt_usd(sub_monthly_total)
+        ));
+    }
+    if cs.total_net_cash_usd > 0.0001 {
+        spend_hover_lines.push(format!(
+            "Cloud deployments net cash: {}",
+            fmt_usd(cs.total_net_cash_usd)
+        ));
+    }
+    if colab_active {
+        let cu_desc = match colab.plan_monthly_usd {
+            Some(m) if m > 0.0 => format!(
+                "{}/mo plan (~{} ref CU value)",
+                fmt_usd_short(m),
+                fmt_usd(colab.estimated_cu_cost_usd),
+            ),
+            Some(_) => "$0.00 on Colab Free".to_owned(),
+            None if colab_spend_usd > 0.0001 => {
+                format!("~{} pay-as-you-go CU", fmt_usd(colab_spend_usd))
+            }
+            None => format!(
+                "~{} est. CU ref (excluded from $0 direct billing until plan set)",
+                fmt_usd(colab.estimated_cu_cost_usd),
+            ),
+        };
+        spend_hover_lines.push(format!(
+            "Google Colab Compute Units: ~{:.2} CU · {cu_desc}",
+            colab.estimated_cu_burned,
+        ));
+    }
+    if ls.actual_power_usd > 0.0001 {
+        spend_hover_lines.push(format!(
+            "Local electricity estimate: {}",
+            fmt_usd(ls.actual_power_usd)
+        ));
+    }
+    let spend_hover = spend_hover_lines.join("\n");
 
     let active_credit_accts = ctrl
         .config
@@ -462,7 +530,7 @@ fn show_economics_verdict_ribbon(
         None
     };
 
-    let mut cards: Vec<(&str, String, String, Color32)> = Vec::with_capacity(4);
+    let mut cards: Vec<(&str, String, String, Color32, Option<String>)> = Vec::with_capacity(4);
     cards.push((
         "ACTUAL SPEND",
         fmt_usd(real_out_of_pocket),
@@ -472,26 +540,34 @@ fn show_economics_verdict_ribbon(
         } else {
             p.purple
         },
+        Some(spend_hover),
     ));
+    let total_ab_note = if r.total.abandoned > 0 {
+        format!(" · {} abandoned", r.total.abandoned)
+    } else {
+        String::new()
+    };
     cards.push((
         "HYPOTHETICAL API VALUE",
         format!("~{}", fmt_usd(r.total.market_equiv_usd)),
         format!(
-            "Est. market rate for {} tok ({} calls)",
+            "Est. market rate for {} tok ({} {}{total_ab_note})",
             compact_tokens(r.total.total_tokens),
-            fmt_int(r.total.calls)
+            fmt_int(r.total.calls),
+            plural(r.total.calls, "call", "calls"),
         ),
         p.accent,
+        None,
     ));
-    if let Some(c) = cloud_credit_card {
-        cards.push(c);
+    if let Some((k, v, sub, tone)) = cloud_credit_card {
+        cards.push((k, v, sub, tone, None));
     }
-    if let Some(c) = self_hosted_card {
-        cards.push(c);
+    if let Some((k, v, sub, tone)) = self_hosted_card {
+        cards.push((k, v, sub, tone, None));
     }
 
     let render_card = |col: &mut Ui, idx: usize| {
-        let (k, ref v, ref sub, tone) = cards[idx];
+        let (k, ref v, ref sub, tone, ref hover) = cards[idx];
         let inner = egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(0.9_f32, p.border))
@@ -501,8 +577,19 @@ fn show_economics_verdict_ribbon(
             .show(col, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(design::caption(k, p.muted));
-                ui.label(design::semibold(v, 20.0_f32).color(p.ink_on(tone, p.panel)));
-                ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(p.muted)).truncate());
+                let val_resp =
+                    ui.label(design::semibold(v, 20.0_f32).color(p.ink_on(tone, p.panel)));
+                if let Some(tip) = hover {
+                    val_resp.on_hover_text(tip);
+                }
+                let sub_resp = ui.add(
+                    egui::Label::new(RichText::new(sub).size(11.0).color(p.muted)).truncate(),
+                );
+                if let Some(tip) = hover {
+                    sub_resp.on_hover_text(tip);
+                } else {
+                    sub_resp.on_hover_text(sub);
+                }
             });
         design::specimen_card_chrome(
             col.painter(),
@@ -611,13 +698,19 @@ fn show_econ_overview_pillar(
                         ui.label(design::semibold(&acct.display_name, 13.0_f32).color(p.text));
                         badge(ui, &format!("acct:{}", acct.short_hash), p.muted, p);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let ab_part = if acct.metrics.abandoned > 0 {
+                                format!(" ({} abandoned)", acct.metrics.abandoned)
+                            } else {
+                                String::new()
+                            };
                             mono_label(
                                 ui,
                                 format!(
-                                    "{} · {} tok · {} calls",
+                                    "{} · {} tok · {} {}{ab_part}",
                                     fmt_span(acct.first_used_unix, acct.last_used_unix),
                                     compact_tokens(acct.metrics.total_tokens),
-                                    fmt_int(acct.metrics.calls)
+                                    fmt_int(acct.metrics.calls),
+                                    plural(acct.metrics.calls, "call", "calls"),
                                 ),
                                 p.muted,
                             );
@@ -896,12 +989,18 @@ fn show_econ_overview_pillar(
                                     ctrl.econ_tab = EconomicsSubTab::CloudCredits;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let is_free_plan =
+                                        acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
+                                    let cu_cost_tag = if is_free_plan {
+                                        "$0 Free".to_owned()
+                                    } else {
+                                        format!("~{} est.", fmt_usd(acct.colab_estimated_cu_cost_usd))
+                                    };
                                     mono_label(
                                         ui,
                                         format!(
-                                            "Est. ~{:.2} CU (~{}) → Hypothetical API ~{}",
+                                            "$0 API · ~{:.2} CU ({cu_cost_tag}) → Hypothetical API ~{}",
                                             acct.colab_estimated_cu_burned,
-                                            fmt_usd(acct.colab_estimated_cu_cost_usd),
                                             fmt_usd(acct.metrics.market_equiv_usd)
                                         ),
                                         p.ink_on(p.blue, p.panel),
@@ -1016,10 +1115,12 @@ fn show_econ_overview_pillar(
                         mono_label(
                             ui,
                             format!(
-                                "Google Colab CLI: {} runtime(s) · {} tok ({} calls) · ~{:.2} CU · {bal_str}",
+                                "Google Colab CLI: {} {} · {} tok ({} {}) · ~{:.2} CU · {bal_str}",
                                 colab.runtimes.len(),
+                                plural(colab.runtimes.len() as u64, "runtime", "runtimes"),
                                 compact_tokens(colab.total_tokens),
                                 fmt_int(colab.calls),
+                                plural(colab.calls, "call", "calls"),
                                 colab.estimated_cu_burned,
                             ),
                             p.ink_on(p.blue, p.panel),
@@ -1039,10 +1140,11 @@ fn show_econ_overview_pillar(
                         mono_label(
                             ui,
                             format!(
-                                "Deployed instances: {} · Actual traffic: {} tok ({} calls)",
+                                "Deployed instances: {} · Actual traffic: {} tok ({} {})",
                                 cs.instances.len(),
                                 compact_tokens(cs.total_deployed_tokens),
-                                fmt_int(cs.total_deployed_calls)
+                                fmt_int(cs.total_deployed_calls),
+                                plural(cs.total_deployed_calls, "call", "calls"),
                             ),
                             p.text,
                         );
@@ -1117,9 +1219,10 @@ fn show_econ_overview_pillar(
                     mono_label(
                         ui,
                         format!(
-                            "Actual local usage: {} tok ({} calls) · {:.2}h{speed_suffix}",
+                            "Actual local usage: {} tok ({} {}) · {:.2}h{speed_suffix}",
                             compact_tokens(ls.total_tokens),
                             fmt_int(ls.calls),
+                            plural(ls.calls, "call", "calls"),
                             ls.billed_hours
                         ),
                         p.text,
@@ -1388,8 +1491,9 @@ fn show_econ_colab_section(
                 "COLAB TOKENS & SPEED",
                 format!("{} tok", compact_tokens(colab.total_tokens)),
                 format!(
-                    "{} calls · {} in ({cache_pct}) · {} out{speed_sub}",
+                    "{} {} · {} in ({cache_pct}) · {} out{speed_sub}",
                     fmt_int(colab.calls),
+                    plural(colab.calls, "call", "calls"),
                     compact_tokens(colab.input_tokens),
                     compact_tokens(colab.output_tokens),
                 ),
@@ -1545,8 +1649,9 @@ fn show_econ_colab_section(
                                 "ACTUAL COLAB TOKENS",
                                 format!("{} tok", compact_tokens(rt.total_tokens)),
                                 format!(
-                                    "{} calls · {} in ({rt_cache}) · {} out",
+                                    "{} {} · {} in ({rt_cache}) · {} out",
                                     fmt_int(rt.calls),
+                                    plural(rt.calls, "call", "calls"),
                                     compact_tokens(rt.input_tokens),
                                     compact_tokens(rt.output_tokens),
                                 ),
@@ -2381,8 +2486,9 @@ fn show_econ_cloud_pillar(
                                     "ACTUAL DEPLOYED TOKENS",
                                     format!("{} tok", compact_tokens(u.total_tokens)),
                                     format!(
-                                        "{} calls · {} in ({cache_pct}) · {} out",
+                                        "{} {} · {} in ({cache_pct}) · {} out",
                                         fmt_int(u.calls),
+                                        plural(u.calls, "call", "calls"),
                                         compact_tokens(u.input_tokens),
                                         compact_tokens(u.output_tokens)
                                     ),
@@ -2741,8 +2847,9 @@ fn show_econ_local_pillar(
                 "ACTUAL LOCAL TOKENS",
                 format!("{} tok", compact_tokens(ls.total_tokens)),
                 format!(
-                    "{} calls · {} in ({cache_pct}) · {} out{speed_sub}",
+                    "{} {} · {} in ({cache_pct}) · {} out{speed_sub}",
                     fmt_int(ls.calls),
+                    plural(ls.calls, "call", "calls"),
                     compact_tokens(ls.input_tokens),
                     compact_tokens(ls.output_tokens)
                 ),
@@ -2851,8 +2958,9 @@ fn show_econ_local_pillar(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} calls · {} tok ({} in / {} out · {lm_cache}) · {} · Hypothetical API ~{}",
+                                        "{} {} · {} tok ({} in / {} out · {lm_cache}) · {} · Hypothetical API ~{}",
                                         fmt_int(lm.calls),
+                                        plural(lm.calls, "call", "calls"),
                                         compact_tokens(lm.total_tokens),
                                         compact_tokens(lm.input_tokens),
                                         compact_tokens(lm.output_tokens),
@@ -3101,9 +3209,10 @@ fn show_live_vitals_dock(
                         let max_v = c.series.iter().copied().fold(0.0_f64, f64::max);
                         let avg_v = c.series.iter().sum::<f64>() / c.series.len() as f64;
                         ui.label(format!(
-                            "{} ({} samples)\nMin: {:.1}{} · Avg: {:.1}{} · Max: {:.1}{}",
+                            "{} ({} {})\nMin: {:.1}{} · Avg: {:.1}{} · Max: {:.1}{}",
                             c.title,
                             c.series.len(),
+                            plural(c.series.len() as u64, "sample", "samples"),
                             min_v,
                             c.unit,
                             avg_v,

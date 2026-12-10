@@ -1297,13 +1297,16 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_height(line_height);
+                    let font_size = if compact { 13.5_f32 } else { 14.5_f32 };
+                    let shown = theme::elide_filename_to_width(
+                        ui,
+                        filename,
+                        (ui.available_width() - 1.0_f32).max(24.0_f32),
+                        |s| design::semibold(s, font_size).color(text_ink),
+                    );
                     ui.add(
                         egui::Label::new(
-                            design::semibold(
-                                filename,
-                                if compact { 13.5_f32 } else { 14.5_f32 },
-                            )
-                            .color(text_ink),
+                            design::semibold(shown.as_ref(), font_size).color(text_ink),
                         )
                         .truncate(),
                     );
@@ -1420,6 +1423,7 @@ impl App {
         }
         let project_count = self.cached_asset_probes(ui.ctx()).active_count;
         let workspace_count = self.files.workspace_file_count();
+        let workspace_has_entries = workspace_count > 0 || self.files.workspace_dir_count() > 0;
 
         let tab_session_id = egui::Id::new(ARTIFACTS_TAB_SESSION_ID);
         let frame = ui.ctx().cumulative_frame_nr();
@@ -1427,7 +1431,7 @@ impl App {
             .ctx()
             .data(|d| d.get_temp::<ArtifactsTabSession>(tab_session_id))
             .unwrap_or_default();
-        if tab_session.root != self.root || frame > tab_session.last_frame.saturating_add(1) {
+        if tab_session.root != self.root || frame > tab_session.last_frame.saturating_add(4) {
             tab_session = ArtifactsTabSession {
                 root: self.root.clone(),
                 last_frame: frame,
@@ -1441,7 +1445,7 @@ impl App {
             && self.selected_reference.is_empty()
             && !self.preview_pending
             && project_count == 0
-            && workspace_count > 0
+            && workspace_has_entries
             && !tab_session.user_selected_project
             && !tab_session.auto_selected_workspace
         {
@@ -2280,16 +2284,27 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(8, 6)),
                 )
                 .show_inside(ui, |ui| {
-                    let panel_w = ui.available_width().max(1.0_f32);
-                    ui.set_max_width(panel_w);
+                    let panel_rect = ui.max_rect();
+                    ui.advance_cursor_after_rect(panel_rect);
+                    let mut sidebar_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("retained-artifact-list-body")
+                            .max_rect(panel_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    sidebar_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
                     match self.artifact_mode {
-                        ArtifactView::Retained => self.retained_library(ui),
+                        ArtifactView::Retained => self.retained_library(&mut sidebar_ui),
                         ArtifactView::Workspace => {
                             let dir = workspace_dir.as_deref().unwrap_or(std::path::Path::new(""));
                             if dir.as_os_str().is_empty() {
-                                ui.weak("The workspace location is unavailable.");
+                                sidebar_ui.weak("The workspace location is unavailable.");
                             } else {
-                                self.files.workspace_sidebar_ui(ui, dir, &workspace_ctx);
+                                self.files.workspace_sidebar_ui(
+                                    &mut sidebar_ui,
+                                    dir,
+                                    &workspace_ctx,
+                                );
                             }
                         }
                         ArtifactView::Editions => {}
@@ -2415,7 +2430,7 @@ impl App {
                                     .on_hover_text(&self.selected_reference);
                                 });
                         }
-                        self.viewer.embedded_ui(ui);
+                        self.viewer.embedded_ui_with_header(ui, true);
                     }
                 }
                 ArtifactView::Editions => {}
@@ -2612,10 +2627,21 @@ impl App {
                                                                 card.ext_col,
                                                                 &card.ext_hover,
                                                             );
+                                                            let shown =
+                                                                theme::elide_filename_to_width(
+                                                                    ui,
+                                                                    &card.filename,
+                                                                    (ui.available_width() - 1.0_f32)
+                                                                        .max(24.0_f32),
+                                                                    |s| {
+                                                                        design::semibold(s, 13.0_f32)
+                                                                            .color(card_text_ink)
+                                                                    },
+                                                                );
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     design::semibold(
-                                                                        &card.filename,
+                                                                        shown.as_ref(),
                                                                         13.0_f32,
                                                                     )
                                                                     .color(card_text_ink),

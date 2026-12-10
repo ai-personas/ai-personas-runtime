@@ -1,4 +1,6 @@
-use super::super::radar::{radar_dir, radar_label_align, RADAR_ZERO_RATIO};
+use super::super::radar::{
+    layout_radar_perimeter_labels, radar_axis_code, radar_dir, RADAR_ZERO_RATIO,
+};
 use super::*;
 use ai_personas::persona_model::ModelPackage;
 use model::{Entry, Epoch, Profile, Reading};
@@ -1301,13 +1303,15 @@ fn paint_specimen_radar_emblem(
         painter.circle_stroke(focus_pt, 4.2_f32, Stroke::new(1.4_f32, accent_ink));
     }
 
-    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with generous margin from polygon rim
+    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with collision-free safe bounds
     if n >= 4 {
         let cardinals = [0usize, n / 4, n / 2, (3 * n) / 4];
+        let safe_bounds = rect.shrink2(egui::vec2(2.0_f32, 1.0_f32));
+        let mut prepared = Vec::with_capacity(4);
+        let mut layout_items = Vec::with_capacity(4);
         for idx in cardinals {
             if let Some(axis) = contract.outputs.get(idx) {
                 let dir = dir_for(idx);
-                let align = radar_label_align(dir.x, dir.y);
                 let pad = if dir.x.abs() > 0.5_f32 {
                     8.0_f32
                 } else {
@@ -1323,15 +1327,19 @@ fn paint_specimen_radar_emblem(
                     [center + dir * bezel_r, center + dir * (bezel_r + 2.0_f32)],
                     Stroke::new(0.9_f32, tick_color),
                 );
-                let label_pos = center + dir * (bezel_r + pad);
-                painter.text(
-                    label_pos,
-                    align,
-                    widgets::short_axis_label(&axis.id),
+                let label_col = if is_focused { accent_ink } else { p.muted };
+                let galley = painter.layout_no_wrap(
+                    radar_axis_code(&axis.id).to_owned(),
                     FontId::monospace(9.5_f32),
-                    if is_focused { accent_ink } else { p.muted },
+                    label_col,
                 );
+                layout_items.push((dir, pad, galley.size()));
+                prepared.push((galley, label_col));
             }
+        }
+        let placed = layout_radar_perimeter_labels(center, bezel_r, safe_bounds, &layout_items);
+        for ((galley, label_col), text_rect) in prepared.into_iter().zip(placed) {
+            painter.galley(text_rect.min, galley, label_col);
         }
     }
 

@@ -29,8 +29,10 @@ pub(super) struct SseFrameParser {
     data: String,
     event_name: Option<String>,
     saw_data: bool,
+    first_line: bool,
     frame_bytes: usize,
     observed_bytes: usize,
+    comment_count: u64,
     max_stream_bytes: usize,
     max_frame_bytes: usize,
 }
@@ -42,8 +44,10 @@ impl SseFrameParser {
             data: String::new(),
             event_name: None,
             saw_data: false,
+            first_line: true,
             frame_bytes: 0,
             observed_bytes: 0,
+            comment_count: 0,
             max_stream_bytes: MAX_STREAM_BYTES,
             max_frame_bytes: MAX_FRAME_BYTES,
         }
@@ -51,6 +55,10 @@ impl SseFrameParser {
 
     pub(super) fn observed_bytes(&self) -> usize {
         self.observed_bytes
+    }
+
+    pub(super) fn comment_count(&self) -> u64 {
+        self.comment_count
     }
 
     pub(super) fn buffered_line_bytes(&self) -> usize {
@@ -152,8 +160,16 @@ impl SseFrameParser {
     }
 
     fn parse_field_line(&mut self, raw: &[u8]) -> Result<(), SseFrameError> {
-        let line = std::str::from_utf8(raw).map_err(|_| SseFrameError::InvalidUtf8)?;
+        let mut line = std::str::from_utf8(raw).map_err(|_| SseFrameError::InvalidUtf8)?;
+        if self.first_line {
+            self.first_line = false;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
         if line.starts_with(':') {
+            self.comment_count = self.comment_count.saturating_add(1);
+            if !self.saw_data && self.event_name.is_none() {
+                self.frame_bytes = 0;
+            }
             return Ok(());
         }
         let (name, value) = line.split_once(':').unwrap_or((line, ""));

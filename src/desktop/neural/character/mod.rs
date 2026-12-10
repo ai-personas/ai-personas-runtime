@@ -1206,9 +1206,15 @@ impl App {
                     } else {
                         0.0_f32
                     };
+                    let legend_h = super::radar::estimate_axis_code_legend_height(
+                        row_w,
+                        contract.outputs.len(),
+                        true,
+                    ) + 4.0_f32;
                     let card_pad_and_gap = if tight_stage { 10.0_f32 } else { 19.0_f32 };
-                    let below_well = poles_h + card_pad_and_gap + vad_h + freshness_h + 8.0_f32;
-                    let well_floor = if tight_stage { 164.0_f32 } else { 196.0_f32 };
+                    let below_well =
+                        legend_h + poles_h + card_pad_and_gap + vad_h + freshness_h + 8.0_f32;
+                    let well_floor = if tight_stage { 166.0_f32 } else { 196.0_f32 };
                     (avail_h - used_above - below_well).max(well_floor)
                 });
                 let focus_id = egui::Id::new((
@@ -1243,7 +1249,7 @@ impl App {
                     .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
                     .or_else(|| cathedral_pinned_axis.clone())
                     .or(default_compass_axis);
-                if let Some(clicked_axis) = paint_hero_compass(
+                let mut selected_from_compass = paint_hero_compass(
                     ui,
                     contract,
                     evaluation,
@@ -1256,7 +1262,19 @@ impl App {
                     tight_stage,
                     hue,
                     p,
+                );
+                ui.add_space(4.0_f32);
+                if let Some(legend_axis) = super::radar::paint_axis_code_legend(
+                    ui,
+                    ("character-compass-axis-legend", &self.persona),
+                    contract,
+                    active_focus_axis.as_deref(),
+                    true,
+                    p,
                 ) {
+                    selected_from_compass = Some(legend_axis);
+                }
+                if let Some(clicked_axis) = selected_from_compass {
                     ui.data_mut(|d| {
                         d.insert_temp(focus_id, clicked_axis.clone());
                         if cathedral_pinned_axis.is_some() {
@@ -1284,9 +1302,9 @@ impl App {
             evaluation,
             character_state,
             contract,
+            (&character.model, epoch),
             is_what_if,
             tight_stage,
-            p,
         );
 
         // 4. Compact Freshness Footer

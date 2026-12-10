@@ -93,6 +93,8 @@ struct WorkStatusCache {
     unfinished_indices: Vec<usize>,
     qualified_indices: Vec<usize>,
     open_request_indices: Vec<usize>,
+    paused_controls: Vec<(String, String, String)>,
+    complete_unreviewed_deliveries: usize,
     turn_shares: Vec<TurnShare>,
     total_turns: usize,
 }
@@ -180,6 +182,8 @@ impl App {
                 unfinished_indices: Vec::new(),
                 qualified_indices: Vec::new(),
                 open_request_indices: Vec::new(),
+                paused_controls: Vec::new(),
+                complete_unreviewed_deliveries: 0,
                 turn_shares: Vec::new(),
                 total_turns: 0,
             });
@@ -272,6 +276,61 @@ impl App {
                 }
             }
         }
+        let work_scope = format!("work:{}", self.work);
+        let paused_controls: Vec<(String, String, String)> = self
+            .records("controls")
+            .iter()
+            .filter(|c| {
+                if c["state"] == "running" {
+                    return false;
+                }
+                let scope = s(c, "scope");
+                !scope.starts_with("job:")
+                    && (scope == "global"
+                        || scope == "admission"
+                        || scope == work_scope
+                        || scope
+                            .strip_prefix("persona:")
+                            .is_some_and(|pid| turn_counts.contains_key(pid)))
+            })
+            .map(|c| {
+                let scope = s(c, "scope");
+                let label = if scope == "global" {
+                    "All scheduling paused".to_owned()
+                } else if scope == "admission" {
+                    "New calls paused".to_owned()
+                } else if let Some(pid) = scope.strip_prefix("persona:") {
+                    format!("{} paused", self.label(pid))
+                } else if scope == work_scope {
+                    "Activity scheduling paused".to_owned()
+                } else {
+                    format!("{} {}", scope.replace(':', " "), s(c, "state"))
+                };
+                let reason = c["last_failed_call"]["summary"]
+                    .as_str()
+                    .unwrap_or(s(c, "reason"))
+                    .trim()
+                    .to_owned();
+                (scope.to_owned(), label, reason)
+            })
+            .collect();
+        let reviews = &self.snapshot.status["delivery_reviews"];
+        let complete_unreviewed_deliveries = self
+            .records("deliveries")
+            .iter()
+            .filter(|d| {
+                let b = &d["body"];
+                if b["work"] != self.work
+                    || !matches!(s(b, "scope"), "complete" | "claimed_complete")
+                {
+                    return false;
+                }
+                let href = inbox::handle(d);
+                let rev = &reviews[&href];
+                rev["decision_count"].as_u64().unwrap_or(0) == 0
+                    && rev["accepted"].as_bool().is_none()
+            })
+            .count();
         let mut total_turns = 0usize;
         let mut turn_shares: Vec<TurnShare> = turn_counts
             .into_iter()
@@ -308,6 +367,8 @@ impl App {
             unfinished_indices,
             qualified_indices,
             open_request_indices,
+            paused_controls,
+            complete_unreviewed_deliveries,
             turn_shares,
             total_turns,
         });
@@ -332,20 +393,32 @@ impl App {
         let unfinished_len = cache.unfinished_indices.len();
         let qualified_len = cache.qualified_indices.len();
         let requests_len = cache.open_request_indices.len();
+        let paused_len = cache.paused_controls.len();
+        let complete_unreviewed_len = cache.complete_unreviewed_deliveries;
+        let needs_you_len = requests_len + paused_len + complete_unreviewed_len;
         let turn_shares = cache.turn_shares.as_slice();
         let total_turns = cache.total_turns;
         let (mut request, mut choice, mut inspect, mut receipt) = (None, None, None, None);
         let mut source = None;
         let mut open_person: Option<String> = None;
+        let mut resume_scope: Option<String> = None;
         let mut resume_all = false;
         let now = ai_personas::neural::now();
+        let scroll_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let scroll_h = scroll_rect.height().max(80.0_f32);
+        ui.scope(|ui| {
+        ui.visuals_mut().clip_rect_margin = 0.0_f32;
+        ui.set_clip_rect(scroll_rect);
         egui::ScrollArea::vertical()
             .id_salt(("work-status", &self.work))
+            .max_height(scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
             let p = theme::palette(ui);
             let headline: String = if !open {
                 "Activity ended".into()
+            } else if paused_len > 0 && waits_len == 0 {
+                counted(paused_len as u64, "scheduling hold paused", "scheduling holds paused")
             } else if waits_len == 1 {
                 "One persona chose to wait".into()
             } else if waits_len > 0 {
@@ -364,7 +437,7 @@ impl App {
                 || deciding_all > 0
                 || unfinished_len > 0
                 || qualified_len > 0
-                || requests_len > 0;
+                || needs_you_len > 0;
             if !any_active_kpi {
                 egui::Frame::new()
                     .fill(p.field)
@@ -388,7 +461,7 @@ impl App {
                             );
                             ui.label(
                                 RichText::new(
-                                    "0 waiting · 0 deciding · 0 open outcomes · 0 outside steps",
+                                    "0 waiting · 0 deciding · 0 open outcomes · 0 needs you",
                                 )
                                 .monospace()
                                 .size(11.5_f32)
@@ -471,16 +544,30 @@ impl App {
                         "Individual commitments still in progress with their owners (excluding withdrawn).",
                     ),
                     (
-                        "OPEN OUTSIDE STEPS",
-                        requests_len.to_string(),
-                        if requests_len == 0 {
+                        "NEEDS YOU",
+                        needs_you_len.to_string(),
+                        if needs_you_len == 0 {
                             "None open".into()
                         } else {
-                            "Awaiting human return".into()
+                            let mut parts: Vec<String> = Vec::new();
+                            if paused_len > 0 {
+                                parts.push(format!("{paused_len} paused"));
+                            }
+                            if requests_len > 0 {
+                                parts.push(counted(requests_len as u64, "request", "requests"));
+                            }
+                            if complete_unreviewed_len > 0 {
+                                parts.push(format!("{complete_unreviewed_len} to review"));
+                            }
+                            parts.join(" · ")
                         },
-                        theme::ACCENT,
-                        requests_len > 0,
-                        "Open or in-progress human requests in this activity.",
+                        if paused_len > 0 {
+                            PEER_CONCERN_COLOR
+                        } else {
+                            theme::ACCENT
+                        },
+                        needs_you_len > 0,
+                        "Paused scheduling holds, open human requests, and complete deliveries awaiting review in this activity.",
                     ),
                 ];
                 let content_w = ui.available_width().floor().max(160.0_f32);
@@ -982,6 +1069,71 @@ impl App {
                     });
                 ui.add_space(7.0_f32);
             }
+            if !cache.paused_controls.is_empty() {
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        p.border.lerp_to_gamma(p.ink(PEER_CONCERN_COLOR), 0.35_f32),
+                    ))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        ui.set_width(w);
+                        ui.set_max_width(w);
+                        egui::CollapsingHeader::new(format!("Paused scheduling · {paused_len}"))
+                            .id_salt(("work-status-paused", &self.work))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.small(
+                                    "Paused holds prevent new turns until you resume scheduling.",
+                                );
+                                for (idx, (scope, label, reason)) in
+                                    cache.paused_controls.iter().enumerate()
+                                {
+                                    if idx > 0 {
+                                        ui.add_space(3.0_f32);
+                                        design::divider_h(ui);
+                                        ui.add_space(3.0_f32);
+                                    } else {
+                                        ui.add_space(4.0_f32);
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                        ui.label(
+                                            design::semibold(label, theme::BODY_TEXT)
+                                                .color(p.ink(PEER_CONCERN_COLOR)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new("Resume").small(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Re-enable scheduling for {scope}"
+                                            ))
+                                            .clicked()
+                                        {
+                                            resume_scope = Some(scope.clone());
+                                        }
+                                    });
+                                    if !reason.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(excerpt(reason, 180))
+                                                    .size(12.0_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(reason);
+                                    }
+                                }
+                            });
+                    });
+                ui.add_space(7.0_f32);
+            }
             if !cache.open_request_indices.is_empty() {
                 let request_records = self.records("human_requests");
                 egui::Frame::new()
@@ -1258,6 +1410,17 @@ impl App {
             }
             ui.add_space(14.0_f32);
         });
+        });
+        if let Some(scope) = resume_scope {
+            self.command(
+                ui.ctx(),
+                Command::Control {
+                    scope: scope.clone(),
+                    state: "running".into(),
+                    reason: format!("Operator resumed scheduling for {scope} in Work status"),
+                },
+            );
+        }
         if resume_all {
             self.review_resume_all();
         }

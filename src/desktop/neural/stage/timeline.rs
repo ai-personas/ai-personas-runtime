@@ -33,6 +33,7 @@ const EVENT_TAG_WIDTH: f32 = 44.0_f32;
 enum KindFilter {
     #[default]
     All,
+    Errors,
     Dialogue,
     Deliveries,
     Tools,
@@ -41,8 +42,9 @@ enum KindFilter {
 }
 
 impl KindFilter {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::All,
+        Self::Errors,
         Self::Dialogue,
         Self::Deliveries,
         Self::Tools,
@@ -53,6 +55,7 @@ impl KindFilter {
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Errors => "Errors",
             Self::Dialogue => "Dialogue",
             Self::Deliveries => "Deliveries",
             Self::Tools => "Tools",
@@ -64,6 +67,7 @@ impl KindFilter {
     fn tone(self, p: theme::Palette) -> Color32 {
         match self {
             Self::All => p.accent,
+            Self::Errors => CORAL,
             Self::Dialogue => p.accent,
             Self::Deliveries => TEAL,
             Self::Tools => PURPLE,
@@ -72,16 +76,63 @@ impl KindFilter {
         }
     }
 
-    fn matches(self, group: EntryKind) -> bool {
+    fn matches_entry(self, e: &Entry) -> bool {
         match self {
             Self::All => true,
-            Self::Dialogue => matches!(group, EntryKind::Dialogue),
-            Self::Deliveries => matches!(group, EntryKind::Delivery),
-            Self::Tools => matches!(group, EntryKind::Tool),
-            Self::Outcomes => matches!(group, EntryKind::Outcome),
-            Self::Agreements => matches!(group, EntryKind::Agreement),
+            Self::Errors => is_error_entry(e),
+            Self::Dialogue => matches!(e.kind_group, EntryKind::Dialogue),
+            Self::Deliveries => matches!(e.kind_group, EntryKind::Delivery),
+            Self::Tools => matches!(e.kind_group, EntryKind::Tool),
+            Self::Outcomes => matches!(e.kind_group, EntryKind::Outcome),
+            Self::Agreements => matches!(e.kind_group, EntryKind::Agreement),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FilterCounts {
+    all: usize,
+    errors: usize,
+    dialogue: usize,
+    deliveries: usize,
+    tools: usize,
+    outcomes: usize,
+    agreements: usize,
+}
+
+impl FilterCounts {
+    fn for_kind(self, kind: KindFilter) -> usize {
+        match kind {
+            KindFilter::All => self.all,
+            KindFilter::Errors => self.errors,
+            KindFilter::Dialogue => self.dialogue,
+            KindFilter::Deliveries => self.deliveries,
+            KindFilter::Tools => self.tools,
+            KindFilter::Outcomes => self.outcomes,
+            KindFilter::Agreements => self.agreements,
+        }
+    }
+
+    fn tally(&mut self, e: &Entry) {
+        self.all += 1;
+        if is_error_entry(e) {
+            self.errors += 1;
+        }
+        match e.kind_group {
+            EntryKind::Dialogue => self.dialogue += 1,
+            EntryKind::Delivery => self.deliveries += 1,
+            EntryKind::Tool => self.tools += 1,
+            EntryKind::Outcome => self.outcomes += 1,
+            EntryKind::Agreement => self.agreements += 1,
+            EntryKind::System => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TimelineRow {
+    timeline_idx: usize,
+    paired_pause_idx: Option<usize>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -120,10 +171,10 @@ impl CacheKey {
 
 struct ExpandedCache {
     key: CacheKey,
+    counts: FilterCounts,
     scoped_total: usize,
-    error_count: usize,
     truncated: bool,
-    rows: Vec<usize>,
+    rows: Vec<TimelineRow>,
     row_bucket: Vec<u16>,
     t_min: i64,
     t_max: i64,
@@ -140,12 +191,103 @@ pub(crate) struct State {
     pinned_focus: Option<Node>,
     /// Include appraisal and bootstrap bookkeeping.
     pub quiet: bool,
-    /// Event sequence selected from the visual scrubber, consumed to scroll into view.
+    /// Event sequence selected from the visual scrubber or external focus change, consumed to scroll into view.
     scrub_seq: Option<i64>,
+    /// Last observed `Focus::Event(seq)` so external focus updates sync list scroll cleanly.
+    last_focused_event_seq: Option<i64>,
     /// Visible row range `(start, end)` from the most recent virtualized table render.
     visible_row_range: Option<(usize, usize)>,
     /// Cached expanded rows and scrubber buckets.
     cache: Option<ExpandedCache>,
+}
+
+fn norm_actor_target(target: &str) -> &str {
+    let trimmed = target.trim();
+    trimmed.strip_prefix("persona:").unwrap_or(trimmed)
+}
+
+/// Collapse duplicate `runner_failure` + `control_changed` (persona paused) rows
+/// emitted for the same work/target within 3 seconds into a single combined row.
+fn collapse_runner_failure_pauses(
+    timeline: &Timeline,
+    raw_indices: &[usize],
+) -> Vec<TimelineRow> {
+    let mut rows: Vec<TimelineRow> = Vec::with_capacity(raw_indices.len());
+    let mut failure_slots: Vec<(usize, &str, &str, i64)> = Vec::new();
+    let mut pending_controls: Vec<(usize, &str, &str, i64)> = Vec::new();
+    let mut absorbed_controls: BTreeSet<usize> = BTreeSet::new();
+
+    // First pass: map runner_failure positions and match against control_changed rows.
+    for (pos, &idx) in raw_indices.iter().enumerate() {
+        let Some(e) = timeline.get(idx) else {
+            continue;
+        };
+        if e.kind == "runner_failure" {
+            failure_slots.push((pos, e.work.as_str(), norm_actor_target(&e.target), e.created));
+        } else if e.kind == "control_changed" && (e.actor == "runtime" || e.actor.is_empty()) {
+            pending_controls.push((idx, e.work.as_str(), norm_actor_target(&e.target), e.created));
+        }
+    }
+
+    let mut paired_for_pos: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for &(cc_idx, cc_work, cc_target, cc_ts) in &pending_controls {
+        if let Some(&(rf_pos, _, _, _)) = failure_slots.iter().find(|&&(rf_pos, rf_w, rf_t, rf_ts)| {
+            !paired_for_pos.contains_key(&rf_pos)
+                && (rf_w == cc_work || rf_w.is_empty() || cc_work.is_empty())
+                && rf_t == cc_target
+                && (rf_ts - cc_ts).abs() <= 3
+        }) {
+            paired_for_pos.insert(rf_pos, cc_idx);
+            absorbed_controls.insert(cc_idx);
+        }
+    }
+
+    for (pos, &idx) in raw_indices.iter().enumerate() {
+        if absorbed_controls.contains(&idx) {
+            continue;
+        }
+        rows.push(TimelineRow {
+            timeline_idx: idx,
+            paired_pause_idx: paired_for_pos.get(&pos).copied(),
+        });
+    }
+    rows
+}
+
+fn collect_scoped_collapsed_rows(
+    model: &StageModel,
+    scope_work: Option<&str>,
+    quiet: bool,
+    follow_focus: bool,
+    focus_node: Option<&Node>,
+) -> (Vec<TimelineRow>, usize, bool) {
+    let raw_cap = MAX_ROWS.saturating_add(256);
+    let mut raw: Vec<usize> = Vec::with_capacity(model.timeline.len().min(raw_cap));
+    let mut truncated = false;
+    for (idx, e) in model.timeline.iter().enumerate().rev() {
+        if !scope_work.is_none_or(|w| e.work == w) {
+            continue;
+        }
+        if !quiet && e.is_quiet() {
+            continue;
+        }
+        if follow_focus && !focus_node.is_none_or(|n| e.touches(n)) {
+            continue;
+        }
+        if raw.len() == raw_cap {
+            truncated = true;
+            break;
+        }
+        raw.push(idx);
+    }
+    let mut collapsed = collapse_runner_failure_pauses(&model.timeline, &raw);
+    if collapsed.len() > MAX_ROWS {
+        collapsed.truncate(MAX_ROWS);
+        truncated = true;
+    }
+    let total = collapsed.len();
+    (collapsed, total, truncated)
 }
 
 impl State {
@@ -189,33 +331,27 @@ impl State {
             }
         }
 
-        let mut scoped_total = 0usize;
-        let mut error_count = 0usize;
-        let mut truncated = false;
-        let mut rows: Vec<usize> = Vec::with_capacity(model.timeline.len().min(MAX_ROWS));
+        let (all_collapsed, scoped_total, truncated) = collect_scoped_collapsed_rows(
+            model,
+            scope_work,
+            self.quiet,
+            self.follow_focus,
+            focus_node,
+        );
+
+        let mut counts = FilterCounts::default();
+        let mut rows: Vec<TimelineRow> = Vec::with_capacity(all_collapsed.len());
         let mut t_min = i64::MAX;
         let mut t_max = i64::MIN;
-        for (idx, e) in model.timeline.iter().enumerate().rev() {
-            if !scope_work.is_none_or(|w| e.work == w) {
+        for row_item in all_collapsed {
+            let Some(e) = model.timeline.get(row_item.timeline_idx) else {
                 continue;
-            }
-            if !self.quiet && e.is_quiet() {
-                continue;
-            }
-            if rows.len() == MAX_ROWS {
-                truncated = true;
-                break;
-            }
-            scoped_total += 1;
-            if self.filter.matches(e.kind_group)
-                && (!self.follow_focus || focus_node.is_none_or(|n| e.touches(n)))
-            {
-                if is_error_entry(e) {
-                    error_count += 1;
-                }
+            };
+            counts.tally(e);
+            if self.filter.matches_entry(e) {
                 t_min = t_min.min(e.created);
                 t_max = t_max.max(e.created);
-                rows.push(idx);
+                rows.push(row_item);
             }
         }
         if rows.is_empty() {
@@ -235,8 +371,8 @@ impl State {
                 focus_node: key_focus_node,
                 bucket_count,
             },
+            counts,
             scoped_total,
-            error_count,
             truncated,
             rows,
             row_bucket,
@@ -247,47 +383,73 @@ impl State {
     }
 }
 
+fn is_error_pause_control(e: &Entry) -> bool {
+    if e.kind != "control_changed" || e.actor != "runtime" {
+        return false;
+    }
+    let check = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("pause")
+            || low.contains("fail")
+            || low.contains("error")
+            || low.contains("exception")
+            || low.contains("rejected")
+            || low.contains("traceback")
+            || low.contains("quota")
+    };
+    check(&e.summary) || check(&e.full_text)
+}
+
 fn is_error_entry(e: &Entry) -> bool {
     matches!(
         e.kind.as_str(),
-        "decision_rejected" | "provider_failure" | "runner_failure"
-    ) || (e.kind == "delivery_check" && e.summary.starts_with("Check failed"))
+        "decision_rejected"
+            | "provider_failure"
+            | "runner_failure"
+            | "appraisal_skipped"
+            | "pre_decision_appraisal_skipped"
+    ) || e.kind.contains("failure")
+        || e.kind.contains("error")
+        || (e.kind == "delivery_check" && e.summary.starts_with("Check failed"))
+        || is_error_pause_control(e)
 }
 
-/// Fast `(event_count, error_count)` readout for the Live Dock header when on the `Raw Log` tab.
+/// Fast `(event_count, error_count)` readout for the Live Dock header & Raw Log tab.
 pub(crate) fn raw_log_header_stats(view: &View, state: &State) -> (usize, usize) {
     let model = view.model;
     if let Some(cache) = state.cache.as_ref() {
         if cache.key.timeline_generation == model.timeline_generation
             && cache.key.timeline_len == model.timeline.len()
             && cache.key.scope_work.as_deref() == view.scope_work
-            && cache.key.filter == state.filter
             && cache.key.quiet == state.quiet
             && cache.key.follow_focus == state.follow_focus
         {
-            return (cache.rows.len(), cache.error_count);
+            return (cache.counts.all, cache.counts.errors);
         }
     }
-    let mut events = 0usize;
+    let focus_node = if state.follow_focus {
+        state.pinned_focus.as_ref()
+    } else {
+        None
+    };
+    let (collapsed, _, _) = collect_scoped_collapsed_rows(
+        model,
+        view.scope_work,
+        state.quiet,
+        state.follow_focus,
+        focus_node,
+    );
     let mut errors = 0usize;
-    for e in model.timeline.iter().rev() {
-        if !view.scope_work.is_none_or(|w| e.work == w) {
-            continue;
-        }
-        if !state.quiet && e.is_quiet() {
-            continue;
-        }
-        if events == MAX_ROWS {
-            break;
-        }
-        if state.filter.matches(e.kind_group) {
-            events += 1;
-            if is_error_entry(e) {
-                errors += 1;
-            }
+    for row_item in &collapsed {
+        if model
+            .timeline
+            .get(row_item.timeline_idx)
+            .is_some_and(|e| is_error_entry(e))
+        {
+            errors += 1;
         }
     }
-    (events, errors)
+    (collapsed.len(), errors)
 }
 
 fn has_focus_node(focus: &Focus, model: &StageModel) -> bool {
@@ -309,13 +471,19 @@ fn scrubber_bucket_count(available_width: f32) -> usize {
     ((inner_width / 5.0_f32).floor() as usize).clamp(16, MAX_BUCKETS)
 }
 
-fn find_row_pos(timeline: &Timeline, rows: &[usize], seq: i64) -> Option<usize> {
-    rows.binary_search_by(|&idx| {
+fn find_row_pos(timeline: &Timeline, rows: &[TimelineRow], seq: i64) -> Option<usize> {
+    if let Ok(pos) = rows.binary_search_by(|r| {
         timeline
-            .get(idx)
+            .get(r.timeline_idx)
             .map_or(std::cmp::Ordering::Greater, |e| seq.cmp(&e.seq))
+    }) {
+        return Some(pos);
+    }
+    rows.iter().position(|r| {
+        r.paired_pause_idx
+            .and_then(|idx| timeline.get(idx))
+            .is_some_and(|e| e.seq == seq)
     })
-    .ok()
 }
 
 fn format_event_time(created: i64, now_unix: i64, latest_ts: i64) -> String {
@@ -388,9 +556,9 @@ fn show_expanded_body(
     let has_focus = state.pinned_focus.is_some() || has_focus_node(focus, model);
     let bucket_count = scrubber_bucket_count(ui.available_width());
     state.ensure_expanded_cache(model, view.scope_work, focus, bucket_count);
-    let (rows_len, scoped_total, truncated) = match state.cache.as_ref() {
-        Some(c) => (c.rows.len(), c.scoped_total, c.truncated),
-        None => (0, 0, false),
+    let (rows_len, scoped_total, truncated, counts) = match state.cache.as_ref() {
+        Some(c) => (c.rows.len(), c.scoped_total, c.truncated, c.counts),
+        None => (0, 0, false, FilterCounts::default()),
     };
 
     let live_personas = live_scoped_personas(view);
@@ -454,7 +622,9 @@ fn show_expanded_body(
             ui.add_space(4.0_f32);
             for kind in KindFilter::ALL {
                 let active = active_filter == kind;
-                if underline_tab_btn(ui, kind.label(), active, kind.tone(p), p).clicked()
+                let cnt = counts.for_kind(kind);
+                let tab_lbl = format!("{} ({})", kind.label(), format_count(cnt as u64));
+                if underline_tab_btn(ui, &tab_lbl, active, kind.tone(p), p).clicked()
                     && active_filter != kind
                 {
                     next_filter = Some(kind);
@@ -497,7 +667,9 @@ fn show_expanded_body(
                     ui.add_space(6.0_f32);
                     for kind in KindFilter::ALL {
                         let active = active_filter == kind;
-                        if underline_tab_btn(ui, kind.label(), active, kind.tone(p), p).clicked()
+                        let cnt = counts.for_kind(kind);
+                        let tab_lbl = format!("{} ({})", kind.label(), format_count(cnt as u64));
+                        if underline_tab_btn(ui, &tab_lbl, active, kind.tone(p), p).clicked()
                             && active_filter != kind
                         {
                             next_filter = Some(kind);
@@ -556,11 +728,32 @@ fn show_expanded_body(
 
     let mut reset_filters = false;
     let mut next_scrub_seq = state.scrub_seq.take();
+    // If Focus::Event(seq) changed externally (e.g. from Palette or Drawer), sync list scroll into view.
+    let focused_event_seq = match *focus {
+        Focus::Event(seq) => Some(seq),
+        _ => None,
+    };
+    if focused_event_seq != state.last_focused_event_seq {
+        state.last_focused_event_seq = focused_event_seq;
+        if let (Some(seq), Some(cache)) = (focused_event_seq, state.cache.as_ref()) {
+            if let Some(pos) = find_row_pos(&model.timeline, &cache.rows, seq) {
+                let in_view = state
+                    .visible_row_range
+                    .is_some_and(|(s, e)| pos >= s && pos < e);
+                if !in_view {
+                    next_scrub_seq = Some(seq);
+                }
+            }
+        }
+    }
+    let prev_visible_range = state.visible_row_range;
     let mut next_visible_range: Option<(usize, usize)> = state.visible_row_range;
+    let mut clicked_event_seq: Option<i64> = None;
+    let mut scrubbed_event_seq: Option<i64> = None;
     let now_unix = stream::frame_unix_secs(ui.ctx());
     if let Some(cache) = state.cache.as_ref() {
         ui.add_space(4.0_f32);
-        scrubber(
+        let scrubbed_now = scrubber(
             ui,
             view,
             cache,
@@ -572,6 +765,12 @@ fn show_expanded_body(
             p,
             dark,
         );
+        if scrubbed_now {
+            if let Focus::Event(seq) = *focus {
+                scrubbed_event_seq = Some(seq);
+            }
+            ui.ctx().request_repaint();
+        }
         ui.add_space(4.0_f32);
 
         // Compact pinned "Live now" rows above historical events whenever a persona is live.
@@ -636,7 +835,7 @@ fn show_expanded_body(
             let scroll_target = next_scrub_seq
                 .take()
                 .and_then(|seq| find_row_pos(&model.timeline, &cache.rows, seq))
-                .map(|idx| (idx.saturating_sub(1) as f32) * (ROW_HEIGHT + ROW_SPACING));
+                .map(|idx| (idx.saturating_sub(2) as f32) * (ROW_HEIGHT + ROW_SPACING));
             let show_work = model.works.len() > 1;
             let latest_ts = cache.t_max;
             let time_col_w = ui
@@ -662,29 +861,44 @@ fn show_expanded_body(
                 scroll.show_rows(ui, ROW_HEIGHT, cache.rows.len(), |ui, range| {
                     next_visible_range = Some((range.start, range.end));
                     for idx in range {
-                        if let Some(entry) = cache
-                            .rows
-                            .get(idx)
-                            .and_then(|&timeline_idx| model.timeline.get(timeline_idx))
-                        {
-                            row(
-                                ui,
-                                view,
-                                entry,
-                                idx,
-                                show_work,
-                                now_unix,
-                                latest_ts,
-                                time_col_w,
-                                focus,
-                                p,
-                                dark,
-                            );
+                        if let Some(row_item) = cache.rows.get(idx) {
+                            if let Some(entry) = model.timeline.get(row_item.timeline_idx) {
+                                let paired_pause = row_item
+                                    .paired_pause_idx
+                                    .and_then(|pi| model.timeline.get(pi))
+                                    .map(|arc| arc.as_ref());
+                                if row(
+                                    ui,
+                                    view,
+                                    entry,
+                                    paired_pause,
+                                    idx,
+                                    show_work,
+                                    now_unix,
+                                    latest_ts,
+                                    time_col_w,
+                                    focus,
+                                    p,
+                                    dark,
+                                ) {
+                                    clicked_event_seq = Some(entry.seq);
+                                }
+                            }
                         }
                     }
                 });
             });
         }
+    }
+    if let Some(seq) = scrubbed_event_seq {
+        state.last_focused_event_seq = Some(seq);
+    }
+    if let Some(seq) = clicked_event_seq {
+        state.last_focused_event_seq = Some(seq);
+        ui.ctx().request_repaint();
+    }
+    if next_visible_range != prev_visible_range {
+        ui.ctx().request_repaint();
     }
     state.visible_row_range = next_visible_range;
     state.scrub_seq = next_scrub_seq;
@@ -815,7 +1029,7 @@ fn inline_toggle_btn(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn entry_hover_tip(view: &View, e: &Entry) -> String {
+fn entry_hover_tip(view: &View, e: &Entry, paired_pause: Option<&Entry>) -> String {
     let who = view.model.label(&e.actor);
     let target = if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
         format!(" → {}", view.model.label(&e.target))
@@ -827,8 +1041,17 @@ fn entry_hover_tip(view: &View, e: &Entry) -> String {
     } else {
         e.full_text.as_str()
     };
-    let body = document::excerpt(raw_body, 280);
-    format!("#{} · {} UTC · {who}{target}\n{body}", e.seq, clock_hms(e.created))
+    let sanitized =
+        stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(raw_body, view.root));
+    let body = document::excerpt(&sanitized, 280);
+    let mut tip = format!("#{} · {} UTC · {who}{target}\n{body}", e.seq, clock_hms(e.created));
+    if let Some(pause) = paired_pause {
+        tip.push_str(&format!(
+            "\nAlso paused persona (#{} · control changed)",
+            pause.seq
+        ));
+    }
+    tip
 }
 
 struct Bucket {
@@ -881,7 +1104,7 @@ fn format_gap_duration(secs: i64) -> String {
 /// sessions fill the scrubber bar cleanly instead of bunching at one edge.
 fn build_adaptive_buckets(
     timeline: &Timeline,
-    rows_newest_first: &[usize],
+    rows_newest_first: &[TimelineRow],
     n_buckets: usize,
 ) -> (Vec<Bucket>, Vec<u16>) {
     let total = rows_newest_first.len();
@@ -891,7 +1114,8 @@ fn build_adaptive_buckets(
 
     // Chronological oldest → newest entries: `(row_idx_in_rows, timeline_idx, created, entry)`
     let mut chron: Vec<(usize, usize, i64, &Entry)> = Vec::with_capacity(total);
-    for (row_idx, &timeline_idx) in rows_newest_first.iter().enumerate().rev() {
+    for (row_idx, row_item) in rows_newest_first.iter().enumerate().rev() {
+        let timeline_idx = row_item.timeline_idx;
         if let Some(entry) = timeline.get(timeline_idx) {
             chron.push((row_idx, timeline_idx, entry.created, entry.as_ref()));
         }
@@ -1094,7 +1318,7 @@ fn scrubber(
     scrub_seq: &mut Option<i64>,
     p: theme::Palette,
     dark: bool,
-) {
+) -> bool {
     let width = ui.available_width().max(64.0_f32);
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(width, 22.0_f32),
@@ -1201,7 +1425,7 @@ fn scrubber(
                 ));
             });
         }
-        return;
+        return false;
     }
 
     let buckets = &cache.buckets;
@@ -1389,14 +1613,20 @@ fn scrubber(
         }
     }
 
+    let mut scrubbed = false;
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() || resp.dragged() {
         if let Some(target_idx) = hovered_target {
             if let Some(b) = buckets.get(target_idx) {
-                let pick_idx = b.latest_error_idx.or(b.latest_idx);
+                let pick_idx = if resp.dragged() {
+                    b.latest_idx
+                } else {
+                    b.latest_error_idx.or(b.latest_idx)
+                };
                 if let Some(latest) = pick_idx.and_then(|idx| view.model.timeline.get(idx)) {
                     *focus = Focus::Event(latest.seq);
                     *scrub_seq = Some(latest.seq);
+                    scrubbed = true;
                 }
             }
         }
@@ -1416,7 +1646,10 @@ fn scrubber(
             resp.on_hover_ui(move |ui| {
                 let count_word = if count == 1 { "event" } else { "events" };
                 let who = view.model.label(&latest.actor);
-                let sum = document::excerpt(&latest.summary, 68);
+                let clean_sum = stream::sanitize_single_line_preview(
+                    &stream::strip_workspace_prefixes(&latest.summary, view.root),
+                );
+                let sum = document::excerpt(&clean_sum, 68);
                 let tone = actor_color(view, &latest.actor, p);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0_f32;
@@ -1449,6 +1682,7 @@ fn scrubber(
             });
         }
     }
+    scrubbed
 }
 
 fn work_pill_tone(work_id: &str, p: theme::Palette) -> Color32 {
@@ -1474,6 +1708,7 @@ fn row(
     ui: &mut egui::Ui,
     view: &View,
     e: &Entry,
+    paired_pause: Option<&Entry>,
     row_idx: usize,
     show_work: bool,
     now_unix: i64,
@@ -1482,9 +1717,10 @@ fn row(
     focus: &mut Focus,
     p: theme::Palette,
     dark: bool,
-) {
+) -> bool {
     let model = view.model;
-    let selected = *focus == Focus::Event(e.seq);
+    let selected = *focus == Focus::Event(e.seq)
+        || paired_pause.is_some_and(|pause| *focus == Focus::Event(pause.seq));
     let zebra_bg = p
         .panel
         .lerp_to_gamma(p.header, if dark { 0.32_f32 } else { 0.28_f32 });
@@ -1523,12 +1759,15 @@ fn row(
             let (tr, _) = ui.allocate_exact_size(vec2(time_col_w, ROW_HEIGHT), Sense::hover());
             let tx = (tr.right() - tsz.x).max(tr.left());
             ui.painter()
-                .with_clip_rect(tr)
+                .with_clip_rect(ui.clip_rect().intersect(tr))
                 .galley(pos2(tx, tr.center().y - tsz.y * 0.5_f32), time_g, time_col);
 
             // Compact borderless monospace event tag (content-fit >= 44px, zero duplicate dot).
             let (kind_label, kind_tone) = kind_tag(e, p);
             paint_event_tag(ui, kind_label, kind_tone, EVENT_TAG_WIDTH, base_bg, p);
+            if paired_pause.is_some() {
+                mini_pill(ui, "PAUSED", p.amber, p, dark);
+            }
 
             // Colored 5.5px actor dot + semibold Actor (+ optional → Target).
             let raw_actor = actor_color(view, &e.actor, p);
@@ -1557,7 +1796,10 @@ fn row(
             } else {
                 p.text.lerp_to_gamma(p.muted, 0.25_f32)
             };
-            let clean_summary = document::excerpt(&e.summary, 240);
+            let sanitized_summary = stream::sanitize_single_line_preview(
+                &stream::strip_workspace_prefixes(&e.summary, view.root),
+            );
+            let clean_summary = document::excerpt(&sanitized_summary, 240);
             ui.add(
                 egui::Label::new(
                     RichText::new(&clean_summary)
@@ -1571,7 +1813,7 @@ fn row(
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
-            ui.label(entry_hover_tip(view, e));
+            ui.label(entry_hover_tip(view, e, paired_pause));
         });
 
     let hovered = resp.hovered();
@@ -1614,13 +1856,17 @@ fn row(
 
     if resp.clicked() {
         *focus = Focus::Event(e.seq);
+        return true;
     }
+    false
 }
 
 fn kind_tag(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
     match e.kind.as_str() {
         "decision_rejected" => return ("REJECTED", CORAL),
         "provider_failure" | "runner_failure" => return ("ERROR", CORAL),
+        "appraisal_skipped" | "pre_decision_appraisal_skipped" => return ("SKIPPED", p.amber),
+        "control_changed" if is_error_pause_control(e) => return ("PAUSED", CORAL),
         "delivery_check" => {
             let tone = if e.summary.starts_with("Check failed") {
                 CORAL
@@ -1949,7 +2195,7 @@ fn paint_event_tag(
     let gsz = galley.size();
     let slot_w = gsz.x.ceil().max(min_slot_w);
     let (rect, _) = ui.allocate_exact_size(vec2(slot_w, ROW_HEIGHT), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     let cy = rect.center().y;
     painter.galley(pos2(rect.left(), cy - gsz.y * 0.5_f32), galley, ink);
 }

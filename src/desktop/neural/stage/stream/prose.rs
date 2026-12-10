@@ -633,7 +633,9 @@ pub(crate) fn paint_phase_stepper(
 
     if ultra_compact {
         let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 19.0_f32), Sense::hover());
-        let painter = ui.painter().with_clip_rect(rect.expand(1.0_f32));
+        let painter = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(rect.expand(1.0_f32)));
         let cy = rect.center().y;
         let mut x = rect.left() + 4.0_f32;
         for (i, phase) in MindPhase::ALL.iter().enumerate() {
@@ -735,7 +737,9 @@ pub(crate) fn paint_phase_stepper(
     let used_w = (total_nodes_w + conn_w * 3.0_f32).min(avail_w);
 
     let (rect, _) = ui.allocate_exact_size(vec2(used_w, 20.0_f32), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect.expand(1.0_f32));
+    let painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(rect.expand(1.0_f32)));
     let cy = rect.center().y;
     let mut x = rect.left();
 
@@ -824,7 +828,7 @@ pub(crate) fn paint_cadence_wave(
         return;
     }
 
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     let well_fill = if dark { p.plinth } else { p.field };
     painter.rect(
         rect,
@@ -1042,7 +1046,7 @@ pub(crate) fn paint_micro_cadence_spark(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     let cy = rect.center().y;
     let ink = p.ink(hue);
     let slot_w = rect.width() / BARS as f32;
@@ -1266,7 +1270,7 @@ pub(crate) fn paint_live_snippet_line(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     painter.rect(
         rect,
         CornerRadius::same(5),

@@ -6,7 +6,7 @@ use super::super::{
     card, counted, design, excerpt, number, persona_color, s, section, theme, widgets, TEAL,
 };
 use super::{
-    calls::{call_list, CallFilterCache},
+    calls::{call_list, CallFilterCache, CallListData, CallListState},
     stats::{connection, counted_value, persona_name, ActivityStats, PersonaIndex},
 };
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Ui};
@@ -231,17 +231,36 @@ pub(super) fn quiet_chip(ui: &mut Ui, label: &str, hover: &str) -> bool {
     quiet_chip_resp(ui, label).on_hover_text(hover).clicked()
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ActivityViewCtx<'a> {
+    pub(super) work: &'a str,
+    pub(super) report: &'a Value,
+    pub(super) report_ptr: usize,
+    pub(super) stats: &'a ActivityStats,
+    pub(super) verifying: bool,
+    pub(super) personas: &'a PersonaIndex,
+    pub(super) sigils: &'a BTreeMap<String, design::PersonaSigilSpec>,
+    pub(super) workspace_assessments: usize,
+}
+
+pub(super) struct ActivityViewState<'a> {
+    pub(super) selected_call: &'a mut Option<String>,
+    pub(super) gaps_only: &'a mut bool,
+    pub(super) call_filter: &'a mut String,
+    pub(super) filter_cache: &'a mut CallFilterCache,
+}
+
 fn paint_audit_integrity_strip(
     ui: &mut Ui,
-    report: &Value,
-    stats: &ActivityStats,
-    verifying: bool,
-    workspace_assessments: usize,
-    selected_call: &mut Option<String>,
-    gaps_only: &mut bool,
+    ctx: &ActivityViewCtx<'_>,
+    state: &mut ActivityViewState<'_>,
     calls: &[Value],
 ) {
+    let report = ctx.report;
+    let stats = ctx.stats;
+    let verifying = ctx.verifying;
+    let workspace_assessments = ctx.workspace_assessments;
+    let selected_call = &mut *state.selected_call;
+    let gaps_only = &mut *state.gaps_only;
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let totals = &report["totals"];
@@ -395,8 +414,13 @@ fn paint_audit_integrity_strip(
             } else {
                 format!("{}/{}", number(verified_inputs), number(call_count))
             };
+            let ab_suffix = if stats.abandoned_count > 0 {
+                format!(" · {} abandoned", number(stats.abandoned_count))
+            } else {
+                String::new()
+            };
             let kinds_str = format!(
-                "Decisions {} · Appraisals {} · Comparisons {}",
+                "Decisions {} · Appraisals {} · Comparisons {}{ab_suffix}",
                 number(stats.decisions.count),
                 number(stats.appraisals.count),
                 number(stats.comparisons.count),
@@ -527,6 +551,12 @@ fn paint_audit_integrity_strip(
                             number(stats.comparisons.reported_tokens),
                         ),
                     ];
+                    if stats.abandoned_count > 0 {
+                        lines.push(format!(
+                            "Abandoned / incomplete calls: {}",
+                            number(stats.abandoned_count)
+                        ));
+                    }
                     if stats.comparisons.count == 0 && workspace_assessments > 0 {
                         lines.push(format!(
                             "Workspace-wide assessments: {} (inspect in Character Lab)",
@@ -579,22 +609,18 @@ fn paint_audit_integrity_strip(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn activity_view(
     ui: &mut Ui,
-    work: &str,
-    report: &Value,
-    report_ptr: usize,
-    stats: &ActivityStats,
-    verifying: bool,
-    personas: &PersonaIndex,
-    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-    workspace_assessments: usize,
-    selected_call: &mut Option<String>,
-    gaps_only: &mut bool,
-    call_filter: &mut String,
-    filter_cache: &mut CallFilterCache,
+    ctx: &ActivityViewCtx<'_>,
+    state: &mut ActivityViewState<'_>,
 ) -> Option<String> {
+    let work = ctx.work;
+    let report = ctx.report;
+    let report_ptr = ctx.report_ptr;
+    let stats = ctx.stats;
+    let verifying = ctx.verifying;
+    let personas = ctx.personas;
+    let sigils = ctx.sigils;
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let calls = report["calls"]
@@ -604,35 +630,28 @@ pub(super) fn activity_view(
     let call_count = stats.call_count;
 
     // ONE compact, uniquely purposeful Audit Coverage & Integrity Strip (replaces 520px Observatory duplication)
-    paint_audit_integrity_strip(
-        ui,
-        report,
-        stats,
-        verifying,
-        workspace_assessments,
-        selected_call,
-        gaps_only,
-        calls,
-    );
+    paint_audit_integrity_strip(ui, ctx, state, calls);
 
     ui.add_space(10.0_f32);
-    if *gaps_only {
+    if *state.gaps_only {
         ui.label(design::semibold("Reporting gaps", 15.5_f32).color(p.text));
         ui.small("Calls missing token counts or verified inputs. Coverage metrics above still cover the whole activity.");
         ui.add_space(6.0_f32);
-        return call_list(
-            ui,
+        let list_data = CallListData {
             calls,
             report_ptr,
             stats,
             verifying,
             personas,
             sigils,
-            selected_call,
-            true,
-            call_filter,
-            filter_cache,
-        );
+            gaps_only: true,
+        };
+        let mut list_state = CallListState {
+            selected_call: state.selected_call,
+            call_filter: state.call_filter,
+            filter_cache: state.filter_cache,
+        };
+        return call_list(ui, &list_data, &mut list_state);
     }
 
     // Forensic sections promoted directly above the fold!
@@ -669,69 +688,88 @@ pub(super) fn activity_view(
                     .color(p.muted),
                 );
             } else {
-                for (idx, source) in sources.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(5.0_f32);
-                        design::divider_h(ui);
-                        ui.add_space(5.0_f32);
-                    }
-                    let reference = s(source, "reference");
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if quiet_chip(ui, "Open ↗", reference) {
-                                open = Some(reference.into());
+                egui::ScrollArea::vertical()
+                    .id_salt(("usage-verified-sources-scroll", work))
+                    .max_height(240.0_f32)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (idx, source) in sources.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(5.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(5.0_f32);
                             }
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    if let Some(path) = source["path"].as_str() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                design::semibold(path, 14.0_f32).color(p.text),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_ui(|ui| {
-                                            if reference.is_empty() || reference == path {
-                                                ui.label(path);
-                                            } else {
-                                                ui.label(format!("{path}\n{reference}"));
-                                            }
-                                        });
-                                    } else {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(excerpt(reference, 44))
-                                                    .monospace()
-                                                    .color(p.text),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(reference);
-                                    }
-                                },
+                            let reference = s(source, "reference");
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if quiet_chip(ui, "Open ↗", reference) {
+                                            open = Some(reference.into());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                if let Some(path) = source["path"].as_str() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            design::semibold(path, 14.0_f32)
+                                                                .color(p.text),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_ui(|ui| {
+                                                        if reference.is_empty()
+                                                            || reference == path
+                                                        {
+                                                            ui.label(path);
+                                                        } else {
+                                                            ui.label(format!(
+                                                                "{path}\n{reference}"
+                                                            ));
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(excerpt(reference, 44))
+                                                                .monospace()
+                                                                .color(p.text),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(reference);
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  {}  ·  {}",
+                                    counted_value(
+                                        &source["appearances"],
+                                        "appearance",
+                                        "appearances",
+                                    ),
+                                    counted_value(
+                                        &source["text_bytes_with_repeats"],
+                                        "byte supplied",
+                                        "bytes supplied",
+                                    ),
+                                    counted_value(
+                                        &source["unique_covered_bytes"],
+                                        "distinct byte covered",
+                                        "distinct bytes covered",
+                                    ),
+                                ))
+                                .size(11.5_f32)
+                                .color(p.muted),
                             );
-                        });
+                        }
                     });
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  {}  ·  {}",
-                            counted_value(&source["appearances"], "appearance", "appearances"),
-                            counted_value(
-                                &source["text_bytes_with_repeats"],
-                                "byte supplied",
-                                "bytes supplied",
-                            ),
-                            counted_value(
-                                &source["unique_covered_bytes"],
-                                "distinct byte covered",
-                                "distinct bytes covered",
-                            ),
-                        ))
-                        .size(11.5_f32)
-                        .color(p.muted),
-                    );
-                }
             }
             if images > 0 {
                 ui.add_space(6.0_f32);
@@ -871,19 +909,20 @@ pub(super) fn activity_view(
             });
         open
     } else {
-        call_list(
-            ui,
+        let list_data = CallListData {
             calls,
             report_ptr,
             stats,
             verifying,
             personas,
             sigils,
-            selected_call,
-            false,
-            call_filter,
-            filter_cache,
-        )
-        .or(open)
+            gaps_only: false,
+        };
+        let mut list_state = CallListState {
+            selected_call: state.selected_call,
+            call_filter: state.call_filter,
+            filter_cache: state.filter_cache,
+        };
+        call_list(ui, &list_data, &mut list_state).or(open)
     }
 }

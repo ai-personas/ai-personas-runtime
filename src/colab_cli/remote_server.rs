@@ -317,6 +317,31 @@ pub fn build_remote_vitals_script() -> String {
     REMOTE_VITALS_PYTHON_SCRIPT.to_owned()
 }
 
+/// Build a lightweight Python 3 script that checks whether an already-running
+/// remote inference server on `127.0.0.1:<remote_port>` is still alive and serving
+/// `expected_model_id` using the existing `/tmp/ai-personas-colab/server.key`.
+/// Allows re-attaching a dropped local bridge without restarting the remote server
+/// or wiping its warm KV cache.
+pub(crate) fn build_remote_probe_script(
+    remote_port: u16,
+    expected_model_id: &str,
+    expected_api_key: &str,
+) -> Result<String, String> {
+    let api_key_sha256 = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(expected_api_key.as_bytes()))
+    };
+    let payload = serde_json::json!({
+        "remote_port": remote_port,
+        "expected_model_id": expected_model_id,
+        "api_key_sha256": api_key_sha256,
+    });
+    let json_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed serializing remote probe payload: {e}"))?;
+    let payload_b64 = BASE64_STANDARD.encode(json_bytes);
+    Ok(REMOTE_PROBE_PYTHON_TEMPLATE.replace("__PROBE_B64__", &payload_b64))
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     crate::platform::create_private_dir_all(dir)
         .map_err(|e| format!("Failed creating directory {}: {e}", dir.display()))?;
@@ -1768,9 +1793,10 @@ def _launch_llama_server(hw):
     help_text = _llama_help_text(bin_path, lib_dir)
 
     def supports(flag):
-        return (not help_text) or (flag in help_text)
+        return (not help_text) or _help_has_flag(help_text, flag)
 
     cpu_cores = int(hw.get("cpu_cores") or 2)
+    vram_gb = float(hw.get("vram_gb") or 0.0)
     port = int(_SPEC["remote_port"])
     ctx_size = int(_SPEC["ctx_size"])
     parallel_slots = int(_SPEC["parallel_slots"])
@@ -1778,7 +1804,27 @@ def _launch_llama_server(hw):
     api_key = _SPEC["api_key"]
     env = _llama_env(lib_dir)
 
-    def build_cmd(use_gpu, kv_type, flash_attn, auto_fit=False):
+    # Tune prefill batch/ubatch sizes to the actual probed GPU VRAM so 30K-token
+    # prompts ingest quickly without OOMing 16 GB T4 compute buffers.
+    if has_gpu and vram_gb >= 64.0:
+        default_batch, default_ubatch = 4096, 1024
+    elif has_gpu and vram_gb >= 22.0:
+        default_batch, default_ubatch = 2048, 1024
+    elif has_gpu:
+        default_batch, default_ubatch = 2048, 512
+    else:
+        default_batch, default_ubatch = 1024, 256
+
+    def build_cmd(
+        use_gpu,
+        kv_type,
+        flash_attn,
+        try_ctx,
+        try_slots,
+        batch_size,
+        ubatch_size,
+        auto_fit=False,
+    ):
         threads = min(max(cpu_cores, 1), 8) if use_gpu else max(cpu_cores - 1, 1)
         cmd = [
             bin_path,
@@ -1791,17 +1837,17 @@ def _launch_llama_server(hw):
             "--port",
             str(port),
             "--ctx-size",
-            str(ctx_size),
+            str(try_ctx),
             "--parallel",
-            str(parallel_slots),
+            str(try_slots),
             "--threads",
             str(threads),
             "--threads-batch",
             str(threads),
             "--batch-size",
-            "2048",
+            str(batch_size),
             "--ubatch-size",
-            "512",
+            str(ubatch_size),
             "--cache-type-k",
             kv_type,
             "--cache-type-v",
@@ -1811,6 +1857,16 @@ def _launch_llama_server(hw):
             "--api-key-file",
             KEY_FILE,
         ]
+        if supports("--cont-batching"):
+            cmd.append("--cont-batching")
+        if supports("--kv-unified"):
+            cmd.append("--kv-unified")
+        if supports("--timeout"):
+            cmd.extend(["--timeout", "900"])
+        if supports("--metrics"):
+            cmd.append("--metrics")
+        if supports("--slots"):
+            cmd.append("--slots")
         if supports("--cache-prompt"):
             cmd.append("--cache-prompt")
         if supports("--cache-reuse"):
@@ -1843,57 +1899,162 @@ def _launch_llama_server(hw):
 
     attempts = []
     if has_gpu:
-        attempts.append(("GPU q8_0 + flash-attn on", True, "q8_0", "on", False, bin_fallback_note))
         attempts.append(
             (
-                "GPU f16 + flash-attn off",
+                "GPU q8_0 + flash-attn on",
+                True,
+                "q8_0",
+                "on",
+                ctx_size,
+                parallel_slots,
+                default_batch,
+                default_ubatch,
+                False,
+                bin_fallback_note,
+            )
+        )
+        # Before dropping q8_0 KV or GPU layers, step down slots/ctx/ubatch while
+        # keeping 100% GPU execution + q8_0 KV + flash-attn (avoids blowing VRAM with f16).
+        stepped_ctx = min(ctx_size, 32768) if parallel_slots > 1 else max(16384, min(ctx_size, (ctx_size // 4096) * 2048))
+        if stepped_ctx < 8192:
+            stepped_ctx = min(ctx_size, 8192)
+        if parallel_slots > 1 or stepped_ctx < ctx_size or default_ubatch > 256:
+            attempts.append(
+                (
+                    f"GPU q8_0 + flash-attn on (1-slot ctx={stepped_ctx} ub=256)",
+                    True,
+                    "q8_0",
+                    "on",
+                    stepped_ctx,
+                    1,
+                    min(default_batch, 1024),
+                    256,
+                    False,
+                    f"Reduced llama-server to 1 slot (ctx={stepped_ctx}, ubatch=256) with q8_0 KV to fit GPU VRAM",
+                )
+            )
+        if supports("--fit"):
+            fit_ctx = min(ctx_size, 32768)
+            attempts.append(
+                (
+                    f"GPU auto-fit + q8_0 + flash-attn on (ctx={fit_ctx})",
+                    True,
+                    "q8_0",
+                    "on",
+                    fit_ctx,
+                    1,
+                    min(default_batch, 1024),
+                    256,
+                    True,
+                    f"Fell back to hybrid GPU auto-fit with q8_0 KV cache (1 slot, ctx={fit_ctx})",
+                )
+            )
+        f16_ctx = min(ctx_size, 32768)
+        attempts.append(
+            (
+                f"GPU f16 + flash-attn off (ctx={f16_ctx})",
                 True,
                 "f16",
                 "off",
+                f16_ctx,
+                1,
+                min(default_batch, 1024),
+                256,
                 False,
-                "Retried GPU with f16 KV cache and --flash-attn off after q8_0/flash-attn startup failed",
+                f"Retried GPU with f16 KV cache and --flash-attn off (1 slot, ctx={f16_ctx}) after q8_0/flash-attn startup failed",
             )
         )
         if supports("--fit"):
+            fit_f16_ctx = min(ctx_size, 16384)
             attempts.append(
                 (
-                    "GPU auto-fit + f16 + flash-attn off",
+                    f"GPU auto-fit + f16 + flash-attn off (ctx={fit_f16_ctx})",
                     True,
                     "f16",
                     "off",
+                    fit_f16_ctx,
+                    1,
+                    1024,
+                    256,
                     True,
-                    "Fell back to hybrid GPU auto-fit with f16 KV cache and --flash-attn off",
+                    f"Fell back to hybrid GPU auto-fit with f16 KV cache and --flash-attn off (ctx={fit_f16_ctx})",
                 )
             )
+        cpu_ctx = min(ctx_size, 16384)
         attempts.append(
             (
-                "CPU fallback (f16 + flash-attn off)",
+                f"CPU fallback (f16 + flash-attn off, ctx={cpu_ctx})",
                 False,
                 "f16",
                 "off",
+                cpu_ctx,
+                1,
+                1024,
+                256,
                 False,
-                "GPU llama-server startup failed; fell back to CPU execution",
+                f"GPU llama-server startup failed; fell back to CPU execution (ctx={cpu_ctx})",
             )
         )
     else:
-        attempts.append(("CPU q8_0 + flash-attn on", False, "q8_0", "on", False, bin_fallback_note))
         attempts.append(
             (
-                "CPU f16 + flash-attn off",
+                "CPU q8_0 + flash-attn on",
+                False,
+                "q8_0",
+                "on",
+                ctx_size,
+                parallel_slots,
+                default_batch,
+                default_ubatch,
+                False,
+                bin_fallback_note,
+            )
+        )
+        cpu_step_ctx = min(ctx_size, 32768)
+        attempts.append(
+            (
+                f"CPU f16 + flash-attn off (ctx={cpu_step_ctx})",
                 False,
                 "f16",
                 "off",
+                cpu_step_ctx,
+                1,
+                1024,
+                256,
                 False,
-                "Retried CPU with f16 KV cache and --flash-attn off",
+                f"Retried CPU with f16 KV cache and --flash-attn off (1 slot, ctx={cpu_step_ctx})",
             )
         )
 
     last_err = ""
-    for idx, (label, use_gpu, kv_type, fa, auto_fit, note) in enumerate(attempts):
+    for idx, (
+        label,
+        use_gpu,
+        kv_type,
+        fa,
+        try_ctx,
+        try_slots,
+        try_batch,
+        try_ubatch,
+        auto_fit,
+        note,
+    ) in enumerate(attempts):
         if idx > 0:
             _stop_prior_listener(port)
-        _log(f"Starting llama-server ({label}, ctx={ctx_size}, slots={parallel_slots})...")
-        cmd = build_cmd(use_gpu=use_gpu, kv_type=kv_type, flash_attn=fa, auto_fit=auto_fit)
+        _log(
+            f"Starting llama-server ({label}, ctx={try_ctx}, slots={try_slots}, "
+            f"batch={try_batch}/{try_ubatch})..."
+        )
+        cmd = build_cmd(
+            use_gpu=use_gpu,
+            kv_type=kv_type,
+            flash_attn=fa,
+            try_ctx=try_ctx,
+            try_slots=try_slots,
+            batch_size=try_batch,
+            ubatch_size=try_ubatch,
+            auto_fit=auto_fit,
+        )
         append_log = idx > 0
         log_offset = _log_file_size() if append_log else 0
         proc = _spawn_detached(
@@ -1916,6 +2077,8 @@ def _launch_llama_server(hw):
             max_log_lines=150,
         )
         if ok:
+            _SPEC["ctx_size"] = try_ctx
+            _SPEC["parallel_slots"] = try_slots
             return proc.pid, note
         last_err = err
         _log(f"llama-server attempt '{label}' failed: {err.splitlines()[0]}")
@@ -2318,11 +2481,15 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
         "structured_outputs_config": "--structured-outputs-config",
         "override_generation_config": "--override-generation-config",
         "default_chat_template_kwargs": "--default-chat-template-kwargs",
+        "enable_prefix_caching": "--enable-prefix-caching",
+        "max_num_seqs": "--max-num-seqs",
     }
     result = {
         "structured_outputs_config": False,
         "override_generation_config": False,
         "default_chat_template_kwargs": False,
+        "enable_prefix_caching": False,
+        "max_num_seqs": False,
         "structured_outputs_backend": None,
     }
 
@@ -2619,6 +2786,15 @@ def _launch_vllm(hw):
 
         passed_optional_flags = False
         if use_optional_flags:
+            if vllm_flags.get("enable_prefix_caching"):
+                cmd.append("--enable-prefix-caching")
+                passed_optional_flags = True
+            if vllm_flags.get("max_num_seqs"):
+                vram_gb = float(hw.get("vram_gb") or 0.0)
+                slot_cap = 8 if vram_gb >= 40.0 else 4
+                target_seqs = max(2, min(int(_SPEC.get("parallel_slots") or 2), slot_cap))
+                cmd.extend(["--max-num-seqs", str(target_seqs)])
+                passed_optional_flags = True
             if try_ctx > 2048 and vllm_flags.get("override_generation_config"):
                 cmd.extend(
                     [
@@ -3710,6 +3886,83 @@ def _main():
             out["server_alive"] = _pid_alive(pid)
     except Exception:
         pass
+
+    print(json.dumps(out, separators=(",", ":")), flush=True)
+
+
+_main()
+"##;
+
+const REMOTE_PROBE_PYTHON_TEMPLATE: &str = r##"import base64
+import hashlib
+import http.client
+import json
+import os
+
+_CFG = json.loads(base64.b64decode("__PROBE_B64__").decode("utf-8"))
+WORK_DIR = "/tmp/ai-personas-colab"
+KEY_FILE = os.path.join(WORK_DIR, "server.key")
+PID_FILE = os.path.join(WORK_DIR, "server.pid")
+
+
+def _main():
+    out = {"alive": False, "model_match": False, "key_match": False, "remote_pid": None}
+    try:
+        if os.path.isfile(PID_FILE):
+            with open(PID_FILE, "r", encoding="utf-8") as pf:
+                out["remote_pid"] = int(pf.read().strip())
+    except Exception:
+        pass
+
+    rkey = None
+    try:
+        if os.path.isfile(KEY_FILE):
+            with open(KEY_FILE, "r", encoding="utf-8") as kf:
+                for ln in kf.read(4096).splitlines():
+                    s = ln.strip()
+                    if s and not s.startswith("#"):
+                        rkey = s
+                        break
+    except Exception:
+        pass
+
+    if not rkey:
+        print(json.dumps(out, separators=(",", ":")), flush=True)
+        return
+
+    actual_sha = hashlib.sha256(rkey.encode("utf-8")).hexdigest().lower()
+    expected_sha = str(_CFG.get("api_key_sha256") or "").lower()
+    out["key_match"] = bool(expected_sha and actual_sha == expected_sha)
+    if not out["key_match"]:
+        print(json.dumps(out, separators=(",", ":")), flush=True)
+        return
+
+    port = int(_CFG["remote_port"])
+    expected_model = str(_CFG.get("expected_model_id") or "").strip()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + rkey})
+        resp = conn.getresponse()
+        body = resp.read(262144)
+        if 200 <= resp.status < 300:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            arr = data.get("data") if isinstance(data, dict) else None
+            if isinstance(arr, list) and arr:
+                out["alive"] = True
+                ids = [str(item.get("id") or "") for item in arr if isinstance(item, dict)]
+                out["model_match"] = bool(
+                    expected_model and any(
+                        m == expected_model or m.lower() == expected_model.lower()
+                        for m in ids
+                    )
+                )
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     print(json.dumps(out, separators=(",", ":")), flush=True)
 

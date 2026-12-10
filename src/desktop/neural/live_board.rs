@@ -1454,18 +1454,41 @@ impl App {
                 .home_index
                 .activity(&self.work)
                 .is_some_and(|a| a.phase == "open");
-            let waiting_n = self
-                .records("participation")
+            let work_scope = format!("work:{}", self.work);
+            let mut work_members: BTreeSet<&str> = BTreeSet::new();
+            let mut waiting_n = 0usize;
+            for r in self.records("participation") {
+                if r["body"]["work"] == self.work {
+                    if let Some(pid) = r["body"]["persona"].as_str().filter(|p| !p.is_empty()) {
+                        work_members.insert(pid);
+                    }
+                    if open && work_status::current_wait(&r["body"]) {
+                        waiting_n += 1;
+                    }
+                }
+            }
+            let paused_n = self
+                .records("controls")
                 .iter()
-                .filter(|r| {
-                    open && r["body"]["work"] == self.work
-                        && work_status::current_wait(&r["body"])
+                .filter(|c| {
+                    if c["state"] == "running" {
+                        return false;
+                    }
+                    let scope = s(c, "scope");
+                    !scope.starts_with("job:")
+                        && (scope == "global"
+                            || scope == "admission"
+                            || scope == work_scope
+                            || scope
+                                .strip_prefix("persona:")
+                                .is_some_and(|pid| work_members.contains(pid)))
                 })
                 .count();
+            let status_badge = waiting_n.saturating_add(paused_n);
             tabs.push((
                 View::Status,
                 if compact_tabs { "Status" } else { "Work status" },
-                (waiting_n > 0).then_some(waiting_n),
+                (status_badge > 0).then_some(status_badge),
             ));
         }
         ui.horizontal_wrapped(|ui| {
@@ -1753,7 +1776,7 @@ impl App {
                         status_resp.on_hover_text(reason);
                     }
                     ui.separator();
-                    self.live_shortcuts(ui);
+                    self.live_shortcuts(ui, people);
                     if let Some((scope, _, _)) = &blocked {
                         if ui
                             .add_enabled(
@@ -2115,43 +2138,151 @@ impl App {
         ui.add_space(6.0_f32);
     }
 
-    fn live_shortcuts(&mut self, ui: &mut Ui) {
-        let requests: Vec<_> = self
+    fn live_shortcuts(&mut self, ui: &mut Ui, people: &[String]) {
+        let requests: Vec<(String, String, String, String)> = self
             .records("human_requests")
             .iter()
             .filter(|r| {
                 r["body"]["work"] == self.work
                     && matches!(s(&r["body"], "state"), "open" | "in_progress")
             })
+            .map(|r| {
+                let body = &r["body"];
+                (
+                    s(&r["reference"], "id").to_owned(),
+                    self.label(s(body, "requester")).to_owned(),
+                    excerpt(s(body, "title"), 54),
+                    s(body, "action").to_owned(),
+                )
+            })
             .collect();
+        let work_scope = format!("work:{}", self.work);
+        let paused: Vec<(String, String, String)> = self
+            .records("controls")
+            .iter()
+            .filter(|c| {
+                if c["state"] == "running" {
+                    return false;
+                }
+                let scope = s(c, "scope");
+                !scope.starts_with("job:")
+                    && (scope == "global"
+                        || scope == "admission"
+                        || scope == work_scope
+                        || scope
+                            .strip_prefix("persona:")
+                            .is_some_and(|pid| people.iter().any(|p| p == pid)))
+            })
+            .map(|c| {
+                let scope = s(c, "scope");
+                let label = if scope == "global" {
+                    "All scheduling paused".to_owned()
+                } else if scope == "admission" {
+                    "New calls paused".to_owned()
+                } else if let Some(pid) = scope.strip_prefix("persona:") {
+                    format!("{} paused", self.label(pid))
+                } else if scope == work_scope {
+                    "Activity scheduling paused".to_owned()
+                } else {
+                    format!("{} {}", scope.replace(':', " "), s(c, "state"))
+                };
+                let reason = c["last_failed_call"]["summary"]
+                    .as_str()
+                    .unwrap_or(s(c, "reason"))
+                    .trim()
+                    .to_owned();
+                (scope.to_owned(), label, reason)
+            })
+            .collect();
+        let reviews = &self.snapshot.status["delivery_reviews"];
+        let complete_deliveries: Vec<(String, String)> = self
+            .records("deliveries")
+            .iter()
+            .filter(|d| {
+                let body = &d["body"];
+                if body["work"] != self.work
+                    || !matches!(s(body, "scope"), "complete" | "claimed_complete")
+                {
+                    return false;
+                }
+                let href = inbox::handle(d);
+                let rev = &reviews[&href];
+                rev["decision_count"].as_u64().unwrap_or(0) == 0
+                    && rev["accepted"].as_bool().is_none()
+            })
+            .map(|d| (inbox::handle(d), excerpt(s(&d["body"], "title"), 54)))
+            .collect();
+
+        let needs_you_count = requests.len() + paused.len() + complete_deliveries.len();
         let mut open = None;
+        let mut resume_scope: Option<String> = None;
+        let mut open_delivery: Option<String> = None;
         let mut inbox = false;
-        let tint = if requests.is_empty() {
-            theme::palette(ui).muted
+        let p = theme::palette(ui);
+        let tint = if needs_you_count == 0 {
+            p.muted
+        } else if !paused.is_empty() {
+            p.ink(PEER_CONCERN_COLOR)
         } else {
-            theme::palette(ui).ink(theme::ACCENT)
+            p.ink(theme::ACCENT)
         };
+        let busy = self.busy;
         ui.menu_button(
-            RichText::new(format!("Needs you  {}", requests.len()))
+            RichText::new(format!("Needs you  {needs_you_count}"))
                 .size(13.0_f32)
                 .color(tint),
             |ui| {
-                if requests.is_empty() {
-                    ui.weak("No active outside steps in this activity.");
+                if needs_you_count == 0 {
+                    ui.weak("Nothing waiting on you in this activity.");
                 }
-                for request in &requests {
-                    let body = &request["body"];
-                    if ui
-                        .button(format!(
-                            "{} · {}",
-                            self.label(s(body, "requester")),
-                            excerpt(s(body, "title"), 54)
-                        ))
-                        .on_hover_text(s(body, "action"))
-                        .clicked()
-                    {
-                        open = Some(s(&request["reference"], "id").to_owned());
-                        ui.close();
+                if !paused.is_empty() {
+                    ui.small("Paused scheduling");
+                    for (scope, label, reason) in &paused {
+                        let tip = if reason.is_empty() {
+                            format!("Re-enable scheduling for {scope}")
+                        } else {
+                            format!("{reason}\nClick to resume scheduling for {scope}")
+                        };
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(format!("Resume · {label}")))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            resume_scope = Some(scope.clone());
+                            ui.close();
+                        }
+                    }
+                }
+                if !requests.is_empty() {
+                    if !paused.is_empty() {
+                        ui.separator();
+                    }
+                    ui.small("Outside steps");
+                    for (id, requester, title, action_tip) in &requests {
+                        if ui
+                            .button(format!("{requester} · {title}"))
+                            .on_hover_text(action_tip)
+                            .clicked()
+                        {
+                            open = Some(id.clone());
+                            ui.close();
+                        }
+                    }
+                }
+                if !complete_deliveries.is_empty() {
+                    if !paused.is_empty() || !requests.is_empty() {
+                        ui.separator();
+                    }
+                    ui.small("Complete deliveries awaiting review");
+                    for (href, title) in &complete_deliveries {
+                        if ui
+                            .button(format!("Review · {title}"))
+                            .on_hover_text(href)
+                            .clicked()
+                        {
+                            open_delivery = Some(href.clone());
+                            ui.close();
+                        }
                     }
                 }
                 ui.separator();
@@ -2161,8 +2292,20 @@ impl App {
                 }
             },
         );
-        if let Some(id) = open {
+        if let Some(scope) = resume_scope {
+            self.command(
+                ui.ctx(),
+                Command::Control {
+                    scope: scope.clone(),
+                    state: "running".into(),
+                    reason: format!("Operator resumed scheduling for {scope} in Needs you menu"),
+                },
+            );
+        } else if let Some(id) = open {
             self.show_human_request(&id);
+        } else if let Some(href) = open_delivery {
+            let work = self.work.clone();
+            self.open_home_delivery(&href, &work);
         } else if inbox {
             self.inbox.list();
             self.tool = Some(Tool::Inbox);
@@ -2233,14 +2376,18 @@ impl App {
 
     fn live_roster(&mut self, ui: &mut Ui, people: &[String], now: i64) {
         let p = theme::palette(ui);
-        let avail_h = ui.available_height().max(80.0_f32);
+        let visible_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let avail_h = visible_rect.height().max(80.0_f32);
+        let frame_w = visible_rect.width().max(120.0_f32);
         egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(7)
             .inner_margin(10)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                let inner_w = (frame_w - 20.0_f32).max(80.0_f32);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
                 ui.horizontal_wrapped(|ui| {
                     theme::glyph(ui, Icon::People, p.muted);
@@ -2267,61 +2414,71 @@ impl App {
                     );
                 });
                 ui.add_space(4.0_f32);
-                egui::ScrollArea::vertical()
-                    .id_salt(("live-roster", &self.work))
-                    .min_scrolled_height(0.0_f32)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if !self.toolchain.is_empty() {
-                            widgets::toolchain_strip(ui, &self.toolchain, "live", 10, true);
-                            ui.add_space(6.0_f32);
-                        }
-                        if people.is_empty() {
-                            ui.weak("No participants in this activity.");
-                        }
-                        for person in people {
-                            ui.push_id(person, |ui| {
-                                let working =
-                                    self.runner_observation.has_worker(&self.work, person);
-                                let paused = self.records("controls").iter().any(|c| {
-                                    c["state"] != "running"
-                                        && s(c, "scope").strip_prefix("persona:")
-                                            == Some(person.as_str())
-                                });
-                                let stripe = if working {
-                                    p.ink(TEAL)
-                                } else if paused {
-                                    p.ink(PEER_CONCERN_COLOR)
-                                } else {
-                                    p.ink(self.color(person))
-                                };
-                                let inner = egui::Frame::new()
-                                    .fill(p.field)
-                                    .stroke(Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(6)
-                                    .inner_margin(egui::Margin {
-                                        left: 11,
-                                        right: 8,
-                                        top: 8,
-                                        bottom: 8,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        self.live_person(ui, person, now);
-                                    });
-                                let rect = inner.response.rect.shrink(1.0_f32);
-                                ui.painter().line_segment(
-                                    [
-                                        rect.left_top() + egui::vec2(1.25_f32, 6.0_f32),
-                                        rect.left_bottom() + egui::vec2(1.25_f32, -6.0_f32),
-                                    ],
-                                    Stroke::new(2.5_f32, stripe),
-                                );
+                let scroll_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+                let scroll_h = scroll_rect.height().max(40.0_f32);
+                let scroll_w = scroll_rect.width().max(80.0_f32);
+                ui.scope(|ui| {
+                    ui.visuals_mut().clip_rect_margin = 0.0_f32;
+                    ui.set_clip_rect(scroll_rect);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("live-roster", &self.work))
+                        .max_width(scroll_w)
+                        .max_height(scroll_h)
+                        .min_scrolled_height(0.0_f32)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(scroll_w);
+                            if !self.toolchain.is_empty() {
+                                widgets::toolchain_strip(ui, &self.toolchain, "live", 10, true);
                                 ui.add_space(6.0_f32);
-                            });
-                        }
-                        ui.add_space(14.0_f32);
-                    });
+                            }
+                            if people.is_empty() {
+                                ui.weak("No participants in this activity.");
+                            }
+                            for person in people {
+                                ui.push_id(person, |ui| {
+                                    let working =
+                                        self.runner_observation.has_worker(&self.work, person);
+                                    let paused = self.records("controls").iter().any(|c| {
+                                        c["state"] != "running"
+                                            && s(c, "scope").strip_prefix("persona:")
+                                                == Some(person.as_str())
+                                    });
+                                    let stripe = if working {
+                                        p.ink(TEAL)
+                                    } else if paused {
+                                        p.ink(PEER_CONCERN_COLOR)
+                                    } else {
+                                        p.ink(self.color(person))
+                                    };
+                                    let inner = egui::Frame::new()
+                                        .fill(p.field)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin {
+                                            left: 11,
+                                            right: 8,
+                                            top: 8,
+                                            bottom: 8,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            self.live_person(ui, person, now);
+                                        });
+                                    let rect = inner.response.rect.shrink(1.0_f32);
+                                    ui.painter().line_segment(
+                                        [
+                                            rect.left_top() + egui::vec2(1.25_f32, 6.0_f32),
+                                            rect.left_bottom() + egui::vec2(1.25_f32, -6.0_f32),
+                                        ],
+                                        Stroke::new(2.5_f32, stripe),
+                                    );
+                                    ui.add_space(6.0_f32);
+                                });
+                            }
+                            ui.add_space(14.0_f32);
+                        });
+                });
             });
     }
 
@@ -2959,8 +3116,13 @@ impl App {
                 ui.separator();
                 self.current_reply_area(ui);
                 let start = end.saturating_sub(self.live_board.limit);
+                let scroll_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+                let scroll_h = scroll_rect.height().max(40.0_f32);
+                let scroll_w = scroll_rect.width().max(80.0_f32);
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt(("live-event-rows", &self.work))
+                    .max_width(scroll_w)
+                    .max_height(scroll_h)
                     .min_scrolled_height(0.0_f32)
                     .auto_shrink([false, false]);
                 if std::mem::take(&mut self.live_board.jump_to_latest) {

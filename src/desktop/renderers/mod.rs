@@ -149,8 +149,6 @@ pub enum ShellAction {
     OpenMember { name: String },
     SwitchRenderer(String),
     CopyText(String),
-    OpenExternal,
-    NavigateLink(String),
     Toast(String),
 }
 

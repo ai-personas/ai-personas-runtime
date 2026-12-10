@@ -37,8 +37,8 @@ const PROBE_AUTH_TIMEOUT: Duration = Duration::from_secs(35);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(35);
 const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_secs(30);
-const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(210);
-const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(270);
+const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(165);
+const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(210);
 const ADOPT_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTART_KERNEL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -47,7 +47,7 @@ const UV_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const LOGIN_PROMPT_TIMEOUT: Duration = Duration::from_secs(35);
 const LOGIN_SUBMIT_TIMEOUT: Duration = Duration::from_secs(45);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-const FATAL_TRACEBACK_HANG_GRACE: Duration = Duration::from_secs(5);
+const FATAL_TRACEBACK_HANG_GRACE: Duration = Duration::from_secs(10);
 const DEFAULT_WS_REQUEST_TIMEOUT_SECS: &str = "45";
 
 const SMALL_OUTPUT_CAP: u64 = 4 * 1024 * 1024;
@@ -1314,9 +1314,52 @@ pub fn create_session(
     )
 }
 
+/// Allocation parameters and optional timeout/retry budget overrides for `colab new`
+/// (used by automatic accelerator fallback so secondary tiers fail over quickly).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColabAssignBudget {
+    pub(crate) accelerator: ColabAccelerator,
+    pub(crate) high_mem: bool,
+    pub(crate) req_timeout_secs: Option<u64>,
+    pub(crate) assign_retries: Option<u64>,
+}
+
+/// Returns `true` when a `colab new` allocation error reflects Google Colab capacity,
+/// assign timeout, backend 5xx, precondition limit, or accelerator entitlement rather
+/// than broken user authentication, missing scopes, or user cancellation.
+pub(crate) fn is_assign_capacity_or_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("not signed in")
+        || lower.contains("authentication/authorization failed")
+        || lower.contains("missing required scope")
+        || lower.contains("keyring is locked")
+        || lower.contains("no valid google application default credentials")
+        || lower.contains("not found. install it")
+        || lower.contains("missing `colab_cli`")
+    {
+        return false;
+    }
+    lower.contains("timed out")
+        || lower.contains("readtimeout")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("http 5xx")
+        || lower.contains("http 412")
+        || lower.contains("http 400")
+        || lower.contains("http 429")
+        || lower.contains("precondition failed")
+        || lower.contains("capacity")
+        || lower.contains("unavailable")
+        || lower.contains("backend rejected accelerator")
+        || lower.contains("too many active sessions")
+}
+
 /// Cancellable variant of [`create_session`]: kills the `colab new` child immediately when
 /// `cancel` becomes `true`, configures `COLAB_CLI_REQUEST_TIMEOUT` for slow TPU allocations,
-/// and limits blind retries so HTTP 503 / Terms-of-Service rejections surface clearly.
+/// and limits blind retries so HTTP 503 / capacity timeouts surface clearly.
 pub fn create_session_cancellable(
     colab_bin_override: Option<&str>,
     auth_mode: ColabAuthMode,
@@ -1326,6 +1369,31 @@ pub fn create_session_cancellable(
     high_mem: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    create_session_with_budget(
+        colab_bin_override,
+        auth_mode,
+        config_path,
+        session_name,
+        ColabAssignBudget {
+            accelerator,
+            high_mem,
+            req_timeout_secs: None,
+            assign_retries: None,
+        },
+        cancel,
+    )
+}
+
+pub(crate) fn create_session_with_budget(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    budget: ColabAssignBudget,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let accelerator = budget.accelerator;
+    let high_mem = budget.high_mem;
     let clean_name = normalize_session_name(session_name)?;
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(format!(
@@ -1351,11 +1419,13 @@ pub fn create_session_cancellable(
     if effective_high_mem {
         cmd.arg("--high-mem");
     }
-    // Slow TPU allocations need at least google-auth's 120s default read timeout, while
-    // default 3 retries on hard HTTP 503s burn >160s silently before surfacing the real
-    // Colab error. Respect non-empty user env overrides and guard against empty strings
-    // that would crash `int("")` / `float("")` in `colab_cli/client.py`.
-    let default_req_timeout_secs: u64 = if accelerator.is_tpu() { 120 } else { 90 };
+    // Bound assign HTTP read timeout so stalled Google capacity calls fail over
+    // gracefully instead of hanging for 4+ minutes, while still giving legitimate
+    // TPU/GPU provisioning ample time. Respect explicit user env overrides and guard
+    // against empty strings that would crash `int("")` / `float("")` in `colab_cli/client.py`.
+    let default_req_timeout_secs: u64 = budget
+        .req_timeout_secs
+        .unwrap_or(if accelerator.is_tpu() { 90 } else { 60 });
     let user_req_timeout = std::env::var_os("COLAB_CLI_REQUEST_TIMEOUT")
         .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
     let effective_req_timeout_secs = match &user_req_timeout {
@@ -1376,6 +1446,7 @@ pub fn create_session_cancellable(
         }
     };
 
+    let default_assign_retries = budget.assign_retries.unwrap_or(1);
     let user_assign_retries = std::env::var_os("COLAB_CLI_ASSIGN_RETRIES")
         .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
     let effective_assign_retries = match &user_assign_retries {
@@ -1383,10 +1454,13 @@ pub fn create_session_cancellable(
             .to_string_lossy()
             .trim()
             .parse::<u64>()
-            .unwrap_or(1),
+            .unwrap_or(default_assign_retries),
         None => {
-            cmd.env("COLAB_CLI_ASSIGN_RETRIES", "1");
-            1
+            cmd.env(
+                "COLAB_CLI_ASSIGN_RETRIES",
+                default_assign_retries.to_string(),
+            );
+            default_assign_retries
         }
     };
 
@@ -1403,30 +1477,32 @@ pub fn create_session_cancellable(
     } else {
         CREATE_SESSION_TIMEOUT
     };
+    let attempts = effective_assign_retries.saturating_add(1);
+    let backoff_secs = user_retry_backoff
+        .and_then(|v| v.to_string_lossy().trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.ceil() as u64)
+        .unwrap_or(10);
+    let total_backoff = if effective_assign_retries == 0 {
+        0
+    } else {
+        let shift = effective_assign_retries.min(10) as u32;
+        backoff_secs.saturating_mul((1u64 << shift).saturating_sub(1))
+    };
+    let scaled_secs = attempts
+        .saturating_mul(effective_req_timeout_secs)
+        .saturating_add(total_backoff)
+        .saturating_add(25)
+        .min(1800);
     let timeout = if user_req_timeout.is_some()
         || user_assign_retries.is_some()
         || user_retry_backoff.is_some()
     {
-        let attempts = effective_assign_retries.saturating_add(1);
-        let backoff_secs = user_retry_backoff
-            .and_then(|v| v.to_string_lossy().trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| v.ceil() as u64)
-            .unwrap_or(10);
-        let total_backoff = if effective_assign_retries == 0 {
-            0
-        } else {
-            let shift = effective_assign_retries.min(10) as u32;
-            backoff_secs.saturating_mul((1u64 << shift).saturating_sub(1))
-        };
-        let scaled_secs = attempts
-            .saturating_mul(effective_req_timeout_secs)
-            .saturating_add(total_backoff)
-            .saturating_add(30)
-            .min(1800);
         Duration::from_secs(scaled_secs).max(base_timeout)
+    } else if budget.req_timeout_secs.is_some() || budget.assign_retries.is_some() {
+        Duration::from_secs(scaled_secs)
     } else {
-        base_timeout
+        base_timeout.min(Duration::from_secs(scaled_secs.max(90)))
     };
 
     let output = run_colab_command_or_err(
@@ -2289,13 +2365,13 @@ fn drain_pipe_bounded(
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let (lock, _) = &*shared;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.last_activity = Instant::now();
                 if captured < cap {
                     let keep = n.min(cap - captured);
-                    let (lock, _) = &*shared;
-                    let mut guard = lock
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.last_activity = Instant::now();
                     if guard.detached {
                         captured = cap;
                     } else {
@@ -2394,65 +2470,110 @@ fn looks_like_python_exception_line(trimmed: &str) -> bool {
         || leaf == "SystemExit"
 }
 
+fn is_plausible_traceback_body_line(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || is_rich_box_border_line(trimmed)
+        || is_rich_box_frame_line(trimmed)
+        || is_rich_code_or_location_line(trimmed)
+        || trimmed.starts_with("During handling of the above exception")
+        || trimmed.starts_with("The above exception was the direct cause")
+        || trimmed.starts_with("[Previous line repeated")
+        || trimmed.starts_with("...")
+        || raw.starts_with([' ', '\t'])
+    {
+        return true;
+    }
+    looks_like_python_exception_line(trimmed)
+}
+
+fn is_terminal_connection_lost_line(trimmed: &str) -> bool {
+    trimmed.contains("RuntimeError: Connection was lost")
+        || trimmed.contains("WebSocketConnectionClosedException")
+        || trimmed.contains("WebSocketTimeoutException")
+        || trimmed.contains("Connection to remote host was lost")
+        || trimmed.starts_with("[ai-personas-colab] FATAL:")
+}
+
 fn stream_ends_with_fatal_python_traceback(text: &str) -> bool {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || text.contains("AI_PERSONAS_COLAB_READY_JSON:") {
         return false;
     }
-    let mut last_tb_idx: Option<usize> = None;
-    let mut last_conn_lost_idx: Option<usize> = None;
-    let mut last_progress_idx: Option<usize> = None;
     let lines: Vec<&str> = text.lines().collect();
 
-    for (idx, raw) in lines.iter().enumerate() {
+    // Locate the very last meaningful non-empty, non-border line in the stream.
+    let mut last_meaningful_idx: Option<usize> = None;
+    let mut last_meaningful_clean = String::new();
+    for (idx, raw) in lines.iter().enumerate().rev() {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || is_rich_box_border_line(trimmed)
+            || trimmed.chars().all(|c| matches!(c, '^' | '~' | ' '))
+        {
             continue;
         }
-        if trimmed.starts_with("[ai-personas-colab]")
-            || trimmed.contains("AI_PERSONAS_COLAB_READY_JSON:")
-        {
-            last_progress_idx = Some(idx);
+        let candidate = if is_rich_box_frame_line(trimmed) {
+            trimmed
+                .trim_matches(|c: char| c.is_whitespace() || is_box_drawing_char(c))
+                .trim()
+        } else {
+            trimmed
+        };
+        if candidate.is_empty() {
+            continue;
         }
+        last_meaningful_idx = Some(idx);
+        last_meaningful_clean = candidate.to_owned();
+        break;
+    }
+
+    let Some(end_idx) = last_meaningful_idx else {
+        return false;
+    };
+
+    if is_terminal_connection_lost_line(&last_meaningful_clean) {
+        return true;
+    }
+
+    // Require the very last meaningful line to be a genuine Python exception line
+    // (never a warning or normal log line), preceded within a bounded traceback window
+    // by `Traceback (most recent call last)` with only traceback/frame lines in between.
+    if !looks_like_python_exception_line(&last_meaningful_clean) {
+        return false;
+    }
+
+    let scan_start = end_idx.saturating_sub(120);
+    let mut tb_idx: Option<usize> = None;
+    for idx in (scan_start..end_idx).rev() {
+        let trimmed = lines[idx].trim();
         if trimmed.contains("Traceback (most recent call last)") {
-            last_tb_idx = Some(idx);
+            tb_idx = Some(idx);
+            break;
         }
-        if trimmed.contains("RuntimeError: Connection was lost")
-            || trimmed.contains("WebSocketConnectionClosedException")
-            || trimmed.contains("WebSocketTimeoutException")
-            || trimmed.contains("Connection to remote host was lost")
+    }
+    let Some(tb_start) = tb_idx else {
+        return false;
+    };
+
+    for raw in &lines[tb_start + 1..end_idx] {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("[ai-personas-colab]")
+            && !trimmed.starts_with("[ai-personas-colab] FATAL:")
         {
-            last_conn_lost_idx = Some(idx);
-        }
-    }
-
-    if let Some(conn_idx) = last_conn_lost_idx {
-        if last_progress_idx.is_none_or(|p| conn_idx > p) {
-            return true;
-        }
-    }
-
-    if let Some(tb_idx) = last_tb_idx {
-        if last_progress_idx.is_some_and(|p| p > tb_idx) {
             return false;
         }
-        for raw in &lines[tb_idx + 1..] {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || is_rich_box_border_line(trimmed)
-                || is_rich_box_frame_line(trimmed)
-            {
-                continue;
-            }
-            if looks_like_python_exception_line(trimmed) {
-                return true;
-            }
+        if !is_plausible_traceback_body_line(raw) {
+            return false;
         }
     }
 
-    false
+    true
 }
 
 fn has_fatal_python_traceback_tail(stderr_tail: &str, stdout_tail: &str) -> bool {
+    if stdout_tail.contains("AI_PERSONAS_COLAB_READY_JSON:") {
+        return false;
+    }
     stream_ends_with_fatal_python_traceback(stderr_tail)
         || stream_ends_with_fatal_python_traceback(stdout_tail)
 }
@@ -2567,8 +2688,11 @@ fn run_command_guarded(
                     };
                     if has_fatal_tb {
                         let first_seen = *fatal_traceback_seen_at.get_or_insert(now);
+                        // Require BOTH total stream silence AND elapsed grace period so an
+                        // actively streaming process (pip/download/bootstrap) is never killed
+                        // due to a caught or logged exception earlier in output.
                         if silent_enough
-                            || now.saturating_duration_since(first_seen)
+                            && now.saturating_duration_since(first_seen)
                                 >= FATAL_TRACEBACK_HANG_GRACE
                         {
                             crate::platform::kill_process_tree(&mut child);

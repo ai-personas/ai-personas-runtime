@@ -861,6 +861,7 @@ pub(super) fn paint_quick_peek_card(
                                 let base_dir = artifact_base_dir(view.root, artifact);
                                 egui::ScrollArea::vertical()
                                     .id_salt(("drawer-peek-md", &artifact.reference))
+                                    .max_width(inner_w)
                                     .max_height(248.0_f32)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
@@ -870,6 +871,7 @@ pub(super) fn paint_quick_peek_card(
                             QuickPeekBody::Code { text, lang } => {
                                 egui::ScrollArea::vertical()
                                     .id_salt(("drawer-peek-code", &artifact.reference))
+                                    .max_width(inner_w)
                                     .max_height(224.0_f32)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
@@ -879,6 +881,7 @@ pub(super) fn paint_quick_peek_card(
                             QuickPeekBody::Text(text) => {
                                 egui::ScrollArea::vertical()
                                     .id_salt(("drawer-peek-txt", &artifact.reference))
+                                    .max_width(inner_w)
                                     .max_height(210.0_f32)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {

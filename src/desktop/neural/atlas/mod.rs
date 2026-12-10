@@ -969,14 +969,10 @@ impl Panel {
                         );
                         let painter = ui.painter_at(rect);
                         let center = rect.center();
-                        let horiz_max = if canvas_w >= 368.0_f32 {
-                            (canvas_w * 0.5_f32) - 85.0_f32
-                        } else {
-                            (canvas_w * 0.5_f32) - 52.0_f32
-                        };
-                        let radius = ((canvas_w.min(canvas_h) * 0.5_f32) - 38.0_f32)
+                        let horiz_max = (canvas_w * 0.5_f32) - 56.0_f32;
+                        let radius = ((canvas_w.min(canvas_h) * 0.5_f32) - 34.0_f32)
                             .min(horiz_max)
-                            .clamp(40.0_f32, 60.0_f32);
+                            .clamp(44.0_f32, 66.0_f32);
                         let n = contract.outputs.len().max(1);
                         let axis_at = |pos: egui::Pos2| -> Option<usize> {
                             let delta = pos - center;
@@ -1230,6 +1226,26 @@ impl Panel {
                                 }
                             });
                         });
+                        ui.add_space(4.0_f32);
+                        let mut legend_axis_click: Option<String> = None;
+                        ui.scope(|ui| {
+                            ui.set_max_width(canvas_w);
+                            legend_axis_click = super::radar::paint_axis_code_legend(
+                                ui,
+                                "atlas-radar-axis-legend",
+                                contract,
+                                Some(focus_axis.id.as_str()),
+                                true,
+                                p,
+                            );
+                        });
+                        if let Some(axis_id) = legend_axis_click {
+                            if let Some(idx) =
+                                contract.outputs.iter().position(|a| a.id == axis_id)
+                            {
+                                *focus = idx;
+                            }
+                        }
                         if !evolved.is_empty() {
                             ui.add_space(2.0_f32);
                             draw_evolution_callout(ui, canvas_w, &evolved, baseline_probe, focus);
@@ -1809,9 +1825,9 @@ impl Panel {
             ui.small(
                 "Dashed contour: E1 baseline   ·   Solid polygon: chosen epoch   ·   Scale: −1 to +1",
             );
-            design::pill_tag(ui, "Codes Ex..Dt · VAD ?", p.muted, true, false).on_hover_ui(
+            design::pill_tag(ui, "Axis codes · V/A/D ?", p.muted, true, false).on_hover_ui(
                 |ui| {
-                    ui.label(design::semibold("2-letter axis codes & VAD legend", 12.5_f32));
+                    ui.label(design::semibold("Radar & ribbon axis codes · V/A/D", 12.5_f32));
                     ui.add_space(4.0_f32);
                     let half = contract.outputs.len().div_ceil(2);
                     egui::Grid::new("atlas-axis-code-legend")
@@ -1822,7 +1838,11 @@ impl Panel {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0_f32;
                                         ui.label(design::mono_bold(
-                                            portrait::ribbon_axis_abbr(&a.id),
+                                            format!(
+                                                "{} / {}",
+                                                super::radar::radar_axis_code(&a.id),
+                                                portrait::ribbon_axis_abbr(&a.id)
+                                            ),
                                             11.0_f32,
                                         ));
                                         ui.small(title(&a.id));
@@ -1832,7 +1852,11 @@ impl Panel {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0_f32;
                                         ui.label(design::mono_bold(
-                                            portrait::ribbon_axis_abbr(&b.id),
+                                            format!(
+                                                "{} / {}",
+                                                super::radar::radar_axis_code(&b.id),
+                                                portrait::ribbon_axis_abbr(&b.id)
+                                            ),
                                             11.0_f32,
                                         ));
                                         ui.small(title(&b.id));
@@ -1845,7 +1869,7 @@ impl Panel {
                     ui.separator();
                     ui.add_space(3.0_f32);
                     ui.small(
-                        "● VAD — Affective inputs (Valence, Arousal, Dominance) have nonzero outgoing weights affecting inclination outputs.",
+                        "V = Valence (pleasantness) · A = Arousal (activation) · D = Dominance (control)\n● VAD — Affective inputs have nonzero outgoing weights affecting inclination outputs.",
                     );
                 },
             );

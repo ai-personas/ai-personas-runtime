@@ -118,6 +118,7 @@ pub(super) struct Wave {
     is_float: bool,
     peak_abs: f32,
     rms: f32,
+    source_meta: Option<crate::desktop::renderers::plugins::AudioSourceMeta>,
     mesh_cache: Mutex<Option<CachedWaveMeshes>>,
 }
 
@@ -270,7 +271,9 @@ impl Wave {
             .collect();
 
         let (spectrum, spec_f_min, spec_f_max, spec_peak) =
-            compute_log_spectrum(&spec_windows, &spec_win_lens, spec.sample_rate, cancel)?;
+            compute_log_spectrum(&spec_windows, &spec_win_lens, spec.sample_rate, &|| {
+                cancel.is_cancelled()
+            })?;
 
         Ok(Self {
             id: next_sound_id(),
@@ -289,6 +292,296 @@ impl Wave {
             is_float,
             peak_abs: global_peak,
             rms,
+            source_meta: None,
+            mesh_cache: Mutex::new(None),
+        })
+    }
+
+    /// Stream interleaved signed 16-bit little-endian (`s16le`) PCM frames from an
+    /// external decoder (such as `ffmpeg`) into a bounded-memory multi-channel waveform
+    /// and 64-bin FFT spectrum analyzer.
+    pub(super) fn from_pcm_reader(
+        reader: &mut dyn Read,
+        decode_rate: u32,
+        decode_channels: u16,
+        estimated_frames: u64,
+        source_meta: Option<crate::desktop::renderers::plugins::AudioSourceMeta>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        const PYRAMID_CAP: usize = WAVE_BUCKETS * 2;
+
+        let channels = usize::from(decode_channels).max(1);
+        let stored_channels = channels.min(MAX_DISPLAY_CHANNELS);
+        let frame_bytes = channels.saturating_mul(2);
+        if frame_bytes == 0 {
+            return Err("Invalid PCM channel layout.".to_owned());
+        }
+
+        let mut frames_per_bucket: u64 = 1;
+        let mut raw_peaks: Vec<Vec<(f32, f32)>> =
+            vec![vec![(0.0_f32, 0.0_f32); PYRAMID_CAP]; stored_channels];
+        let mut raw_sum_sq: Vec<Vec<f64>> = vec![vec![0.0_f64; PYRAMID_CAP]; stored_channels];
+        let mut raw_counts: Vec<Vec<u64>> = vec![vec![0_u64; PYRAMID_CAP]; stored_channels];
+        let mut used_buckets: usize = 0;
+
+        let mut channel_peak_abs: Vec<f32> = vec![0.0_f32; stored_channels];
+        let mut global_peak = 0.0_f32;
+        let mut sum_sq = 0.0_f64;
+        let mut sample_count = 0u64;
+        let mut frame_idx = 0u64;
+
+        let win_starts: Vec<u64> = if decode_rate >= 40 {
+            if estimated_frames == 0 {
+                [0u64, 2, 6, 16, 40, 100, 240, 600]
+                    .into_iter()
+                    .map(|m| m.saturating_mul(FFT_SIZE as u64))
+                    .collect()
+            } else if estimated_frames <= FFT_SIZE as u64 {
+                vec![0]
+            } else {
+                let n_win =
+                    ((estimated_frames / FFT_SIZE as u64) as usize).clamp(1, MAX_SPEC_WINDOWS);
+                let span = estimated_frames.saturating_sub(FFT_SIZE as u64);
+                (0..n_win)
+                    .map(|w| {
+                        if n_win == 1 {
+                            0
+                        } else {
+                            (w as u64).saturating_mul(span) / (n_win as u64 - 1)
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut spec_windows: Vec<Vec<f32>> = vec![vec![0.0_f32; FFT_SIZE]; win_starts.len()];
+        let mut spec_win_lens: Vec<usize> = vec![0usize; win_starts.len()];
+        let mut cur_win = 0usize;
+        let inv_channels = 1.0_f32 / channels as f32;
+
+        {
+            let mut process_frame = |frame_slice: &[u8]| {
+                while (frame_idx / frames_per_bucket) >= PYRAMID_CAP as u64 {
+                    for ch in 0..stored_channels {
+                        for i in 0..WAVE_BUCKETS {
+                            let a = i * 2;
+                            let b = a + 1;
+                            let ca = raw_counts[ch][a];
+                            let cb = raw_counts[ch][b];
+                            raw_peaks[ch][i] = match (ca > 0, cb > 0) {
+                                (true, true) => (
+                                    raw_peaks[ch][a].0.min(raw_peaks[ch][b].0),
+                                    raw_peaks[ch][a].1.max(raw_peaks[ch][b].1),
+                                ),
+                                (true, false) => raw_peaks[ch][a],
+                                (false, true) => raw_peaks[ch][b],
+                                (false, false) => (0.0_f32, 0.0_f32),
+                            };
+                            raw_sum_sq[ch][i] = raw_sum_sq[ch][a] + raw_sum_sq[ch][b];
+                            raw_counts[ch][i] = ca.saturating_add(cb);
+                        }
+                        for i in WAVE_BUCKETS..PYRAMID_CAP {
+                            raw_peaks[ch][i] = (0.0_f32, 0.0_f32);
+                            raw_sum_sq[ch][i] = 0.0_f64;
+                            raw_counts[ch][i] = 0;
+                        }
+                    }
+                    frames_per_bucket = frames_per_bucket.saturating_mul(2);
+                    used_buckets = used_buckets.div_ceil(2).min(WAVE_BUCKETS);
+                }
+
+                let b = (frame_idx / frames_per_bucket) as usize;
+                used_buckets = used_buckets.max(b + 1);
+
+                while cur_win < win_starts.len()
+                    && frame_idx >= win_starts[cur_win].saturating_add(FFT_SIZE as u64)
+                {
+                    cur_win += 1;
+                }
+                let spec_slot = if cur_win < win_starts.len() && frame_idx >= win_starts[cur_win] {
+                    let off = (frame_idx - win_starts[cur_win]) as usize;
+                    (off < FFT_SIZE).then_some((cur_win, off))
+                } else {
+                    None
+                };
+
+                let mut mono_sum = 0.0_f32;
+                for ch in 0..channels {
+                    let raw = i16::from_le_bytes([frame_slice[ch * 2], frame_slice[ch * 2 + 1]]);
+                    let v = (f32::from(raw) / 32768.0_f32).clamp(-1.0_f32, 1.0_f32);
+                    let abs = v.abs();
+                    if abs > global_peak {
+                        global_peak = abs;
+                    }
+                    sum_sq += f64::from(v) * f64::from(v);
+                    sample_count += 1;
+                    mono_sum += v;
+
+                    if ch < stored_channels {
+                        if abs > channel_peak_abs[ch] {
+                            channel_peak_abs[ch] = abs;
+                        }
+                        let slot = &mut raw_peaks[ch][b];
+                        slot.0 = slot.0.min(v);
+                        slot.1 = slot.1.max(v);
+                        raw_sum_sq[ch][b] += f64::from(v) * f64::from(v);
+                        raw_counts[ch][b] = raw_counts[ch][b].saturating_add(1);
+                    }
+                }
+
+                if let Some((w, off)) = spec_slot {
+                    spec_windows[w][off] = mono_sum * inv_channels;
+                    spec_win_lens[w] = spec_win_lens[w].max(off + 1);
+                }
+
+                frame_idx = frame_idx.saturating_add(1);
+            };
+
+            let mut buf = [0u8; 32 * 1024];
+            let mut carry: Vec<u8> = Vec::with_capacity(frame_bytes);
+            loop {
+                if is_cancelled() {
+                    return Err("Preview cancelled.".to_owned());
+                }
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(format!("Could not read decoded PCM audio stream: {err}"));
+                    }
+                };
+                let mut slice = &buf[..n];
+                if !carry.is_empty() {
+                    let need = frame_bytes - carry.len();
+                    if slice.len() < need {
+                        carry.extend_from_slice(slice);
+                        continue;
+                    }
+                    carry.extend_from_slice(&slice[..need]);
+                    process_frame(&carry);
+                    carry.clear();
+                    slice = &slice[need..];
+                }
+                let full_frames = slice.len() / frame_bytes;
+                let full_bytes = full_frames * frame_bytes;
+                for chunk in slice[..full_bytes].chunks_exact(frame_bytes) {
+                    process_frame(chunk);
+                }
+                if full_bytes < slice.len() {
+                    carry.extend_from_slice(&slice[full_bytes..]);
+                }
+            }
+        }
+
+        let (channel_peaks, channel_rms) = if frame_idx == 0 {
+            (
+                vec![Vec::new(); stored_channels],
+                vec![Vec::new(); stored_channels],
+            )
+        } else {
+            let final_buckets = WAVE_BUCKETS.min(frame_idx as usize).max(1);
+            let actual_used = used_buckets.max(1).min(PYRAMID_CAP);
+            if actual_used <= final_buckets {
+                let peaks: Vec<Vec<(f32, f32)>> = raw_peaks
+                    .into_iter()
+                    .map(|mut v| {
+                        v.truncate(actual_used);
+                        v
+                    })
+                    .collect();
+                let rms_vec: Vec<Vec<f32>> = raw_sum_sq
+                    .into_iter()
+                    .zip(raw_counts)
+                    .map(|(sq, cnt)| {
+                        sq.into_iter()
+                            .zip(cnt)
+                            .take(actual_used)
+                            .map(|(s, c)| {
+                                if c > 0 {
+                                    (s / c as f64).sqrt().min(1.0) as f32
+                                } else {
+                                    0.0_f32
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (peaks, rms_vec)
+            } else {
+                let mut out_peaks =
+                    vec![vec![(0.0_f32, 0.0_f32); final_buckets]; stored_channels];
+                let mut out_sum_sq = vec![vec![0.0_f64; final_buckets]; stored_channels];
+                let mut out_counts = vec![vec![0_u64; final_buckets]; stored_channels];
+                for ch in 0..stored_channels {
+                    for s in 0..actual_used {
+                        let c = raw_counts[ch][s];
+                        if c == 0 {
+                            continue;
+                        }
+                        let dst = ((s as u64).saturating_mul(final_buckets as u64)
+                            / actual_used as u64) as usize;
+                        let dst = dst.min(final_buckets - 1);
+                        let slot = &mut out_peaks[ch][dst];
+                        slot.0 = slot.0.min(raw_peaks[ch][s].0);
+                        slot.1 = slot.1.max(raw_peaks[ch][s].1);
+                        out_sum_sq[ch][dst] += raw_sum_sq[ch][s];
+                        out_counts[ch][dst] = out_counts[ch][dst].saturating_add(c);
+                    }
+                }
+                let rms_vec: Vec<Vec<f32>> = out_sum_sq
+                    .into_iter()
+                    .zip(out_counts)
+                    .map(|(sq, cnt)| {
+                        sq.into_iter()
+                            .zip(cnt)
+                            .map(|(s, c)| {
+                                if c > 0 {
+                                    (s / c as f64).sqrt().min(1.0) as f32
+                                } else {
+                                    0.0_f32
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (out_peaks, rms_vec)
+            }
+        };
+
+        let duration = if decode_rate > 0 {
+            frame_idx as f64 / f64::from(decode_rate)
+        } else {
+            0.0
+        };
+        let rms = if sample_count > 0 {
+            (sum_sq / sample_count as f64).sqrt() as f32
+        } else {
+            0.0_f32
+        };
+
+        let (spectrum, spec_f_min, spec_f_max, spec_peak) =
+            compute_log_spectrum(&spec_windows, &spec_win_lens, decode_rate, is_cancelled)?;
+
+        Ok(Self {
+            id: next_sound_id(),
+            channel_peaks,
+            channel_rms,
+            channel_peak_abs,
+            spectrum,
+            spec_f_min,
+            spec_f_max,
+            spec_peak,
+            duration,
+            total_frames: frame_idx,
+            channels: decode_channels.max(1),
+            rate: decode_rate,
+            bits_per_sample: 16,
+            is_float: false,
+            peak_abs: global_peak,
+            rms,
+            source_meta,
             mesh_cache: Mutex::new(None),
         })
     }
@@ -303,22 +596,62 @@ impl Wave {
     }
 
     fn stats_summary(&self) -> String {
-        let fmt = if self.is_float { "Float" } else { "PCM" };
-        let ch_desc = match self.channels {
+        let display_channels = self
+            .source_meta
+            .as_ref()
+            .and_then(|m| m.source_channels)
+            .unwrap_or(self.channels);
+        let ch_desc = match display_channels {
             1 => "1 channel (Mono)".to_owned(),
             2 => "2 channels (Stereo)".to_owned(),
             n => format!("{n} channels"),
         };
-        let mut lines = vec![
-            format!("Duration: {}", format_duration_long(self.duration)),
-            format!("Sample rate: {} Hz", format_u64(u64::from(self.rate))),
-            format!("Format: {}-bit {fmt}", self.bits_per_sample),
-            format!("Channels: {ch_desc}"),
-            format!("Frames: {}", format_u64(self.total_frames)),
-            format!("Peak: {}", format_dbfs(self.peak_abs)),
-            format!("RMS: {}", format_dbfs(self.rms)),
-            format!("Crest: {}", format_crest_db(self.peak_abs, self.rms)),
-        ];
+        let mut lines = Vec::with_capacity(12);
+        lines.push(format!("Duration: {}", format_duration_long(self.duration)));
+        if let Some(meta) = &self.source_meta {
+            if meta.is_audio_only_video_container {
+                lines.push(format!(
+                    "Container: {} (audio-only, no video stream)",
+                    meta.format_tag
+                ));
+            } else {
+                lines.push(format!("Format: {}", meta.format_tag));
+            }
+            if !meta.codec_label.is_empty() {
+                lines.push(format!("Codec: {}", meta.codec_label));
+            }
+            if let Some(bps) = meta.bitrate_bps {
+                lines.push(format!("Bitrate: {}", format_bitrate_bps(bps)));
+            }
+            let display_rate = meta.source_sample_rate.unwrap_or(self.rate);
+            if meta.source_sample_rate.is_some_and(|orig| orig != self.rate) {
+                lines.push(format!(
+                    "Sample rate: {} Hz (analyzed at {} Hz)",
+                    format_u64(u64::from(display_rate)),
+                    format_u64(u64::from(self.rate)),
+                ));
+            } else {
+                lines.push(format!(
+                    "Sample rate: {} Hz",
+                    format_u64(u64::from(display_rate))
+                ));
+            }
+        } else {
+            let fmt = if self.is_float { "Float" } else { "PCM" };
+            lines.push(format!(
+                "Sample rate: {} Hz",
+                format_u64(u64::from(self.rate))
+            ));
+            lines.push(format!("Format: {}-bit {fmt}", self.bits_per_sample));
+        }
+        lines.push(format!("Channels: {ch_desc}"));
+        lines.push(format!("Frames: {}", format_u64(self.total_frames)));
+        lines.push(format!("Peak: {}", format_dbfs(self.peak_abs)));
+        lines.push(format!("RMS: {}", format_dbfs(self.rms)));
+        lines.push(format!(
+            "Crest: {}",
+            format_crest_db(self.peak_abs, self.rms)
+        ));
         if let Some((freq, db)) = self.spec_peak {
             lines.push(format!(
                 "Spectral peak: {} ({db:.1} dBFS)",
@@ -839,21 +1172,26 @@ impl Wave {
         let mut view: TimeViewportState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
         view.clamp(64.0_f32);
 
-        let fmt_pill = format!(
-            "{}-bit {}",
-            self.bits_per_sample,
-            if self.is_float { "Float" } else { "PCM" }
-        );
-        let ch_pill = match self.channels {
+        let display_rate = self
+            .source_meta
+            .as_ref()
+            .and_then(|m| m.source_sample_rate)
+            .unwrap_or(self.rate);
+        let display_channels = self
+            .source_meta
+            .as_ref()
+            .and_then(|m| m.source_channels)
+            .unwrap_or(self.channels);
+        let ch_pill = match display_channels {
             1 => "Mono".to_owned(),
             2 => "Stereo (2 ch)".to_owned(),
-            n if usize::from(n) > MAX_DISPLAY_CHANNELS => {
-                format!("{n} ch (first {MAX_DISPLAY_CHANNELS} shown)")
+            n if usize::from(n) > self.channel_peaks.len().max(1) => {
+                format!("{n} ch (first {} shown)", self.channel_peaks.len().max(1))
             }
             n => format!("{n} ch"),
         };
 
-        // Studio WAV Toolbar (recessed header strip)
+        // Studio Audio Toolbar (recessed header strip)
         let sel_ink = p.ink_on(p.accent, p.selection);
         egui::Frame::new()
             .fill(p.header)
@@ -865,8 +1203,56 @@ impl Wave {
                 ui.spacing_mut().interact_size.y = 22.0_f32;
                 ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    sound_pill(ui, &format!("{} Hz", format_u64(u64::from(self.rate))), p.accent, p);
-                    sound_pill(ui, &fmt_pill, p.muted, p);
+                    if let Some(meta) = &self.source_meta {
+                        let tag_label = if meta.is_audio_only_video_container {
+                            format!("{} (audio)", meta.format_tag)
+                        } else {
+                            meta.format_tag.clone()
+                        };
+                        if meta.is_audio_only_video_container {
+                            sound_pill_tip(
+                                ui,
+                                &tag_label,
+                                p.accent,
+                                p,
+                                "Audio-only media container (no video stream)",
+                            );
+                        } else {
+                            sound_pill(ui, &tag_label, p.accent, p);
+                        }
+                        if !meta.codec_label.is_empty()
+                            && !meta.codec_label.eq_ignore_ascii_case(&meta.format_tag)
+                        {
+                            sound_pill(ui, &meta.codec_label, p.muted, p);
+                        }
+                        if let Some(bps) = meta.bitrate_bps {
+                            sound_pill(ui, &format_bitrate_bps(bps), p.muted, p);
+                        }
+                        let rate_text = format!("{} Hz", format_u64(u64::from(display_rate)));
+                        if meta.source_sample_rate.is_some_and(|orig| orig != self.rate) {
+                            let tip = format!(
+                                "Source sample rate: {} Hz (analyzed at {} Hz)",
+                                format_u64(u64::from(display_rate)),
+                                format_u64(u64::from(self.rate)),
+                            );
+                            sound_pill_tip(ui, &rate_text, p.muted, p, &tip);
+                        } else {
+                            sound_pill(ui, &rate_text, p.muted, p);
+                        }
+                    } else {
+                        let fmt_pill = format!(
+                            "{}-bit {}",
+                            self.bits_per_sample,
+                            if self.is_float { "Float" } else { "PCM" }
+                        );
+                        sound_pill(
+                            ui,
+                            &format!("{} Hz", format_u64(u64::from(display_rate))),
+                            p.accent,
+                            p,
+                        );
+                        sound_pill(ui, &fmt_pill, p.muted, p);
+                    }
                     sound_pill(ui, &ch_pill, p.muted, p);
                     sound_pill(ui, &format_duration_long(self.duration), p.text, p);
                     sound_pill(
@@ -941,7 +1327,7 @@ impl Wave {
                             .add(copy_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(
-                                "Copy sample rate, bit depth, channels, duration, peak, and RMS dBFS",
+                                "Copy format, sample rate, channels, duration, peak, and RMS dBFS",
                             )
                             .clicked()
                         {
@@ -2088,7 +2474,7 @@ fn compute_log_spectrum(
     windows: &[Vec<f32>],
     win_lens: &[usize],
     sample_rate: u32,
-    cancel: &super::native_preview::Cancellation,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<SpectrumBin>, f32, f32, Option<(f32, f32)>), String> {
     if sample_rate < 40 || windows.is_empty() {
         return Ok((Vec::new(), 20.0_f32, 20_000.0_f32, None));
@@ -2111,7 +2497,7 @@ fn compute_log_spectrum(
     }
 
     for (win, &len) in windows.iter().zip(win_lens) {
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             return Err("Preview cancelled.".to_owned());
         }
         let n = len.min(win.len()).min(FFT_SIZE);
@@ -2352,6 +2738,49 @@ fn sound_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
         });
 }
 
+fn format_bitrate_bps(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.2} Mbps", bps as f64 / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{} kbps", (bps + 500) / 1_000)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
+fn channel_layout_short(channels: u16) -> String {
+    match channels {
+        1 => "Mono".to_owned(),
+        2 => "Stereo".to_owned(),
+        n => format!("{n} ch"),
+    }
+}
+
+fn sound_pill_tip(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette, tip: &str) {
+    let ink = p.ink_on(color, p.plinth);
+    egui::Frame::new()
+        .fill(p.plinth)
+        .stroke(Stroke::new(0.75_f32, p.hairline))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            let rt = if color != p.muted {
+                design::mono_bold(text, 11.5_f32).color(ink)
+            } else {
+                RichText::new(text)
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(ink)
+            };
+            ui.add(
+                egui::Label::new(rt)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
+            )
+            .on_hover_text(tip);
+        });
+}
+
 fn paint_overlay_hud(
     painter: &egui::Painter,
     anchor: Pos2,
@@ -2399,7 +2828,14 @@ fn paint_overlay_hud(
 // and Standard MIDI (`builtin.midi_score`)
 // ---------------------------------------------------------------------------
 
+pub(super) fn register_pcm_wave_builder() {
+    super::renderers::plugins::register_pcm_wave_view_builder(
+        renderer_adapter::build_pcm_wave_view,
+    );
+}
+
 pub(crate) fn wav_renderer() -> std::sync::Arc<dyn crate::desktop::renderers::FileRenderer> {
+    register_pcm_wave_builder();
     renderer_adapter::wav_renderer()
 }
 
@@ -2409,13 +2845,14 @@ pub(crate) fn midi_renderer() -> std::sync::Arc<dyn crate::desktop::renderers::F
 
 mod renderer_adapter {
     use super::{
-        format_crest_db, format_dbfs, format_duration_long, format_u64, Score, ScoreViewState,
-        TimeViewportState, Wave,
+        channel_layout_short, format_bitrate_bps, format_crest_db, format_dbfs,
+        format_duration_long, format_u64, Score, ScoreViewState, TimeViewportState, Wave,
     };
     use crate::desktop::{
         renderers::{
-            FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
-            RendererDescriptor, RendererGroup, ShellAction, ViewCapabilities, ViewCommand,
+            plugins::AudioSourceMeta, FileProbe, FileRenderer, MetadataChip, RenderInput,
+            RenderProfile, RenderedView, RendererDescriptor, RendererGroup, ShellAction,
+            ViewCapabilities, ViewCommand,
         },
         theme,
     };
@@ -2427,6 +2864,31 @@ mod renderer_adapter {
 
     const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_MIDI_BYTES: u64 = 16 * 1024 * 1024;
+
+    pub(super) fn build_pcm_wave_view(
+        reader: &mut dyn Read,
+        decode_rate: u32,
+        decode_channels: u16,
+        estimated_frames: u64,
+        meta: AudioSourceMeta,
+        renderer_id: &'static str,
+        renderer_label: &'static str,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn RenderedView>, String> {
+        let wave = Wave::from_pcm_reader(
+            reader,
+            decode_rate,
+            decode_channels,
+            estimated_frames,
+            Some(meta),
+            is_cancelled,
+        )?;
+        Ok(Box::new(WaveRenderedView {
+            wave,
+            renderer_id,
+            renderer_label,
+        }))
+    }
 
     pub(super) fn wav_renderer() -> Arc<dyn FileRenderer> {
         Arc::new(WavRenderer::new())
@@ -2500,27 +2962,33 @@ mod renderer_adapter {
             } else {
                 return Err("No file path or byte buffer available for WAV preview.".into());
             };
-            Ok(Box::new(WaveRenderedView { wave }))
+            Ok(Box::new(WaveRenderedView {
+                wave,
+                renderer_id: "builtin.audio_wave",
+                renderer_label: "Audio Waveform",
+            }))
         }
     }
 
     struct WaveRenderedView {
         wave: Wave,
+        renderer_id: &'static str,
+        renderer_label: &'static str,
     }
 
     impl RenderedView for WaveRenderedView {
         fn renderer_id(&self) -> &str {
-            "builtin.audio_wave"
+            self.renderer_id
         }
 
         fn label(&self) -> &str {
-            "Audio Waveform"
+            self.renderer_label
         }
 
         fn capabilities(&self) -> ViewCapabilities {
             ViewCapabilities {
                 searchable: false,
-                copyable: false,
+                copyable: true,
                 zoomable: true,
                 wrappable: false,
             }
@@ -2549,29 +3017,65 @@ mod renderer_adapter {
         }
 
         fn metadata_chips(&self) -> Vec<MetadataChip> {
-            let fmt = format!(
-                "{}-bit {}",
-                self.wave.bits_per_sample,
-                if self.wave.is_float { "Float" } else { "PCM" }
-            );
-            let ch = match self.wave.channels {
-                1 => "Mono".to_owned(),
-                2 => "Stereo".to_owned(),
-                n => format!("{n} ch"),
-            };
-            vec![
-                MetadataChip::tinted("WAV", theme::ACCENT),
-                MetadataChip::plain(format!("{} Hz", format_u64(u64::from(self.wave.rate)))),
-                MetadataChip::plain(fmt),
-                MetadataChip::plain(ch),
-                MetadataChip::plain(format_duration_long(self.wave.duration)),
-                MetadataChip::plain(format!("Peak {}", format_dbfs(self.wave.peak_abs))),
-                MetadataChip::plain(format!("RMS {}", format_dbfs(self.wave.rms))),
-                MetadataChip::plain(format!(
-                    "Crest {}",
-                    format_crest_db(self.wave.peak_abs, self.wave.rms)
-                )),
-            ]
+            let mut chips = Vec::with_capacity(10);
+            if let Some(meta) = &self.wave.source_meta {
+                if meta.is_audio_only_video_container {
+                    chips.push(MetadataChip::tinted(
+                        format!("{} (audio)", meta.format_tag),
+                        theme::ACCENT,
+                    ));
+                    chips.push(MetadataChip::plain("Audio-only"));
+                } else {
+                    chips.push(MetadataChip::tinted(
+                        meta.format_tag.clone(),
+                        theme::ACCENT,
+                    ));
+                }
+                if !meta.codec_label.is_empty()
+                    && !meta.codec_label.eq_ignore_ascii_case(&meta.format_tag)
+                {
+                    chips.push(MetadataChip::plain(meta.codec_label.clone()));
+                }
+                if let Some(bps) = meta.bitrate_bps {
+                    chips.push(MetadataChip::plain(format_bitrate_bps(bps)));
+                }
+                let display_rate = meta.source_sample_rate.unwrap_or(self.wave.rate);
+                let display_channels = meta.source_channels.unwrap_or(self.wave.channels);
+                chips.push(MetadataChip::plain(format!(
+                    "{} Hz",
+                    format_u64(u64::from(display_rate))
+                )));
+                chips.push(MetadataChip::plain(channel_layout_short(display_channels)));
+            } else {
+                let fmt = format!(
+                    "{}-bit {}",
+                    self.wave.bits_per_sample,
+                    if self.wave.is_float { "Float" } else { "PCM" }
+                );
+                chips.push(MetadataChip::tinted("WAV", theme::ACCENT));
+                chips.push(MetadataChip::plain(format!(
+                    "{} Hz",
+                    format_u64(u64::from(self.wave.rate))
+                )));
+                chips.push(MetadataChip::plain(fmt));
+                chips.push(MetadataChip::plain(channel_layout_short(self.wave.channels)));
+            }
+            chips.push(MetadataChip::plain(format_duration_long(
+                self.wave.duration,
+            )));
+            chips.push(MetadataChip::plain(format!(
+                "Peak {}",
+                format_dbfs(self.wave.peak_abs)
+            )));
+            chips.push(MetadataChip::plain(format!(
+                "RMS {}",
+                format_dbfs(self.wave.rms)
+            )));
+            chips.push(MetadataChip::plain(format!(
+                "Crest {}",
+                format_crest_db(self.wave.peak_abs, self.wave.rms)
+            )));
+            chips
         }
 
         fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {

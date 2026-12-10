@@ -13,15 +13,15 @@ use super::super::{
 use super::{
     flow_dock::{
         command_output_preview_line, command_status_pill_spec, meaningful_output_preview,
-        work_status_tone,
     },
-    format_duration_ms, format_elapsed_at, format_tool_activity_chip, humanize_work_status,
-    is_visual_delta, phosphor_caret_color,
+    format_duration_ms, format_elapsed_at, format_tool_activity_chip, is_visual_delta,
+    phosphor_caret_color,
     prose::{
         fit_docked_prose_job, inline_markdown_layout_job, paint_cadence_wave,
         repair_midword_truncation,
     },
-    revision_headline_text, scoped_revision_count, short_format_badge, theater_pill_btn,
+    resolve_work_status_chip, revision_headline_text, sanitize_single_line_preview,
+    scoped_revision_count, short_format_badge, strip_workspace_prefixes, theater_pill_btn,
     throughput_summary, CardStripKind, DeltaBinStat, DeltaDensityCache, DockMode, DockOutput,
     DockSize, FlowKindFilter, MindPhase, PersonaStreamTrace, StreamMonitorState, CORAL,
 };
@@ -1029,7 +1029,12 @@ pub(super) fn paint_mind_card_with_delta(
                                                 .as_deref()
                                                 .map(str::trim)
                                                 .filter(|r| !r.is_empty())
-                                                .map(|r| (clip(r, 28), true, Some(r)))
+                                                .map(|r| {
+                                                    let cleaned = sanitize_single_line_preview(
+                                                        &strip_workspace_prefixes(r, view.root),
+                                                    );
+                                                    (clip(&cleaned, 28), true, Some(r))
+                                                })
                                                 .or_else(|| {
                                                     format_resting_counts(person, persona_rev_count)
                                                         .map(|s| (s, false, None))
@@ -1366,12 +1371,17 @@ pub(super) fn paint_mind_card_with_delta(
                         if let Some(reason) = rejection_reason {
                             let rej_fill = widgets::dual_wash(p, dark, CORAL);
                             let rej_ink = p.ink_on(CORAL, rej_fill);
-                            let line = format!("Rejected: {}", document::excerpt(reason, 96));
+                            let cleaned_reason = sanitize_single_line_preview(
+                                &strip_workspace_prefixes(reason, view.root),
+                            );
+                            let line =
+                                format!("Rejected: {}", document::excerpt(&cleaned_reason, 96));
                             let (strip_r, strip_resp) = ui.allocate_exact_size(
                                 vec2(inner_w, rej_banner_h),
                                 Sense::click(),
                             );
-                            let painter = ui.painter().with_clip_rect(strip_r);
+                            let painter =
+                                ui.painter().with_clip_rect(ui.clip_rect().intersect(strip_r));
                             painter.rect_filled(strip_r, CornerRadius::same(5), rej_fill);
                             painter.rect_stroke(
                                 strip_r,
@@ -1471,6 +1481,7 @@ pub(super) fn paint_mind_card_with_delta(
                             let (clicked_cmd, flipped_to_delta) = paint_persona_command_strip(
                                 ui,
                                 cmd,
+                                view.root,
                                 inner_w,
                                 cmd_strip_h,
                                 can_toggle_strip,
@@ -1911,10 +1922,12 @@ fn paint_response_or_stance_well(
                                             .as_ref()
                                             .map_or(0.0_f32, |g| g.size().x.ceil() + 5.0_f32);
 
-                                        let st = resp.work_status.trim();
-                                        let st_spec = (!st.is_empty()).then(|| {
-                                            let st_label = humanize_work_status(st);
-                                            let st_tone = work_status_tone(st, p);
+                                        let st_spec = resolve_work_status_chip(
+                                            resp.work_status.as_str(),
+                                            person.state == NowState::Paused,
+                                            p,
+                                        )
+                                        .map(|(st_label, st_tone)| {
                                             let sf = widgets::dual_wash(p, dark, st_tone);
                                             let si = p.ink_on(st_tone, sf);
                                             let sg = WidgetText::from(
@@ -2014,8 +2027,9 @@ fn paint_response_or_stance_well(
                                                     vec2(draw_pw, 13.5_f32),
                                                     Sense::hover(),
                                                 );
-                                                let pill_painter =
-                                                    ui.painter().with_clip_rect(sr);
+                                                let pill_painter = ui
+                                                    .painter()
+                                                    .with_clip_rect(ui.clip_rect().intersect(sr));
                                                 pill_painter.rect(
                                                     sr,
                                                     CornerRadius::same(4),
@@ -2433,6 +2447,7 @@ fn paint_response_or_stance_well(
 fn paint_persona_command_strip(
     ui: &mut Ui,
     cmd: &CommandRunSummary,
+    root: &std::path::Path,
     strip_w: f32,
     strip_h: f32,
     show_delta_toggle: bool,
@@ -2477,7 +2492,7 @@ fn paint_persona_command_strip(
     let mut toggle_rect: Option<Rect> = None;
 
     {
-        let painter = ui.painter().with_clip_rect(rect);
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
         painter.rect(
             rect,
             CornerRadius::same(6),
@@ -2605,7 +2620,8 @@ fn paint_persona_command_strip(
 
         // Left Line 1: `$ <command_line>`
         let cmd_max_w = (cursor_r - content_l).max(36.0_f32);
-        let cmd_txt = format!("$ {}", cmd.command_line);
+        let cmd_clean = strip_workspace_prefixes(&cmd.command_line, root);
+        let cmd_txt = format!("$ {cmd_clean}");
         let cmd_g = WidgetText::from(design::mono_bold(&cmd_txt, 10.0_f32).color(p.text))
             .into_galley(ui, Some(TextWrapMode::Truncate), cmd_max_w, TextStyle::Small);
         let csz = cmd_g.size();
@@ -2617,7 +2633,7 @@ fn paint_persona_command_strip(
 
         // Line 2: 1-line clipped real stderr / stdout / output files
         let line2_w = (content_r - content_l).max(40.0_f32);
-        let (out_txt, out_col) = command_output_preview_line(cmd, fill, p);
+        let (out_txt, out_col) = command_output_preview_line(cmd, root, fill, p);
         let out_g = WidgetText::from(
             RichText::new(&out_txt)
                 .monospace()
@@ -2721,7 +2737,7 @@ fn paint_semantic_delta_stat_plaque(
     let border_col = p
         .border_for(fmt_tone)
         .gamma_multiply(if dark { 0.62_f32 } else { 0.55_f32 });
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     painter.rect(
         rect,
         CornerRadius::same(4),
@@ -3041,7 +3057,7 @@ fn paint_persona_latest_change_strip(
                     let (text_r, _) =
                         ui.allocate_exact_size(vec2(text_w, inner_h), Sense::hover());
                     if ui.is_rect_visible(text_r) {
-                        let painter = ui.painter().with_clip_rect(text_r);
+                        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(text_r));
                         let top_cy = text_r.top() + inner_h * 0.27_f32;
                         let bot_cy = text_r.top() + inner_h * 0.76_f32;
 
@@ -3130,8 +3146,14 @@ fn paint_persona_latest_change_strip(
 
                         let name_max_w =
                             (right_bound - text_r.left() - badge_sz.x - 8.0_f32).max(20.0_f32);
+                        let fitted_name = theme::elide_filename_to_width(
+                            ui,
+                            rev.short_name(),
+                            name_max_w,
+                            |s| design::semibold(s, 10.5_f32).color(p.text),
+                        );
                         let name_g = WidgetText::from(
-                            design::semibold(rev.short_name(), 10.5_f32).color(p.text),
+                            design::semibold(fitted_name.as_ref(), 10.5_f32).color(p.text),
                         )
                         .into_galley(
                             ui,
@@ -3432,7 +3454,9 @@ fn paint_inline_phase_stepper(
         let conn_w = ((stepper_max_w - total_full_nodes) / 3.0_f32).clamp(6.0_f32, 12.0_f32);
         let used_w = (total_full_nodes + conn_w * 3.0_f32).min(stepper_max_w);
         let (rect, resp) = ui.allocate_exact_size(vec2(used_w, 18.0_f32), Sense::hover());
-        let painter = ui.painter().with_clip_rect(rect.expand(1.0_f32));
+        let painter = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(rect.expand(1.0_f32)));
         let cy = rect.center().y;
         let mut x = rect.left();
 
@@ -3520,7 +3544,9 @@ fn paint_inline_phase_stepper(
     };
 
     let (rect, resp) = ui.allocate_exact_size(vec2(used_w, 18.0_f32), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect.expand(1.0_f32));
+    let painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(rect.expand(1.0_f32)));
     let cy = rect.center().y;
     let mut x = rect.left() + 1.0_f32;
 
@@ -3773,7 +3799,7 @@ fn paint_passing_pill(
         } else {
             fill
         };
-        let painter = ui.painter().with_clip_rect(r);
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         painter.rect(
             r,
             CornerRadius::same(9),
@@ -3992,7 +4018,7 @@ fn paint_top_shift_drives(
         let pill_w = (pad_x * 2.0_f32 + head_w + suffix_w).min(slot_max_w);
 
         let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 16.0_f32), Sense::hover());
-        let painter = ui.painter().with_clip_rect(r);
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         painter.rect(
             r,
             CornerRadius::same(5),
@@ -4187,7 +4213,7 @@ fn paint_delta_density_rail(
         return None;
     }
 
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     let track_bg = if dark { p.plinth } else { p.field };
     painter.rect(
         rect,

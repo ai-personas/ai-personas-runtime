@@ -751,11 +751,13 @@ pub(super) fn render_registry(
         return Err("Preview cancelled.".into());
     }
     let input = build_render_input(source, &name, meta.probe.clone(), bytes);
-    let outcome = RendererRegistry::standard().render_with_fallback(
-        &input,
-        Some(renderer_id),
-        RenderProfile::FullDesk,
-    )?;
+    let outcome = renderers::plugins::with_active_cancel(cancel.flag(), || {
+        RendererRegistry::standard().render_with_fallback(
+            &input,
+            Some(renderer_id),
+            RenderProfile::FullDesk,
+        )
+    })?;
     if cancel.is_cancelled() {
         return Err("Preview cancelled.".into());
     }
@@ -838,6 +840,29 @@ fn is_pdf_registry_format(ext: &str, format_id: &str) -> bool {
     ext.eq_ignore_ascii_case("pdf") || format_id.eq_ignore_ascii_case("pdf")
 }
 
+fn is_compressed_audio_format(ext: &str, format_id: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "ac3"
+    ) || matches!(
+        format_id.to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "ac3"
+    )
+}
+
+fn is_video_container_format(ext: &str, format_id: &str) -> bool {
+    if is_compressed_audio_format(ext, format_id) {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" | "mpeg" | "mpg" | "ogv" | "vob" | "wmv" | "flv"
+    ) || matches!(
+        format_id.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" | "mpeg" | "mpg" | "ogv" | "vob" | "wmv" | "flv"
+    )
+}
+
 fn is_native_derived_hdf5_json(source: &Source, ext: &str) -> bool {
     if ext != "json" {
         return false;
@@ -895,7 +920,9 @@ fn try_render_rich_offers(
         if cancel.is_cancelled() {
             return Err("Preview cancelled.".into());
         }
-        match registry.render_by_id_hosted(id, input, true) {
+        match renderers::plugins::with_active_cancel(cancel.flag(), || {
+            registry.render_by_id_hosted(id, input, true)
+        }) {
             Ok(view) => {
                 let fallback_note = (!errors.is_empty()).then(|| errors.join(" · "));
                 return Ok(Some((view, fallback_note)));
@@ -1093,14 +1120,43 @@ fn decode_with_depth(
             });
         }
     }
-    let rich_offers = select_rich_offers(&meta);
+    let is_compressed_audio = is_compressed_audio_format(ext, meta.probe.format_id.as_str());
+    let is_video_container = is_video_container_format(ext, meta.probe.format_id.as_str());
+    if is_video_container {
+        if let Source::File(path) | Source::Snapshot { path, .. } = source {
+            let _ = renderers::plugins::with_active_cancel(cancel.flag(), || {
+                renderers::plugins::probe_media_file(path, &name, len)
+            });
+            if cancel.is_cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+        }
+        if let Some(info) = renderers::plugins::cached_media_probe_info(&name, len) {
+            meta.offers =
+                RendererRegistry::standard().match_all(&meta.probe, RenderProfile::FullDesk);
+            if info.stream_kind() == renderers::plugins::MediaStreamKind::AudioOnly {
+                meta.converter_label = None;
+            }
+        }
+    }
+    let mut rich_offers = select_rich_offers(&meta);
     let has_builtin_html = rich_offers.iter().any(|(id, _)| id == "builtin.html");
     let has_builtin_pdf = rich_offers.iter().any(|(id, _)| id == "builtin.pdf");
+    let has_builtin_ffmpeg_audio = rich_offers
+        .iter()
+        .any(|(id, _)| id == "builtin.ffmpeg_audio_wave");
+    let is_audio_only_video = is_video_container
+        && renderers::plugins::cached_media_probe_info(&name, len)
+            .is_some_and(|info| info.stream_kind() == renderers::plugins::MediaStreamKind::AudioOnly);
+    if has_builtin_ffmpeg_audio && (is_compressed_audio || is_audio_only_video) {
+        meta.converter_label = None;
+    }
     let prefer_registry_over_native = !rich_offers.is_empty()
         && (is_kicad_canvas_format(ext, meta.probe.format_id.as_str())
             || is_gerber_canvas_format(ext, meta.probe.format_id.as_str())
             || (has_builtin_html && is_html_registry_format(ext, meta.probe.format_id.as_str()))
-            || (has_builtin_pdf && is_pdf_registry_format(ext, meta.probe.format_id.as_str())));
+            || (has_builtin_pdf && is_pdf_registry_format(ext, meta.probe.format_id.as_str()))
+            || (has_builtin_ffmpeg_audio && (is_compressed_audio || is_audio_only_video)));
 
     if !prefer_registry_over_native {
         if let Some(route) = native_preview::route(ext) {
@@ -1117,7 +1173,22 @@ fn decode_with_depth(
                     if cancel.is_cancelled() {
                         return Err("Preview cancelled.".into());
                     }
-                    reason = error;
+                    let became_audio_only = is_video_container
+                        && renderers::plugins::cached_media_probe_info(&name, len).is_some_and(
+                            |info| {
+                                info.stream_kind()
+                                    == renderers::plugins::MediaStreamKind::AudioOnly
+                            },
+                        );
+                    if became_audio_only {
+                        meta.offers = RendererRegistry::standard()
+                            .match_all(&meta.probe, RenderProfile::FullDesk);
+                        rich_offers = select_rich_offers(&meta);
+                        meta.converter_label = None;
+                        reason.clear();
+                    } else {
+                        reason = error;
+                    }
                     if matches!(ext, "step" | "stp") {
                         if let Some(companion) = source.companion(cancel) {
                             if let Ok(mut view) = decode_with_depth(&companion, cancel, depth + 1) {

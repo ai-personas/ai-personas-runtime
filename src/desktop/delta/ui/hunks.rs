@@ -10,6 +10,53 @@ use eframe::egui::{
 };
 
 const ROW_H_DIFF: f32 = 17.0_f32;
+const MAX_HUNK_LINE_BYTES: usize = 4096;
+
+fn cap_hunk_line(line: &str) -> &str {
+    if line.len() <= MAX_HUNK_LINE_BYTES {
+        return line;
+    }
+    let mut end = MAX_HUNK_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    &line[..end]
+}
+
+fn is_wide_glyph(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+fn line_display_cells(line: &str) -> usize {
+    let capped = cap_hunk_line(line);
+    let mut cells = 0_usize;
+    for ch in capped.chars() {
+        cells += match ch {
+            '\t' => 4,
+            c if is_wide_glyph(c) => 2,
+            _ => 1,
+        };
+    }
+    if line.len() > capped.len() {
+        cells += 1;
+    }
+    cells
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HunkHighlightMode {
@@ -52,12 +99,19 @@ pub(super) fn paint_virtualized_hunks(
     let query = filter.trim().to_ascii_lowercase();
     if !cache.matches(rev_id, cache_kind, hunks.len(), &query) {
         cache.indices.clear();
+        cache.max_line_cells = 0;
         if query.is_empty() {
-            cache.indices.extend(0..hunks.len());
+            cache.indices.reserve(hunks.len());
+            for (i, line) in hunks.iter().enumerate() {
+                cache.indices.push(i);
+                cache.max_line_cells = cache.max_line_cells.max(line_display_cells(&line.text));
+            }
         } else {
             for (i, line) in hunks.iter().enumerate() {
                 if contains_ascii_ci(&line.text, &query) {
                     cache.indices.push(i);
+                    cache.max_line_cells =
+                        cache.max_line_cells.max(line_display_cells(&line.text));
                 }
             }
         }
@@ -73,6 +127,32 @@ pub(super) fn paint_virtualized_hunks(
 
     let scroll_h = (max_h - 6.0_f32).max(60.0_f32);
     let avail_w = ui.available_width().max(140.0_f32);
+    let scroll_id = ui.id().with(&id_salt);
+    let width_cache_id = scroll_id.with((
+        "hunk-max-w",
+        rev_id,
+        cache.indices.len(),
+        theme::galley_epoch(ui.ctx()),
+    ));
+    let observed_w = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(width_cache_id))
+        .unwrap_or(0.0_f32);
+    let mono_w = ui
+        .painter()
+        .layout_no_wrap(
+            "0".to_owned(),
+            FontId::monospace(11.0_f32),
+            Color32::TRANSPARENT,
+        )
+        .size()
+        .x
+        .max(6.6_f32);
+    let right_margin = 18.0_f32;
+    let desired_w = (gutter_total + (cache.max_line_cells as f32) * mono_w + right_margin)
+        .max(observed_w)
+        .ceil();
+
     egui::Frame::new()
         .fill(p.field)
         .stroke(Stroke::new(0.85_f32, p.hairline))
@@ -98,13 +178,18 @@ pub(super) fn paint_virtualized_hunks(
 
             // Set zero row spacing before `show_rows` so its row-pitch math matches `ROW_H_DIFF`.
             ui.spacing_mut().item_spacing.y = 0.0_f32;
-            egui::ScrollArea::vertical()
+            let mut frame_max_w = observed_w;
+            egui::ScrollArea::both()
                 .id_salt(id_salt)
                 .min_scrolled_height(scroll_h)
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
                 .show_rows(ui, ROW_H_DIFF, cache.indices.len(), |ui, range| {
-                    let row_w = ui.available_width().max(140.0_f32);
+                    let viewport_w = ui.available_width().max(140.0_f32);
+                    let row_w = desired_w.max(viewport_w);
+                    if desired_w > viewport_w {
+                        ui.set_min_width(row_w);
+                    }
 
                     for vis_idx in range {
                         let line = &hunks[cache.indices[vis_idx]];
@@ -113,7 +198,11 @@ pub(super) fn paint_virtualized_hunks(
                         if !ui.is_rect_visible(row_rect) {
                             continue;
                         }
-                        let painter = ui.painter().with_clip_rect(row_rect);
+                        let row_clip = row_rect.intersect(ui.clip_rect());
+                        if !row_clip.is_positive() {
+                            continue;
+                        }
+                        let painter = ui.painter().with_clip_rect(row_clip);
 
                         let (bg, bar_col, sign, sign_col) = if line.kind > 0 {
                             (Some(add_bg), Some(add_ink), "+", add_ink)
@@ -188,24 +277,35 @@ pub(super) fn paint_virtualized_hunks(
 
                         // Syntax-tinted monospace code text (11px)
                         let code_x = row_rect.left() + gutter_total;
-                        let code_w = (row_rect.right() - code_x - 6.0_f32).max(16.0_f32);
                         let code_clip = Rect::from_min_max(
                             pos2(code_x, row_rect.top()),
                             pos2(row_rect.right() - 4.0_f32, row_rect.bottom()),
-                        );
+                        )
+                        .intersect(row_clip);
                         let job = syntax_tinted_job(&line.text, line_bg, hl_mode, p);
                         let galley = ui.fonts_mut(|f| f.layout_job(job));
-                        let overflowed = galley.size().x > code_w;
+                        let needed_w = gutter_total + galley.size().x + right_margin;
+                        if needed_w > frame_max_w {
+                            frame_max_w = needed_w;
+                        }
+                        let overflowed = gutter_total + galley.size().x + 6.0_f32 > viewport_w;
                         let gy = cy - galley.size().y * 0.5_f32;
-                        painter
-                            .with_clip_rect(code_clip)
-                            .galley(pos2(code_x, gy), galley, p.text);
+                        if code_clip.is_positive() {
+                            painter
+                                .with_clip_rect(code_clip)
+                                .galley(pos2(code_x, gy), galley, p.text);
+                        }
 
                         if overflowed {
                             row_resp.on_hover_text(&line.text);
                         }
                     }
                 });
+            if frame_max_w > observed_w + 1.0_f32 {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(width_cache_id, frame_max_w));
+                ui.ctx().request_repaint();
+            }
         });
 }
 
@@ -222,19 +322,32 @@ fn syntax_tinted_job(
     let mut job = egui::text::LayoutJob::default();
     let font = FontId::monospace(11.0_f32);
     let base_col = p.ink_on(p.text, bg);
-    let trimmed = line.trim_start();
+    let cmt_col = p.ink_on(p.muted, bg);
+    let capped = cap_hunk_line(line);
+    let trimmed = capped.trim_start();
 
     // Rust attributes (`#[...]`, `#![...]`) and C/C++ preprocessor directives (`#include`, `#define`, etc.)
     if is_code_hash_directive(trimmed) {
         job.append(
-            line,
+            capped,
             0.0_f32,
             egui::TextFormat {
-                font_id: font,
+                font_id: font.clone(),
                 color: p.ink_on(p.purple, bg),
                 ..Default::default()
             },
         );
+        if line.len() > capped.len() {
+            job.append(
+                "…",
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: font,
+                    color: cmt_col,
+                    ..Default::default()
+                },
+            );
+        }
         return job;
     }
 
@@ -245,14 +358,25 @@ fn syntax_tinted_job(
         || trimmed.starts_with("/*")
     {
         job.append(
-            line,
+            capped,
             0.0_f32,
             egui::TextFormat {
-                font_id: font,
-                color: p.ink_on(p.muted, bg),
+                font_id: font.clone(),
+                color: cmt_col,
                 ..Default::default()
             },
         );
+        if line.len() > capped.len() {
+            job.append(
+                "…",
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: font,
+                    color: cmt_col,
+                    ..Default::default()
+                },
+            );
+        }
         return job;
     }
 
@@ -260,18 +384,6 @@ fn syntax_tinted_job(
     let kw_col = p.ink_on(p.purple, bg);
     let str_col = p.ink_on(p.teal, bg);
     let num_col = p.ink_on(p.amber, bg);
-    let cmt_col = p.ink_on(p.muted, bg);
-
-    // Cap tokenized line length to stay instant even on minified lines
-    let capped = if line.len() > 320 {
-        let mut end = 320;
-        while end > 0 && !line.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        &line[..end]
-    } else {
-        line
-    };
 
     let bytes = capped.as_bytes();
     let mut i = 0usize;
@@ -436,15 +548,7 @@ fn syntax_tinted_markdown_job(line: &str, bg: Color32, p: theme::Palette) -> egu
     let quote_col = p.ink_on(p.purple, bg);
     let link_col = p.ink_on(p.blue, bg);
 
-    let capped = if line.len() > 320 {
-        let mut end = 320;
-        while end > 0 && !line.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        &line[..end]
-    } else {
-        line
-    };
+    let capped = cap_hunk_line(line);
 
     let trimmed = capped.trim_start();
     let indent_len = capped.len() - trimmed.len();

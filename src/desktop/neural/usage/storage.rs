@@ -9,6 +9,39 @@ use eframe::egui::{self, Color32, RichText, Stroke, Ui};
 use serde_json::Value;
 use std::path::Path;
 
+/// Largest-remainder (Hamilton) rounding in tenths of a percent (`1000 == 100.0%`)
+/// so displayed storage category shares always sum cleanly to `100.0%`.
+fn reconciled_pct_tenths(values: &[u64]) -> Vec<u32> {
+    let total: u64 = values.iter().sum();
+    if total == 0 {
+        return vec![0; values.len()];
+    }
+    let mut floors = Vec::with_capacity(values.len());
+    let mut remainders = Vec::with_capacity(values.len());
+    let mut sum_floor = 0_u32;
+    for (idx, &v) in values.iter().enumerate() {
+        if v == 0 {
+            floors.push(0);
+            continue;
+        }
+        let exact = (v as f64 * 1000.0_f64) / (total as f64);
+        let f = (exact.floor() as u32).min(1000);
+        floors.push(f);
+        sum_floor += f;
+        remainders.push((idx, exact - f as f64));
+    }
+    remainders.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut need = 1000_u32.saturating_sub(sum_floor);
+    for (idx, _) in remainders {
+        if need == 0 {
+            break;
+        }
+        floors[idx] += 1;
+        need -= 1;
+    }
+    floors
+}
+
 pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
@@ -126,7 +159,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
         ("provider_receipts", "Provider receipts", theme::GREEN),
         ("event_records", "Event records", theme::BLUE),
     ];
-    let role_entries: Vec<(&str, &str, Color32, Option<u64>, Option<u64>)> = roles_meta
+    let mut role_entries: Vec<(&str, &str, Color32, Option<u64>, Option<u64>)> = roles_meta
         .iter()
         .map(|&(key, label, tone)| {
             let role = &report["overlapping_payload_roles"][key];
@@ -139,8 +172,30 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
             )
         })
         .collect();
-    let role_sum: u64 = role_entries.iter().filter_map(|e| e.3).sum();
-    let role_max: u64 = role_entries.iter().filter_map(|e| e.3).max().unwrap_or(0);
+    let categorized_bytes: u64 = role_entries.iter().filter_map(|e| e.3).sum();
+    let categorized_objs: u64 = role_entries.iter().filter_map(|e| e.4).sum();
+    if let Some(other_bytes) = payload_bytes
+        .and_then(|total| total.checked_sub(categorized_bytes))
+        .filter(|&b| b > 0)
+    {
+        let other_objs = distinct_objects
+            .map(|total| total.saturating_sub(categorized_objs))
+            .filter(|&o| o > 0);
+        role_entries.push((
+            "other_workspace_records",
+            "Other workspace records",
+            p.muted,
+            Some(other_bytes),
+            other_objs,
+        ));
+    }
+    let role_byte_vals: Vec<u64> = role_entries
+        .iter()
+        .map(|e| e.3.unwrap_or(0))
+        .collect();
+    let role_pct_tenths = reconciled_pct_tenths(&role_byte_vals);
+    let role_sum: u64 = role_byte_vals.iter().sum();
+    let role_max: u64 = role_byte_vals.iter().copied().max().unwrap_or(0);
 
     let alloc_resp = card(ui)
         .corner_radius(8)
@@ -166,10 +221,11 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                 egui::Sense::hover(),
             );
             ui.painter().rect_filled(strip_rect, strip_r, p.field);
-            let nonzero: Vec<(u64, Color32, &str)> = role_entries
+            let nonzero: Vec<(u64, u32, Color32, &str)> = role_entries
                 .iter()
-                .filter_map(|&(_, label, tone, bytes, _)| {
-                    bytes.filter(|&b| b > 0).map(|b| (b, tone, label))
+                .zip(role_pct_tenths.iter().copied())
+                .filter_map(|(&(_, label, tone, bytes, _), pct_t)| {
+                    bytes.filter(|&b| b > 0).map(|b| (b, pct_t, tone, label))
                 })
                 .collect();
             if !nonzero.is_empty() && role_sum > 0 && strip_rect.width() > 0.0_f32 {
@@ -179,7 +235,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                 let min_seg = 4.0_f32.min(usable / nonzero.len() as f32);
                 let raw: Vec<f32> = nonzero
                     .iter()
-                    .map(|&(bytes, _, _)| {
+                    .map(|&(bytes, _, _, _)| {
                         (usable * (bytes as f64 / role_sum as f64) as f32).max(min_seg)
                     })
                     .collect();
@@ -191,7 +247,7 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                 };
                 let mut x = strip_rect.left();
                 let last_idx = nonzero.len() - 1;
-                for (idx, (&(_, tone, _), &w)) in nonzero.iter().zip(&raw).enumerate() {
+                for (idx, (&(_, _, tone, _), &w)) in nonzero.iter().zip(&raw).enumerate() {
                     let right = if idx == last_idx {
                         strip_rect.right()
                     } else {
@@ -225,16 +281,25 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
             );
             if !nonzero.is_empty() {
                 strip_resp.on_hover_ui(|ui| {
-                    for &(b, _, label) in &nonzero {
-                        let pct = 100.0_f64 * b as f64 / role_sum.max(1) as f64;
+                    for &(b, pct_t, _, label) in &nonzero {
+                        let pct = pct_t as f64 / 10.0_f64;
                         ui.label(
                             RichText::new(format!("{label}: {} ({pct:.1}%)", human_bytes(b)))
                                 .monospace()
                                 .size(11.0_f32),
                         );
                     }
+                    ui.add_space(2.0_f32);
+                    ui.label(
+                        RichText::new(format!(
+                            "Total retained payload: {} (100.0%)",
+                            human_bytes(role_sum)
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(p.text),
+                    );
                     if let Some(hb) = head_asset_bytes {
-                        ui.add_space(2.0_f32);
                         ui.label(
                             RichText::new(format!(
                                 "Current head assets (subset of retained): {}",
@@ -253,13 +318,20 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                              label: &str,
                              tone: Color32,
                              bytes: Option<u64>,
-                             objs: Option<u64>| {
+                             objs: Option<u64>,
+                             pct_tenths: u32| {
                 let ink = p.ink(tone);
                 let active_bytes = bytes.unwrap_or(0);
                 let has_bytes = active_bytes > 0;
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let human = bytes.map(human_bytes).unwrap_or_else(|| "—".into());
+                        let human = match bytes {
+                            Some(b) if role_sum > 0 => {
+                                format!("{} · {:.1}%", human_bytes(b), pct_tenths as f64 / 10.0)
+                            }
+                            Some(b) => human_bytes(b),
+                            None => "—".into(),
+                        };
                         ui.label(
                             design::mono_bold(human, 11.5_f32)
                                 .color(if has_bytes { ink } else { p.muted }),
@@ -267,7 +339,17 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                         .on_hover_ui(|ui| {
                             ui.label(
                                 bytes
-                                    .map(|b| format!("{} B", number(b)))
+                                    .map(|b| {
+                                        if role_sum > 0 {
+                                            format!(
+                                                "{} B ({:.1}% of retained payload)",
+                                                number(b),
+                                                pct_tenths as f64 / 10.0,
+                                            )
+                                        } else {
+                                            format!("{} B", number(b))
+                                        }
+                                    })
                                     .unwrap_or_else(|| "Unreported".into()),
                             );
                         });
@@ -323,13 +405,24 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                         number(b),
                         counted(o, "object", "objects")
                     ),
+                    (Some(b), None) if key == "other_workspace_records" => {
+                        format!("{} bytes · manifests, personas & metadata", number(b))
+                    }
                     (Some(b), None) => format!("{} bytes", number(b)),
                     _ if verifying => "Measuring…".to_owned(),
                     _ => "Unreported".to_owned(),
                 };
                 bar_resp.on_hover_ui(|ui| {
                     ui.label(format!("{label}\n{meta_str}"));
-                    if key == "all_retained_asset_content" {
+                    if key == "other_workspace_records" {
+                        ui.label(
+                            RichText::new(
+                                "Retained objects outside the 6 primary categories (personas, work manifests, outcomes, deliveries, and workspace metadata).",
+                            )
+                            .size(11.0_f32)
+                            .color(p.muted),
+                        );
+                    } else if key == "all_retained_asset_content" {
                         if let Some(hb) = head_asset_bytes {
                             let pct = if active_bytes > 0 {
                                 format!(
@@ -375,10 +468,14 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                 }
             };
 
+            let indexed_roles: Vec<_> = role_entries
+                .iter()
+                .zip(role_pct_tenths.iter().copied())
+                .collect();
             let two_cols = ui.available_width() >= 680.0_f32;
             if two_cols {
-                let split = role_entries.len().div_ceil(2);
-                let (left, right) = role_entries.split_at(split);
+                let split = indexed_roles.len().div_ceil(2);
+                let (left, right) = indexed_roles.split_at(split);
                 let avail_w = ui.available_width();
                 let col_gap = 24.0_f32;
                 let col_w = ((avail_w - col_gap) * 0.5_f32).max(160.0_f32);
@@ -389,11 +486,13 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                         ui.spacing_mut().item_spacing.x = prev_x;
                         ui.set_width(col_w);
                         ui.set_max_width(col_w);
-                        for (idx, &(key, label, tone, bytes, objs)) in left.iter().enumerate() {
+                        for (idx, &(&(key, label, tone, bytes, objs), pct_t)) in
+                            left.iter().enumerate()
+                        {
                             if idx > 0 {
                                 ui.add_space(8.0_f32);
                             }
-                            draw_role(ui, key, label, tone, bytes, objs);
+                            draw_role(ui, key, label, tone, bytes, objs, pct_t);
                         }
                     });
                     ui.add_space(col_gap);
@@ -401,20 +500,24 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                         ui.spacing_mut().item_spacing.x = prev_x;
                         ui.set_width(col_w);
                         ui.set_max_width(col_w);
-                        for (idx, &(key, label, tone, bytes, objs)) in right.iter().enumerate() {
+                        for (idx, &(&(key, label, tone, bytes, objs), pct_t)) in
+                            right.iter().enumerate()
+                        {
                             if idx > 0 {
                                 ui.add_space(8.0_f32);
                             }
-                            draw_role(ui, key, label, tone, bytes, objs);
+                            draw_role(ui, key, label, tone, bytes, objs, pct_t);
                         }
                     });
                 });
             } else {
-                for (idx, &(key, label, tone, bytes, objs)) in role_entries.iter().enumerate() {
+                for (idx, &(&(key, label, tone, bytes, objs), pct_t)) in
+                    indexed_roles.iter().enumerate()
+                {
                     if idx > 0 {
                         ui.add_space(8.0_f32);
                     }
-                    draw_role(ui, key, label, tone, bytes, objs);
+                    draw_role(ui, key, label, tone, bytes, objs, pct_t);
                 }
             }
         });
@@ -451,98 +554,112 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
                     "Database & staging files",
                     &counted(db_files.len() as u64, "observed file", "observed files"),
                 );
-                for (idx, file) in db_files.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(6.0_f32);
-                    }
-                    let full_path = s(file, "path");
-                    let name = Path::new(full_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(full_path);
-                    let state = s(file, "state");
-                    let bytes = file["bytes"].as_u64();
-                    let tone = if name.ends_with(".sqlite") || name.ends_with(".db") {
-                        TEAL
-                    } else if name.contains("wal") || name.contains("shm") {
-                        p.amber
-                    } else {
-                        PURPLE
-                    };
-                    let ink = p.ink(tone);
-                    ui.horizontal(|ui| {
-                        ui.label(design::mono_bold(name, 12.0_f32).color(p.text))
-                            .on_hover_text(full_path);
-                        if !state.is_empty() {
-                            pill(ui, state, p.muted, 40.0_f32);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(b) = bytes {
-                                ui.label(
-                                    RichText::new(format!("{}  ({} B)", human_bytes(b), number(b)))
+                egui::ScrollArea::vertical()
+                    .id_salt("usage-storage-files-scroll")
+                    .max_height(260.0_f32)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (idx, file) in db_files.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(6.0_f32);
+                            }
+                            let full_path = s(file, "path");
+                            let name = Path::new(full_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(full_path);
+                            let state = s(file, "state");
+                            let bytes = file["bytes"].as_u64();
+                            let tone = if name.ends_with(".sqlite") || name.ends_with(".db") {
+                                TEAL
+                            } else if name.contains("wal") || name.contains("shm") {
+                                p.amber
+                            } else {
+                                PURPLE
+                            };
+                            let ink = p.ink(tone);
+                            ui.horizontal(|ui| {
+                                ui.label(design::mono_bold(name, 12.0_f32).color(p.text))
+                                    .on_hover_text(full_path);
+                                if !state.is_empty() {
+                                    pill(ui, state, p.muted, 40.0_f32);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(b) = bytes {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  ({} B)",
+                                                    human_bytes(b),
+                                                    number(b)
+                                                ))
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(ink),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Unreported")
+                                                    .monospace()
+                                                    .size(11.0_f32)
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some(b) = bytes.filter(|&b| b > 0 && max_db_bytes > 0) {
+                                ui.add_space(2.0_f32);
+                                let (bar, bar_resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 4.5_f32),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(bar, 2.0_f32, p.field);
+                                let frac = (b as f64 / max_db_bytes as f64) as f32;
+                                let fill = egui::Rect::from_min_size(
+                                    bar.min,
+                                    egui::vec2(
+                                        (bar.width() * frac).max(3.0_f32).min(bar.width()),
+                                        bar.height(),
+                                    ),
+                                );
+                                ui.painter()
+                                    .rect_filled(fill, 2.0_f32, ink.gamma_multiply(0.80_f32));
+                                bar_resp.on_hover_ui(|ui| {
+                                    let share_pct = if total_db_bytes > 0 {
+                                        100.0_f64 * (b as f64) / (total_db_bytes as f64)
+                                    } else {
+                                        0.0_f64
+                                    };
+                                    let state_part = if !state.is_empty() {
+                                        format!(" · {state}")
+                                    } else {
+                                        String::new()
+                                    };
+                                    ui.label(design::mono_bold(name, 11.5_f32).color(p.text));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({} B · {share_pct:.1}% of observed DB files){state_part}",
+                                            human_bytes(b),
+                                            number(b),
+                                        ))
                                         .monospace()
                                         .size(11.0_f32)
                                         .color(ink),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("Unreported")
-                                        .monospace()
-                                        .size(11.0_f32)
-                                        .color(p.muted),
-                                );
+                                    );
+                                    if full_path != name {
+                                        ui.label(
+                                            RichText::new(full_path)
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
                             }
-                        });
+                        }
                     });
-                    if let Some(b) = bytes.filter(|&b| b > 0 && max_db_bytes > 0) {
-                        ui.add_space(2.0_f32);
-                        let (bar, bar_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 4.5_f32),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(bar, 2.0_f32, p.field);
-                        let frac = (b as f64 / max_db_bytes as f64) as f32;
-                        let fill = egui::Rect::from_min_size(
-                            bar.min,
-                            egui::vec2(
-                                (bar.width() * frac).max(3.0_f32).min(bar.width()),
-                                bar.height(),
-                            ),
-                        );
-                        ui.painter()
-                            .rect_filled(fill, 2.0_f32, ink.gamma_multiply(0.80_f32));
-                        bar_resp.on_hover_ui(|ui| {
-                            let share_pct = if total_db_bytes > 0 {
-                                100.0_f64 * (b as f64) / (total_db_bytes as f64)
-                            } else {
-                                0.0_f64
-                            };
-                            let state_part = if !state.is_empty() {
-                                format!(" · {state}")
-                            } else {
-                                String::new()
-                            };
-                            ui.label(design::mono_bold(name, 11.5_f32).color(p.text));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} ({} B · {share_pct:.1}% of observed DB files){state_part}",
-                                    human_bytes(b),
-                                    number(b),
-                                ))
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(ink),
-                            );
-                            if full_path != name {
-                                ui.label(
-                                    RichText::new(full_path)
-                                        .size(10.5_f32)
-                                        .color(p.muted),
-                                );
-                            }
-                        });
-                    }
-                }
             });
         design::specimen_card_chrome(
             ui.painter(),

@@ -2,10 +2,10 @@
 use super::{
     composer::{paint_team_agreements_section, room_composer},
     count_label, dedup_timeline_indices, delivery_card, drawer_markdown, drawer_message_markdown,
-    editorial_card, hairline_divider, heading, humanize_token, mono_badge, non_empty,
-    outcome_display_status, outcome_row, ownership_state_color, persona_chip, secondary_link,
-    section, section_with_meta, should_show_ownership_badge, status_pill, subtle_expand_button,
-    timeline_entry_index, timeline_for_node, timeline_list, work_chip,
+    drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
+    non_empty, outcome_display_status, outcome_row, ownership_state_color, persona_chip,
+    secondary_link, section, section_with_meta, should_show_ownership_badge, status_pill,
+    subtle_expand_button, timeline_entry_index, timeline_for_node, timeline_list, work_chip,
     OutcomeLinkedDeliveriesCache, State, CORAL, TEAL,
 };
 use super::super::{
@@ -70,7 +70,9 @@ pub(super) fn work(
         actions,
         true,
     );
+    hairline_divider(ui);
 
+    drawer_scroll_body(ui, ("stage-drawer-work", id), 4, 24, |ui| {
     // Compact summary pills
     let has_summary_pills = w.deliveries_accepted > 0
         || w.deliveries_verified > 0
@@ -257,7 +259,13 @@ pub(super) fn work(
     };
     section_with_meta(ui, &outcomes_heading, outcomes_meta.as_deref());
     if w.outcomes.is_empty() {
-        ui.label(RichText::new("No outcomes defined yet.").size(12.0_f32).color(p.muted));
+        editorial_card(ui, None, |ui| {
+            ui.label(
+                RichText::new("No outcomes defined yet.")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+        });
     } else {
         let truncate_outcomes =
             w.outcomes.len() > WORK_LIST_PAGE_SIZE && state.show_all_outcomes_work != id;
@@ -289,7 +297,13 @@ pub(super) fn work(
         ui.add_space(5.0_f32);
     }
     if w.deliveries.is_empty() {
-        ui.label(RichText::new("Nothing delivered yet.").size(12.0_f32).color(p.muted));
+        editorial_card(ui, None, |ui| {
+            ui.label(
+                RichText::new("No deliveries yet.")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+        });
     } else if state.delivery_search.trim().is_empty() {
         let truncate_deliveries =
             w.deliveries.len() > WORK_LIST_PAGE_SIZE && state.show_all_deliveries_work != id;
@@ -360,6 +374,7 @@ pub(super) fn work(
     // Work Timeline (last 30 non-quiet events)
     section(ui, "Timeline");
     timeline_for_node(ui, view, state, &Node::Work(id.to_owned()), focus, 30);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +611,9 @@ pub(super) fn outcome(
         actions,
         true,
     );
+    hairline_divider(ui);
 
+    drawer_scroll_body(ui, ("stage-drawer-outcome", reference), 4, 24, |ui| {
     let owner = non_empty(&o.owner);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
@@ -703,11 +720,13 @@ pub(super) fn outcome(
             .as_deref(),
     );
     if linked_refs.is_empty() {
-        ui.label(
-            RichText::new("No linked deliveries yet.")
-                .size(12.0_f32)
-                .color(p.muted),
-        );
+        editorial_card(ui, None, |ui| {
+            ui.label(
+                RichText::new("No deliveries yet.")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            );
+        });
     } else {
         for d_ref in linked_refs.iter().take(8) {
             delivery_card(ui, view, d_ref, focus, true);
@@ -775,4 +794,5 @@ pub(super) fn outcome(
         },
     );
     timeline_list(ui, view, indices, focus);
+    });
 }

@@ -1245,6 +1245,8 @@ const MODEL_FORMAT_SUFFIXES: &[&str] = &[
     "-4bit",
     "-8bit",
     "-nvfp4",
+    "-mxfp4_moe",
+    "-mxfp4-moe",
     "-mxfp4",
 ];
 
@@ -1283,7 +1285,19 @@ pub fn resolve_market_rate(
 
     // 2. Strip routing/quant suffix (`:free`, `:exacto`, `:Q4_K_M`, `:MXFP4`, etc.)
     //    and build normalized candidates (including Hugging Face / GGUF normalization).
-    let base_slug = clean.split(':').next().unwrap_or(clean).trim();
+    //    Handle `hf:<org>/<repo>:<quant>` syntax without truncating at the leading `hf:`.
+    let clean_norm: std::borrow::Cow<'_, str> = if clean.len() > 3
+        && clean.as_bytes()[..3].eq_ignore_ascii_case(b"hf:")
+    {
+        std::borrow::Cow::Owned(format!("hf/{}", clean[3..].trim_start_matches('/')))
+    } else {
+        std::borrow::Cow::Borrowed(clean)
+    };
+    let base_slug = clean_norm
+        .split(':')
+        .next()
+        .unwrap_or(clean_norm.as_ref())
+        .trim();
     let is_free_variant = clean.to_ascii_lowercase().ends_with(":free")
         || catalog.models.get(clean).is_some_and(|p| p.is_free);
     let catalog_src = if is_free_variant {
@@ -1445,7 +1459,9 @@ fn expand_hf_model_variants(slug: &str) -> Vec<String> {
         }
     }
 
-    // Normalize upstream naming quirks (`Meta-Llama-3.1-*` -> `llama-3.1-*`, `Qwen2.5-*` -> `qwen-2.5-*`).
+    // Normalize upstream naming quirks (`Meta-Llama-3.1-*` -> `llama-3.1-*`,
+    // `Qwen2.5-*` -> `qwen-2.5-*`, `Qwen-3.5-*` -> `qwen3.5-*`, and Bartowski's
+    // `Vendor_Model` underscore convention such as `Qwen_Qwen3.5-9B`).
     let snapshot = out.clone();
     for v in &snapshot {
         if let Some(rest) = v.strip_prefix("meta-llama-") {
@@ -1459,6 +1475,26 @@ fn expand_hf_model_variants(slug: &str) -> Vec<String> {
             }
         } else if v.contains("/qwen2.5-") {
             push(&mut out, v.replacen("/qwen2.5-", "/qwen-2.5-", 1));
+        }
+        if let Some(rest) = v.strip_prefix("qwen-3.") {
+            if !rest.is_empty() {
+                push(&mut out, format!("qwen3.{rest}"));
+            }
+        } else if v.contains("/qwen-3.") {
+            push(&mut out, v.replacen("/qwen-3.", "/qwen3.", 1));
+        }
+        if !v.contains('/') {
+            if let Some((org, model_part)) = v.split_once('_') {
+                if !org.is_empty()
+                    && !model_part.is_empty()
+                    && org
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'-')
+                {
+                    push(&mut out, format!("{org}/{model_part}"));
+                    push(&mut out, model_part.to_owned());
+                }
+            }
         }
     }
 
@@ -1474,7 +1510,9 @@ fn normalize_hf_and_quant_candidates(base_slug: &str) -> Vec<String> {
 
     let (lower, had_repo_prefix) = if let Some(rest) = lower_raw
         .strip_prefix("hf/")
+        .or_else(|| lower_raw.strip_prefix("hf.co/"))
         .or_else(|| lower_raw.strip_prefix("huggingface/"))
+        .or_else(|| lower_raw.strip_prefix("huggingface.co/"))
         .or_else(|| lower_raw.strip_prefix("local/"))
         .or_else(|| lower_raw.strip_prefix("ollama/"))
     {
@@ -1507,15 +1545,32 @@ fn normalize_hf_and_quant_candidates(base_slug: &str) -> Vec<String> {
         }
     }
 
-    // 3. Strip known GGUF/quant packaging orgs (or uploader org when prefixed with `hf/`/`local/`/`ollama/`)
-    //    so Step 3 can resolve `<vendor>/<normalized-model>` (e.g. `qwen/qwen3.5-9b`, `qwen/qwen3-8b`).
+    // 3. Strip known GGUF/quant packaging orgs (or uploader org when prefixed with `hf/`/`local/`/`ollama/`
+    //    or when the repo name itself carries a GGUF suffix) so Step 3 can resolve
+    //    `<vendor>/<normalized-model>` (e.g. `qwen/qwen3.5-9b`, `qwen/qwen3-8b`).
     let bare_source = HF_PACKAGING_ORGS
         .iter()
         .find_map(|org| lower.strip_prefix(org))
-        .or_else(|| had_repo_prefix.then(|| lower.split_once('/').map(|(_, m)| m)).flatten());
+        .or_else(|| had_repo_prefix.then(|| lower.split_once('/').map(|(_, m)| m)).flatten())
+        .or_else(|| {
+            lower.split_once('/').and_then(|(_, m)| {
+                (m.ends_with("-gguf") || m.ends_with(".gguf")).then_some(m)
+            })
+        });
     if let Some(bare) = bare_source {
-        for v in expand_hf_model_variants(bare) {
-            push(v);
+        if let Some((repo_part, file_part)) = bare.split_once('/') {
+            // 3-segment HF path such as `hf/unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf`.
+            for v in expand_hf_model_variants(repo_part) {
+                push(v);
+            }
+            let file_name = file_part.rsplit('/').next().unwrap_or(file_part);
+            for v in expand_hf_model_variants(file_name) {
+                push(v);
+            }
+        } else {
+            for v in expand_hf_model_variants(bare) {
+                push(v);
+            }
         }
     }
 

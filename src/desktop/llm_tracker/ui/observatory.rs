@@ -54,17 +54,15 @@ pub(super) fn show_observatory_tab(
         || (matches!(ctrl.scope, TrackerScope::Global)
             && (r.colab_summary.live_balance_cu.is_some() || ctrl.has_colab_workspace()));
     if !active_alerts.is_empty() || show_openrouter_quota || show_colab_quota {
-        show_quota_strip(
-            ui,
+        let strip_ctx = QuotaStripCtx {
             ctrl,
-            r,
-            &active_alerts,
+            rollup: r,
+            active_alerts: &active_alerts,
             show_openrouter_quota,
             show_colab_quota,
             has_workspace_context,
-            p,
-            actions,
-        );
+        };
+        show_quota_strip(ui, &strip_ctx, p, actions);
         ui.add_space(10.0);
     }
 
@@ -103,18 +101,27 @@ pub(super) fn show_observatory_tab(
     show_billing_mix_compact_card(ui, ctrl, r, p);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_quota_strip(
-    ui: &mut Ui,
-    ctrl: &TrackerController,
-    r: &TrackerRollup,
-    active_alerts: &[&QuotaAlert],
+struct QuotaStripCtx<'a> {
+    ctrl: &'a TrackerController,
+    rollup: &'a TrackerRollup,
+    active_alerts: &'a [&'a QuotaAlert],
     show_openrouter_quota: bool,
     show_colab_quota: bool,
     has_workspace_context: bool,
+}
+
+fn show_quota_strip(
+    ui: &mut Ui,
+    ctx: &QuotaStripCtx<'_>,
     p: theme::Palette,
     actions: &mut Vec<TrackerAction>,
 ) {
+    let ctrl = ctx.ctrl;
+    let r = ctx.rollup;
+    let active_alerts = ctx.active_alerts;
+    let show_openrouter_quota = ctx.show_openrouter_quota;
+    let show_colab_quota = ctx.show_colab_quota;
+    let has_workspace_context = ctx.has_workspace_context;
     let has_active = !active_alerts.is_empty();
     let has_true_quota_alert = active_alerts
         .iter()
@@ -461,9 +468,10 @@ fn show_quota_strip(
                             .map(|ts| format!("\nLast probed: {}", fmt_utc_datetime(ts)))
                             .unwrap_or_default();
                         ui.label(format!(
-                            "Google Colab Compute Units balance: {bal:.2} CU (scale {denom:.0} CU){eta_line}\nScope usage: ~{:.2} CU across {} calls{probed_line}",
+                            "Google Colab Compute Units balance: {bal:.2} CU (scale {denom:.0} CU){eta_line}\nScope usage: ~{:.2} CU across {} {}{probed_line}",
                             colab.estimated_cu_burned,
                             fmt_int(colab.calls),
+                            plural(colab.calls, "call", "calls"),
                         ));
                     });
                 }
@@ -516,10 +524,14 @@ fn paint_token_observatory_instrument(
                     .map(fmt_duration_ms)
                     .unwrap_or_else(|| "—".into());
                 ui.label(
-                    RichText::new(format!("{} calls · avg {lat}", fmt_int(t.calls)))
-                        .monospace()
-                        .size(11.0)
-                        .color(p.muted),
+                    RichText::new(format!(
+                        "{} {} · avg {lat}",
+                        fmt_int(t.calls),
+                        plural(t.calls, "call", "calls")
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(p.muted),
                 );
             });
         });
@@ -622,26 +634,7 @@ fn paint_token_observatory_instrument(
         });
 
         ui.add_space(4.0);
-        let abandoned = r
-            .recent_calls
-            .iter()
-            .filter(|c| c.raw.state == "abandoned_preparation")
-            .count() as u64;
-        let live_in_flight = r
-            .recent_calls
-            .iter()
-            .filter(|c| c.raw.is_in_flight())
-            .count() as u64;
-        let sub_counts = format_call_subcounts(
-            t.calls,
-            t.accepted,
-            t.appraisals,
-            t.rejected,
-            t.provider_failed,
-            abandoned,
-            live_in_flight,
-            false,
-        );
+        let sub_counts = format_call_subcounts(t, false);
         ui.add(
             egui::Label::new(RichText::new(&sub_counts).size(11.0).color(p.muted)).truncate(),
         )
@@ -655,10 +648,8 @@ fn paint_spend_value_bridge_instrument(ui: &mut Ui, r: &TrackerRollup, p: theme:
     let has_deployed_cloud = !cs.instances.is_empty() && cs.total_instance_cost_usd > 0.0;
     let colab = &r.colab_summary;
     let colab_is_free = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
-    let show_colab_est_cu = t.actual_billed_usd <= 1e-9
-        && colab.calls > 0
-        && !colab_is_free
-        && colab.estimated_cu_cost_usd > 0.0001;
+    let colab_zero_api = t.actual_billed_usd <= 1e-9
+        && (colab.calls > 0 || r.by_billing.contains_key(&BillingMode::ColabCompute));
 
     let (pill_text, pill_tone, footer_text, footer_hover) = if let Some(sub) =
         r.subscription_roi.first()
@@ -785,22 +776,38 @@ fn paint_spend_value_bridge_instrument(ui: &mut Ui, r: &TrackerRollup, p: theme:
         )
     };
 
-    let provenance_label = if t.has_measured_spend() || t.has_estimated_spend() {
-        t.billed_provenance_label()
+    let provenance_label: String = if t.has_measured_spend() || t.has_estimated_spend() {
+        t.billed_provenance_label().to_owned()
     } else if r.by_billing.contains_key(&BillingMode::SubscriptionOAuth)
         || !r.subscription_roi.is_empty()
     {
-        "OAuth plan / unreported"
-    } else if show_colab_est_cu {
-        "Est. Colab CU ($0 API)"
-    } else if r.by_billing.contains_key(&BillingMode::ColabCompute) || colab.calls > 0 {
+        "OAuth plan / unreported".to_owned()
+    } else if colab_zero_api {
         if colab_is_free {
-            "Colab Free ($0)"
+            if colab.estimated_cu_burned > 0.005 {
+                format!("$0 API · Colab Free (~{:.2} CU)", colab.estimated_cu_burned)
+            } else {
+                "$0 API · Colab Free".to_owned()
+            }
+        } else if let Some(m) = colab.plan_monthly_usd.filter(|&v| v > 0.0) {
+            format!(
+                "$0 API · ~{:.2} CU ({}/mo plan)",
+                colab.estimated_cu_burned,
+                fmt_usd_short(m),
+            )
+        } else if colab.estimated_cu_cost_usd > 0.0001 {
+            format!(
+                "$0 API · ~{:.2} CU (~{} est.)",
+                colab.estimated_cu_burned,
+                fmt_usd(colab.estimated_cu_cost_usd),
+            )
+        } else if colab.estimated_cu_burned > 0.005 {
+            format!("$0 API · ~{:.2} CU Colab", colab.estimated_cu_burned)
         } else {
-            "Colab Compute Units"
+            "$0 API · Colab Compute Units".to_owned()
         }
     } else {
-        t.billed_provenance_label()
+        t.billed_provenance_label().to_owned()
     };
 
     show_instrument_card(ui, p, Some(pill_tone), |ui| {
@@ -814,12 +821,7 @@ fn paint_spend_value_bridge_instrument(ui: &mut Ui, r: &TrackerRollup, p: theme:
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                let (billed_headline, billed_col) = if show_colab_est_cu {
-                    (
-                        format!("~{}", fmt_usd_short(colab.estimated_cu_cost_usd)),
-                        p.ink_on(p.blue, p.panel),
-                    )
-                } else if t.actual_billed_usd > 0.0 {
+                let (billed_headline, billed_col) = if t.actual_billed_usd > 0.0 {
                     (fmt_usd(t.actual_billed_usd), p.ink_on(p.amber, p.panel))
                 } else {
                     (fmt_usd(t.actual_billed_usd), p.ink_on(p.green, p.panel))
@@ -827,23 +829,37 @@ fn paint_spend_value_bridge_instrument(ui: &mut Ui, r: &TrackerRollup, p: theme:
                 ui.label(design::semibold(billed_headline, 23.0_f32).color(billed_col))
                     .on_hover_ui(|ui| {
                         let mut tip = format!(
-                            "Provider-reported measured API spend: {}\nEstimated pay-per-token API spend: {}",
+                            "Direct API spend: {} (measured {}, est. {})",
+                            fmt_usd(t.actual_billed_usd),
                             fmt_usd(t.measured_billed_usd),
                             fmt_usd(t.estimated_billed_usd),
                         );
-                        if colab.calls > 0 && colab.estimated_cu_burned > 0.005 {
+                        if colab.calls > 0 || colab.estimated_cu_burned > 0.005 {
+                            let cu_cost_note = if colab_is_free {
+                                "$0.00 on Colab Free".to_owned()
+                            } else if let Some(m) = colab.plan_monthly_usd.filter(|&v| v > 0.0) {
+                                format!(
+                                    "covered by {}/mo plan (~{} ref CU value)",
+                                    fmt_usd_short(m),
+                                    fmt_usd(colab.estimated_cu_cost_usd),
+                                )
+                            } else {
+                                format!("~{} est. CU cost", fmt_usd(colab.estimated_cu_cost_usd))
+                            };
                             tip.push_str(&format!(
-                                "\nEstimated Colab Compute Units: ~{:.2} CU (~{})",
+                                "\nGoogle Colab Compute Units: ~{:.2} CU ({cu_cost_note})",
                                 colab.estimated_cu_burned,
-                                fmt_usd(colab.estimated_cu_cost_usd),
                             ));
                         }
                         ui.label(tip);
                     });
                 ui.add(
-                    egui::Label::new(RichText::new(provenance_label).size(11.0).color(p.muted))
-                        .truncate(),
-                );
+                    egui::Label::new(
+                        RichText::new(&provenance_label).size(11.0).color(p.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&provenance_label);
             });
             ui.add_space(10.0);
             let (div_r, _) = ui.allocate_exact_size(vec2(1.0, 38.0), Sense::hover());
@@ -896,31 +912,49 @@ fn show_billing_mix_compact_card(
         }
         for (&mode, bucket) in &r.by_billing {
             let tone = billing_color(mode, p);
+            let ab_note = if bucket.abandoned > 0 {
+                format!(" ({} abandoned)", bucket.abandoned)
+            } else {
+                String::new()
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 badge(ui, mode.short_badge(), tone, p);
                 ui.label(
                     design::semibold(
                         format!(
-                            "{} tok · {} calls",
+                            "{} tok · {} {}{ab_note}",
                             compact_tokens(bucket.total_tokens),
-                            fmt_int(bucket.calls)
+                            fmt_int(bucket.calls),
+                            plural(bucket.calls, "call", "calls"),
                         ),
                         11.5_f32,
                     )
                     .color(p.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let billed_tag = billed_spend_tag(bucket, "Est. API", "Billed");
-                    ui.label(
-                        RichText::new(format!(
+                    let right_text = if mode == BillingMode::ColabCompute
+                        && bucket.actual_billed_usd <= 1e-9
+                        && r.colab_summary.estimated_cu_burned > 0.005
+                    {
+                        format!(
+                            "$0 API · ~{:.2} CU · Market ~{}",
+                            r.colab_summary.estimated_cu_burned,
+                            fmt_usd(bucket.market_equiv_usd)
+                        )
+                    } else {
+                        let billed_tag = billed_spend_tag(bucket, "Est. API", "Billed");
+                        format!(
                             "{billed_tag} {} · Market ~{}",
                             fmt_usd(bucket.actual_billed_usd),
                             fmt_usd(bucket.market_equiv_usd)
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(p.ink_on(tone, p.panel)),
+                        )
+                    };
+                    ui.label(
+                        RichText::new(right_text)
+                            .monospace()
+                            .size(11.0)
+                            .color(p.ink_on(tone, p.panel)),
                     );
                 });
             });
@@ -986,9 +1020,10 @@ fn show_billing_mix_compact_card(
                 .unwrap_or_default();
             ui.label(
                 RichText::new(format!(
-                    "Google Colab CLI: {} tok ({} calls) · ~{:.2} CU{bal_part}",
+                    "Google Colab CLI: {} tok ({} {}) · ~{:.2} CU{bal_part}",
                     compact_tokens(r.colab_summary.total_tokens),
                     fmt_int(r.colab_summary.calls),
+                    plural(r.colab_summary.calls, "call", "calls"),
                     r.colab_summary.estimated_cu_burned,
                 ))
                 .size(11.0)
@@ -998,10 +1033,11 @@ fn show_billing_mix_compact_card(
         if r.local_summary.calls > 0 {
             ui.label(
                 RichText::new(format!(
-                    "Local ({}): {} tok ({} calls) · power {}",
+                    "Local ({}): {} tok ({} {}) · power {}",
                     ctrl.config.local_hosting.hardware_label,
                     compact_tokens(r.local_summary.total_tokens),
                     fmt_int(r.local_summary.calls),
+                    plural(r.local_summary.calls, "call", "calls"),
                     fmt_usd(r.local_summary.actual_power_usd)
                 ))
                 .size(11.0)

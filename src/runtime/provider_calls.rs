@@ -119,6 +119,105 @@ fn spawn_control_probe(
     })
 }
 
+fn is_non_retryable_http_diag(diag: &provider::HttpErrorDiagnostic) -> bool {
+    matches!(
+        diag.error_type,
+        Some(
+            "authentication_error"
+                | "permission_error"
+                | "insufficient_quota"
+                | "billing_error"
+                | "invalid_request_error"
+                | "rate_limit_error"
+                | "not_found_error"
+                | "request_too_large"
+                | "exceed_context_size_error"
+        )
+    ) || matches!(
+        diag.error_code,
+        Some(
+            "insufficient_quota"
+                | "invalid_api_key"
+                | "model_not_found"
+                | "context_length_exceeded"
+                | "exceed_context_size_error"
+                | "rate_limit_exceeded"
+        )
+    )
+}
+
+fn is_transient_colab_transport_failure(error: &provider::ProviderError) -> bool {
+    let provider::ProviderError::Attempt { failure, receipt } = error else {
+        return false;
+    };
+    match failure {
+        provider::Failure::Network | provider::Failure::Timeout => true,
+        provider::Failure::HttpStatus => {
+            let status_transient = matches!(
+                receipt.http_status,
+                Some(408 | 500 | 502 | 503 | 504 | 520..=530)
+            );
+            let diag_ok = receipt
+                .http_diagnostic
+                .as_ref()
+                .is_none_or(|d| !d.body_complete || !is_non_retryable_http_diag(d));
+            status_transient && diag_ok
+        }
+        provider::Failure::Protocol => {
+            receipt.stream_bytes_observed == 0
+                || receipt
+                    .stream_diagnostic
+                    .as_ref()
+                    .is_some_and(|d| d.rule == "eof_unfinished_or_uncompleted")
+        }
+        provider::Failure::RemoteFailure => {
+            receipt.stream_diagnostic.as_ref().is_some_and(|d| {
+                matches!(
+                    d.remote_error_type,
+                    Some("service_unavailable_error" | "server_error" | "overloaded_error")
+                ) && d.remote_error_code != Some("insufficient_quota")
+            })
+        }
+        _ => false,
+    }
+}
+
+async fn probe_and_recover_colab_bridge(cancellation: &provider::Cancellation) {
+    let endpoint_base = tokio::task::spawn_blocking(|| {
+        crate::colab_cli::load_colab_state()
+            .map(|s| s.endpoint_base)
+            .unwrap_or_else(|| {
+                crate::colab_cli::default_endpoint_base(crate::colab_cli::DEFAULT_COLAB_CLI_PORT)
+            })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::colab_cli::default_endpoint_base(crate::colab_cli::DEFAULT_COLAB_CLI_PORT)
+    });
+
+    // Brief backoff before re-probing so a transient kernel slot recycle or
+    // SSH keepalive hiccup can settle without unnecessary teardown.
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+    }
+
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recovery = crate::colab_cli::runtime::recover_colab_bridge_if_degraded(
+        &endpoint_base,
+        cancel_flag.clone(),
+    );
+    tokio::pin!(recovery);
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        _ = tokio::time::timeout(std::time::Duration::from_secs(90), &mut recovery) => {}
+    }
+}
+
 pub(super) fn pending(
     prepared: Prepared,
     audit: provider::RequestAudit,
@@ -234,6 +333,16 @@ pub(super) fn pending(
                     }
                 }
             };
+            if audit.transport_profile == provider::AccessMode::ColabCli.profile()
+                && runtime_control_observation.is_none()
+                && !cancellation.is_cancelled()
+                && outcome
+                    .as_ref()
+                    .err()
+                    .is_some_and(is_transient_colab_transport_failure)
+            {
+                probe_and_recover_colab_bridge(&cancellation).await;
+            }
             guard.disarm();
             Completion {
                 prepared,

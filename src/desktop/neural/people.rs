@@ -3507,8 +3507,10 @@ fn dossier_state_pill(ui: &mut Ui, state_text: &str) {
         || lower == "participating"
     {
         (TEAL, true)
+    } else if lower.contains("paused") {
+        (p.amber, true)
     } else if lower.contains("wait")
-        || lower.contains("paused")
+        || lower.contains("cancel")
         || lower.contains("busy")
         || lower.contains("recovery")
         || lower.contains("scheduling")

@@ -145,15 +145,20 @@ const VOLATILE_TAIL_KEYS: &[&str] = &[
 ];
 
 /// Epoch/session-static top-level snapshot keys (Tier 1).
+/// Workspace/activity-shared static keys come BEFORE persona-specific static
+/// keys (`initial_seed`, `baseline_character`, `identity`) so multi-persona
+/// runs sharing a single local/Colab KV cache reuse the maximum common prefix
+/// across all sibling personas as well as across turns.
 const TIER_1_STATIC: &[&str] = &[
     "host_working_directory",
     "receiving_toolchain",
     "request_origin",
     "work",
     "human_task_roles",
-    "initial_seed",
     "local_llm_api",
     "colab_llm_api",
+    "peers",
+    "initial_seed",
     "baseline_character",
     "identity",
 ];
@@ -163,18 +168,17 @@ const TIER_2_SEMI_STATIC: &[&str] = &[
     "available_tool_names",
     "previously_selected_tools_unavailable",
     "available_tools",
-    "peers",
+    "workspace_installed_tools",
     "control_versions",
     "current_controls",
-    "workspace_installed_tools",
-    "agreements",
 ];
 
 /// Multi-turn / changing top-level snapshot keys (Tier 3, after the stable
-/// prefix split). Volatile state (`context_recovery`, `outcomes`, `deliveries`,
-/// `latest_user_communication`, `reply_targets`) lives here so Tier 1 + Tier 2
-/// stay byte-identical for prompt/KV caching.
+/// prefix split). Volatile state (`agreements`, `context_recovery`, `outcomes`,
+/// `deliveries`, `latest_user_communication`, `reply_targets`) lives here so
+/// Tier 1 + Tier 2 stay byte-identical for prompt/KV caching.
 const TIER_3_MULTI_TURN: &[&str] = &[
+    "agreements",
     "selected_resources",
     "context_recovery",
     "outcomes",
@@ -525,6 +529,7 @@ pub fn workspace_installed_tools(working_dir: &std::path::Path) -> Option<Value>
 /// (epoch-static + semi-static workspace/identity/tools state) 100% byte-identical across
 /// consecutive accepted turns so prompt/KV caches retain it reliably.
 const CHECKPOINT_SPLIT_KEYS: &[&str] = &[
+    "agreements",
     "selected_resources",
     "context_recovery",
     "outcomes",
@@ -1392,11 +1397,20 @@ pub(super) fn read_selection(db: &rusqlite::Connection, actor: &str, selection: 
     read_for(db, Some(actor), selection.reference(), start, end)
 }
 
+const DEFAULT_MAX_UNRANGED_READ_BYTES: usize = 32_768;
+
 pub(super) fn read_for(
     db: &rusqlite::Connection, actor: Option<&str>, reference: &str,
     start: Option<usize>, end: Option<usize>,
 ) -> Result<Value> {
-    let mut result = read_resource(db, actor, reference, start, end)?;
+    read_for_with_cap(db, actor, reference, start, end, DEFAULT_MAX_UNRANGED_READ_BYTES)
+}
+
+fn read_for_with_cap(
+    db: &rusqlite::Connection, actor: Option<&str>, reference: &str,
+    start: Option<usize>, end: Option<usize>, max_unranged_bytes: usize,
+) -> Result<Value> {
+    let mut result = read_resource(db, actor, reference, start, end, max_unranged_bytes)?;
     if reference.starts_with("asset:") {
         if let Some(cue) = super::asset_feedback::cue(db, reference)? {
             result["feedback_now"] = cue;
@@ -1436,7 +1450,7 @@ pub(super) fn byte_resource_for(
 
 fn read_resource(
     db: &rusqlite::Connection, actor: Option<&str>, reference: &str,
-    start: Option<usize>, end: Option<usize>,
+    start: Option<usize>, end: Option<usize>, max_unranged_bytes: usize,
 ) -> Result<Value> {
     if reference.starts_with("experience:") {
         if start.is_some() || end.is_some() { return Err(failure("Experience records are read whole")); }
@@ -1494,7 +1508,7 @@ fn read_resource(
         db.query_row("SELECT media FROM objects WHERE digest=?1", [&blob], |r| {
             r.get(0)
         })?;
-    const MAX_UNRANGED_READ_BYTES: usize = 32_768;
+    let max_unranged_read_bytes = max_unranged_bytes.max(1024);
     let unranged = start.is_none() && end.is_none();
     let start = start.unwrap_or(0);
     let end = end.unwrap_or(bytes.len());
@@ -1511,18 +1525,19 @@ fn read_resource(
             );
         }
     }
-    if unranged && bytes.len() > MAX_UNRANGED_READ_BYTES {
-        let mut cut = MAX_UNRANGED_READ_BYTES;
+    if unranged && bytes.len() > max_unranged_read_bytes {
+        let mut cut = max_unranged_read_bytes;
         let prefix = loop {
             if let Ok(text) = std::str::from_utf8(&bytes[..cut]) {
                 break Some((cut, text));
             }
-            if MAX_UNRANGED_READ_BYTES - cut >= 3 || cut == 0 {
+            if max_unranged_read_bytes - cut >= 3 || cut == 0 {
                 break None;
             }
             cut -= 1;
         };
         if let Some((actual_end, text)) = prefix {
+            let cap_kib = max_unranged_read_bytes / 1024;
             let mut view = json!({
                 "reference": reference,
                 "metadata": body,
@@ -1531,7 +1546,7 @@ fn read_resource(
                 "text": text,
                 "truncated": true,
                 "omitted_bytes": bytes.len() - actual_end,
-                "note": "File exceeds 32 KiB default read cap; pass explicit start and end byte offsets to asset.read or use asset.find to inspect later ranges."
+                "note": format!("File exceeds {cap_kib} KiB default read cap; pass explicit start and end byte offsets to asset.read or use asset.find to inspect later ranges.")
             });
             if let Some(basis) = roster { view["shown_on_work_roster"] = basis; }
             return Ok(view);
@@ -1787,31 +1802,93 @@ pub fn prepare(store: &mut Store, work_id: &str, actor: &str) -> Result<Snapshot
     prepare_when(store, work_id, actor, |_| Ok(true))?.ok_or_else(|| failure("Input preparation was withheld"))
 }
 
+fn live_per_slot_context_tokens(
+    mode: provider::AccessMode,
+    runtime_cfg: Option<&super::runner::Config>,
+) -> Option<u32> {
+    match mode {
+        provider::AccessMode::ColabCli => {
+            let state = crate::colab_cli::runtime::load_live_colab_state()?;
+            if let Some(colab) = runtime_cfg.and_then(|c| c.colab_cli.as_ref()) {
+                let mut norm = colab.clone();
+                norm.normalize();
+                if let Ok(base) =
+                    crate::colab_cli::normalize_colab_endpoint_base(&norm.endpoint_base)
+                {
+                    if !crate::colab_cli::runtime::endpoint_matches_managed(&state, &base) {
+                        return None;
+                    }
+                }
+            }
+            if state.ctx_size == 0 {
+                return None;
+            }
+            if state.engine == crate::colab_cli::ColabServingEngine::LlamaServer {
+                Some((state.ctx_size / state.parallel_slots.max(1)).max(1))
+            } else {
+                Some(state.ctx_size)
+            }
+        }
+        provider::AccessMode::LocalLlm => {
+            let state = crate::local_llm::load_live_server_state()?;
+            if let Some(local) = runtime_cfg.and_then(|c| c.local_llm.as_ref()) {
+                let mut norm = local.clone();
+                norm.normalize();
+                if let Ok(base) =
+                    crate::local_llm::normalize_loopback_endpoint_base(&norm.endpoint_base)
+                {
+                    if !crate::local_llm::endpoint_matches_managed(&state, &base) {
+                        return None;
+                    }
+                }
+            }
+            if state.ctx_size == 0 {
+                return None;
+            }
+            Some((state.ctx_size / state.parallel_slots.max(1)).max(1))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn prepare_when(
     store: &mut Store, work_id: &str, actor: &str,
     admit: impl FnOnce(&rusqlite::Connection) -> Result<bool>,
 ) -> Result<Option<Snapshot>> {
-    // Run the host filesystem toolchain scan BEFORE entering `BEGIN IMMEDIATE`
-    // so directory walks never hold SQLite's exclusive write lock.
-    let pre_scanned_tools: Option<(String, Option<Value>)> = {
+    // Run host filesystem scans (toolchain + live local/Colab state) BEFORE entering
+    // `BEGIN IMMEDIATE` so disk I/O never holds SQLite's exclusive write lock.
+    let (pre_scanned_tools, pre_slot_ctx_tokens): (Option<(String, Option<Value>)>, Option<u32>) = {
         let stopped = store::stopped(&store.db, work_id, actor)
             .ok()
             .flatten()
             .is_some();
-        let is_bootstrap = store::required(&store.db, "persona", actor)
+        let persona_pre = store::required(&store.db, "persona", actor)
             .ok()
-            .is_some_and(|p| p.body["model"].is_null());
-        if stopped || is_bootstrap {
+            .and_then(|p| serde_json::from_value::<Persona>(p.body).ok());
+        let is_bootstrap = persona_pre.as_ref().is_some_and(|p| p.model.is_none());
+        let cfg_rec = store::required(&store.db, "config", "runtime").ok();
+        let runtime_cfg = cfg_rec
+            .as_ref()
+            .and_then(|c| serde_json::from_value::<super::runner::Config>(c.body.clone()).ok());
+        let slot_ctx = if stopped {
             None
         } else {
-            store::required(&store.db, "config", "runtime")
-                .ok()
+            persona_pre
+                .as_ref()
+                .and_then(|p| live_per_slot_context_tokens(p.provider.mode, runtime_cfg.as_ref()))
+        };
+        let tools = if stopped || is_bootstrap {
+            None
+        } else {
+            cfg_rec
+                .as_ref()
                 .and_then(|cfg| cfg.body["working_directory"].as_str().map(str::to_owned))
                 .map(|dir| {
                     let installed = workspace_installed_tools(std::path::Path::new(&dir));
                     (dir, installed)
                 })
-        }
+        };
+        (tools, slot_ctx)
     };
     store.transaction(|db|{
         if !admit(db)? { return Ok(None); }
@@ -2058,6 +2135,16 @@ pub(super) fn prepare_when(
             evaluation["reason"] = json!("Context recovery withheld the observations for your pre-action choice. Use baseline or choose a fresh appraisal.");
         }
         let uses_contextual=evaluation["outputs"].is_object();
+        let is_constrained_backend = matches!(
+            persona.provider.mode,
+            provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+        );
+        let max_unranged_read_bytes = match pre_slot_ctx_tokens {
+            Some(ctx) if ctx <= 16_384 => 8_192,
+            Some(ctx) if ctx <= 32_768 => 16_384,
+            None if is_constrained_backend => 16_384,
+            _ => DEFAULT_MAX_UNRANGED_READ_BYTES,
+        };
         let mut selected=participation.context.iter().map(|selection|{
             let r=selection.reference();
             let (start,end)=selection.range();
@@ -2073,7 +2160,7 @@ pub(super) fn prepare_when(
             else if matches!(selection,ContextResource::Considered { .. }) {read_selection(db,actor,selection)}
             else if start.is_none()&&r==work.reference.handle(){Ok(json!({"reference":r,"supplied_in":"work"}))}
             else if start.is_none()&&uses_contextual&&participation.last_evaluation.as_deref()==Some(r){Ok(json!({"reference":r,"supplied_in":"last_contextual_evaluation"}))}
-            else{read_for(db,Some(actor),r,start,end)}
+            else{read_for_with_cap(db,Some(actor),r,start,end,max_unranged_read_bytes)}
         }).collect::<Result<Vec<_>>>()?;
         let open_files = if !bootstrap && participation.accepted {
             super::workspace::open::supply(db, actor, work_id, recovery.is_some(), &mut selected)?
@@ -2490,7 +2577,12 @@ pub(super) fn prepare_when(
             withdrawn_agreements,
         ) = if !bootstrap {
             const MAX_AGREEMENT_REASON_BYTES: usize = 400;
-            const MAX_INLINE_ACTIVE_AGREEMENTS: usize = 2;
+            let max_inline_active_agreements: usize =
+                if pre_slot_ctx_tokens.is_some_and(|ctx| ctx <= 24_576) {
+                    1
+                } else {
+                    2
+                };
             let mut agreement_order = BTreeMap::<String, i64>::new();
             {
                 let mut q = db.prepare(
@@ -2610,7 +2702,7 @@ pub(super) fn prepare_when(
             let index: Vec<Value> = ranked
                 .into_iter()
                 .map(|(rank, _, _, terms, mut item)| {
-                    if rank == 0 && inline_active_shown < MAX_INLINE_ACTIVE_AGREEMENTS {
+                    if rank == 0 && inline_active_shown < max_inline_active_agreements {
                         inline_active_shown += 1;
                         if recovery.is_none() {
                             if let Some(terms) = terms.as_deref() {
@@ -3060,7 +3152,29 @@ pub(super) fn prepare_when(
         let resource_bytes=data["selected_resources"].as_array().expect("resources is an array").iter().map(|value|Ok(json!({"reference":value["reference"],"range":value["range"],"serialized_bytes":serde_json::to_vec(value)?.len()}))).collect::<Result<Vec<_>>>()?;
         let previous = super::accounting::previous_usage(db, actor)?;
         let image_bytes=snapshot.image_blobs.iter().map(|(blob,mime)|{let bytes:i64=db.query_row("SELECT length(bytes) FROM objects WHERE digest=?1",[blob],|r|r.get(0))?;Ok(json!({"reference":format!("object:{blob}"),"mime":mime,"bytes":bytes}))}).collect::<Result<Vec<_>>>()?;
-        data["context_accounting"]=json!({"meaning":"Observed bytes, not token estimates or limits. Choose the exact context useful for your next decision; complete resources remain retained.","developer_prefix_bytes":prefix.len(),"components_serialized_bytes":component_bytes,"selected_resource_bytes":resource_bytes,"images":image_bytes,"previous_accepted_provider_usage":previous});
+        let components_total_bytes: usize = component_bytes.values().copied().sum();
+        let estimated_prompt_bytes = prefix.len().saturating_add(components_total_bytes);
+        let mut accounting = json!({
+            "meaning":"Observed bytes, not token estimates or limits. Choose the exact context useful for your next decision; complete resources remain retained.",
+            "developer_prefix_bytes":prefix.len(),
+            "estimated_prompt_bytes":estimated_prompt_bytes,
+            "components_serialized_bytes":component_bytes,
+            "selected_resource_bytes":resource_bytes,
+            "images":image_bytes,
+            "previous_accepted_provider_usage":previous
+        });
+        if is_constrained_backend {
+            if let Some(slot_ctx) = pre_slot_ctx_tokens {
+                let recommended_budget = (slot_ctx as usize).saturating_mul(3);
+                accounting["per_slot_context_tokens"] = json!(slot_ctx);
+                accounting["recommended_prompt_bytes_budget"] = json!(recommended_budget);
+                if estimated_prompt_bytes > recommended_budget {
+                    accounting["context_pressure"] = json!("high");
+                    accounting["context_guidance"] = json!("Prompt is approaching this local/Colab slot's context window. Trim unneeded next_context.references or use narrower {start,end} byte ranges to keep KV cache hits high and avoid slow prefills or context overflow.");
+                }
+            }
+        }
+        data["context_accounting"] = accounting;
         let mut refs=BTreeSet::new();collect_references(data,&mut refs,true);
         snapshot.data_order=data_order(data);
         snapshot.supplied_references=refs.into_iter().collect();
