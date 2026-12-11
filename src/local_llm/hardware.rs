@@ -357,6 +357,81 @@ pub fn sample_live_vitals(
     }
 }
 
+/// Generic, architecture-agnostic f16 KV-cache bytes/token fallback when a dynamically
+/// discovered model does not expose `kv_bytes_per_token_f16`.
+///
+/// For Mixture-of-Experts models (`active_params_b < 0.75 * total_params_b`), attention
+/// dimensions scale primarily with active parameters rather than total expert count,
+/// preventing 2–4× KV over-estimation on 30B–671B MoE checkpoints.
+pub(crate) fn estimate_fallback_kv_bytes_per_token_f16(
+    total_params_b: f64,
+    active_params_b: f64,
+) -> f64 {
+    let total = if total_params_b.is_finite() && total_params_b > 0.0 {
+        total_params_b.max(0.5)
+    } else {
+        7.0
+    };
+    let active = if active_params_b.is_finite() && active_params_b > 0.0 {
+        active_params_b.min(total).max(0.3)
+    } else {
+        total
+    };
+    let is_moe = (active / total) < 0.75;
+    let eff_attention_params_b = if is_moe {
+        (active.powf(0.72) * total.powf(0.28)).max(active)
+    } else {
+        total
+    };
+    (16_384.0 + eff_attention_params_b.sqrt() * 38_000.0).clamp(24_576.0, 524_288.0)
+}
+
+fn is_safetensors_serving_quant(quant: &str) -> bool {
+    let q = quant.trim().to_ascii_uppercase().replace('-', "_");
+    matches!(
+        q.as_str(),
+        "FP8" | "AWQ" | "GPTQ" | "NVFP4" | "INT8" | "W8A8" | "W4A16" | "INT4"
+    ) || q.contains("FP8")
+        || q.contains("NVFP4")
+        || q.contains("AWQ")
+        || q.contains("GPTQ")
+        || q.contains("W4A16")
+}
+
+/// Kernel efficiency adjustment `(decode_mult, prefill_mult)` for safetensors quantization
+/// formats that `benchmarks::quant_kernel_factors` leaves at `(1.0, 1.0)`.
+/// Does NOT double-adjust `MXFP4`, `BF16`, `FP16`, `F16`, `F32`, or GGUF quants.
+fn safetensors_quant_kernel_adjust(quant: &str, gpu_offload_pct: u8) -> (f64, f64) {
+    let q = quant.trim().to_ascii_uppercase().replace('-', "_");
+    let (gpu_pair, cpu_pair) = if q.contains("FP8") {
+        ((1.06, 1.22), (0.96, 0.95))
+    } else if q.contains("NVFP4") {
+        ((1.05, 1.16), (0.95, 0.92))
+    } else if q.contains("AWQ") {
+        ((1.02, 1.05), (0.90, 0.88))
+    } else if q.contains("GPTQ") {
+        ((0.98, 1.00), (0.88, 0.85))
+    } else if q.contains("W4A16") || q == "INT4" {
+        ((1.00, 1.02), (0.90, 0.88))
+    } else if q == "INT8" || q == "W8A8" {
+        ((1.05, 1.15), (1.02, 1.04))
+    } else {
+        return (1.0, 1.0);
+    };
+
+    if gpu_offload_pct >= 100 {
+        gpu_pair
+    } else if gpu_offload_pct == 0 {
+        cpu_pair
+    } else {
+        let f = f64::from(gpu_offload_pct) / 100.0;
+        (
+            gpu_pair.0 * f + cpu_pair.0 * (1.0 - f),
+            gpu_pair.1 * f + cpu_pair.1 * (1.0 - f),
+        )
+    }
+}
+
 impl LocalHardwareProfile {
     /// Lock-free check for whether hardware detection has observed an active GPU.
     pub fn try_cached_has_gpu() -> Option<bool> {
@@ -705,22 +780,32 @@ impl LocalHardwareProfile {
         supports_tools: bool,
     ) -> ModelHardwareEstimate {
         const GIB: f64 = 1_073_741_824.0;
-        let file_gb = (size_bytes as f64) / GIB;
-        let active_ratio = if total_params_b > 0.0 {
-            (active_params_b / total_params_b).clamp(0.05, 1.0)
+        let eff_total_params_b = if total_params_b.is_finite() && total_params_b > 0.0 {
+            total_params_b
         } else {
-            1.0
+            7.0
         };
+        let eff_active_params_b = if active_params_b.is_finite() && active_params_b > 0.0 {
+            active_params_b.min(eff_total_params_b)
+        } else {
+            eff_total_params_b
+        };
+        let file_gb = if size_bytes > 0 {
+            (size_bytes as f64) / GIB
+        } else {
+            (eff_total_params_b * 1e9 * super::catalog::bytes_per_param(quant)) / GIB
+        };
+        let active_ratio = (eff_active_params_b / eff_total_params_b).clamp(0.02, 1.0);
         let is_moe = active_ratio < 0.75;
         let active_gb = (file_gb * active_ratio).max(0.35);
 
         // Exact unquantized (f16) KV-cache bytes per token.
-        // Fallback approximates standard GQA architectures when metadata is absent.
+        // Fallback approximates standard GQA architectures (MoE-aware) when metadata is absent.
         let kv_f16_bytes_per_tok: f64 = kv_bytes_per_token_f16
             .filter(|&b| b > 0)
             .map(f64::from)
             .unwrap_or_else(|| {
-                (28_000.0 + total_params_b.max(0.5).sqrt() * 38_000.0).clamp(28_672.0, 360_000.0)
+                estimate_fallback_kv_bytes_per_token_f16(eff_total_params_b, eff_active_params_b)
             });
 
         // Full GPU runs with q8_0 KV cache (34 bytes per 32-element block vs 64 bytes for f16).
@@ -740,7 +825,11 @@ impl LocalHardwareProfile {
         let smallest_ctx = *candidates.last().unwrap_or(&ctx_ceiling);
 
         // Weight footprint plus runtime compute graph & scratch buffers.
-        let weight_overhead_gb = (file_gb * 1.08) + 0.45;
+        let weight_overhead_gb = if is_safetensors_serving_quant(quant) {
+            (file_gb * 1.12) + 0.85
+        } else {
+            (file_gb * 1.08) + 0.45
+        };
         let mem_for = |ctx: u32, kv_bytes_per_tok: f64, slots: u32| -> f64 {
             let kv_gb = (kv_bytes_per_tok * (ctx as f64) * (slots as f64)) / GIB;
             weight_overhead_gb + kv_gb
@@ -801,11 +890,14 @@ impl LocalHardwareProfile {
                     self,
                     profiles,
                     active_gb,
-                    active_params_b,
+                    eff_active_params_b,
                     is_moe,
                     quant,
                     100,
                 );
+                let (q_dec, q_pre) = safetensors_quant_kernel_adjust(quant, 100);
+                let dec = (inf.decode_tok_s * q_dec).clamp(2.0, 600.0);
+                let pre = (inf.prefill_tok_s * q_pre).clamp(40.0, 30_000.0);
                 let slot_note = if gpu_slots > 1 {
                     format!("{}K×{} q8 KV", ctx / 1024, gpu_slots)
                 } else {
@@ -815,8 +907,8 @@ impl LocalHardwareProfile {
                 (
                     ExecutionFit::GpuOptimal,
                     100,
-                    inf.decode_tok_s,
-                    inf.prefill_tok_s,
+                    dec,
+                    pre,
                     req,
                     ctx,
                     format!(
@@ -839,16 +931,19 @@ impl LocalHardwareProfile {
                         self,
                         profiles,
                         active_gb,
-                        active_params_b,
+                        eff_active_params_b,
                         is_moe,
                         quant,
                         offload,
                     );
+                    let (q_dec, q_pre) = safetensors_quant_kernel_adjust(quant, offload);
+                    let dec = (inf.decode_tok_s * q_dec).clamp(0.8, 300.0);
+                    let pre = (inf.prefill_tok_s * q_pre).clamp(5.0, 12_000.0);
                     (
                         ExecutionFit::GpuPartial,
                         offload,
-                        inf.decode_tok_s,
-                        inf.prefill_tok_s,
+                        dec,
+                        pre,
                         req,
                         ctx,
                         format!(
@@ -912,16 +1007,19 @@ impl LocalHardwareProfile {
                     self,
                     profiles,
                     active_gb,
-                    active_params_b,
+                    eff_active_params_b,
                     is_moe,
                     quant,
                     0,
                 );
+                let (q_dec, q_pre) = safetensors_quant_kernel_adjust(quant, 0);
+                let dec = (inf.decode_tok_s * q_dec).clamp(0.5, 150.0);
+                let pre = (inf.prefill_tok_s * q_pre).clamp(2.0, 2_500.0);
                 (
                     ExecutionFit::CpuOptimal,
                     0,
-                    inf.decode_tok_s,
-                    inf.prefill_tok_s,
+                    dec,
+                    pre,
                     req,
                     ctx,
                     format!(
@@ -946,16 +1044,19 @@ impl LocalHardwareProfile {
                     self,
                     profiles,
                     active_gb,
-                    active_params_b,
+                    eff_active_params_b,
                     is_moe,
                     quant,
                     0,
                 );
+                let (q_dec, q_pre) = safetensors_quant_kernel_adjust(quant, 0);
+                let dec = ((inf.decode_tok_s * q_dec).clamp(0.5, 150.0) * 0.95 * 10.0).round() / 10.0;
+                let pre = ((inf.prefill_tok_s * q_pre).clamp(2.0, 2_500.0) * 0.95 * 10.0).round() / 10.0;
                 (
                     ExecutionFit::CpuTight,
                     0,
-                    (inf.decode_tok_s * 0.95 * 10.0).round() / 10.0,
-                    (inf.prefill_tok_s * 0.95 * 10.0).round() / 10.0,
+                    dec,
+                    pre,
                     req,
                     ctx,
                     format!(
@@ -996,8 +1097,8 @@ impl LocalHardwareProfile {
             required_memory_gb,
             recommended_ctx_size,
             file_gb,
-            total_params_b,
-            active_params_b,
+            eff_total_params_b,
+            eff_active_params_b,
             kv_f16_bytes_per_tok,
             quality_tier,
             supports_thinking,
@@ -1031,7 +1132,7 @@ impl LocalHardwareProfile {
         let kv_f16_bytes_per_tok = if spec.kv_bytes_per_token_f16 > 0 {
             f64::from(spec.kv_bytes_per_token_f16)
         } else {
-            (28_000.0 + spec.total_params_b.max(0.5).sqrt() * 38_000.0).clamp(28_672.0, 360_000.0)
+            estimate_fallback_kv_bytes_per_token_f16(spec.total_params_b, spec.active_params_b)
         };
         let score = self.compute_recommendation_score(
             est.fit,
@@ -1134,7 +1235,7 @@ impl LocalHardwareProfile {
         let cpu_kv_efficiency = if !self.has_gpu() {
             const GIB: f64 = 1_073_741_824.0;
             let active_ratio = if total_params_b > 0.0 {
-                (active_params_b / total_params_b).clamp(0.05, 1.0)
+                (active_params_b / total_params_b).clamp(0.02, 1.0)
             } else {
                 1.0
             };
@@ -3615,4 +3716,103 @@ fn sample_macos_cpu_percent(hw: Option<&LocalHardwareProfile>) -> Option<f32> {
         .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1) as f64;
     Some(((sum / logical).clamp(0.0, 100.0)) as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_gpu_hw(vram_gb: f64, name: &str, bw_gb_s: f64) -> LocalHardwareProfile {
+        LocalHardwareProfile {
+            cpu_model: "Intel Xeon".into(),
+            physical_cores: 8,
+            logical_cores: 16,
+            has_avx2: true,
+            has_avx512: true,
+            has_neon: false,
+            ram_total_gb: 64.0,
+            ram_available_gb: 52.0,
+            gpus: vec![DetectedGpu {
+                name: name.into(),
+                vram_gb,
+                tdp_watts: 300.0,
+                unified_memory: false,
+                detection_source: "test".into(),
+            }],
+            unexposed_host_gpus: Vec::new(),
+            gpu_access_hint: None,
+            total_vram_gb: vram_gb,
+            accelerator: AcceleratorKind::Cuda {
+                cuda_version: Some("12.8".into()),
+            },
+            gpu_bandwidth_gb_s: bw_gb_s,
+            cpu_bandwidth_gb_s: 130.0,
+            estimated_load_watts: 300.0,
+            electricity_usd_per_kwh: 0.18,
+            estimated_hourly_power_usd: 0.054,
+            recommended_rig_label: name.into(),
+            runnable_models_note: String::new(),
+            capability_tier: "Test GPU".into(),
+        }
+    }
+
+    #[test]
+    fn fallback_kv_estimator_scales_moe_by_active_attention_backbone() {
+        let dense_30b = estimate_fallback_kv_bytes_per_token_f16(30.5, 30.5);
+        let moe_30b_a3b = estimate_fallback_kv_bytes_per_token_f16(30.5, 3.3);
+        assert!(
+            moe_30b_a3b < dense_30b * 0.60,
+            "MoE KV ({moe_30b_a3b}) should be well below dense 30B KV ({dense_30b})"
+        );
+        assert!(
+            (85_000.0..=140_000.0).contains(&moe_30b_a3b),
+            "30B-A3B fallback KV should be near ~98 KiB/tok, got {moe_30b_a3b}"
+        );
+        let dense_70b = estimate_fallback_kv_bytes_per_token_f16(70.6, 70.6);
+        assert!(
+            (300_000.0..=380_000.0).contains(&dense_70b),
+            "70B dense fallback KV should be near ~328 KiB/tok, got {dense_70b}"
+        );
+    }
+
+    #[test]
+    fn estimate_spec_handles_dynamic_moe_and_safetensors_quants() {
+        let hw = synthetic_gpu_hw(80.0, "NVIDIA H100 80GB", 3350.0);
+        for quant in [
+            "FP8", "AWQ", "GPTQ", "NVFP4", "MXFP4", "INT8", "W4A16", "BF16", "FP16",
+        ] {
+            let spec = LocalModelSpec {
+                model_id: format!("FutureLab/MegaModel-30B-A3B:{quant}"),
+                display_name: format!("MegaModel 30B-A3B ({quant})"),
+                hf_repo: "FutureLab/MegaModel-30B-A3B".into(),
+                hf_file: format!("MegaModel-30B-A3B-{quant}.gguf"),
+                hf_extra_files: Vec::new(),
+                sha256: None,
+                hf_extra_sha256s: Vec::new(),
+                quant: quant.into(),
+                size_bytes: 0, // Exercise size_bytes==0 dynamic fallback too.
+                total_params_b: 30.5,
+                active_params_b: 3.3,
+                context_length: 131_072,
+                kv_bytes_per_token_f16: 0,
+                num_layers: 0,
+                quality_tier: 5,
+                supports_thinking: true,
+                supports_tools: true,
+                notes: "Dynamic test spec".into(),
+            };
+            let est = hw.estimate_spec(&spec);
+            assert_eq!(est.fit, ExecutionFit::GpuOptimal, "quant {quant} should fit H100 80GB");
+            assert!(
+                est.estimated_decode_tok_s > 50.0 && est.estimated_decode_tok_s.is_finite(),
+                "quant {quant} decode tok/s should be realistic, got {}",
+                est.estimated_decode_tok_s
+            );
+            assert!(
+                est.estimated_prefill_tok_s > 500.0 && est.estimated_prefill_tok_s.is_finite(),
+                "quant {quant} prefill tok/s should be realistic, got {}",
+                est.estimated_prefill_tok_s
+            );
+        }
+    }
 }

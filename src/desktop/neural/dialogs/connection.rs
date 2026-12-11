@@ -575,6 +575,7 @@ impl Form {
             hf_file: self.colab.hf_file().map(str::to_owned),
             auto_start,
             auto_stop_on_exit: Some(self.colab.auto_stop_on_exit()),
+            strict_accelerator: self.colab.strict_accelerator(),
         }
     }
 

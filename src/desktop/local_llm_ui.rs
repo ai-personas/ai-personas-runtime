@@ -3,13 +3,13 @@
 //! Studio Hardware Instrument Plate with 2-track VRAM/RAM Readiness Meter,
 //! Hugging Face GGUF gallery with live Hub search, community-benchmark &
 //! locally measured tok/s provenance, inline recommended model highlight,
-//! external loopback server support (Ollama/LM Studio/vLLM), 4-stage live
+//! external loopback server support (Ollama/LM Studio/vLLM/SGLang), 4-stage live
 //! download/startup stepper, and structured error recovery.
 use super::{design, theme};
 use ai_personas::local_llm::{
-    self, AcceleratorKind, ExecutionFit, LocalHardwareProfile, LocalModelSpec, LocalServerStatus,
-    ManagedServerState, PullProgress, RankedLocalModel, WorkspaceLocalLlmConfig,
-    DEFAULT_LOCAL_LLM_PORT,
+    self, runtime::LocalServingEngine, AcceleratorKind, ExecutionFit, LocalHardwareProfile,
+    LocalModelSpec, LocalServerStatus, ManagedServerState, PullProgress, RankedLocalModel,
+    WorkspaceLocalLlmConfig, DEFAULT_LOCAL_LLM_PORT,
 };
 use eframe::egui::{self, Align, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::{
@@ -21,7 +21,7 @@ use std::{
     },
 };
 
-const MAX_EXTRA_MODELS: usize = 32;
+const MAX_EXTRA_MODELS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SortMode {
@@ -36,10 +36,16 @@ enum WorkerMsg {
         seq: u64,
         hw: LocalHardwareProfile,
         status: LocalServerStatus,
+        engine: Option<LocalServingEngine>,
         live_state: Option<ManagedServerState>,
     },
     HardwareRefreshed(LocalHardwareProfile),
-    Probed(u64, LocalServerStatus, Option<ManagedServerState>),
+    Probed(
+        u64,
+        LocalServerStatus,
+        Option<LocalServingEngine>,
+        Option<ManagedServerState>,
+    ),
     SearchFinished(String, Result<Vec<LocalModelSpec>, String>),
     PullUpdate(PullProgress),
     StartFinished(Result<ManagedServerState, String>),
@@ -52,6 +58,7 @@ pub(crate) struct LocalLlmPanel {
     pub ranked: Vec<RankedLocalModel>,
     pub extra_models: Vec<LocalModelSpec>,
     pub server_status: Option<LocalServerStatus>,
+    detected_engine: Option<LocalServingEngine>,
     pub selected_model_id: String,
     pub selected_hf_repo: Option<String>,
     pub selected_hf_file: Option<String>,
@@ -79,6 +86,10 @@ pub(crate) struct LocalLlmPanel {
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
+    trending_rx: Option<mpsc::Receiver<Result<Vec<LocalModelSpec>, String>>>,
+    trending_refreshing: bool,
+    trending_started: bool,
+    trending_status: Option<String>,
 }
 
 impl Drop for LocalLlmPanel {
@@ -122,13 +133,18 @@ impl LocalLlmPanel {
     pub fn new() -> Self {
         let hw = placeholder_hardware_profile();
         let endpoint_base = local_llm::default_endpoint_base(DEFAULT_LOCAL_LLM_PORT);
+        let mut extra_models = local_llm::load_cached_dynamic_gguf();
+        if extra_models.len() > MAX_EXTRA_MODELS {
+            extra_models.truncate(MAX_EXTRA_MODELS);
+        }
         let (tx, rx) = mpsc::channel();
         Self {
             hw,
             hw_ready: false,
             ranked: Vec::new(),
-            extra_models: Vec::new(),
+            extra_models,
             server_status: None,
+            detected_engine: None,
             selected_model_id: String::new(),
             selected_hf_repo: None,
             selected_hf_file: None,
@@ -156,6 +172,10 @@ impl LocalLlmPanel {
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
+            trending_rx: None,
+            trending_refreshing: false,
+            trending_started: false,
+            trending_status: None,
         }
     }
 
@@ -226,6 +246,7 @@ impl LocalLlmPanel {
             }
         }
         self.server_status = None;
+        self.detected_engine = None;
         self.probed_once = false;
         self.probe_seq = self.probe_seq.wrapping_add(1);
     }
@@ -323,6 +344,7 @@ impl LocalLlmPanel {
     fn on_endpoint_edited(&mut self) {
         self.user_edited = true;
         self.server_status = None;
+        self.detected_engine = None;
         self.probe_seq = self.probe_seq.wrapping_add(1);
         if self.is_non_managed_endpoint() {
             let had_hf = self.selected_hf_repo.is_some() || self.selected_hf_file.is_some();
@@ -358,11 +380,13 @@ impl LocalLlmPanel {
                     .unwrap_or(requested_endpoint)
             };
             let status = local_llm::probe_server_blocking(&probe_target);
+            let engine = status.healthy.then(|| status.detected_engine());
             let final_live = status.state.clone().or(live_state);
             let _ = tx.send(WorkerMsg::Hydrated {
                 seq,
                 hw,
                 status,
+                engine,
                 live_state: final_live,
             });
             ctx.request_repaint();
@@ -398,11 +422,36 @@ impl LocalLlmPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let status = local_llm::probe_server_blocking(&endpoint);
+            let engine = status.healthy.then(|| status.detected_engine());
             let live_state = status
                 .state
                 .clone()
                 .or_else(local_llm::load_live_server_state);
-            let _ = tx.send(WorkerMsg::Probed(seq, status, live_state));
+            let _ = tx.send(WorkerMsg::Probed(seq, status, engine, live_state));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_trending_refresh(&mut self, ctx: &egui::Context) {
+        self.trending_started = true;
+        if self.trending_refreshing {
+            return;
+        }
+        self.trending_refreshing = true;
+        let (tx, rx) = mpsc::channel();
+        self.trending_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| {
+                    rt.block_on(async move {
+                        local_llm::discover_trending_huggingface_gguf(14).await
+                    })
+                });
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
@@ -536,6 +585,25 @@ impl LocalLlmPanel {
         }
     }
 
+    fn merge_extra_models(&mut self, items: Vec<LocalModelSpec>) -> usize {
+        let mut added = 0usize;
+        for item in items {
+            let duplicate = self.extra_models.iter().any(|e| {
+                e.model_id.eq_ignore_ascii_case(&item.model_id)
+                    || (!item.hf_repo.trim().is_empty()
+                        && !item.hf_file.trim().is_empty()
+                        && e.hf_repo.eq_ignore_ascii_case(&item.hf_repo)
+                        && e.hf_file.eq_ignore_ascii_case(&item.hf_file))
+            });
+            if !duplicate {
+                self.extra_models.push(item);
+                added += 1;
+            }
+        }
+        self.cap_extra_models();
+        added
+    }
+
     fn cap_extra_models(&mut self) {
         if self.extra_models.len() <= MAX_EXTRA_MODELS {
             return;
@@ -571,6 +639,44 @@ impl LocalLlmPanel {
         } else if !self.probed_once {
             self.trigger_probe(ctx);
         }
+        if self.server_status.is_none() {
+            self.detected_engine = None;
+        }
+        let trending_recv = self.trending_rx.as_ref().map(|rx| rx.try_recv());
+        match trending_recv {
+            Some(Ok(res)) => {
+                self.trending_rx = None;
+                self.trending_refreshing = false;
+                match res {
+                    Ok(found) => {
+                        let total = found.len();
+                        let added = self.merge_extra_models(found);
+                        let (overlay_gguf, _) = local_llm::load_user_overlay_models();
+                        let overlay_added = self.merge_extra_models(overlay_gguf);
+                        self.rebuild_ranked();
+                        let total_added = added + overlay_added;
+                        self.trending_status = Some(if total_added > 0 {
+                            format!("HF Hub synced · {total} trending GGUF (+{total_added} new)")
+                        } else if total > 0 {
+                            format!("HF Hub up to date · {total} trending GGUF")
+                        } else {
+                            "HF Hub synced (curated catalog active)".to_owned()
+                        });
+                    }
+                    Err(err) => {
+                        let (overlay_gguf, _) = local_llm::load_user_overlay_models();
+                        let _ = self.merge_extra_models(overlay_gguf);
+                        self.rebuild_ranked();
+                        self.trending_status = Some(compact_hf_refresh_error(&err));
+                    }
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.trending_rx = None;
+                self.trending_refreshing = false;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+        }
         let mut selection_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -578,6 +684,7 @@ impl LocalLlmPanel {
                     seq,
                     hw,
                     status,
+                    engine,
                     live_state,
                 } => {
                     self.hw = hw;
@@ -588,7 +695,11 @@ impl LocalLlmPanel {
                         }
                         if !live.hf_repo.trim().is_empty()
                             && !live.hf_file.trim().is_empty()
-                            && !self.extra_models.iter().any(|e| e.model_id == live.model_id)
+                            && !self.extra_models.iter().any(|e| {
+                                e.model_id.eq_ignore_ascii_case(&live.model_id)
+                                    || (e.hf_repo.eq_ignore_ascii_case(&live.hf_repo)
+                                        && e.hf_file.eq_ignore_ascii_case(&live.hf_file))
+                            })
                         {
                             self.extra_models.push(LocalModelSpec::custom_hf(
                                 Some(&live.model_id),
@@ -601,6 +712,7 @@ impl LocalLlmPanel {
                     self.cached_live_state = live_state.clone();
                     if seq == self.probe_seq {
                         self.server_status = Some(status.clone());
+                        self.detected_engine = engine;
                     }
                     self.rebuild_ranked();
 
@@ -658,7 +770,7 @@ impl LocalLlmPanel {
                         self.hw.accelerator.short_tag()
                     ));
                 }
-                WorkerMsg::Probed(seq, status, live_state) => {
+                WorkerMsg::Probed(seq, status, engine, live_state) => {
                     self.in_flight_probe = false;
                     if seq != self.probe_seq {
                         continue;
@@ -681,6 +793,7 @@ impl LocalLlmPanel {
                         }
                     }
                     self.server_status = Some(status);
+                    self.detected_engine = engine;
                     self.rebuild_ranked();
                 }
                 WorkerMsg::SearchFinished(searched_query, res) => {
@@ -691,16 +804,7 @@ impl LocalLlmPanel {
                             self.last_search_query = searched_query;
                             self.last_search_ids =
                                 found.iter().map(|s| s.model_id.clone()).collect();
-                            for item in found {
-                                if !self
-                                    .extra_models
-                                    .iter()
-                                    .any(|e| e.model_id == item.model_id)
-                                {
-                                    self.extra_models.push(item);
-                                }
-                            }
-                            self.cap_extra_models();
+                            let _ = self.merge_extra_models(found);
                             self.rebuild_ranked();
                             self.notice = Some(if count == 0 {
                                 "No single-file GGUF models matched that Hugging Face query.".into()
@@ -739,7 +843,7 @@ impl LocalLlmPanel {
                             ));
                             // Optimistic healthy status so `is_selected_running()` is immediately
                             // true on the completion frame before the follow-up probe finishes.
-                            self.server_status = Some(LocalServerStatus {
+                            let optimistic_status = LocalServerStatus {
                                 healthy: true,
                                 managed: true,
                                 endpoint_base: state.endpoint_base.clone(),
@@ -750,7 +854,9 @@ impl LocalLlmPanel {
                                     "Managed llama-server live on :{}",
                                     state.port
                                 ),
-                            });
+                            };
+                            self.detected_engine = Some(optimistic_status.detected_engine());
+                            self.server_status = Some(optimistic_status);
                             self.cached_live_state = Some(state);
                             self.rebuild_ranked();
                             selection_changed = true;
@@ -775,6 +881,7 @@ impl LocalLlmPanel {
                         Ok(true) => {
                             self.cached_live_state = None;
                             self.server_status = None;
+                            self.detected_engine = None;
                             self.notice = Some("Stopped managed local LLM server.".into());
                         }
                         Ok(false) => {
@@ -808,7 +915,21 @@ impl LocalLlmPanel {
         max_list_height: Option<f32>,
         standalone_cta: bool,
     ) -> bool {
+        if !self.trending_started {
+            self.trending_started = true;
+            self.trigger_trending_refresh(ctx);
+        }
         let mut changed = self.poll(ctx);
+        let detected_engine = if let Some(st) = self.server_status.as_ref().filter(|st| st.healthy)
+        {
+            Some(
+                *self
+                    .detected_engine
+                    .get_or_insert_with(|| st.detected_engine()),
+            )
+        } else {
+            None
+        };
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
 
@@ -1034,6 +1155,7 @@ impl LocalLlmPanel {
                 paint_server_lifecycle_strip(
                     ui,
                     self.server_status.as_ref(),
+                    detected_engine,
                     &self.endpoint_base,
                     p,
                     dark,
@@ -1129,7 +1251,7 @@ impl LocalLlmPanel {
             }
         }
 
-        // 1c. Live External Loopback Server Picker (Ollama / LM Studio / vLLM)
+        // 1c. Live External Loopback Server Picker (Ollama / LM Studio / vLLM / SGLang)
         let external_live = self
             .server_status
             .as_ref()
@@ -1139,6 +1261,9 @@ impl LocalLlmPanel {
             ui.add_space(6.0_f32);
             let ext_fill = p.wash(p.teal);
             let teal_ink = p.ink_on(p.teal, ext_fill);
+            let ext_engine_name = detected_engine
+                .unwrap_or_else(|| ext.detected_engine())
+                .display_name();
             let ext_resp = egui::Frame::new()
                 .fill(ext_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
@@ -1153,7 +1278,13 @@ impl LocalLlmPanel {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        ui.label(design::mono_bold("EXTERNAL SERVER", 11.0_f32).color(teal_ink));
+                        ui.label(
+                            design::mono_bold(
+                                format!("Connected · {ext_engine_name}"),
+                                11.0_f32,
+                            )
+                            .color(teal_ink),
+                        );
                         ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
                         ui.label(design::mono_bold(&ext.endpoint_base, 11.5_f32).color(p.text));
                         if !ext.served_models.is_empty() {
@@ -1357,13 +1488,34 @@ impl LocalLlmPanel {
             }
         }
 
-        // 2. Hugging Face Search Row (`design::search_field`) + Segmented Sort Bar
+        // 2. Hugging Face Search Row (`design::search_field`) + Refresh HF + Segmented Sort Bar
         ui.add_space(7.0_f32);
         let mut do_search = false;
+        let mut do_trending_refresh = false;
         let has_query = !self.search_query.trim().is_empty();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let refresh_hf_lbl = if self.trending_refreshing {
+                    "Syncing…"
+                } else {
+                    "Refresh HF"
+                };
+                if ui
+                    .add_enabled_ui(editable && !self.trending_refreshing, |ui| {
+                        theme::ghost_btn(ui, refresh_hf_lbl)
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Fetch latest trending GGUF releases from Hugging Face Hub and reload ~/.config/ai-personas/models.json.",
+                    )
+                    .clicked()
+                {
+                    do_trending_refresh = true;
+                }
+                if self.trending_refreshing {
+                    design::inline_calm_spinner(ui, 12.0_f32, p.teal);
+                }
                 let search_lbl = if self.busy_searching {
                     "Searching…"
                 } else {
@@ -1420,6 +1572,44 @@ impl LocalLlmPanel {
         });
         if do_search {
             self.trigger_hf_search(ctx);
+        }
+        if do_trending_refresh {
+            self.trigger_trending_refresh(ctx);
+        }
+
+        ui.add_space(3.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Tip: paste any Hugging Face owner/repo or URL to inspect live, or add custom models via ~/.config/ai-personas/models.json.",
+                )
+                .size(10.5_f32)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        if self.trending_refreshing {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Syncing trending GGUF releases from Hugging Face Hub…")
+                        .size(10.5_f32)
+                        .color(p.ink(p.teal)),
+                )
+                .truncate(),
+            );
+        } else if let Some(status) = &self.trending_status {
+            let status_color = if status.starts_with("HF Hub synced")
+                || status.starts_with("HF Hub up to date")
+            {
+                p.ink(p.teal)
+            } else {
+                p.muted
+            };
+            ui.add(
+                egui::Label::new(RichText::new(status).size(10.5_f32).color(status_color))
+                    .truncate(),
+            )
+            .on_hover_text(status);
         }
 
         ui.add_space(5.0_f32);
@@ -1792,10 +1982,10 @@ impl LocalLlmPanel {
             }
         }
 
-        // 6. Advanced Local Endpoint Override (custom port / Ollama / LM Studio / vLLM)
+        // 6. Advanced Local Endpoint Override (custom port / Ollama / LM Studio / vLLM / SGLang)
         ui.add_space(7.0_f32);
         ui.collapsing(
-            "Advanced local endpoint (custom port / Ollama / LM Studio / vLLM)",
+            "Advanced local endpoint (custom port / Ollama / LM Studio / vLLM / SGLang)",
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
@@ -1805,6 +1995,7 @@ impl LocalLlmPanel {
                         ("Ollama (:11434)", "http://127.0.0.1:11434/v1"),
                         ("LM Studio (:1234)", "http://127.0.0.1:1234/v1"),
                         ("vLLM (:8000)", "http://127.0.0.1:8000/v1"),
+                        ("SGLang (:30000)", "http://127.0.0.1:30000/v1"),
                     ] {
                         let active = self.endpoint_base.trim().eq_ignore_ascii_case(url);
                         if toggle_chip(
@@ -1919,7 +2110,7 @@ impl LocalLlmPanel {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Must remain on loopback (127.0.0.1 or localhost). Existing llama-server, Ollama, LM Studio, or vLLM endpoints on localhost also work here.",
+                            "Must remain on loopback (127.0.0.1 or localhost). Existing llama-server, Ollama, LM Studio, vLLM, or SGLang endpoints on localhost also work here.",
                         )
                         .size(11.0_f32)
                         .color(p.muted),
@@ -2336,11 +2527,12 @@ fn paint_memory_readiness_meter(
 fn paint_server_lifecycle_strip(
     ui: &mut Ui,
     status: Option<&LocalServerStatus>,
+    detected_engine: Option<LocalServingEngine>,
     endpoint_base: &str,
     p: theme::Palette,
     _dark: bool,
 ) {
-    let (dot_tone, label, detail_items): (Color32, &str, Vec<String>) = match status {
+    let (dot_tone, label, detail_items): (Color32, String, Vec<String>) = match status {
         Some(st) if st.healthy => {
             let mut items = Vec::new();
             if let Some(model) = st.active_model.as_deref().filter(|s| !s.is_empty()) {
@@ -2359,7 +2551,14 @@ fn paint_server_lifecycle_strip(
                     items.push(format!(":{port}"));
                 }
             }
-            let lbl = if st.managed { "LIVE" } else { "EXTERNAL LIVE" };
+            let engine_name = detected_engine
+                .unwrap_or_else(|| st.detected_engine())
+                .display_name();
+            let lbl = if st.managed {
+                format!("LIVE · {engine_name}")
+            } else {
+                format!("Connected · {engine_name}")
+            };
             (p.green, lbl, items)
         }
         Some(st) => {
@@ -2367,9 +2566,17 @@ fn paint_server_lifecycle_strip(
                 .ok()
                 .and_then(|u| u.port_or_known_default())
                 .unwrap_or(DEFAULT_LOCAL_LLM_PORT);
-            (p.amber, "STOPPED", vec![format!(":{port}"), st.detail.clone()])
+            (
+                p.amber,
+                "STOPPED".to_owned(),
+                vec![format!(":{port}"), st.detail.clone()],
+            )
         }
-        None => (p.teal, "PROBING", vec!["Checking loopback endpoint…".to_owned()]),
+        None => (
+            p.teal,
+            "PROBING".to_owned(),
+            vec!["Checking loopback endpoint…".to_owned()],
+        ),
     };
 
     ui.horizontal_wrapped(|ui| {
@@ -2831,6 +3038,33 @@ fn fmt_eta(secs: u64) -> String {
         format!("{}m {:02}s", secs / 60, secs % 60)
     } else {
         format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn compact_hf_refresh_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("rate limit") {
+        "HF refresh rate-limited (using cached & curated catalog)".to_owned()
+    } else if lower.contains("401") || lower.contains("403") {
+        "HF refresh auth error (using cached & curated catalog)".to_owned()
+    } else if lower.contains("timeout")
+        || lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("error sending request")
+    {
+        "HF Hub offline (using cached & curated catalog)".to_owned()
+    } else {
+        let first_line = err.lines().next().unwrap_or(err).trim();
+        if first_line.is_empty() {
+            "HF refresh unavailable (using cached & curated catalog)".to_owned()
+        } else {
+            let short: String = first_line.chars().take(72).collect();
+            if first_line.chars().count() > 72 {
+                format!("HF refresh unavailable: {short}…")
+            } else {
+                format!("HF refresh unavailable: {short}")
+            }
+        }
     }
 }
 

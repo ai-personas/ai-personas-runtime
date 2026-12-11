@@ -12,17 +12,19 @@ use std::path::PathBuf;
 
 pub use accelerators::{
     curated_tpu_vllm_models, default_preset_for_accelerator, looks_like_gguf_selector,
-    looks_like_ollama_tag, model_looks_fp8, model_looks_likely_gated,
-    preset_compatible_with_accelerator, rank_models_for_colab, rank_models_for_colab_with_running,
-    ColabAccelerator, ColabAuthMode, ColabBridgeKind, ColabPresetModel, ColabServingEngine,
+    looks_like_ollama_tag, merge_colab_presets, model_looks_fp8, model_looks_likely_gated,
+    preset_compatible_with_accelerator, preset_from_hf_safetensors, rank_models_for_colab,
+    rank_models_for_colab_with_running, ColabAccelerator, ColabAuthMode, ColabBridgeKind,
+    ColabPresetModel, ColabServingEngine,
 };
 pub use cli_bridge::{
-    adopt_orphan_session, create_session, create_session_cancellable, ensure_ssh_key, exec_python,
-    exec_python_cancellable, find_colab_binary, find_colab_python, has_openssh_client,
-    install_colab_cli_via_uv, list_sessions, login_interactive, login_interactive_to_stderr,
-    logout, probe_auth, probe_cli_version, probe_usage, restart_kernel, stop_session,
-    validate_session_name, ColabAuthStatus, ColabLoginPrompt, ColabLoginSession, ColabSessionEntry,
-    ColabUsageInfo,
+    adopt_orphan_session, configure_public_api_quota_project, create_session,
+    create_session_cancellable, ensure_ssh_key, exec_python, exec_python_cancellable,
+    find_colab_binary, find_colab_python, has_openssh_client, install_colab_cli_via_uv,
+    list_sessions, login_interactive, login_interactive_to_stderr, logout, probe_auth,
+    probe_cli_version, probe_public_api_status, probe_usage, restart_kernel, stop_session,
+    validate_session_name, ColabAuthStatus, ColabLoginPrompt, ColabLoginSession,
+    ColabPublicApiStatus, ColabSessionEntry, ColabUsageInfo,
 };
 pub use remote_server::{
     build_bootstrap_python_script, build_remote_stop_script, build_remote_vitals_script,
@@ -51,6 +53,10 @@ fn default_auto_stop_on_exit() -> bool {
     true
 }
 
+fn default_allow_low_tier_fallback() -> bool {
+    true
+}
+
 /// Workspace-level Google Colab CLI configuration stored in `config:runtime`.
 /// Contains NO secrets — only loopback endpoint, Colab runtime preferences,
 /// session name, and optional Hugging Face model provenance.
@@ -75,6 +81,8 @@ pub struct WorkspaceColabConfig {
     pub hf_file: Option<String>,
     #[serde(default = "default_auto_stop_on_exit")]
     pub auto_stop_on_exit: bool,
+    #[serde(default = "default_allow_low_tier_fallback")]
+    pub allow_low_tier_fallback: bool,
 }
 
 impl Default for WorkspaceColabConfig {
@@ -90,6 +98,7 @@ impl Default for WorkspaceColabConfig {
             hf_repo: None,
             hf_file: None,
             auto_stop_on_exit: default_auto_stop_on_exit(),
+            allow_low_tier_fallback: true,
         }
     }
 }

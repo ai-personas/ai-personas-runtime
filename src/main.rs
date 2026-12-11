@@ -54,6 +54,9 @@ enum LocalLlmCommand {
         /// Optional specific Hugging Face repo to inspect (e.g. "unsloth/Qwen3-4B-Instruct-2507-GGUF").
         #[arg(long, conflicts_with = "search")]
         repo: Option<String>,
+        /// Refresh trending GGUF models live from Hugging Face Hub.
+        #[arg(long, conflicts_with_all = ["search", "repo"])]
+        trending: bool,
         /// Port to check for currently running local LLM server.
         #[arg(
             long,
@@ -145,7 +148,7 @@ enum ColabCommand {
         #[arg(long)]
         high_mem: bool,
     },
-    /// List and rank Hugging Face GGUF and curated TPU/vLLM models for a Google Colab accelerator.
+    /// List and rank Hugging Face GGUF and vLLM/SGLang/TPU safetensors models for a Google Colab accelerator.
     Models {
         /// Target Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
         #[arg(long)]
@@ -156,9 +159,18 @@ enum ColabCommand {
         /// Select high-memory VM variant where supported (cpu, t4, a100).
         #[arg(long)]
         high_mem: bool,
-        /// Optional live Hugging Face search query (e.g. "qwen3", "llama").
+        /// Optional serving engine filter: auto (default), llama_server, vllm, sglang, vllm_tpu, sglang_jax, or ollama.
         #[arg(long)]
+        engine: Option<String>,
+        /// Optional live Hugging Face search query (e.g. "qwen3", "llama", or "owner/repo").
+        #[arg(long, conflicts_with = "repo")]
         search: Option<String>,
+        /// Optional specific Hugging Face repo to inspect (GGUF or safetensors, e.g. "Qwen/Qwen3-14B-FP8").
+        #[arg(long, conflicts_with = "search")]
+        repo: Option<String>,
+        /// Refresh trending GGUF and safetensors models live from Hugging Face Hub.
+        #[arg(long, conflicts_with_all = ["search", "repo"])]
+        trending: bool,
         /// Show only models that fit in the selected accelerator's memory envelope.
         #[arg(long)]
         runnable_only: bool,
@@ -186,7 +198,7 @@ enum ColabCommand {
         /// Request high-memory VM variant where supported (cpu, t4, a100).
         #[arg(long)]
         high_mem: bool,
-        /// Remote serving engine: auto (default), llama_server, vllm, vllm_tpu, or ollama.
+        /// Remote serving engine: auto (default), llama_server, vllm, sglang, vllm_tpu, sglang_jax, or ollama.
         #[arg(long)]
         engine: Option<String>,
         /// Authentication mode: oauth2 (default) or adc.
@@ -211,6 +223,9 @@ enum ColabCommand {
             value_parser = clap::value_parser!(u16).range(1..=65535)
         )]
         port: u16,
+        /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable.
+        #[arg(long)]
+        strict_accelerator: bool,
     },
     /// Check Google Colab bridge health, active model, accelerator, and auth status.
     Status {
@@ -1602,7 +1617,7 @@ fn parse_colab_engine(
         None => Ok(ColabServingEngine::Auto),
         Some(v) => ColabServingEngine::parse(v).ok_or_else(|| {
             runtime::RuntimeError::Invalid(format!(
-                "Unknown Colab serving engine '{v}'. Supported engines: auto, llama_server, vllm, vllm_tpu, ollama."
+                "Unknown Colab serving engine '{v}'. Supported engines: auto, llama_server, vllm, sglang, vllm_tpu, sglang_jax, ollama."
             ))
         }),
     }
@@ -1946,6 +1961,7 @@ fn format_colab_hardware_human(
 fn format_colab_models_human(
     accel: ai_personas::colab_cli::accelerators::ColabAccelerator,
     high_mem: bool,
+    engine: ai_personas::colab_cli::accelerators::ColabServingEngine,
     live: Option<&ai_personas::colab_cli::runtime::ManagedColabState>,
     suggested: Option<&ai_personas::local_llm::RankedLocalModel>,
     fastest: Option<&ai_personas::local_llm::RankedLocalModel>,
@@ -1953,6 +1969,7 @@ fn format_colab_models_human(
     models: &[ai_personas::local_llm::RankedLocalModel],
     presets: &[ai_personas::colab_cli::accelerators::ColabPresetModel],
 ) -> String {
+    use ai_personas::colab_cli::accelerators::ColabServingEngine;
     let mem_str = if accel.is_tpu() {
         format!("{:.2} GB HBM", accel.accelerator_memory_gb(high_mem))
     } else if accel.is_gpu() {
@@ -1962,11 +1979,12 @@ fn format_colab_models_human(
     };
     let mut lines = vec![
         format!(
-            "Colab Target: {} ({} · {:.0} GB RAM · {:.2} CU/hr)",
+            "Colab Target: {} ({} · {:.0} GB RAM · {:.2} CU/hr · Engine: {})",
             accel.display_label(high_mem),
             mem_str,
             accel.system_ram_gb(high_mem),
             accel.ref_cu_per_hour(high_mem),
+            engine.label(),
         ),
     ];
     if let Some(st) = live {
@@ -1985,7 +2003,7 @@ fn format_colab_models_human(
         out.push(String::new());
         out.push(title.to_owned());
         if items.is_empty() {
-            out.push("  No matching TPU/vLLM preset models.".into());
+            out.push("  No matching vLLM/SGLang/TPU safetensors models.".into());
             return;
         }
         let rows: Vec<[String; 6]> = items
@@ -2028,10 +2046,15 @@ fn format_colab_models_human(
                 } else {
                     fit_str.to_owned()
                 };
+                let display_engine = if engine.is_vllm_or_sglang() {
+                    engine
+                } else {
+                    p.recommended_engine
+                };
                 [
                     p.model_id.clone(),
                     p.hf_repo.clone(),
-                    p.recommended_engine
+                    display_engine
                         .resolve(accel, p.hf_file.is_some(), &p.model_id)
                         .label()
                         .to_owned(),
@@ -2208,13 +2231,35 @@ fn format_colab_models_human(
         }
     };
 
-    if accel.is_tpu() {
-        push_presets(&mut lines, "Curated TPU / vLLM Models (Recommended for TPU HBM):", presets);
-        push_gguf(&mut lines, "Ranked Hugging Face GGUF Models (Host CPU Fallback on TPU VMs):");
+    if engine.is_vllm_or_sglang() {
+        let heading = match engine {
+            ColabServingEngine::Sglang => "SGLang Safetensors Models (GPU VRAM):",
+            ColabServingEngine::SglangJax => "SGLang-JAX Safetensors Models (TPU HBM):",
+            ColabServingEngine::VllmTpu => "vLLM-TPU Safetensors Models (TPU HBM):",
+            ColabServingEngine::Vllm => "vLLM Safetensors Models (GPU VRAM):",
+            ColabServingEngine::Auto
+            | ColabServingEngine::LlamaServer
+            | ColabServingEngine::Ollama => "vLLM / SGLang Safetensors Models:",
+        };
+        push_presets(&mut lines, heading, presets);
+    } else if accel.is_tpu() {
+        push_presets(
+            &mut lines,
+            "vLLM-TPU / SGLang-JAX Safetensors Models (Recommended for TPU HBM):",
+            presets,
+        );
+        push_gguf(
+            &mut lines,
+            "Ranked Hugging Face GGUF Models (Host CPU Fallback on TPU VMs):",
+        );
     } else {
         push_gguf(&mut lines, "Ranked Hugging Face GGUF Models (llama-server):");
         if !presets.is_empty() {
-            push_presets(&mut lines, "Curated vLLM / TPU Preset Models:", presets);
+            push_presets(
+                &mut lines,
+                "vLLM / SGLang / TPU Safetensors Models:",
+                presets,
+            );
         }
     }
     lines.join("\n")
@@ -2383,6 +2428,9 @@ fn format_colab_start_ready_human(
             }
         ),
     ];
+    if let Some(note) = state.fallback_note.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("  Fallback:    {note}"));
+    }
     if let Some(email) = state.account_email.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("  Account:     {email}"));
     }
@@ -2539,7 +2587,10 @@ async fn resolve_colab_start_model(
     use ai_personas::{
         colab_cli::{
             self,
-            accelerators::{curated_tpu_vllm_models, rank_models_for_colab, ColabServingEngine},
+            accelerators::{
+                merge_colab_presets, preset_from_hf_safetensors, rank_models_for_colab,
+                ColabServingEngine,
+            },
         },
         local_llm,
     };
@@ -2578,7 +2629,7 @@ async fn resolve_colab_start_model(
         }
         local_llm::validate_hf_repo(repo).map_err(runtime::RuntimeError::Invalid)?;
         if engine != ColabServingEngine::LlamaServer && !accel.is_cpu() {
-            if let Some(preset) = curated_tpu_vllm_models()
+            if let Some(preset) = merge_colab_presets(&[])
                 .into_iter()
                 .find(|p| p.hf_repo.eq_ignore_ascii_case(repo))
             {
@@ -2588,12 +2639,10 @@ async fn resolve_colab_start_model(
                 return Ok((id, Some(preset.hf_repo), preset.hf_file));
             }
         }
-        if !matches!(
-            engine,
-            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
-        ) {
-            let requested_quant =
-                explicit_model.and_then(|m| local_llm::catalog::parse_hf_selector_quant(m).1);
+        let requested_quant =
+            explicit_model.and_then(|m| local_llm::catalog::parse_hf_selector_quant(m).1);
+        let mut gguf_checked = false;
+        if !engine.is_vllm_or_sglang() {
             if let Some(curated) = local_llm::curated_catalog().into_iter().find(|m| {
                 m.hf_repo.eq_ignore_ascii_case(repo)
                     && requested_quant.is_none_or(|q| local_llm_quant_matches(&m.quant, q))
@@ -2610,6 +2659,7 @@ async fn resolve_colab_start_model(
                 || requested_quant.is_some()
                 || lower_repo.contains("gguf");
             if wants_gguf {
+                gguf_checked = true;
                 let found = race_with_signal(
                     local_llm::inspect_huggingface_repo(repo),
                     "inspecting Hugging Face repository",
@@ -2642,6 +2692,54 @@ async fn resolve_colab_start_model(
                 }
             }
         }
+        if !accel.is_cpu() && (engine.is_vllm_or_sglang() || engine == ColabServingEngine::Auto) {
+            match race_with_signal(
+                local_llm::inspect_huggingface_safetensors_repo(repo),
+                "inspecting Hugging Face safetensors repository",
+            )
+            .await?
+            {
+                Ok(spec) => {
+                    let preset = preset_from_hf_safetensors(&spec);
+                    let id = explicit_model
+                        .map(ToOwned::to_owned)
+                        .unwrap_or(preset.model_id);
+                    return Ok((id, Some(preset.hf_repo), preset.hf_file));
+                }
+                Err(st_err) => {
+                    if engine == ColabServingEngine::Auto && !gguf_checked {
+                        if let Ok(found) = race_with_signal(
+                            local_llm::inspect_huggingface_repo(repo),
+                            "inspecting Hugging Face repository",
+                        )
+                        .await?
+                        {
+                            if !found.is_empty() {
+                                let spec =
+                                    local_llm::catalog::select_repo_quant(&found, requested_quant)
+                                        .ok_or_else(|| {
+                                            let available = found
+                                                .iter()
+                                                .map(|s| s.quant.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            runtime::RuntimeError::Invalid(format!(
+                                                "Quantization '{}' not found in Hugging Face repo '{repo}'. Available quants: {available}.",
+                                                requested_quant.unwrap_or("GGUF")
+                                            ))
+                                        })?;
+                                let id = explicit_model
+                                    .filter(|m| !m.eq_ignore_ascii_case(repo))
+                                    .map(ToOwned::to_owned)
+                                    .unwrap_or(spec.model_id);
+                                return Ok((id, Some(spec.hf_repo), Some(spec.hf_file)));
+                            }
+                        }
+                    }
+                    return Err(runtime::RuntimeError::Invalid(st_err));
+                }
+            }
+        }
         let id = explicit_model.unwrap_or(repo).to_owned();
         return Ok((id, Some(repo.to_owned()), None));
     }
@@ -2656,22 +2754,26 @@ async fn resolve_colab_start_model(
             return Ok((sel.to_owned(), None, None));
         }
         let prefer_preset = (accel.is_tpu() && engine == ColabServingEngine::Auto)
-            || matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::VllmTpu);
-        let mut preset_match = curated_tpu_vllm_models().into_iter().find(|p| {
-            p.model_id.eq_ignore_ascii_case(sel) || p.hf_repo.eq_ignore_ascii_case(sel)
+            || engine.is_vllm_or_sglang();
+        let (repo_part, requested_quant) = local_llm::catalog::parse_hf_selector_quant(sel);
+        let mut preset_match = merge_colab_presets(&[]).into_iter().find(|p| {
+            p.model_id.eq_ignore_ascii_case(sel)
+                || p.hf_repo.eq_ignore_ascii_case(sel)
+                || (requested_quant.is_none() && p.hf_repo.eq_ignore_ascii_case(repo_part))
         });
         if prefer_preset {
             if let Some(preset) = preset_match.take() {
                 return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
             }
         }
-        let (repo_part, requested_quant) = local_llm::catalog::parse_hf_selector_quant(sel);
-        let curated_match = local_llm::find_curated_model(sel).filter(|c| {
-            !(requested_quant.is_some_and(|req| !local_llm_quant_matches(&c.quant, req))
-                && repo_part.contains('/'))
-        });
-        if let Some(curated) = curated_match {
-            return Ok((curated.model_id, Some(curated.hf_repo), Some(curated.hf_file)));
+        if !engine.is_vllm_or_sglang() {
+            let curated_match = local_llm::find_curated_model(sel).filter(|c| {
+                !(requested_quant.is_some_and(|req| !local_llm_quant_matches(&c.quant, req))
+                    && repo_part.contains('/'))
+            });
+            if let Some(curated) = curated_match {
+                return Ok((curated.model_id, Some(curated.hf_repo), Some(curated.hf_file)));
+            }
         }
         if engine != ColabServingEngine::LlamaServer && !accel.is_cpu() {
             if let Some(preset) = preset_match {
@@ -2679,9 +2781,33 @@ async fn resolve_colab_start_model(
             }
         }
         if repo_part.contains('/') {
+            let mut safetensors_err: Option<String> = None;
             if prefer_preset && requested_quant.is_none() {
                 local_llm::validate_hf_repo(repo_part).map_err(runtime::RuntimeError::Invalid)?;
-                return Ok((repo_part.to_owned(), Some(repo_part.to_owned()), None));
+                match race_with_signal(
+                    local_llm::inspect_huggingface_safetensors_repo(repo_part),
+                    "inspecting Hugging Face safetensors repository",
+                )
+                .await?
+                {
+                    Ok(spec) => {
+                        let preset = preset_from_hf_safetensors(&spec);
+                        return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
+                    }
+                    Err(err) => {
+                        if accel.is_tpu() && engine == ColabServingEngine::Auto {
+                            safetensors_err = Some(err);
+                        } else {
+                            return Err(runtime::RuntimeError::Invalid(err));
+                        }
+                    }
+                }
+            }
+            if engine.is_vllm_or_sglang() {
+                return Err(runtime::RuntimeError::Invalid(format!(
+                    "Engine '{}' requires a Hugging Face safetensors repo without a GGUF ':QUANT' suffix (got '{sel}').",
+                    engine.label()
+                )));
             }
             let found = race_with_signal(
                 local_llm::inspect_huggingface_repo(sel),
@@ -2706,10 +2832,22 @@ async fn resolve_colab_start_model(
             }
             if requested_quant.is_none()
                 && ((engine == ColabServingEngine::Auto && !accel.is_cpu())
-                    || matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::VllmTpu))
+                    || engine.is_vllm_or_sglang())
             {
+                if let Some(err) = safetensors_err {
+                    return Err(runtime::RuntimeError::Invalid(format!(
+                        "No single-file GGUF or safetensors weights found in Hugging Face repo '{repo_part}': {err}"
+                    )));
+                }
                 local_llm::validate_hf_repo(repo_part).map_err(runtime::RuntimeError::Invalid)?;
-                return Ok((repo_part.to_owned(), Some(repo_part.to_owned()), None));
+                let spec = race_with_signal(
+                    local_llm::inspect_huggingface_safetensors_repo(repo_part),
+                    "inspecting Hugging Face safetensors repository",
+                )
+                .await?
+                .map_err(runtime::RuntimeError::Invalid)?;
+                let preset = preset_from_hf_safetensors(&spec);
+                return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
             }
             return Err(runtime::RuntimeError::Invalid(format!(
                 "No single-file GGUF found in Hugging Face repo '{repo_part}'."
@@ -2722,13 +2860,11 @@ async fn resolve_colab_start_model(
     if engine == ColabServingEngine::Ollama {
         return Ok(("qwen2.5:7b".to_owned(), None, None));
     }
-    if (accel.is_tpu() && engine == ColabServingEngine::Auto)
-        || matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::VllmTpu)
-    {
+    if (accel.is_tpu() && engine == ColabServingEngine::Auto) || engine.is_vllm_or_sglang() {
         let chosen = colab_cli::default_preset_for_accelerator(accel, high_mem, engine)
             .ok_or_else(|| {
                 runtime::RuntimeError::Invalid(format!(
-                    "No curated TPU/vLLM preset model is available for Google Colab {}.",
+                    "No curated vLLM/SGLang/TPU preset model is available for Google Colab {}.",
                     accel.display_label(high_mem)
                 ))
             })?;
@@ -2840,6 +2976,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
             LocalLlmCommand::Models {
                 search,
                 repo,
+                trending,
                 port,
                 runnable_only,
             } => {
@@ -2851,6 +2988,10 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                         .map_err(runtime::RuntimeError::Invalid)?
                 } else if let Some(q) = search {
                     local_llm::search_huggingface_gguf(&q, 8)
+                        .await
+                        .map_err(runtime::RuntimeError::Invalid)?
+                } else if trending {
+                    local_llm::discover_trending_huggingface_gguf(12)
                         .await
                         .map_err(runtime::RuntimeError::Invalid)?
                 } else {
@@ -3082,7 +3223,8 @@ async fn run(cli: Cli) -> runtime::Result<()> {
             colab_cli::{
                 self,
                 accelerators::{
-                    curated_tpu_vllm_models, rank_models_for_colab, ColabAccelerator,
+                    merge_colab_presets, preset_from_hf_safetensors, rank_models_for_colab,
+                    ColabAccelerator, ColabServingEngine,
                 },
                 cli_bridge,
                 runtime::{
@@ -3353,57 +3495,215 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 gpu,
                 tpu,
                 high_mem,
+                engine,
                 search,
+                repo,
+                trending,
                 runnable_only,
             } => {
                 let accel = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
                 let effective_high_mem = high_mem && accel.supports_high_mem();
+                let engine = parse_colab_engine(engine.as_deref())?;
+                if !engine.supports_accelerator(accel) {
+                    return Err(runtime::RuntimeError::Invalid(format!(
+                        "Serving engine '{}' does not support Google Colab {}.",
+                        engine.label(),
+                        accel.display_label(effective_high_mem)
+                    )));
+                }
                 let search_trimmed = search
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let extra = if let Some(q) = search_trimmed {
-                    local_llm::search_huggingface_gguf(q, 8)
-                        .await
-                        .map_err(runtime::RuntimeError::Invalid)?
+                let repo_trimmed = repo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let want_gguf =
+                    !engine.is_vllm_or_sglang() && engine != ColabServingEngine::Ollama;
+                let want_safetensors_catalog =
+                    engine == ColabServingEngine::Auto || engine.is_vllm_or_sglang();
+                let want_safetensors_live = !accel.is_cpu() && want_safetensors_catalog;
+
+                let (extra_gguf, extra_presets) = if let Some(r) = repo_trimmed {
+                    let (gguf_res, st_res) = tokio::join!(
+                        async {
+                            if want_gguf {
+                                Some(local_llm::inspect_huggingface_repo(r).await)
+                            } else {
+                                None
+                            }
+                        },
+                        async {
+                            if want_safetensors_live {
+                                Some(local_llm::inspect_huggingface_safetensors_repo(r).await)
+                            } else {
+                                None
+                            }
+                        },
+                    );
+                    let gguf_vec = match &gguf_res {
+                        Some(Ok(v)) => v.clone(),
+                        _ => Vec::new(),
+                    };
+                    let st_vec = match &st_res {
+                        Some(Ok(spec)) => vec![preset_from_hf_safetensors(spec)],
+                        _ => Vec::new(),
+                    };
+                    if gguf_vec.is_empty() && st_vec.is_empty() {
+                        let err_msg = if engine.is_vllm_or_sglang() || accel.is_tpu() {
+                            match (st_res, gguf_res) {
+                                (Some(Err(e)), _) => e,
+                                (_, Some(Err(e))) => e,
+                                _ => format!(
+                                    "No GGUF or safetensors models found in Hugging Face repo '{r}'."
+                                ),
+                            }
+                        } else {
+                            match (gguf_res, st_res) {
+                                (Some(Err(e)), _) => e,
+                                (_, Some(Err(e))) => e,
+                                _ => format!(
+                                    "No GGUF or safetensors models found in Hugging Face repo '{r}'."
+                                ),
+                            }
+                        };
+                        return Err(runtime::RuntimeError::Invalid(err_msg));
+                    }
+                    (gguf_vec, st_vec)
+                } else if let Some(q) = search_trimmed {
+                    let (gguf_res, st_res) = tokio::join!(
+                        async {
+                            if want_gguf {
+                                Some(local_llm::search_huggingface_gguf(q, 8).await)
+                            } else {
+                                None
+                            }
+                        },
+                        async {
+                            if want_safetensors_live {
+                                Some(local_llm::search_huggingface_safetensors(q, 12).await)
+                            } else {
+                                None
+                            }
+                        },
+                    );
+                    match (gguf_res, st_res) {
+                        (Some(Ok(g)), Some(Ok(s))) => {
+                            (g, s.iter().map(preset_from_hf_safetensors).collect())
+                        }
+                        (Some(Ok(g)), _) => (g, Vec::new()),
+                        (_, Some(Ok(s))) => {
+                            (Vec::new(), s.iter().map(preset_from_hf_safetensors).collect())
+                        }
+                        (Some(Err(e)), _) | (_, Some(Err(e))) => {
+                            return Err(runtime::RuntimeError::Invalid(e));
+                        }
+                        (None, None) => (Vec::new(), Vec::new()),
+                    }
+                } else if trending {
+                    let (gguf_res, st_res) = tokio::join!(
+                        async {
+                            if want_gguf {
+                                Some(local_llm::discover_trending_huggingface_gguf(12).await)
+                            } else {
+                                None
+                            }
+                        },
+                        async {
+                            if want_safetensors_live {
+                                Some(
+                                    local_llm::discover_trending_huggingface_safetensors(18).await,
+                                )
+                            } else {
+                                None
+                            }
+                        },
+                    );
+                    match (gguf_res, st_res) {
+                        (Some(Ok(g)), Some(Ok(s))) => {
+                            (g, s.iter().map(preset_from_hf_safetensors).collect())
+                        }
+                        (Some(Ok(g)), _) => (g, Vec::new()),
+                        (_, Some(Ok(s))) => {
+                            (Vec::new(), s.iter().map(preset_from_hf_safetensors).collect())
+                        }
+                        (Some(Err(e)), _) | (_, Some(Err(e))) => {
+                            return Err(runtime::RuntimeError::Invalid(e));
+                        }
+                        (None, None) => (Vec::new(), Vec::new()),
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+                let live = load_live_colab_state();
+                let mut ranked = if want_gguf {
+                    let mut list = rank_models_for_colab(accel, effective_high_mem, &extra_gguf);
+                    if let Some(r) = repo_trimmed {
+                        let (repo_part, _) = local_llm::catalog::parse_hf_selector_quant(r);
+                        list.retain(|m| m.spec.hf_repo.eq_ignore_ascii_case(repo_part));
+                    }
+                    if let Some(st) = live
+                        .as_ref()
+                        .filter(|st| st.accelerator == accel && st.high_mem == effective_high_mem)
+                    {
+                        for m in &mut list {
+                            if m.spec.model_id.eq_ignore_ascii_case(&st.model_id) {
+                                m.running = true;
+                            }
+                        }
+                    }
+                    list
                 } else {
                     Vec::new()
                 };
-                let live = load_live_colab_state();
-                let mut ranked = rank_models_for_colab(accel, effective_high_mem, &extra);
-                if let Some(st) = live
-                    .as_ref()
-                    .filter(|st| st.accelerator == accel && st.high_mem == effective_high_mem)
-                {
-                    for m in &mut ranked {
-                        if m.spec.model_id.eq_ignore_ascii_case(&st.model_id) {
-                            m.running = true;
-                        }
-                    }
-                }
                 let (suggested, fastest, highest_quality) = local_llm_pick_callouts(&ranked);
                 if runnable_only {
                     ranked.retain(|m| m.estimate.fit.runnable());
                 }
-                let mut presets = curated_tpu_vllm_models();
-                if let Some(q) = search_trimmed {
-                    let q_lower = q.to_ascii_lowercase();
-                    presets.retain(|p| {
-                        p.model_id.to_ascii_lowercase().contains(&q_lower)
-                            || p.display_name.to_ascii_lowercase().contains(&q_lower)
-                            || p.hf_repo.to_ascii_lowercase().contains(&q_lower)
-                            || p.notes.to_ascii_lowercase().contains(&q_lower)
-                    });
-                }
-                if runnable_only {
-                    presets.retain(|p| colab_preset_fits(p, accel, effective_high_mem));
-                }
+                let presets = if want_safetensors_catalog {
+                    let discovered_repos: std::collections::BTreeSet<String> = extra_presets
+                        .iter()
+                        .map(|p| p.hf_repo.to_ascii_lowercase())
+                        .collect();
+                    let mut list = merge_colab_presets(&extra_presets);
+                    if let Some(r) = repo_trimmed {
+                        let (repo_part, _) = local_llm::catalog::parse_hf_selector_quant(r);
+                        list.retain(|p| {
+                            p.hf_repo.eq_ignore_ascii_case(repo_part)
+                                || p.model_id.eq_ignore_ascii_case(repo_part)
+                        });
+                    } else if let Some(q) = search_trimmed {
+                        let q_tokens: Vec<String> = q
+                            .split_whitespace()
+                            .map(str::to_ascii_lowercase)
+                            .collect();
+                        list.retain(|p| {
+                            discovered_repos.contains(&p.hf_repo.to_ascii_lowercase()) || {
+                                let hay = format!(
+                                    "{} {} {} {} {}",
+                                    p.model_id, p.display_name, p.hf_repo, p.quant, p.notes
+                                )
+                                .to_ascii_lowercase();
+                                q_tokens.iter().all(|tok| hay.contains(tok))
+                            }
+                        });
+                    }
+                    if runnable_only {
+                        list.retain(|p| colab_preset_fits(p, accel, effective_high_mem));
+                    }
+                    list
+                } else {
+                    Vec::new()
+                };
                 if json {
                     return emit(&serde_json::json!({
                         "accelerator": accel,
                         "colab_name": accel.colab_name(),
                         "variant": accel.variant_str(),
                         "high_mem": effective_high_mem,
+                        "engine": engine,
                         "display_label": accel.display_label(effective_high_mem),
                         "accelerator_memory_gb": accel.accelerator_memory_gb(effective_high_mem),
                         "system_ram_gb": accel.system_ram_gb(effective_high_mem),
@@ -3422,6 +3722,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     format_colab_models_human(
                         accel,
                         effective_high_mem,
+                        engine,
                         live.as_ref(),
                         suggested.as_ref(),
                         fastest.as_ref(),
@@ -3480,6 +3781,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 hf_repo,
                 hf_file,
                 port,
+                strict_accelerator,
             } => {
                 let accel = parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?;
                 let effective_high_mem = high_mem && accel.supports_high_mem();
@@ -3538,6 +3840,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                     colab_binary,
                     port,
                     auto_stop_on_exit: false,
+                    allow_low_tier_fallback: !strict_accelerator,
                 };
                 let (cancel, cancel_guard) = LocalLlmSignalCancelGuard::spawn();
                 let state = ensure_colab_running(

@@ -13,8 +13,12 @@ pub use benchmarks::{
     load_community_benchmarks, BenchmarkAnchor, CommunityTpsInference, HardwareBenchmarkProfile,
 };
 pub use catalog::{
-    curated_catalog, find_curated_model, inspect_huggingface_repo, rank_models_for_hardware,
-    search_huggingface_gguf, validate_hf_repo, BenchmarkStore, LocalModelSpec, RankedLocalModel,
+    curated_catalog, discover_trending_huggingface_gguf,
+    discover_trending_huggingface_safetensors, find_curated_model, inspect_huggingface_repo,
+    inspect_huggingface_safetensors_repo, load_cached_dynamic_gguf,
+    load_cached_dynamic_safetensors, load_user_overlay_models, rank_models_for_hardware,
+    search_huggingface_gguf, search_huggingface_safetensors, validate_hf_repo, BenchmarkStore,
+    HfSafetensorsSpec, LocalModelSpec, RankedLocalModel,
 };
 pub use hardware::{
     sample_live_vitals, spawn_background_detect, try_cached_has_gpu, AcceleratorKind, DetectedGpu,

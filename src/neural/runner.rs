@@ -540,20 +540,28 @@ static LOCAL_LLM_DISPATCH_GATE: std::sync::OnceLock<LocalLlmDispatchGate> =
 
 fn local_llm_is_constrained_gpu() -> bool {
     let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
+    if let Some(state) = crate::local_llm::load_live_server_state() {
+        if state.parallel_slots <= 1 {
+            return true;
+        }
+        return !(hw.has_gpu() && hw.total_vram_gb > CONSTRAINED_GPU_VRAM_GB);
+    }
     !hw.has_gpu() || hw.total_vram_gb <= CONSTRAINED_GPU_VRAM_GB
 }
 
 fn desired_local_llm_permits() -> usize {
     if let Some(slots) = crate::local_llm::load_live_server_state().map(|s| s.parallel_slots) {
         if slots >= 1 {
-            return (slots as usize).clamp(1, 8);
+            return (slots as usize).clamp(1, 16);
         }
     }
     let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
-    if hw.has_gpu() && hw.total_vram_gb >= 40.0 {
-        6
+    if hw.has_gpu() && hw.total_vram_gb >= 48.0 {
+        8
     } else if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
         4
+    } else if hw.has_gpu() && hw.total_vram_gb >= 15.0 {
+        2
     } else {
         1
     }
@@ -573,7 +581,7 @@ impl LocalLlmDispatchGate {
     }
 
     fn sync_permits(&self, desired: usize) {
-        let desired = desired.clamp(1, 8);
+        let desired = desired.clamp(1, 16);
         let mut current = self
             .configured_permits
             .lock()
@@ -907,22 +915,49 @@ fn colab_is_constrained_gpu(colab: Option<&crate::colab_cli::WorkspaceColabConfi
                 })
         });
         if matches_endpoint {
-            if state.accelerator.is_cpu()
-                || state.engine == crate::colab_cli::ColabServingEngine::VllmTpu
-            {
+            if state.accelerator.is_cpu() || state.parallel_slots <= 1 {
                 return true;
             }
             return state.accelerator.accelerator_memory_gb(state.high_mem)
-                <= CONSTRAINED_GPU_VRAM_GB;
+                <= CONSTRAINED_GPU_VRAM_GB
+                && state.engine == crate::colab_cli::ColabServingEngine::LlamaServer;
         }
     }
     if let Some(cfg) = colab {
-        if cfg.accelerator.is_cpu() || cfg.accelerator.is_tpu() {
+        if cfg.accelerator.is_cpu() {
             return true;
+        }
+        if cfg.engine.is_vllm_or_sglang() {
+            return false;
         }
         return cfg.accelerator.accelerator_memory_gb(cfg.high_mem) <= CONSTRAINED_GPU_VRAM_GB;
     }
     true
+}
+
+fn default_colab_accelerator_permits(
+    accelerator: crate::colab_cli::ColabAccelerator,
+    high_mem: bool,
+) -> usize {
+    match accelerator {
+        crate::colab_cli::ColabAccelerator::TpuV6e1 => 4,
+        crate::colab_cli::ColabAccelerator::TpuV5e1 => 2,
+        accel if accel.is_gpu() => {
+            let vram_gb = accel.accelerator_memory_gb(high_mem);
+            if vram_gb >= 64.0 {
+                12
+            } else if vram_gb >= 36.0 {
+                8
+            } else if vram_gb >= 20.0 {
+                6
+            } else if vram_gb >= 16.0 {
+                2
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
 }
 
 fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConfig>) -> usize {
@@ -938,44 +973,13 @@ fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConf
         });
         if matches_endpoint {
             if state.parallel_slots >= 1 {
-                return (state.parallel_slots as usize).clamp(1, 8);
+                return (state.parallel_slots as usize).clamp(1, 16);
             }
-            if state.engine == crate::colab_cli::ColabServingEngine::VllmTpu
-                || state.accelerator.is_tpu()
-            {
-                return 1;
-            }
-            if state.accelerator.is_gpu() {
-                let vram_gb = state.accelerator.accelerator_memory_gb(state.high_mem);
-                if vram_gb >= 40.0 {
-                    return 6;
-                }
-                if vram_gb >= 20.0 {
-                    return 4;
-                }
-                if vram_gb >= 16.0 {
-                    return 2;
-                }
-            }
-            return 1;
+            return default_colab_accelerator_permits(state.accelerator, state.high_mem);
         }
     }
     if let Some(cfg) = colab {
-        if cfg.accelerator.is_tpu() {
-            return 1;
-        }
-        if cfg.accelerator.is_gpu() {
-            let vram_gb = cfg.accelerator.accelerator_memory_gb(cfg.high_mem);
-            if vram_gb >= 40.0 {
-                return 6;
-            }
-            if vram_gb >= 20.0 {
-                return 4;
-            }
-            if vram_gb >= 16.0 {
-                return 2;
-            }
-        }
+        return default_colab_accelerator_permits(cfg.accelerator, cfg.high_mem);
     }
     1
 }
@@ -994,7 +998,7 @@ impl ColabCliDispatchGate {
     }
 
     fn sync_permits(&self, desired: usize) {
-        let desired = desired.clamp(1, 8);
+        let desired = desired.clamp(1, 16);
         let mut current = self
             .configured_permits
             .lock()
@@ -1045,6 +1049,7 @@ fn build_colab_start_request(
             .map(ToOwned::to_owned),
         port,
         auto_stop_on_exit: colab_norm.auto_stop_on_exit,
+        allow_low_tier_fallback: colab_norm.allow_low_tier_fallback,
     }
 }
 
@@ -1120,20 +1125,28 @@ fn colab_state_satisfies_request(
     req: &crate::colab_cli::runtime::ColabStartRequest,
     endpoint_base: &str,
 ) -> bool {
+    if !req.allow_low_tier_fallback
+        && req.accelerator.is_high_end()
+        && !state.accelerator.is_high_end()
+    {
+        return false;
+    }
     if crate::colab_cli::managed_state_matches_request(state, req) {
         return true;
     }
-    // Accept a healthy GPU fallback runtime (e.g. T4/L4/A100 after TPU v6e-1 assign timeout)
-    // on the same session, port, auth mode, and model so sibling personas never tear down a
-    // working fallback runtime to re-attempt a failing TPU allocation.
-    let accepted_fallback = colab_fallback_matches(state, req, endpoint_base)
-        || (req.accelerator.is_tpu() && state.accelerator.is_gpu());
+    // Only accept a fallback runtime when this session explicitly recorded that
+    // fallback for the exact requested accelerator/model/session/endpoint (never
+    // let a pre-existing running GPU falsely satisfy an explicit TPU request;
+    // strict accelerator policy also rejects low-tier T4/CPU fallbacks above).
+    let accepted_fallback = colab_fallback_matches(state, req, endpoint_base);
     if accepted_fallback {
         let mut fallback_req = req.clone();
         fallback_req.accelerator = state.accelerator;
         fallback_req.high_mem = state.high_mem;
         if req.engine == crate::colab_cli::ColabServingEngine::Auto
-            || req.engine == crate::colab_cli::ColabServingEngine::VllmTpu
+            || req.engine.is_tpu_native()
+            || (req.engine.is_vllm_or_sglang()
+                && !req.engine.supports_accelerator(state.accelerator))
         {
             fallback_req.engine = state.engine;
         }
@@ -1213,6 +1226,7 @@ struct ColabSetupFailureRecord {
     endpoint_base: String,
     session_name: String,
     accelerator: crate::colab_cli::ColabAccelerator,
+    allow_low_tier_fallback: bool,
     model_id: String,
     raw_error: String,
 }
@@ -1262,6 +1276,7 @@ fn active_colab_setup_failure(
         if record.endpoint_base != endpoint_base
             || record.session_name != req.session_name
             || record.accelerator != req.accelerator
+            || record.allow_low_tier_fallback != req.allow_low_tier_fallback
             || record.model_id != req.model_id
         {
             // Configuration changed (e.g. switched accelerator from TPU v6e-1 to T4/L4/A100
@@ -1310,6 +1325,7 @@ fn record_colab_setup_failure(
         endpoint_base: endpoint_base.to_owned(),
         session_name: req.session_name.clone(),
         accelerator: req.accelerator,
+        allow_low_tier_fallback: req.allow_low_tier_fallback,
         model_id: req.model_id.clone(),
         raw_error: raw_error.to_owned(),
     });
@@ -2106,7 +2122,7 @@ pub fn connect(
             Arc::new(provider::ColabCliCredentialSource::new(
                 endpoint_base.as_str(),
             )),
-            Arc::new(provider::ReqwestTransport::new()?),
+            provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?);
     }
@@ -2127,7 +2143,7 @@ pub fn connect(
         return Ok(provider::DirectProvider::new(
             settings,
             Arc::new(provider::LocalLlmCredentialSource::new(&endpoint_base)),
-            Arc::new(provider::ReqwestTransport::new()?),
+            provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?);
     }
@@ -2146,7 +2162,7 @@ pub fn connect(
                 path.clone(),
                 provider::AccessMode::OpenRouterApiKey,
             )),
-            Arc::new(provider::ReqwestTransport::new()?),
+            provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?);
     }
@@ -2165,7 +2181,7 @@ pub fn connect(
                 path.clone(),
                 provider::AccessMode::PlatformApiKey,
             )),
-            Arc::new(provider::ReqwestTransport::new()?),
+            provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?);
     }
@@ -2195,7 +2211,7 @@ pub fn connect(
         Ok(provider::DirectProvider::new(
             settings,
             Arc::new(source),
-            Arc::new(provider::ReqwestTransport::new()?),
+            provider::ReqwestTransport::shared()?,
             Arc::new(provider::SystemClock),
         )?)
     } else {

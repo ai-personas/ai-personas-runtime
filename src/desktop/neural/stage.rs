@@ -3758,7 +3758,9 @@ fn build_colab_live_tooltip(
         ai_personas::colab_cli::ColabServingEngine::Auto => "Auto",
         ai_personas::colab_cli::ColabServingEngine::LlamaServer => "llama-server",
         ai_personas::colab_cli::ColabServingEngine::Vllm => "vLLM",
+        ai_personas::colab_cli::ColabServingEngine::Sglang => "SGLang",
         ai_personas::colab_cli::ColabServingEngine::VllmTpu => "vLLM-TPU",
+        ai_personas::colab_cli::ColabServingEngine::SglangJax => "SGLang-JAX",
         ai_personas::colab_cli::ColabServingEngine::Ollama => "Ollama",
     };
     let mut serving_parts = vec![engine_label.to_owned()];

@@ -684,7 +684,7 @@ def _build_remote_forwarder_code(
 
     return (
         "def _ap_proxy_forward():\n"
-        "    import base64, http.client, json, os, sys, threading\n"
+        "    import base64, http.client, json, os, socket, sys, threading\n"
         f"    req = json.loads(base64.b64decode({payload_b64!r}).decode('utf-8'))\n"
         "    hdrs = {}\n"
         "    for k, v in req.get('headers') or []:\n"
@@ -709,13 +709,68 @@ def _build_remote_forwarder_code(
         "    body = base64.b64decode(req['body_b64']) if req.get('body_b64') else b''\n"
         "    if body and 'Content-Length' not in hdrs and 'content-length' not in hdrs:\n"
         "        hdrs['Content-Length'] = str(len(body))\n"
-        "    conn = http.client.HTTPConnection('127.0.0.1', int(req['port']), timeout=max(5, int(req.get('timeout') or 10)))\n"
+        "    port = int(req['port'])\n"
+        "    req_timeout = max(5, int(req.get('timeout') or 10))\n"
+        "    conns = globals().setdefault('_AP_PROXY_CONNS', {})\n"
+        "    conn = conns.pop(port, None)\n"
+        "    if conn is not None and getattr(conn, 'sock', None) is None:\n"
+        "        try:\n"
+        "            conn.close()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        conn = None\n"
+        "    reused_conn = conn is not None\n"
+        "    if conn is None:\n"
+        "        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=req_timeout)\n"
+        "    else:\n"
+        "        conn.timeout = req_timeout\n"
+        "        try:\n"
+        "            conn.sock.settimeout(req_timeout)\n"
+        "        except Exception:\n"
+        "            try:\n"
+        "                conn.close()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=req_timeout)\n"
+        "            reused_conn = False\n"
         "    meta_sent = False\n"
         "    stream_ok = False\n"
+        "    keep_conn = False\n"
+        "    _reconnect_errs = (\n"
+        "        http.client.RemoteDisconnected,\n"
+        "        http.client.BadStatusLine,\n"
+        "        http.client.CannotSendRequest,\n"
+        "        http.client.ResponseNotReady,\n"
+        "        BrokenPipeError,\n"
+        "        ConnectionResetError,\n"
+        "        ConnectionAbortedError,\n"
+        "        EOFError,\n"
+        "    )\n"
         f"{hb_setup}"
         "    try:\n"
-        "        conn.request(req['method'], req['path'], body=body if body else None, headers=hdrs)\n"
-        "        resp = conn.getresponse()\n"
+        "        resp = None\n"
+        "        for _attempt in range(2):\n"
+        "            try:\n"
+        "                if getattr(conn, 'sock', None) is None:\n"
+        "                    conn.connect()\n"
+        "                if getattr(conn, 'sock', None) is not None:\n"
+        "                    try:\n"
+        "                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)\n"
+        "                    except OSError:\n"
+        "                        pass\n"
+        "                conn.request(req['method'], req['path'], body=body if body else None, headers=hdrs)\n"
+        "                resp = conn.getresponse()\n"
+        "                break\n"
+        "            except _reconnect_errs:\n"
+        "                try:\n"
+        "                    conn.close()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "                if reused_conn and _attempt == 0:\n"
+        "                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=req_timeout)\n"
+        "                    reused_conn = False\n"
+        "                    continue\n"
+        "                raise\n"
         "        ctype = resp.getheader('Content-Type') or ''\n"
         "        meta = {\n"
         "            'status': int(resp.status),\n"
@@ -725,14 +780,21 @@ def _build_remote_forwarder_code(
         "        }\n"
         f"        _emit('\\n' + {META_PREFIX!r} + json.dumps(meta, separators=(',', ':')) + '\\n')\n"
         "        meta_sent = True\n"
-        "        if req['method'].upper() != 'HEAD' and resp.status not in (204, 304):\n"
+        "        has_body = req['method'].upper() != 'HEAD' and resp.status not in (204, 304)\n"
+        "        if has_body:\n"
         "            read_fn = getattr(resp, 'read1', resp.read)\n"
         "            while True:\n"
-        "                chunk = read_fn(8192)\n"
+        "                chunk = read_fn(16384)\n"
         "                if not chunk:\n"
         "                    break\n"
         f"                _emit({CHUNK_PREFIX!r} + base64.b64encode(chunk).decode('ascii') + '\\n')\n"
+        "        if not resp.isclosed():\n"
+        "            _tail = resp.read()\n"
+        "            if _tail and has_body:\n"
+        f"                _emit({CHUNK_PREFIX!r} + base64.b64encode(_tail).decode('ascii') + '\\n')\n"
         "        stream_ok = True\n"
+        "        if not resp.will_close and resp.isclosed():\n"
+        "            keep_conn = True\n"
         "    except Exception as exc:\n"
         "        if not meta_sent:\n"
         "            err_body = json.dumps({'error': {'message': f'Remote inference server unreachable: {exc}', 'type': 'proxy_error'}}).encode('utf-8')\n"
@@ -748,10 +810,19 @@ def _build_remote_forwarder_code(
         f"            _emit('\\n' + {ERR_PREFIX!r} + json.dumps({{'error': str(exc)}}, separators=(',', ':')) + '\\n')\n"
         "    finally:\n"
         f"{hb_teardown}"
-        "        try:\n"
-        "            conn.close()\n"
-        "        except Exception:\n"
-        "            pass\n"
+        "        if keep_conn and stream_ok:\n"
+        "            old_conn = conns.get(port)\n"
+        "            if old_conn is not None and old_conn is not conn:\n"
+        "                try:\n"
+        "                    old_conn.close()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            conns[port] = conn\n"
+        "        else:\n"
+        "            try:\n"
+        "                conn.close()\n"
+        "            except Exception:\n"
+        "                pass\n"
         "        if stream_ok:\n"
         f"            _emit('\\n' + {END_MARKER!r} + '\\n')\n"
         "try:\n"
@@ -1017,7 +1088,7 @@ class _ColabKernelPool:
         self.session_name = session_name
         self.config_path = config_path
         self.auth_mode = auth_mode
-        self.max_kernels = max(1, min(int(max_kernels), 6))
+        self.max_kernels = max(1, min(int(max_kernels), 12))
         self.idle_timeout = _sanitize_idle_timeout(idle_timeout)
         self.colab_bin = self._resolve_colab_bin(colab_bin)
         self.fresh_kernel = bool(fresh_kernel)
@@ -2291,11 +2362,16 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
 
 class _ProxyRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     timeout = REQUEST_READ_TIMEOUT_SECS
     server: _ProxyHTTPServer  # type: ignore[assignment]
 
     def setup(self) -> None:
         self.timeout = min(REQUEST_READ_TIMEOUT_SECS, self.server.pool.idle_timeout)
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:

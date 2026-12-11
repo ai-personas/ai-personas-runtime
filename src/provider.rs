@@ -1725,6 +1725,7 @@ impl ReqwestTransport {
             .retry(reqwest::retry::never())
             .http1_only()
             .pool_max_idle_per_host(0)
+            .tcp_nodelay(true)
             .connection_verbose(false)
             .connect_timeout(std::time::Duration::from_secs(30))
             .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
@@ -1740,7 +1741,9 @@ impl ReqwestTransport {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .http1_only()
-            .pool_max_idle_per_host(0)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Some(std::time::Duration::from_secs(60)))
+            .tcp_nodelay(true)
             .connection_verbose(false)
             .connect_timeout(std::time::Duration::from_secs(15))
             .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
@@ -2090,19 +2093,52 @@ fn derive_prompt_cache_key(
     Some(format!("ai-personas-v1-{}", &hex_digest[..32]))
 }
 
-fn is_llama_cpp_endpoint(endpoint_url: Option<&str>) -> bool {
-    let Some(base) = endpoint_url else {
-        return true;
-    };
-    if let Some(state) = crate::local_llm::load_live_server_state() {
-        if crate::local_llm::endpoint_matches_managed(&state, base) {
-            return true;
-        }
+const MAX_ISOLATED_APPRAISAL_SLOT_ID: i32 = 15;
+
+fn colab_target_endpoint(endpoint_url: Option<&str>) -> String {
+    endpoint_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            crate::colab_cli::default_endpoint_base(crate::colab_cli::DEFAULT_COLAB_CLI_PORT)
+        })
+}
+
+fn local_target_endpoint(endpoint_url: Option<&str>) -> Option<String> {
+    match endpoint_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => crate::local_llm::normalize_loopback_endpoint_base(raw).ok(),
+        None => Some(crate::local_llm::default_endpoint_base(
+            crate::local_llm::DEFAULT_LOCAL_LLM_PORT,
+        )),
     }
-    url::Url::parse(base)
-        .ok()
-        .and_then(|u| u.port())
-        .is_some_and(|port| port == crate::local_llm::DEFAULT_LOCAL_LLM_PORT)
+}
+
+fn live_llama_parallel_slots(mode: AccessMode, endpoint_url: Option<&str>) -> Option<u32> {
+    match mode {
+        AccessMode::LocalLlm => {
+            let state = crate::local_llm::load_live_server_state()?;
+            let target = local_target_endpoint(endpoint_url)?;
+            crate::local_llm::endpoint_matches_managed(&state, &target)
+                .then_some(state.parallel_slots)
+        }
+        AccessMode::ColabCli => {
+            let state = crate::colab_cli::load_live_colab_state()?;
+            let target = colab_target_endpoint(endpoint_url);
+            (state.engine == crate::colab_cli::ColabServingEngine::LlamaServer
+                && crate::colab_cli::endpoint_matches_managed(&state, &target))
+            .then_some(state.parallel_slots)
+        }
+        _ => None,
+    }
+}
+
+fn preferred_appraisal_slot_id(invocation_id: &str, parallel_slots: Option<u32>) -> Option<i32> {
+    if !invocation_id.starts_with("appr-") {
+        return None;
+    }
+    let slots = parallel_slots.filter(|&n| n >= 2)?;
+    Some(((slots - 1).min(MAX_ISOLATED_APPRAISAL_SLOT_ID as u32)) as i32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2121,6 +2157,43 @@ fn response_only_body(
     schema: &Value,
     max_output_tokens: Option<u64>,
 ) -> Result<Value, Failure> {
+    response_only_body_with_chat_extensions(
+        profile,
+        model,
+        effort,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        prompt_cache_key,
+        include_openrouter_cache_control,
+        include_llama_cpp_extensions,
+        include_llama_cpp_extensions,
+        None,
+        images,
+        input_history,
+        schema,
+        max_output_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn response_only_body_with_chat_extensions(
+    profile: &WireProfile,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+    prompt_cache_key: Option<&str>,
+    include_openrouter_cache_control: bool,
+    include_llama_cpp_extensions: bool,
+    include_chat_template_kwargs: bool,
+    preferred_slot_id: Option<i32>,
+    images: &[ImageInput],
+    input_history: Option<&InputHistory>,
+    schema: &Value,
+    max_output_tokens: Option<u64>,
+) -> Result<Value, Failure> {
     let ordinary = [false, true].into_iter()
         .any(|needs| schema == &crate::protocol::ordinary_provider_schema(needs));
     response_only_body_for_contract(
@@ -2133,6 +2206,8 @@ fn response_only_body(
         prompt_cache_key,
         include_openrouter_cache_control,
         include_llama_cpp_extensions,
+        include_chat_template_kwargs,
+        preferred_slot_id,
         images,
         input_history,
         schema,
@@ -2152,6 +2227,8 @@ fn response_only_body_for_contract(
     prompt_cache_key: Option<&str>,
     include_openrouter_cache_control: bool,
     include_llama_cpp_extensions: bool,
+    include_chat_template_kwargs: bool,
+    preferred_slot_id: Option<i32>,
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -2185,6 +2262,8 @@ fn response_only_body_for_contract(
             schema,
             max_output_tokens,
             include_llama_cpp_extensions,
+            include_chat_template_kwargs,
+            preferred_slot_id,
         );
     }
     let format = if schema == &json_object_schema() {
@@ -2353,7 +2432,12 @@ pub(crate) fn response_only_request_matches(
             if audited_cache_key.is_some() {
                 return false;
             }
-            return [true, false].into_iter().any(|include_llama_cpp_extensions| {
+            let invocation_is_appr = audit["invocation_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("appr-"));
+            let matches_chat = |include_llama_cpp_extensions: bool,
+                                include_chat_template_kwargs: bool,
+                                preferred_slot_id: Option<i32>| {
                 body_matches(
                     &profile,
                     response_only_body_for_contract(
@@ -2366,6 +2450,8 @@ pub(crate) fn response_only_request_matches(
                         None,
                         false,
                         include_llama_cpp_extensions,
+                        include_chat_template_kwargs,
+                        preferred_slot_id,
                         images,
                         input_history,
                         schema,
@@ -2373,7 +2459,16 @@ pub(crate) fn response_only_request_matches(
                         false,
                     ),
                 )
-            });
+            };
+            if [(true, true), (false, true), (false, false)]
+                .into_iter()
+                .any(|(llama_ext, chat_kwargs)| matches_chat(llama_ext, chat_kwargs, None))
+            {
+                return true;
+            }
+            return invocation_is_appr
+                && (1..=MAX_ISOLATED_APPRAISAL_SLOT_ID)
+                    .any(|slot_id| matches_chat(true, true, Some(slot_id)));
         }
         let derived_key = derive_prompt_cache_key(
             &profile,
@@ -2412,6 +2507,8 @@ pub(crate) fn response_only_request_matches(
                             audited_cache_key,
                             include_openrouter_cache_control,
                             false,
+                            false,
+                            None,
                             images,
                             input_history,
                             schema,
@@ -2453,13 +2550,37 @@ impl ModelProvider for DirectProvider {
                 request.stable_user_prefix_bytes,
             );
             let include_llama_cpp_extensions = match settings.mode {
-                AccessMode::LocalLlm => is_llama_cpp_endpoint(settings.endpoint_url.as_deref()),
+                AccessMode::LocalLlm => crate::local_llm::runtime::is_llama_cpp_endpoint(
+                    settings.endpoint_url.as_deref(),
+                ),
                 AccessMode::ColabCli => {
                     crate::colab_cli::is_llama_cpp_endpoint(settings.endpoint_url.as_deref())
                 }
                 _ => false,
             };
-            let body_value = response_only_body(
+            let include_chat_template_kwargs = include_llama_cpp_extensions
+                || match settings.mode {
+                    AccessMode::LocalLlm => crate::local_llm::runtime::is_vllm_or_sglang_endpoint(
+                        settings.endpoint_url.as_deref(),
+                    ),
+                    AccessMode::ColabCli => {
+                        let target = colab_target_endpoint(settings.endpoint_url.as_deref());
+                        crate::colab_cli::load_live_colab_state().is_some_and(|s| {
+                            s.engine.is_vllm_or_sglang()
+                                && crate::colab_cli::endpoint_matches_managed(&s, &target)
+                        })
+                    }
+                    _ => false,
+                };
+            let preferred_slot_id = if include_llama_cpp_extensions {
+                preferred_appraisal_slot_id(
+                    &request.invocation_id,
+                    live_llama_parallel_slots(settings.mode, settings.endpoint_url.as_deref()),
+                )
+            } else {
+                None
+            };
+            let body_value = response_only_body_with_chat_extensions(
                 &profile,
                 &settings.model,
                 &settings.effort,
@@ -2469,6 +2590,8 @@ impl ModelProvider for DirectProvider {
                 prompt_cache_key.as_deref(),
                 true,
                 include_llama_cpp_extensions,
+                include_chat_template_kwargs,
+                preferred_slot_id,
                 &request.images,
                 request.input_history.as_ref(),
                 &request.output_schema,
@@ -2941,4 +3064,170 @@ fn schema_bytes(value: &Value) -> Result<Vec<u8>, Failure> {
         return Err(Failure::Configuration);
     }
     encoded(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_chat_audit(
+        mode: AccessMode,
+        invocation_id: &str,
+        model: &str,
+        effort: &str,
+        prompt: &str,
+        schema: &Value,
+        max_output_tokens: Option<u64>,
+        include_llama_cpp_extensions: bool,
+        include_chat_template_kwargs: bool,
+        preferred_slot_id: Option<i32>,
+    ) -> Value {
+        let profile = mode.wire_profile();
+        let schema_vec = schema_bytes(schema).expect("schema bytes");
+        let body_value = response_only_body_for_contract(
+            &profile,
+            model,
+            effort,
+            prompt,
+            None,
+            None,
+            None,
+            false,
+            include_llama_cpp_extensions,
+            include_chat_template_kwargs,
+            preferred_slot_id,
+            &[],
+            None,
+            schema,
+            max_output_tokens,
+            false,
+        )
+        .expect("chat completions body");
+        let body_bytes = chat_completions::encode_body(&body_value).expect("encode body");
+        let audit = RequestAudit {
+            invocation_id: invocation_id.to_owned(),
+            prompt_sha256: digest(prompt.as_bytes()),
+            prompt_bytes: prompt.len() as u64,
+            reusable_prefix_bytes: None,
+            stable_user_prefix_bytes: None,
+            prompt_cache_key: None,
+            input_history: None,
+            schema_sha256: digest(&schema_vec),
+            schema_bytes: schema_vec.len() as u64,
+            instructions_sha256: digest(profile.instructions.as_bytes()),
+            request_sha256: digest(&body_bytes),
+            request_bytes: body_bytes.len() as u64,
+            configuration_sha256: digest(b"test-config"),
+            transport_profile: profile.id.into(),
+            max_output_tokens,
+            image_inputs: Vec::new(),
+        };
+        serde_json::to_value(&audit).expect("serialize audit")
+    }
+
+    #[test]
+    fn preferred_appraisal_slot_id_isolates_only_multi_slot_appraisals() {
+        assert_eq!(preferred_appraisal_slot_id("appr-1", None), None);
+        assert_eq!(preferred_appraisal_slot_id("appr-1", Some(1)), None);
+        assert_eq!(preferred_appraisal_slot_id("appr-1", Some(2)), Some(1));
+        assert_eq!(preferred_appraisal_slot_id("appr-1", Some(4)), Some(3));
+        assert_eq!(preferred_appraisal_slot_id("appr-1", Some(8)), Some(7));
+        assert_eq!(preferred_appraisal_slot_id("appr-1", Some(16)), Some(15));
+        assert_eq!(preferred_appraisal_slot_id("appr-1", Some(24)), Some(15));
+        assert_eq!(preferred_appraisal_slot_id("call-1", Some(4)), None);
+        assert_eq!(preferred_appraisal_slot_id("probe-1", Some(4)), None);
+    }
+
+    #[test]
+    fn response_only_request_matches_all_chat_completions_extension_variants() {
+        let model = "Qwen/Qwen3-8B-FP8";
+        let effort = "default";
+        let prompt = "Evaluate workspace state and emit structured decision.";
+        let schema = json_object_schema();
+
+        for mode in [AccessMode::LocalLlm, AccessMode::ColabCli] {
+            // 1. llama-server decision (no id_slot)
+            let llama_dec = build_chat_audit(
+                mode, "call-1", model, effort, prompt, &schema, Some(2048), true, true, None,
+            );
+            assert!(response_only_request_matches(
+                &llama_dec, model, effort, prompt, None, &[], None, &schema
+            ));
+
+            // 2. llama-server appraisal with single slot (no id_slot)
+            let llama_appr_single = build_chat_audit(
+                mode, "appr-1", model, effort, prompt, &schema, Some(512), true, true, None,
+            );
+            assert!(response_only_request_matches(
+                &llama_appr_single, model, effort, prompt, None, &[], None, &schema
+            ));
+
+            // 3. llama-server appraisal with isolated dedicated slots (1..=15)
+            for slot in [1, 2, 3, 7, 15] {
+                let llama_appr_slot = build_chat_audit(
+                    mode,
+                    "appr-2",
+                    model,
+                    effort,
+                    prompt,
+                    &schema,
+                    Some(512),
+                    true,
+                    true,
+                    Some(slot),
+                );
+                assert!(
+                    response_only_request_matches(
+                        &llama_appr_slot, model, effort, prompt, None, &[], None, &schema
+                    ),
+                    "expected match for {mode:?} appraisal slot {slot}"
+                );
+            }
+
+            // 4. vLLM / SGLang / vLLM-TPU / SGLang-JAX (chat_template_kwargs only)
+            for inv in ["call-2", "appr-3"] {
+                let vllm = build_chat_audit(
+                    mode, inv, model, effort, prompt, &schema, Some(2048), false, true, None,
+                );
+                assert!(response_only_request_matches(
+                    &vllm, model, effort, prompt, None, &[], None, &schema
+                ));
+            }
+
+            // 5. Plain OpenAI-compatible (Ollama / custom, no extensions)
+            let plain = build_chat_audit(
+                mode, "call-3", model, effort, prompt, &schema, Some(2048), false, false, None,
+            );
+            assert!(response_only_request_matches(
+                &plain, model, effort, prompt, None, &[], None, &schema
+            ));
+
+            // 6. Decision with injected id_slot must NOT match
+            let bad_decision_slot = build_chat_audit(
+                mode, "call-bad", model, effort, prompt, &schema, Some(2048), true, true, Some(1),
+            );
+            assert!(!response_only_request_matches(
+                &bad_decision_slot, model, effort, prompt, None, &[], None, &schema
+            ));
+
+            // 7. Appraisal with out-of-range id_slot (0 or 16) must NOT match
+            for bad_slot in [0, 16] {
+                let bad_appr = build_chat_audit(
+                    mode,
+                    "appr-bad",
+                    model,
+                    effort,
+                    prompt,
+                    &schema,
+                    Some(512),
+                    true,
+                    true,
+                    Some(bad_slot),
+                );
+                assert!(!response_only_request_matches(
+                    &bad_appr, model, effort, prompt, None, &[], None, &schema
+                ));
+            }
+        }
+    }
 }

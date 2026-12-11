@@ -4,7 +4,10 @@ use super::{
     benchmarks::cached_community_benchmarks,
     hardware::{LocalHardwareProfile, ModelHardwareEstimate},
 };
-use futures_util::stream::{self, StreamExt};
+use futures_util::{
+    future,
+    stream::{self, StreamExt},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -18,6 +21,47 @@ use std::{
 
 fn default_supports_tools() -> bool {
     true
+}
+
+fn default_hf_context_length() -> u32 {
+    32_768
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Dynamically discovered or user-defined Hugging Face safetensors model specification
+/// for native GPU (`vLLM` / `SGLang`) and Cloud TPU (`vLLM-TPU` / `SGLang-JAX`) serving.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HfSafetensorsSpec {
+    pub model_id: String,
+    pub display_name: String,
+    pub hf_repo: String,
+    pub quant: String,
+    pub size_gb: f64,
+    pub params_b: f64,
+    #[serde(default)]
+    pub active_params_b: f64,
+    #[serde(default = "default_hf_context_length")]
+    pub context_length: u32,
+    pub min_memory_gb: f64,
+    #[serde(default)]
+    pub supports_fp8: bool,
+    #[serde(default)]
+    pub supports_tpu: bool,
+    #[serde(default = "default_true_bool")]
+    pub supports_gpu: bool,
+    #[serde(default)]
+    pub supports_thinking: bool,
+    #[serde(default)]
+    pub supports_mtp: bool,
+    #[serde(default)]
+    pub gated: bool,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -908,10 +952,31 @@ pub fn rank_models_for_hardware(
     let community_profiles = cached_community_benchmarks();
 
     let mut specs = curated_catalog();
-    for extra in extra_models {
-        if !specs.iter().any(|s| s.model_id == extra.model_id) {
-            specs.push(extra.clone());
+    let mut seen_ids: BTreeSet<String> = specs
+        .iter()
+        .map(|s| s.model_id.to_ascii_lowercase())
+        .collect();
+    let mut seen_files: BTreeSet<(String, String)> = specs
+        .iter()
+        .map(|s| (s.hf_repo.to_ascii_lowercase(), s.hf_file.to_ascii_lowercase()))
+        .collect();
+
+    for extra in extra_models
+        .iter()
+        .cloned()
+        .chain(load_cached_dynamic_gguf().into_iter())
+    {
+        let id_key = extra.model_id.to_ascii_lowercase();
+        let file_key = (
+            extra.hf_repo.to_ascii_lowercase(),
+            extra.hf_file.to_ascii_lowercase(),
+        );
+        if seen_ids.contains(&id_key) || seen_files.contains(&file_key) {
+            continue;
         }
+        seen_ids.insert(id_key);
+        seen_files.insert(file_key);
+        specs.push(extra);
     }
 
     let mut ranked: Vec<RankedLocalModel> = specs
@@ -1053,6 +1118,19 @@ pub fn find_curated_model(selector: &str) -> Option<LocalModelSpec> {
         return Some(found.clone());
     }
 
+    // 1b. Exact canonical matches in cached trending / user-overlay dynamic GGUF entries.
+    let dynamic_gguf = load_cached_dynamic_gguf();
+    if let Some(found) = dynamic_gguf.iter().find(|m| {
+        m.model_id.eq_ignore_ascii_case(trimmed)
+            || m.hf_repo.eq_ignore_ascii_case(trimmed)
+            || m.hf_repo.eq_ignore_ascii_case(stripped_hf)
+            || m.hf_repo.eq_ignore_ascii_case(stripped_quant)
+            || m.display_name.eq_ignore_ascii_case(trimmed)
+            || m.hf_file.eq_ignore_ascii_case(trimmed)
+    }) {
+        return Some(found.clone());
+    }
+
     // 2. Tightened substring fallback: reject short (< 4 chars) or overly generic tokens
     //    (e.g. "a", "8b", "gguf", "q4_k_m", "unsloth") that would ambiguously hit arbitrary models.
     let lower = trimmed.to_ascii_lowercase();
@@ -1066,6 +1144,10 @@ pub fn find_curated_model(selector: &str) -> Option<LocalModelSpec> {
                 | "q6_k"
                 | "q8_0"
                 | "mxfp4"
+                | "nvfp4"
+                | "fp8"
+                | "awq"
+                | "gptq"
                 | "instruct"
                 | "unsloth"
                 | "bartowski"
@@ -1116,8 +1198,13 @@ pub fn find_curated_model(selector: &str) -> Option<LocalModelSpec> {
 pub fn parse_hf_selector_quant(selector: &str) -> (&str, Option<&str>) {
     let stripped = selector
         .trim()
+        .trim_start_matches("https://www.huggingface.co/")
+        .trim_start_matches("http://www.huggingface.co/")
         .trim_start_matches("https://huggingface.co/")
         .trim_start_matches("http://huggingface.co/")
+        .trim_start_matches("https://hf.co/")
+        .trim_start_matches("http://hf.co/")
+        .trim_start_matches("hf://")
         .trim_start_matches("hf/")
         .trim_start_matches("HF/");
     if let Some((repo, quant)) = stripped.split_once(':') {
@@ -1616,12 +1703,24 @@ fn quality_tier_for_params(total_b: f64) -> u8 {
     }
 }
 
+fn is_qwen3_or_newer_token(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix("qwen") else {
+        return false;
+    };
+    let major_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    major_digits
+        .parse::<u32>()
+        .is_ok_and(|major| major >= 3)
+}
+
 fn infer_supports_thinking(repo_id: &str, chat_template: Option<&str>) -> bool {
     if let Some(tmpl) = chat_template {
         if tmpl.contains("<think>")
             || tmpl.contains("</think>")
             || tmpl.contains("reasoning_content")
             || tmpl.contains("<|channel|>analysis")
+            || tmpl.contains("<|thought|>")
+            || tmpl.contains("enable_thinking")
         {
             return true;
         }
@@ -1634,20 +1733,20 @@ fn infer_supports_thinking(repo_id: &str, chat_template: Option<&str>) -> bool {
 
     if tokens
         .iter()
-        .any(|t| matches!(*t, "thinking" | "reasoning" | "qwq" | "r1"))
+        .any(|t| matches!(*t, "thinking" | "reasoning" | "reasoner" | "qwq" | "r1" | "z1"))
     {
         return true;
     }
-    if lower.contains("gpt-oss") {
+    if lower.contains("gpt-oss") || lower.contains("gpt_oss") {
         return true;
     }
-    let is_qwen3_family = tokens
-        .iter()
-        .any(|t| *t == "qwen3" || *t == "qwen3.5");
-    if is_qwen3_family
+    let is_qwen3_plus = tokens.iter().any(|t| is_qwen3_or_newer_token(t));
+    if is_qwen3_plus
         && !tokens
             .iter()
-            .any(|t| matches!(*t, "instruct" | "coder" | "base"))
+            .any(|t| matches!(*t, "instruct" | "coder" | "base" | "nothink"))
+        && !lower.contains("non-thinking")
+        && !lower.contains("non_thinking")
     {
         return true;
     }
@@ -1687,8 +1786,32 @@ pub(crate) fn add_hf_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuild
     req
 }
 
-/// Longest-first GGUF quantization tag recognizer covering Unsloth Dynamic (`UD-*`),
-/// MXFP4, K-quants, I-quants, Ternary quants, legacy quants, and FP16/BF16.
+fn contains_upper_token(normalized_upper: &str, token: &str) -> bool {
+    let hb = normalized_upper.as_bytes();
+    let nb = token.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = normalized_upper[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + nb.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < normalized_upper.len() && !normalized_upper.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Longest-first quantization tag recognizer covering Unsloth Dynamic (`UD-*`),
+/// MXFP4, NVFP4, K-quants, I-quants, Ternary quants, legacy quants,
+/// safetensors quants (`FP8`, `AWQ`, `GPTQ`, `W4A16`, `INT8`), and FP16/BF16.
 fn infer_quant_tag(filename: &str) -> String {
     let upper = filename.to_ascii_uppercase();
     let normalized = upper.replace('-', "_");
@@ -1731,6 +1854,7 @@ fn infer_quant_tag(filename: &str) -> String {
         ("Q2_K_L", "Q2_K_L"),
         ("Q2_K_S", "Q2_K_S"),
         ("MXFP4", "MXFP4"),
+        ("NVFP4", "NVFP4"),
         ("IQ3_M", "IQ3_M"),
         ("IQ3_S", "IQ3_S"),
         ("IQ2_M", "IQ2_M"),
@@ -1746,12 +1870,25 @@ fn infer_quant_tag(filename: &str) -> String {
         ("Q4_1", "Q4_1"),
         ("Q4_0", "Q4_0"),
         ("Q2_K", "Q2_K"),
+    ];
+    for &(needle, canonical) in TAGS {
+        if normalized.contains(needle) {
+            return canonical.to_owned();
+        }
+    }
+    const WORD_TAGS: &[(&str, &str)] = &[
+        ("W4A16", "W4A16"),
+        ("AWQ", "AWQ"),
+        ("GPTQ", "GPTQ"),
+        ("FP8", "FP8"),
+        ("INT8", "INT8"),
+        ("W8A8", "INT8"),
         ("BF16", "BF16"),
         ("FP16", "F16"),
         ("F16", "F16"),
     ];
-    for &(needle, canonical) in TAGS {
-        if normalized.contains(needle) {
+    for &(needle, canonical) in WORD_TAGS {
+        if contains_upper_token(&normalized, needle) {
             return canonical.to_owned();
         }
     }
@@ -1760,30 +1897,39 @@ fn infer_quant_tag(filename: &str) -> String {
 
 fn quant_priority(quant: &str) -> u8 {
     match quant {
-        "Q4_K_M" | "MXFP4" => 0,
+        "Q4_K_M" | "MXFP4" | "NVFP4" => 0,
         "UD-Q4_K_XL" | "Q4_K_L" => 1,
-        "IQ4_XS" | "UD-IQ4_XS" | "IQ4_NL" | "Q4_K_S" => 2,
+        "IQ4_XS" | "UD-IQ4_XS" | "IQ4_NL" | "Q4_K_S" | "AWQ" | "W4A16" => 2,
         "Q5_K_M" | "UD-Q5_K_XL" | "Q5_K_L" | "Q5_K_S" => 3,
-        "Q6_K" | "UD-Q6_K_XL" | "Q6_K_L" => 4,
-        "Q8_0" | "UD-Q8_K_XL" => 5,
-        "Q4_0" | "Q4_1" | "Q5_0" | "Q5_1" => 6,
+        "Q6_K" | "UD-Q6_K_XL" | "Q6_K_L" | "FP8" => 4,
+        "Q8_0" | "UD-Q8_K_XL" | "INT8" => 5,
+        "Q4_0" | "Q4_1" | "Q5_0" | "Q5_1" | "GPTQ" => 6,
         "Q3_K_M" | "Q3_K_L" | "Q3_K_XL" | "UD-Q3_K_XL" | "IQ3_M" | "IQ3_XS" => 7,
         _ => 8,
     }
 }
 
-/// Approximate average GGUF bytes per parameter for size-based fallback parameter estimation.
-fn bytes_per_param(quant: &str) -> f64 {
-    let q = quant.to_ascii_uppercase().replace('-', "_");
-    if q == "BF16" || q == "F16" || q == "FP16" {
+/// Approximate average bytes per parameter across GGUF and safetensors quantizations
+/// for size-based fallback parameter or weight estimation.
+pub(super) fn bytes_per_param(quant: &str) -> f64 {
+    let q = quant.trim().to_ascii_uppercase().replace('-', "_");
+    if q == "FP32" || q == "F32" {
+        4.0
+    } else if q == "BF16" || q == "F16" || q == "FP16" {
         2.0
+    } else if q.contains("FP8") || q == "INT8" || q == "W8A8" {
+        1.05
     } else if q.contains("Q8") {
         1.06
     } else if q.contains("Q6_K") {
         0.82
     } else if q.contains("Q5") {
         0.70
+    } else if q.contains("NVFP4") {
+        0.56
     } else if q.contains("MXFP4") {
+        0.58
+    } else if q.contains("AWQ") || q.contains("GPTQ") || q.contains("W4A16") || q == "INT4" {
         0.58
     } else if q.contains("Q4_K_L") || q.contains("Q4_K_XL") {
         0.64
@@ -1803,7 +1949,8 @@ fn bytes_per_param(quant: &str) -> f64 {
 }
 
 /// Parse `(Option<total_params_b>, Option<active_params_b>)` from a repo or filename.
-/// Supports dense `7B`/`14.8B`, sub-billion `500M`/`360M`, `30B-A3B` MoE, `8x7B` Mixtral MoE,
+/// Supports dense `7B`/`14.8B`, trillion-scale `1T`, effective-param `E4B`/`E2B` (Gemma 4),
+/// sub-billion `500M`/`360M`, `30B-A3B` MoE, `8x7B` Mixtral MoE,
 /// `17B-16E` / `17B-128E` Llama 4 MoE, and `gpt-oss-20b` / `gpt-oss-120b`.
 fn infer_params_from_name(name: &str) -> (Option<f64>, Option<f64>) {
     let lower = name.to_ascii_lowercase();
@@ -1829,7 +1976,7 @@ fn infer_params_from_name(name: &str) -> (Option<f64>, Option<f64>) {
         if let Some((lhs, rhs)) = tok.split_once('X') {
             if let (Ok(n), Some(m_str)) = (lhs.parse::<f64>(), rhs.strip_suffix('B')) {
                 if let Ok(m) = m_str.parse::<f64>() {
-                    if n >= 2.0 && n <= 64.0 && m >= 0.5 && m <= 200.0 {
+                    if (2.0..=64.0).contains(&n) && (0.5..=200.0).contains(&m) {
                         total = Some(((n * m * 0.83) * 10.0).round() / 10.0);
                         active = Some(((2.0 * m * 0.92) * 10.0).round() / 10.0);
                         continue;
@@ -1846,12 +1993,32 @@ fn infer_params_from_name(name: &str) -> (Option<f64>, Option<f64>) {
                 }
             }
         }
+        // 2b. Effective-params token like E2B, E4B (e.g. Gemma 4 E4B)
+        if let Some(rest) = tok.strip_prefix('E').and_then(|s| s.strip_suffix('B')) {
+            if let Ok(n) = rest.parse::<f64>() {
+                if n > 0.2 && n < 200.0 && total.is_none() {
+                    total = Some(n);
+                    continue;
+                }
+            }
+        }
         // 3. Expert-count token like 16E, 128E (Llama 4 Scout / Maverick)
         if let Some(rest) = tok.strip_suffix('E') {
             if let Ok(e) = rest.parse::<f64>() {
                 if (4.0..=512.0).contains(&e) {
                     experts = Some(e);
                     continue;
+                }
+            }
+        }
+        // 3b. Trillion-parameter token like 1T, 1.5T
+        if let Some(rest) = tok.strip_suffix('T') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if let Ok(t) = rest.parse::<f64>() {
+                    if (0.5..=10.0).contains(&t) && total.is_none() {
+                        total = Some(((t * 1000.0) * 10.0).round() / 10.0);
+                        continue;
+                    }
                 }
             }
         }
@@ -1893,4 +2060,1594 @@ fn infer_params_from_name(name: &str) -> (Option<f64>, Option<f64>) {
     }
 
     (total, active)
+}
+
+// ============================================================================
+// Dynamic Hugging Face Safetensors Inspection, Search, Discovery & TTL Cache
+// ============================================================================
+
+const HF_CATALOG_CACHE_TTL_SECS: u64 = 6 * 60 * 60; // 6 hours
+static HF_CATALOG_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct HfCatalogCache {
+    #[serde(default)]
+    gguf_updated_at_unix: u64,
+    #[serde(default)]
+    gguf: Vec<LocalModelSpec>,
+    #[serde(default)]
+    safetensors_updated_at_unix: u64,
+    #[serde(default)]
+    safetensors: Vec<HfSafetensorsSpec>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn hf_catalog_cache_path() -> Option<PathBuf> {
+    super::state_dir().and_then(|d| d.parent().map(|p| p.join("hf-catalog-cache.json")))
+}
+
+fn user_overlay_catalog_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AI_PERSONAS_MODELS_CATALOG").filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|s| !s.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .map(|b| b.join("ai-personas").join("models.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .map(|b| b.join("ai-personas").join("models.json"))
+    }
+}
+
+fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        crate::platform::create_private_dir_all(parent)
+            .map_err(|e| format!("Failed creating cache directory: {e}"))?;
+    }
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    let tmp = path.with_file_name(format!("{stem}.{pid}.{nanos}.tmp"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Failed opening temp cache file: {e}"))?;
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing temp cache file: {e}"));
+    }
+    if fs::rename(&tmp, path).is_err() {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(path);
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed committing cache file: {e}"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err("Failed committing cache file.".to_owned());
+        }
+    } else {
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_model_spec(spec: &mut LocalModelSpec) -> bool {
+    if spec.model_id.trim().is_empty()
+        || validate_hf_repo(spec.hf_repo.trim()).is_err()
+        || validate_hf_file(spec.hf_file.trim()).is_err()
+        || !spec
+            .hf_extra_files
+            .iter()
+            .all(|f| validate_hf_file(f.trim()).is_ok())
+        || spec.size_bytes == 0
+        || !spec.total_params_b.is_finite()
+        || spec.total_params_b <= 0.0
+    {
+        return false;
+    }
+    spec.model_id = spec.model_id.trim().to_owned();
+    spec.hf_repo = spec.hf_repo.trim().to_owned();
+    spec.hf_file = spec.hf_file.trim().to_owned();
+    if spec.display_name.trim().is_empty() {
+        spec.display_name = format!("{} ({})", spec.hf_repo, spec.quant);
+    }
+    if !spec.active_params_b.is_finite() || spec.active_params_b <= 0.0 {
+        spec.active_params_b = spec.total_params_b;
+    } else if spec.active_params_b > spec.total_params_b {
+        spec.active_params_b = spec.total_params_b;
+    }
+    if spec.context_length == 0 {
+        spec.context_length = 32_768;
+    }
+    if spec.quality_tier == 0 {
+        spec.quality_tier = quality_tier_for_params(spec.total_params_b);
+    }
+    true
+}
+
+fn validate_safetensors_spec(spec: &mut HfSafetensorsSpec) -> bool {
+    if spec.model_id.trim().is_empty()
+        || validate_hf_repo(spec.hf_repo.trim()).is_err()
+        || !spec.size_gb.is_finite()
+        || spec.size_gb <= 0.0
+        || !spec.params_b.is_finite()
+        || spec.params_b <= 0.0
+        || !spec.min_memory_gb.is_finite()
+        || spec.min_memory_gb <= 0.0
+    {
+        return false;
+    }
+    spec.model_id = spec.model_id.trim().to_owned();
+    spec.hf_repo = spec.hf_repo.trim().to_owned();
+    if spec.display_name.trim().is_empty() {
+        spec.display_name = format!("{} ({})", spec.hf_repo, spec.quant);
+    }
+    if spec.quant.trim().is_empty() {
+        spec.quant = "BF16".to_owned();
+    }
+    if !spec.active_params_b.is_finite() || spec.active_params_b <= 0.0 {
+        spec.active_params_b = spec.params_b;
+    } else if spec.active_params_b > spec.params_b {
+        spec.active_params_b = spec.params_b;
+    }
+    if spec.context_length == 0 {
+        spec.context_length = default_hf_context_length();
+    }
+    true
+}
+
+fn parse_user_overlay_json(bytes: &[u8]) -> (Vec<LocalModelSpec>, Vec<HfSafetensorsSpec>) {
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut gguf_out = Vec::new();
+    if let Some(items) = root.get("gguf").and_then(Value::as_array) {
+        for item in items {
+            if let Ok(mut spec) = serde_json::from_value::<LocalModelSpec>(item.clone()) {
+                if validate_local_model_spec(&mut spec) {
+                    gguf_out.push(spec);
+                }
+            }
+        }
+    }
+    let mut st_out = Vec::new();
+    if let Some(items) = root.get("safetensors").and_then(Value::as_array) {
+        for item in items {
+            if let Ok(mut spec) = serde_json::from_value::<HfSafetensorsSpec>(item.clone()) {
+                if validate_safetensors_spec(&mut spec) {
+                    st_out.push(spec);
+                }
+            }
+        }
+    }
+    (gguf_out, st_out)
+}
+
+fn load_user_overlay_models_from_path(
+    path: &Path,
+) -> (Vec<LocalModelSpec>, Vec<HfSafetensorsSpec>) {
+    let Ok(bytes) = fs::read(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    parse_user_overlay_json(&bytes)
+}
+
+/// Read optional user-editable JSON overlay from env `AI_PERSONAS_MODELS_CATALOG`
+/// or `~/.config/ai-personas/models.json` (`{"gguf": [...], "safetensors": [...]}`).
+/// Validates Hugging Face repo IDs and skips malformed entries gracefully.
+pub fn load_user_overlay_models() -> (Vec<LocalModelSpec>, Vec<HfSafetensorsSpec>) {
+    let Some(path) = user_overlay_catalog_path() else {
+        return (Vec::new(), Vec::new());
+    };
+    load_user_overlay_models_from_path(&path)
+}
+
+fn load_hf_catalog_cache_raw() -> HfCatalogCache {
+    let Some(path) = hf_catalog_cache_path() else {
+        return HfCatalogCache::default();
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return HfCatalogCache::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn persist_hf_catalog_cache(
+    gguf_update: Option<Vec<LocalModelSpec>>,
+    safetensors_update: Option<Vec<HfSafetensorsSpec>>,
+) {
+    let Some(path) = hf_catalog_cache_path() else {
+        return;
+    };
+    let _guard = HF_CATALOG_CACHE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut cache = load_hf_catalog_cache_raw();
+    let now = now_unix_secs();
+    if let Some(gguf) = gguf_update {
+        cache.gguf = gguf;
+        cache.gguf_updated_at_unix = now;
+    }
+    if let Some(safetensors) = safetensors_update {
+        cache.safetensors = safetensors;
+        cache.safetensors_updated_at_unix = now;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
+        let _ = atomic_write_private_file(&path, &bytes);
+    }
+}
+
+/// Fast (<1ms) disk read of cached trending GGUF specs (within the 6-hour TTL)
+/// merged with any valid entries from `load_user_overlay_models()`.
+pub fn load_cached_dynamic_gguf() -> Vec<LocalModelSpec> {
+    let (overlay_gguf, _) = load_user_overlay_models();
+    let cache = load_hf_catalog_cache_raw();
+    let now = now_unix_secs();
+    let cache_fresh = cache.gguf_updated_at_unix > 0
+        && now.saturating_sub(cache.gguf_updated_at_unix) <= HF_CATALOG_CACHE_TTL_SECS;
+
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_files = BTreeSet::new();
+
+    for mut spec in overlay_gguf {
+        if !validate_local_model_spec(&mut spec) {
+            continue;
+        }
+        let id_key = spec.model_id.to_ascii_lowercase();
+        let file_key = (
+            spec.hf_repo.to_ascii_lowercase(),
+            spec.hf_file.to_ascii_lowercase(),
+        );
+        if seen_ids.insert(id_key) && seen_files.insert(file_key) {
+            out.push(spec);
+        }
+    }
+
+    if cache_fresh {
+        for mut spec in cache.gguf {
+            if !validate_local_model_spec(&mut spec) {
+                continue;
+            }
+            let id_key = spec.model_id.to_ascii_lowercase();
+            let file_key = (
+                spec.hf_repo.to_ascii_lowercase(),
+                spec.hf_file.to_ascii_lowercase(),
+            );
+            if seen_ids.contains(&id_key) || seen_files.contains(&file_key) {
+                continue;
+            }
+            seen_ids.insert(id_key);
+            seen_files.insert(file_key);
+            out.push(spec);
+        }
+    }
+
+    out
+}
+
+/// Fast (<1ms) disk read of cached trending safetensors specs (within the 6-hour TTL)
+/// merged with any valid entries from `load_user_overlay_models()`.
+pub fn load_cached_dynamic_safetensors() -> Vec<HfSafetensorsSpec> {
+    let (_, overlay_st) = load_user_overlay_models();
+    let cache = load_hf_catalog_cache_raw();
+    let now = now_unix_secs();
+    let cache_fresh = cache.safetensors_updated_at_unix > 0
+        && now.saturating_sub(cache.safetensors_updated_at_unix) <= HF_CATALOG_CACHE_TTL_SECS;
+
+    let mut out = Vec::new();
+    let mut seen_repos = BTreeSet::new();
+
+    for mut spec in overlay_st {
+        if !validate_safetensors_spec(&mut spec) {
+            continue;
+        }
+        let repo_key = spec.hf_repo.to_ascii_lowercase();
+        if seen_repos.insert(repo_key) {
+            out.push(spec);
+        }
+    }
+
+    if cache_fresh {
+        for mut spec in cache.safetensors {
+            if !validate_safetensors_spec(&mut spec) {
+                continue;
+            }
+            let repo_key = spec.hf_repo.to_ascii_lowercase();
+            if seen_repos.insert(repo_key) {
+                out.push(spec);
+            }
+        }
+    }
+
+    out
+}
+
+fn config_lookup<'a>(config: &'a Value, key: &str) -> Option<&'a Value> {
+    config
+        .get(key)
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            config
+                .get("text_config")
+                .and_then(|tc| tc.get(key))
+                .filter(|v| !v.is_null())
+        })
+        .or_else(|| {
+            config
+                .get("llm_config")
+                .and_then(|lc| lc.get(key))
+                .filter(|v| !v.is_null())
+        })
+}
+
+fn dtype_element_bytes(dtype: &str) -> Option<f64> {
+    match dtype.trim().to_ascii_uppercase().as_str() {
+        "F64" | "I64" | "U64" => Some(8.0),
+        "F32" | "I32" | "U32" => Some(4.0),
+        "BF16" | "F16" | "FP16" | "I16" | "U16" => Some(2.0),
+        "F8_E4M3" | "F8_E5M2" | "FP8" | "I8" | "U8" => Some(1.0),
+        "I4" | "U4" | "F4" | "FP4" => Some(0.5),
+        _ => None,
+    }
+}
+
+fn is_packed_4bit_quant(quant: &str) -> bool {
+    matches!(
+        quant.trim().to_ascii_uppercase().as_str(),
+        "AWQ" | "GPTQ" | "NVFP4" | "MXFP4" | "W4A16" | "INT4"
+    )
+}
+
+fn infer_quant_from_quantization_config(qcfg: &Value) -> Option<String> {
+    if !qcfg.is_object() {
+        return None;
+    }
+    let method = qcfg
+        .get("quant_method")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let algo = qcfg
+        .get("quant_algo")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if algo.contains("nvfp4") || algo == "fp4" {
+        return Some("NVFP4".to_owned());
+    }
+    if algo.contains("mxfp4") {
+        return Some("MXFP4".to_owned());
+    }
+    if algo.contains("awq") {
+        return Some("AWQ".to_owned());
+    }
+    if algo.contains("fp8") {
+        return Some("FP8".to_owned());
+    }
+    if algo.contains("w4a16") || algo.contains("int4") {
+        return Some("W4A16".to_owned());
+    }
+    if algo.contains("int8") || algo.contains("w8a8") {
+        return Some("INT8".to_owned());
+    }
+
+    match method.as_str() {
+        "fp8" | "fbgemm_fp8" | "finegrained_fp8" | "fp8_dynamic" => return Some("FP8".to_owned()),
+        "awq" | "awq_marlin" => return Some("AWQ".to_owned()),
+        "gptq" | "gptq_marlin" => return Some("GPTQ".to_owned()),
+        "mxfp4" => return Some("MXFP4".to_owned()),
+        "nvfp4" | "fp4" => return Some("NVFP4".to_owned()),
+        "int8" | "smoothquant" => return Some("INT8".to_owned()),
+        "w4a16" | "marlin" | "exl2" | "hqq" | "aqlm" => return Some("W4A16".to_owned()),
+        "bitsandbytes" | "bnb" => {
+            if qcfg.get("load_in_8bit").and_then(Value::as_bool) == Some(true) {
+                return Some("INT8".to_owned());
+            }
+            return Some("W4A16".to_owned());
+        }
+        _ => {}
+    }
+
+    // Handle `compressed-tensors` / `modelopt` / generic nested quantization configs.
+    let serialized = qcfg.to_string().to_ascii_lowercase();
+    if serialized.contains("nvfp4") {
+        return Some("NVFP4".to_owned());
+    }
+    if serialized.contains("mxfp4") {
+        return Some("MXFP4".to_owned());
+    }
+    if serialized.contains("fp8") || serialized.contains("float8") {
+        return Some("FP8".to_owned());
+    }
+    if serialized.contains("\"awq\"") {
+        return Some("AWQ".to_owned());
+    }
+    if serialized.contains("\"gptq\"") {
+        return Some("GPTQ".to_owned());
+    }
+    if let Some(groups) = qcfg.get("config_groups").and_then(Value::as_object) {
+        for group in groups.values() {
+            let weights = &group["weights"];
+            let bits = weights.get("num_bits").and_then(Value::as_u64);
+            let wtype = weights
+                .get("type")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase());
+            match (bits, wtype.as_deref()) {
+                (Some(4), Some("float")) => return Some("NVFP4".to_owned()),
+                (Some(4), _) => return Some("W4A16".to_owned()),
+                (Some(8), Some("float")) => return Some("FP8".to_owned()),
+                (Some(8), Some("int")) => return Some("INT8".to_owned()),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn infer_safetensors_quant(
+    repo_id: &str,
+    config: Option<&Value>,
+    tags: &[String],
+    safetensors: Option<&Value>,
+) -> String {
+    if let Some(cfg) = config {
+        if let Some(qcfg) = config_lookup(cfg, "quantization_config") {
+            if let Some(q) = infer_quant_from_quantization_config(qcfg) {
+                return q;
+            }
+        }
+    }
+
+    let upper_norm = repo_id.to_ascii_uppercase().replace('-', "_");
+    const NAME_QUANTS: &[(&str, &str)] = &[
+        ("NVFP4", "NVFP4"),
+        ("MXFP4", "MXFP4"),
+        ("AWQ", "AWQ"),
+        ("GPTQ", "GPTQ"),
+        ("FP8", "FP8"),
+        ("W4A16", "W4A16"),
+        ("INT4", "W4A16"),
+        ("INT8", "INT8"),
+        ("W8A8", "INT8"),
+        ("BF16", "BF16"),
+        ("FP16", "FP16"),
+        ("F16", "FP16"),
+    ];
+    for &(needle, canonical) in NAME_QUANTS {
+        if contains_upper_token(&upper_norm, needle) {
+            return canonical.to_owned();
+        }
+    }
+
+    for tag in tags {
+        let t = tag.trim().to_ascii_uppercase().replace('-', "_");
+        for &(needle, canonical) in NAME_QUANTS {
+            if t == needle || contains_upper_token(&t, needle) {
+                return canonical.to_owned();
+            }
+        }
+    }
+
+    if let Some(params_map) = safetensors
+        .and_then(|st| st.get("parameters"))
+        .and_then(Value::as_object)
+    {
+        let total: u64 = params_map.values().filter_map(Value::as_u64).sum();
+        if total > 0 {
+            let mut dominant: Option<(&str, u64)> = None;
+            for (k, v) in params_map {
+                if let Some(cnt) = v.as_u64() {
+                    if dominant.is_none_or(|(_, prev)| cnt > prev) {
+                        dominant = Some((k.as_str(), cnt));
+                    }
+                }
+            }
+            if let Some((dtype, _)) = dominant {
+                match dtype.to_ascii_uppercase().as_str() {
+                    "F8_E4M3" | "F8_E5M2" | "FP8" => return "FP8".to_owned(),
+                    "I4" | "U4" | "F4" | "FP4" => return "W4A16".to_owned(),
+                    "I8" | "U8" => return "INT8".to_owned(),
+                    "BF16" => return "BF16".to_owned(),
+                    "F16" | "FP16" => return "FP16".to_owned(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(cfg) = config {
+        if let Some(dtype) = config_lookup(cfg, "torch_dtype")
+            .or_else(|| config_lookup(cfg, "dtype"))
+            .and_then(Value::as_str)
+        {
+            match dtype.trim().to_ascii_lowercase().as_str() {
+                "bfloat16" | "bf16" => return "BF16".to_owned(),
+                "float16" | "fp16" | "half" => return "FP16".to_owned(),
+                "float8_e4m3fn" | "float8_e4m3fnuz" | "fp8" => return "FP8".to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    "BF16".to_owned()
+}
+
+fn is_tpu_compatible_quant(quant: &str) -> bool {
+    !matches!(
+        quant.trim().to_ascii_uppercase().as_str(),
+        "AWQ" | "GPTQ" | "W4A16" | "INT4"
+    )
+}
+
+fn is_tpu_compatible_arch(
+    pipeline_tag: Option<&str>,
+    config: Option<&Value>,
+    tags: &[String],
+) -> bool {
+    if let Some(pt) = pipeline_tag.map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(
+            pt.as_str(),
+            "feature-extraction"
+                | "sentence-similarity"
+                | "image-classification"
+                | "image-segmentation"
+                | "object-detection"
+                | "text-to-image"
+                | "image-to-image"
+                | "text-to-video"
+                | "automatic-speech-recognition"
+                | "text-to-speech"
+                | "audio-classification"
+                | "zero-shot-classification"
+                | "token-classification"
+                | "fill-mask"
+        ) {
+            return false;
+        }
+    }
+    if let Some(cfg) = config {
+        if let Some(mt) = config_lookup(cfg, "model_type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            if matches!(
+                mt.as_str(),
+                "bert"
+                    | "roberta"
+                    | "xlm-roberta"
+                    | "electra"
+                    | "deberta"
+                    | "deberta-v2"
+                    | "clip"
+                    | "siglip"
+                    | "vit"
+                    | "whisper"
+                    | "wav2vec2"
+                    | "hubert"
+                    | "t5"
+                    | "mt5"
+                    | "bart"
+                    | "marian"
+                    | "stable-diffusion"
+                    | "flux"
+                    | "dit"
+            ) {
+                return false;
+            }
+        }
+    }
+    if tags.iter().any(|t| {
+        let l = t.to_ascii_lowercase();
+        matches!(
+            l.as_str(),
+            "sentence-transformers" | "diffusers" | "text-to-image" | "text-to-video"
+        )
+    }) {
+        return false;
+    }
+    true
+}
+
+fn infer_supports_mtp(config: Option<&Value>, tags: &[String]) -> bool {
+    if tags.iter().any(|t| {
+        let l = t.trim().to_ascii_lowercase();
+        l == "mtp" || l == "multi-token-prediction" || l == "multi_token_prediction"
+    }) {
+        return true;
+    }
+    let Some(cfg) = config else {
+        return false;
+    };
+    for key in ["num_nextn_predict_layers", "mtp_num_hidden_layers"] {
+        if config_lookup(cfg, key)
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        {
+            return true;
+        }
+    }
+    let check_obj = |obj: &serde_json::Map<String, Value>| -> bool {
+        obj.iter().any(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            let is_mtp_key = kl == "mtp"
+                || kl.starts_with("mtp_")
+                || kl.ends_with("_mtp")
+                || kl.contains("nextn_predict");
+            if !is_mtp_key {
+                return false;
+            }
+            match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_f64().is_some_and(|x| x > 0.0),
+                Value::Object(m) => !m.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                _ => false,
+            }
+        })
+    };
+    if cfg.as_object().is_some_and(check_obj)
+        || cfg
+            .get("text_config")
+            .and_then(Value::as_object)
+            .is_some_and(check_obj)
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_context_length(config: Option<&Value>, tokenizer_config: Option<&Value>) -> u32 {
+    if let Some(cfg) = config {
+        for key in [
+            "max_position_embeddings",
+            "n_positions",
+            "seq_length",
+            "max_seq_len",
+            "model_max_length",
+        ] {
+            if let Some(c) = config_lookup(cfg, key)
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&c| (2_048..=4_194_304).contains(&c))
+            {
+                return c;
+            }
+        }
+    }
+    if let Some(tok) = tokenizer_config {
+        if let Some(c) = tok
+            .get("model_max_length")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&c| (2_048..=4_194_304).contains(&c))
+        {
+            return c;
+        }
+    }
+    default_hf_context_length()
+}
+
+fn infer_moe_active_params_b(total_params_b: f64, config: Option<&Value>) -> Option<f64> {
+    let cfg = config?;
+    let num_experts = config_lookup(cfg, "num_experts")
+        .or_else(|| config_lookup(cfg, "n_routed_experts"))
+        .or_else(|| config_lookup(cfg, "num_local_experts"))
+        .and_then(Value::as_u64)
+        .filter(|&e| e >= 2)?;
+    let top_k = config_lookup(cfg, "num_experts_per_tok")
+        .or_else(|| config_lookup(cfg, "num_selected_experts"))
+        .or_else(|| config_lookup(cfg, "top_k"))
+        .and_then(Value::as_u64)
+        .filter(|&k| k >= 1 && k < num_experts)?;
+    let shared = config_lookup(cfg, "n_shared_experts")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            if config_lookup(cfg, "shared_expert_intermediate_size")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v > 0)
+            {
+                1
+            } else {
+                0
+            }
+        });
+    let eff_ratio = ((top_k + shared) as f64) / (num_experts as f64);
+    let active_frac = (0.045 + 0.955 * eff_ratio).clamp(0.03, 0.95);
+    Some(((total_params_b * active_frac) * 10.0).round() / 10.0)
+}
+
+fn clean_safetensors_display_name(repo_id: &str, quant: &str) -> String {
+    let slug = repo_id.split('/').nth(1).unwrap_or(repo_id);
+    let q_upper = quant.to_ascii_uppercase();
+    let trimmed = slug
+        .strip_suffix(&format!("-{q_upper}"))
+        .or_else(|| slug.strip_suffix(&format!("_{q_upper}")))
+        .or_else(|| slug.strip_suffix(&format!("-{}", quant.to_ascii_lowercase())))
+        .or_else(|| slug.strip_suffix(&format!("_{}", quant.to_ascii_lowercase())))
+        .unwrap_or(slug);
+    format!("{trimmed} ({quant})")
+}
+
+/// Build an `HfSafetensorsSpec` dynamically from Hugging Face Hub API JSON metadata
+/// plus optional full `config.json` and `tokenizer_config.json` payloads.
+pub(crate) fn build_safetensors_spec_from_api(
+    repo_id: &str,
+    api_val: &Value,
+    full_config: Option<&Value>,
+    tokenizer_config: Option<&Value>,
+) -> Option<HfSafetensorsSpec> {
+    let repo = repo_id.trim();
+    if validate_hf_repo(repo).is_err() {
+        return None;
+    }
+
+    let tags: Vec<String> = api_val["tags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let siblings = api_val["siblings"].as_array();
+    let has_safetensors_sibling = siblings.is_some_and(|arr| {
+        arr.iter().any(|s| {
+            s.get("rfilename")
+                .or_else(|| s.get("path"))
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".safetensors"))
+        })
+    });
+    let st_obj = api_val.get("safetensors").filter(|v| v.is_object());
+    let has_st_meta = st_obj.is_some_and(|st| {
+        st.get("total").and_then(Value::as_u64).is_some_and(|n| n > 0)
+            || st
+                .get("parameters")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+    });
+    let has_st_tag = tags.iter().any(|t| t.eq_ignore_ascii_case("safetensors"));
+    if !has_safetensors_sibling && !has_st_meta && !has_st_tag {
+        return None;
+    }
+
+    let api_cfg = api_val.get("config").filter(|v| v.is_object());
+    let effective_cfg = full_config.filter(|v| v.is_object()).or(api_cfg);
+    let quant = infer_safetensors_quant(repo, effective_cfg, &tags, st_obj);
+    let packed_4bit = is_packed_4bit_quant(&quant);
+
+    const GIB: f64 = 1_073_741_824.0;
+
+    // 1. Exact `.safetensors` byte sum from `siblings` when present.
+    let sibling_bytes: u64 = siblings
+        .map(|arr| {
+            arr.iter()
+                .filter(|s| {
+                    s.get("rfilename")
+                        .or_else(|| s.get("path"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| {
+                            let l = p.to_ascii_lowercase();
+                            l.ends_with(".safetensors") && !l.ends_with(".part")
+                        })
+                })
+                .filter_map(|s| {
+                    s.get("lfs")
+                        .and_then(|l| l.get("size"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| s.get("size").and_then(Value::as_u64))
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+
+    // 2. Tensor-dtype byte sum from `safetensors.parameters`.
+    let param_map_bytes: f64 = st_obj
+        .and_then(|st| st.get("parameters"))
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(dtype, v)| {
+                    let count = v.as_u64()? as f64;
+                    let bpe = dtype_element_bytes(dtype)?;
+                    Some(count * bpe)
+                })
+                .sum()
+        })
+        .unwrap_or(0.0);
+
+    let st_total_elems = st_obj
+        .and_then(|st| st.get("total"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 50_000_000);
+    let st_total_b = st_total_elems.map(|n| (n as f64) / 1e9);
+
+    let (name_total_b, name_active_b) = infer_params_from_name(repo);
+
+    let raw_bytes: f64 = if sibling_bytes >= 50_000_000 {
+        sibling_bytes as f64
+    } else if param_map_bytes >= 50_000_000.0 {
+        param_map_bytes
+    } else if let Some(total_elems) = st_total_elems.filter(|_| !packed_4bit) {
+        (total_elems as f64) * bytes_per_param(&quant)
+    } else if let Some(nb) = name_total_b {
+        nb * 1e9 * bytes_per_param(&quant)
+    } else if let Some(total_elems) = st_total_elems {
+        (total_elems as f64) * bytes_per_param(&quant)
+    } else {
+        return None;
+    };
+
+    let size_gb = ((raw_bytes / GIB) * 10.0).round() / 10.0;
+    let size_gb = size_gb.max(0.1);
+
+    let raw_params_b = if packed_4bit {
+        name_total_b.unwrap_or_else(|| raw_bytes / (bytes_per_param(&quant) * 1e9))
+    } else if let Some(st_b) = st_total_b {
+        if let Some(name_b) = name_total_b {
+            // Packed checkpoints without explicit 4-bit tag report fewer tensor elements than logical params.
+            if st_b < name_b * 0.65 {
+                name_b
+            } else {
+                st_b
+            }
+        } else {
+            st_b
+        }
+    } else {
+        name_total_b.unwrap_or_else(|| raw_bytes / (bytes_per_param(&quant) * 1e9))
+    };
+    let params_b = ((raw_params_b * 10.0).round() / 10.0).clamp(0.1, 2000.0);
+
+    let active_params_b = name_active_b
+        .or_else(|| infer_moe_active_params_b(params_b, effective_cfg))
+        .unwrap_or(params_b)
+        .min(params_b);
+    let active_params_b = ((active_params_b * 10.0).round() / 10.0).clamp(0.1, params_b);
+
+    let api_tok_cfg = api_cfg.and_then(|c| c.get("tokenizer_config"));
+    let eff_tok_cfg = tokenizer_config.or(api_tok_cfg);
+    let context_length = extract_context_length(effective_cfg, eff_tok_cfg);
+    let min_memory_gb = (size_gb * 1.18 + 2.0).ceil();
+
+    let chat_template = eff_tok_cfg
+        .and_then(|t| t.get("chat_template"))
+        .and_then(Value::as_str);
+    let supports_thinking = infer_supports_thinking(repo, chat_template);
+    let supports_fp8 = quant.eq_ignore_ascii_case("FP8");
+    let supports_mtp = infer_supports_mtp(effective_cfg, &tags);
+    let pipeline_tag = api_val.get("pipeline_tag").and_then(Value::as_str);
+    let supports_tpu = is_tpu_compatible_arch(pipeline_tag, effective_cfg, &tags)
+        && is_tpu_compatible_quant(&quant)
+        && min_memory_gb <= 31.25;
+    let supports_gpu = true;
+    let gated = is_hf_repo_gated(api_val);
+    let downloads = api_val.get("downloads").and_then(Value::as_u64).unwrap_or(0);
+
+    let arch_str = effective_cfg
+        .and_then(|c| config_lookup(c, "model_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|a| format!(", {a}"))
+        .unwrap_or_default();
+    let moe_str = if params_b > 0.0 && (active_params_b / params_b) < 0.75 {
+        format!(" / {active_params_b:.1}B active MoE")
+    } else {
+        String::new()
+    };
+    let mtp_str = if supports_mtp { ", MTP" } else { "" };
+    let gated_str = if gated { ", requires HF_TOKEN" } else { "" };
+
+    Some(HfSafetensorsSpec {
+        model_id: repo.to_owned(),
+        display_name: clean_safetensors_display_name(repo, &quant),
+        hf_repo: repo.to_owned(),
+        quant: quant.clone(),
+        size_gb,
+        params_b,
+        active_params_b,
+        context_length,
+        min_memory_gb,
+        supports_fp8,
+        supports_tpu,
+        supports_gpu,
+        supports_thinking,
+        supports_mtp,
+        gated,
+        downloads,
+        notes: format!(
+            "Hugging Face safetensors ({quant}, {params_b:.1}B{moe_str}, {}K ctx{arch_str}{mtp_str}{gated_str}) from {repo}",
+            context_length / 1024
+        ),
+    })
+}
+
+fn api_config_needs_full_fetch(api_cfg: Option<&Value>) -> bool {
+    let Some(cfg) = api_cfg.filter(|v| v.is_object()) else {
+        return true;
+    };
+    let has_ctx = config_lookup(cfg, "max_position_embeddings").is_some();
+    let has_quant = config_lookup(cfg, "quantization_config").is_some();
+    let has_mtp = config_lookup(cfg, "num_nextn_predict_layers").is_some();
+    let has_experts = config_lookup(cfg, "num_experts").is_some()
+        || config_lookup(cfg, "num_experts_per_tok").is_some();
+    let has_model_type = config_lookup(cfg, "model_type").is_some();
+    let has_dtype = config_lookup(cfg, "torch_dtype").is_some();
+    !(has_ctx && has_quant && has_mtp && has_experts && has_model_type && has_dtype)
+}
+
+async fn fetch_hf_repo_json_file(
+    client: &reqwest::Client,
+    repo: &str,
+    filename: &str,
+) -> Option<Value> {
+    validate_hf_repo(repo).ok()?;
+    validate_hf_file(filename).ok()?;
+    let encoded_repo = repo
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let encoded_file = filename
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let url = format!("https://huggingface.co/{encoded_repo}/resolve/main/{encoded_file}");
+    let resp = add_hf_auth(client.get(&url)).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+/// Inspect any Hugging Face safetensors repository dynamically (no hardcoded model allowlist)
+/// by querying the Hub API and fetching `config.json` / `tokenizer_config.json` when needed.
+pub async fn inspect_huggingface_safetensors_repo(
+    repo_id: &str,
+) -> Result<HfSafetensorsSpec, String> {
+    let (repo, _) = parse_hf_selector_quant(repo_id);
+    validate_hf_repo(repo)?;
+    let client = hf_client()?;
+    let encoded_repo = repo
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let url = format!(
+        "https://huggingface.co/api/models/{encoded_repo}?expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags&expand[]=siblings"
+    );
+    let resp = add_hf_auth(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("Could not inspect Hugging Face repo {repo}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(hf_http_error(
+            &format!("Could not inspect repo {repo}"),
+            resp.status().as_u16(),
+        ));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Hugging Face metadata for {repo}: {e}"))?;
+    let val: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Hugging Face metadata JSON for {repo}: {e}"))?;
+
+    let api_cfg = val.get("config").filter(|v| v.is_object());
+    let need_config = api_config_needs_full_fetch(api_cfg);
+    let need_tok = api_cfg
+        .and_then(|c| c.get("tokenizer_config"))
+        .and_then(|t| t.get("chat_template"))
+        .and_then(Value::as_str)
+        .is_none();
+
+    let (full_config, tokenizer_config) = future::join(
+        async {
+            if need_config {
+                fetch_hf_repo_json_file(&client, repo, "config.json").await
+            } else {
+                None
+            }
+        },
+        async {
+            if need_tok {
+                fetch_hf_repo_json_file(&client, repo, "tokenizer_config.json").await
+            } else {
+                None
+            }
+        },
+    )
+    .await;
+
+    build_safetensors_spec_from_api(
+        repo,
+        &val,
+        full_config.as_ref(),
+        tokenizer_config.as_ref(),
+    )
+    .ok_or_else(|| format!("Hugging Face repo {repo} does not expose safetensors weights."))
+}
+
+fn looks_like_gguf_repo_name(repo_id: &str) -> bool {
+    let lower = repo_id.to_ascii_lowercase();
+    lower.ends_with("-gguf") || lower.ends_with("_gguf") || lower.contains("gguf")
+}
+
+/// Live Hugging Face Hub safetensors model search (public API, optional `HF_TOKEN`).
+/// Builds `HfSafetensorsSpec` dynamically from API metadata with zero extra per-repo calls.
+pub async fn search_huggingface_safetensors(
+    query: &str,
+    limit: usize,
+) -> Result<Vec<HfSafetensorsSpec>, String> {
+    let q = query.trim();
+    let max_out = limit.clamp(1, 24);
+    let fetch_lim = (max_out * 2).min(50);
+    let (parsed_repo, _) = parse_hf_selector_quant(q);
+    let explicit_repo = validate_hf_repo(parsed_repo).is_ok();
+    let search_term = if explicit_repo { parsed_repo } else { q };
+
+    let client = hf_client()?;
+    let url = format!(
+        "https://huggingface.co/api/models?search={}&pipeline_tag=text-generation&filter=safetensors&sort=downloads&direction=-1&limit={fetch_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags",
+        url::form_urlencoded::byte_serialize(search_term.as_bytes()).collect::<String>()
+    );
+    let resp = add_hf_auth(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("Hugging Face safetensors search failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(hf_http_error(
+            "Hugging Face safetensors search failed",
+            resp.status().as_u16(),
+        ));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Hugging Face search body: {e}"))?;
+    let items: Vec<Value> = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Hugging Face search JSON: {e}"))?;
+
+    let authed = has_hf_token();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let Some(repo_id) = item["id"].as_str() else {
+            continue;
+        };
+        if validate_hf_repo(repo_id).is_err() || looks_like_gguf_repo_name(repo_id) {
+            continue;
+        }
+        if !authed && is_hf_repo_gated(&item) && !explicit_repo {
+            continue;
+        }
+        let key = repo_id.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(spec) = build_safetensors_spec_from_api(repo_id, &item, None, None) {
+            out.push(spec);
+            if out.len() >= max_out {
+                break;
+            }
+        }
+    }
+
+    if out.is_empty() && explicit_repo && !looks_like_gguf_repo_name(parsed_repo) {
+        if let Ok(spec) = inspect_huggingface_safetensors_repo(parsed_repo).await {
+            out.push(spec);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Discover trending text-generation GGUF models from Hugging Face Hub,
+/// fetch top GGUF specs concurrently, and persist them to the private 6-hour TTL cache.
+pub async fn discover_trending_huggingface_gguf(
+    limit: usize,
+) -> Result<Vec<LocalModelSpec>, String> {
+    let max_out = limit.clamp(1, 24);
+    let fetch_lim = (max_out * 2).min(40);
+    let client = hf_client()?;
+    let url = format!(
+        "https://huggingface.co/api/models?pipeline_tag=text-generation&filter=gguf&sort=trendingScore&direction=-1&limit={fetch_lim}&expand[]=gguf&expand[]=gated&expand[]=downloads"
+    );
+    let resp = add_hf_auth(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("Hugging Face trending GGUF discovery failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(hf_http_error(
+            "Hugging Face trending GGUF discovery failed",
+            resp.status().as_u16(),
+        ));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Hugging Face trending GGUF body: {e}"))?;
+    let items: Vec<Value> = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Hugging Face trending GGUF JSON: {e}"))?;
+
+    let authed = has_hf_token();
+    let repo_jobs: Vec<(usize, String, HfGgufMeta)> = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            if !authed && is_hf_repo_gated(&item) {
+                return None;
+            }
+            let repo_id = item["id"].as_str()?;
+            if validate_hf_repo(repo_id).is_err() {
+                return None;
+            }
+            let meta = parse_hf_gguf_meta(&item);
+            Some((idx, repo_id.to_owned(), meta))
+        })
+        .take(max_out)
+        .collect();
+
+    let mut fetched: Vec<(usize, Vec<LocalModelSpec>)> = stream::iter(repo_jobs)
+        .map(|(idx, repo_id, meta)| {
+            let client = client.clone();
+            async move {
+                let specs = fetch_repo_gguf_specs(&client, &repo_id, 1, Some(&meta))
+                    .await
+                    .unwrap_or_default();
+                (idx, specs)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    fetched.sort_by_key(|(idx, _)| *idx);
+
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for (_, specs) in fetched {
+        for spec in specs {
+            if seen_ids.insert(spec.model_id.to_ascii_lowercase()) {
+                out.push(spec);
+                if out.len() >= max_out {
+                    break;
+                }
+            }
+        }
+        if out.len() >= max_out {
+            break;
+        }
+    }
+
+    persist_hf_catalog_cache(Some(out.clone()), None);
+    Ok(out)
+}
+
+async fn fetch_safetensors_api_list(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<Value>, String> {
+    let resp = add_hf_auth(client.get(url))
+        .send()
+        .await
+        .map_err(|e| format!("Hugging Face safetensors discovery failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(hf_http_error(
+            "Hugging Face safetensors discovery failed",
+            resp.status().as_u16(),
+        ));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Hugging Face safetensors body: {e}"))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Hugging Face safetensors JSON: {e}"))
+}
+
+/// Discover trending text-generation safetensors models (including quantized FP8/AWQ/NVFP4/MXFP4
+/// and popular instruct/coder/MoE models across 3B–120B+) from Hugging Face Hub and persist
+/// to the private 6-hour TTL cache.
+pub async fn discover_trending_huggingface_safetensors(
+    limit: usize,
+) -> Result<Vec<HfSafetensorsSpec>, String> {
+    let max_out = limit.clamp(1, 36);
+    let primary_lim = (max_out * 2).min(50);
+    let quant_lim = max_out.min(20);
+    let client = hf_client()?;
+
+    let url_trending = format!(
+        "https://huggingface.co/api/models?pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={primary_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags"
+    );
+    let url_fp8 = format!(
+        "https://huggingface.co/api/models?search=FP8&pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={quant_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags"
+    );
+    let url_fp4_awq = format!(
+        "https://huggingface.co/api/models?search=NVFP4&pipeline_tag=text-generation&filter=safetensors&sort=trendingScore&direction=-1&limit={quant_lim}&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags"
+    );
+
+    let (res_trending, res_fp8, res_fp4) = future::join3(
+        fetch_safetensors_api_list(&client, &url_trending),
+        fetch_safetensors_api_list(&client, &url_fp8),
+        fetch_safetensors_api_list(&client, &url_fp4_awq),
+    )
+    .await;
+
+    let (primary_items, fp8_items, fp4_items) = match (res_trending, res_fp8, res_fp4) {
+        (Ok(primary), r_fp8, r_fp4) => (
+            primary,
+            r_fp8.unwrap_or_default(),
+            r_fp4.unwrap_or_default(),
+        ),
+        (Err(_), Ok(fp8), r_fp4) => (Vec::new(), fp8, r_fp4.unwrap_or_default()),
+        (Err(_), Err(_), Ok(fp4)) => (Vec::new(), Vec::new(), fp4),
+        (Err(err), Err(_), Err(_)) => return Err(err),
+    };
+
+    let authed = has_hf_token();
+    let parse_items = |items: Vec<Value>| -> Vec<HfSafetensorsSpec> {
+        items
+            .into_iter()
+            .filter_map(|item| {
+                let repo_id = item["id"].as_str()?;
+                if validate_hf_repo(repo_id).is_err() || looks_like_gguf_repo_name(repo_id) {
+                    return None;
+                }
+                if !authed && is_hf_repo_gated(&item) {
+                    return None;
+                }
+                let spec = build_safetensors_spec_from_api(repo_id, &item, None, None)?;
+                if spec.params_b < 1.0 || spec.params_b > 250.0 {
+                    return None;
+                }
+                Some(spec)
+            })
+            .collect()
+    };
+
+    let primary_specs = parse_items(primary_items);
+    let fp8_specs = parse_items(fp8_items);
+    let fp4_specs = parse_items(fp4_items);
+
+    // Interleave general trending models with quantized FP8 / NVFP4 models so high-end
+    // quantized options appear alongside trending BF16 releases within `limit`.
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut p_it = primary_specs.into_iter();
+    let mut f8_it = fp8_specs.into_iter();
+    let mut f4_it = fp4_specs.into_iter();
+
+    let mut push_unique = |spec: HfSafetensorsSpec, out: &mut Vec<HfSafetensorsSpec>| {
+        if out.len() < max_out && seen.insert(spec.hf_repo.to_ascii_lowercase()) {
+            out.push(spec);
+        }
+    };
+
+    while out.len() < max_out {
+        let before = out.len();
+        if let Some(s) = p_it.next() {
+            push_unique(s, &mut out);
+        }
+        if let Some(s) = p_it.next() {
+            push_unique(s, &mut out);
+        }
+        if let Some(s) = f8_it.next() {
+            push_unique(s, &mut out);
+        }
+        if let Some(s) = f4_it.next() {
+            push_unique(s, &mut out);
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+
+    persist_hf_catalog_cache(None, Some(out.clone()));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_future_moe_fp8_safetensors_spec_dynamically() {
+        let api_val = json!({
+            "id": "FutureLab/MegaModel-42B-A4B-FP8",
+            "pipeline_tag": "text-generation",
+            "downloads": 98_500,
+            "gated": false,
+            "tags": ["transformers", "safetensors", "text-generation", "fp8", "mtp"],
+            "safetensors": {
+                "parameters": {
+                    "F8_E4M3": 40_000_000_000_u64,
+                    "BF16": 2_000_000_000_u64
+                },
+                "total": 42_000_000_000_u64
+            },
+            "config": {
+                "model_type": "megamodel_moe",
+                "max_position_embeddings": 131_072,
+                "num_experts": 128,
+                "num_experts_per_tok": 8,
+                "num_nextn_predict_layers": 1,
+                "quantization_config": { "quant_method": "fp8" }
+            }
+        });
+
+        let spec = build_safetensors_spec_from_api(
+            "FutureLab/MegaModel-42B-A4B-FP8",
+            &api_val,
+            None,
+            None,
+        )
+        .expect("future FP8 MoE spec should parse");
+
+        assert_eq!(spec.model_id, "FutureLab/MegaModel-42B-A4B-FP8");
+        assert_eq!(spec.hf_repo, "FutureLab/MegaModel-42B-A4B-FP8");
+        assert_eq!(spec.quant, "FP8");
+        assert_eq!(spec.params_b, 42.0);
+        assert_eq!(spec.active_params_b, 4.0);
+        assert_eq!(spec.context_length, 131_072);
+        assert!((spec.size_gb - 41.0).abs() <= 0.2);
+        assert_eq!(spec.min_memory_gb, (spec.size_gb * 1.18 + 2.0).ceil());
+        assert!(spec.supports_fp8);
+        assert!(spec.supports_mtp);
+        assert!(spec.supports_gpu);
+        assert!(!spec.supports_tpu);
+        assert!(!spec.gated);
+        assert_eq!(spec.downloads, 98_500);
+
+        // Round-trip serde JSON check.
+        let roundtrip: HfSafetensorsSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(roundtrip.hf_repo, spec.hf_repo);
+        assert_eq!(roundtrip.active_params_b, 4.0);
+        assert!(roundtrip.supports_mtp);
+    }
+
+    #[test]
+    fn parses_future_nvfp4_and_awq_safetensors_specs() {
+        let nvfp4_val = json!({
+            "id": "FutureLab/Model-30B-NVFP4",
+            "pipeline_tag": "text-generation",
+            "downloads": 51_200,
+            "gated": false,
+            "tags": ["transformers", "safetensors", "text-generation", "nvfp4"],
+            "safetensors": {
+                "parameters": {
+                    "U8": 14_500_000_000_u64,
+                    "BF16": 1_200_000_000_u64
+                },
+                "total": 15_700_000_000_u64
+            },
+            "config": {
+                "model_type": "qwen4",
+                "max_position_embeddings": 262_144,
+                "quantization_config": { "quant_method": "modelopt", "quant_algo": "NVFP4" }
+            }
+        });
+
+        let nvfp4 = build_safetensors_spec_from_api(
+            "FutureLab/Model-30B-NVFP4",
+            &nvfp4_val,
+            None,
+            None,
+        )
+        .expect("future NVFP4 spec should parse");
+        assert_eq!(nvfp4.quant, "NVFP4");
+        assert_eq!(nvfp4.params_b, 30.0);
+        assert_eq!(nvfp4.active_params_b, 30.0);
+        assert_eq!(nvfp4.context_length, 262_144);
+        assert!(!nvfp4.supports_fp8);
+        assert!(nvfp4.supports_tpu);
+        assert!(nvfp4.supports_gpu);
+
+        // AWQ is CUDA-Marlin only so `supports_tpu` must be false even if it fits <31.25 GB.
+        let awq_val = json!({
+            "id": "FutureLab/Model-32B-AWQ",
+            "pipeline_tag": "text-generation",
+            "gated": false,
+            "tags": ["transformers", "safetensors", "awq"],
+            "safetensors": {
+                "parameters": { "I32": 4_000_000_000_u64, "F16": 1_500_000_000_u64 },
+                "total": 5_500_000_000_u64
+            },
+            "config": {
+                "model_type": "gemma5",
+                "max_position_embeddings": 131_072,
+                "quantization_config": { "quant_method": "awq" }
+            }
+        });
+        let awq = build_safetensors_spec_from_api("FutureLab/Model-32B-AWQ", &awq_val, None, None)
+            .expect("AWQ spec should parse");
+        assert_eq!(awq.quant, "AWQ");
+        assert_eq!(awq.params_b, 32.0);
+        assert!(awq.min_memory_gb <= 31.25);
+        assert!(!awq.supports_tpu);
+        assert!(awq.supports_gpu);
+    }
+
+    #[test]
+    fn user_overlay_json_loads_valid_entries_and_skips_invalid() {
+        let payload = json!({
+            "gguf": [
+                {
+                    "model_id": "hf/FutureLab/Qwen4-14B-GGUF:Q4_K_M",
+                    "display_name": "Qwen4 14B",
+                    "hf_repo": "FutureLab/Qwen4-14B-GGUF",
+                    "hf_file": "Qwen4-14B-Q4_K_M.gguf",
+                    "quant": "Q4_K_M",
+                    "size_bytes": 8_900_000_000_u64,
+                    "total_params_b": 14.0,
+                    "active_params_b": 14.0,
+                    "context_length": 131_072,
+                    "quality_tier": 5,
+                    "supports_thinking": true,
+                    "notes": "Future Qwen4"
+                },
+                {
+                    "model_id": "hf/bad-repo",
+                    "display_name": "Traversal Attempt",
+                    "hf_repo": "../evil/repo",
+                    "hf_file": "model.gguf",
+                    "quant": "Q4_K_M",
+                    "size_bytes": 1_000_000_000_u64,
+                    "total_params_b": 4.0,
+                    "active_params_b": 4.0,
+                    "context_length": 32_768,
+                    "quality_tier": 3,
+                    "supports_thinking": false,
+                    "notes": "Should be skipped"
+                },
+                { "broken": true }
+            ],
+            "safetensors": [
+                {
+                    "model_id": "FutureLab/Gemma5-27B-FP8",
+                    "display_name": "Gemma 5 27B (FP8)",
+                    "hf_repo": "FutureLab/Gemma5-27B-FP8",
+                    "quant": "FP8",
+                    "size_gb": 28.0,
+                    "params_b": 27.0,
+                    "min_memory_gb": 36.0,
+                    "supports_fp8": true,
+                    "supports_tpu": false,
+                    "supports_gpu": true
+                },
+                {
+                    "model_id": "invalid/../../escape",
+                    "display_name": "Bad repo",
+                    "hf_repo": "bad/repo?inject=1",
+                    "quant": "BF16",
+                    "size_gb": 8.0,
+                    "params_b": 4.0,
+                    "min_memory_gb": 12.0
+                },
+                "not-an-object"
+            ]
+        });
+
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (gguf, safetensors) = parse_user_overlay_json(&bytes);
+        assert_eq!(gguf.len(), 1);
+        assert_eq!(gguf[0].hf_repo, "FutureLab/Qwen4-14B-GGUF");
+        assert_eq!(safetensors.len(), 1);
+        assert_eq!(safetensors[0].hf_repo, "FutureLab/Gemma5-27B-FP8");
+        assert_eq!(safetensors[0].active_params_b, 27.0);
+        assert_eq!(safetensors[0].context_length, 32_768);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let (disk_gguf, disk_st) = load_user_overlay_models_from_path(tmp.path());
+        assert_eq!(disk_gguf.len(), 1);
+        assert_eq!(disk_st.len(), 1);
+        assert_eq!(disk_st[0].hf_repo, "FutureLab/Gemma5-27B-FP8");
+
+        // Malformed top-level JSON degrades gracefully to empty lists.
+        let (bad_gguf, bad_st) = parse_user_overlay_json(b"{not valid json");
+        assert!(bad_gguf.is_empty());
+        assert!(bad_st.is_empty());
+    }
+
+    #[test]
+    fn generic_quant_thinking_and_param_inference_handles_future_models() {
+        assert_eq!(infer_quant_tag("Qwen4-30B-A3B-NVFP4.gguf"), "NVFP4");
+        assert_eq!(infer_quant_tag("Gemma-5-12B-FP8"), "FP8");
+        assert_eq!(infer_quant_tag("DeepSeek-V5-AWQ"), "AWQ");
+        assert_eq!(infer_quant_tag("Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
+
+        assert!(infer_supports_thinking("Qwen/Qwen4-32B", None));
+        assert!(infer_supports_thinking("Qwen/Qwen3.5-9B", None));
+        assert!(!infer_supports_thinking("Qwen/Qwen4-32B-Instruct", None));
+        assert!(infer_supports_thinking(
+            "google/gemma-4-26b-a4b-it",
+            Some("<|thought|>thinking template")
+        ));
+
+        assert_eq!(
+            infer_params_from_name("FutureLab/MegaModel-42B-A4B-FP8"),
+            (Some(42.0), Some(4.0))
+        );
+        assert_eq!(
+            infer_params_from_name("google/gemma-4-E4B-it"),
+            (Some(4.0), None)
+        );
+        assert_eq!(
+            infer_params_from_name("FutureLab/Omni-1T-A32B"),
+            (Some(1000.0), Some(32.0))
+        );
+    }
 }

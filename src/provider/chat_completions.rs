@@ -473,6 +473,8 @@ pub(super) fn body(
     schema: &Value,
     max_output_tokens: Option<u64>,
     include_llama_cpp_extensions: bool,
+    include_chat_template_kwargs: bool,
+    preferred_slot_id: Option<i32>,
 ) -> Result<Value, Failure> {
     if max_output_tokens == Some(0) {
         return Err(Failure::Configuration);
@@ -530,8 +532,13 @@ pub(super) fn body(
     });
     if include_llama_cpp_extensions {
         body["cache_prompt"] = json!(true);
-        body["chat_template_kwargs"] = json!({"enable_thinking": enable_thinking});
         body["reasoning_effort"] = json!(reasoning_effort);
+        if let Some(slot_id) = preferred_slot_id {
+            body["id_slot"] = json!(slot_id);
+        }
+    }
+    if include_chat_template_kwargs {
+        body["chat_template_kwargs"] = json!({"enable_thinking": enable_thinking});
     }
     if let Some(max) = max_output_tokens {
         body["max_tokens"] = json!(max);
@@ -1221,5 +1228,131 @@ impl ChatCompletions {
                 (!self.reasoning.is_empty()).then_some(self.reasoning.as_str()),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_extensions_distinguish_llama_server_vllm_sglang_and_plain() {
+        let profile = AccessMode::ColabCli.wire_profile();
+        let schema = json_object_schema();
+
+        // llama-server decision (no slot pinning)
+        let llama_decision = body(
+            &profile,
+            "Qwen/Qwen3-8B-FP8",
+            "default",
+            "Decide next step.",
+            None,
+            None,
+            &[],
+            None,
+            &schema,
+            Some(2048),
+            true,
+            true,
+            None,
+        )
+        .expect("llama-server decision body");
+        assert_eq!(llama_decision["cache_prompt"], json!(true));
+        assert_eq!(llama_decision["reasoning_effort"], json!("low"));
+        assert_eq!(
+            llama_decision["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert!(llama_decision.get("id_slot").is_none());
+
+        // llama-server appraisal (dedicated slot pinned)
+        let llama_appraisal = body(
+            &profile,
+            "Qwen/Qwen3-8B-FP8",
+            "high",
+            "Appraise current context.",
+            None,
+            None,
+            &[],
+            None,
+            &schema,
+            Some(512),
+            true,
+            true,
+            Some(3),
+        )
+        .expect("llama-server appraisal body");
+        assert_eq!(llama_appraisal["cache_prompt"], json!(true));
+        assert_eq!(llama_appraisal["reasoning_effort"], json!("high"));
+        assert_eq!(llama_appraisal["id_slot"], json!(3));
+        assert_eq!(
+            llama_appraisal["chat_template_kwargs"],
+            json!({"enable_thinking": true})
+        );
+
+        // vLLM / SGLang / vLLM-TPU / SGLang-JAX: chat_template_kwargs ONLY (no llama.cpp extensions)
+        let vllm_sglang = body(
+            &profile,
+            "Qwen/Qwen3-8B-FP8",
+            "default",
+            "Decide next step.",
+            None,
+            None,
+            &[],
+            None,
+            &schema,
+            Some(2048),
+            false,
+            true,
+            Some(3),
+        )
+        .expect("vLLM/SGLang body");
+        assert_eq!(
+            vllm_sglang["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert!(vllm_sglang.get("cache_prompt").is_none());
+        assert!(vllm_sglang.get("reasoning_effort").is_none());
+        assert!(vllm_sglang.get("id_slot").is_none());
+
+        // Plain OpenAI-compatible server (e.g. Ollama / custom): no extensions
+        let plain = body(
+            &profile,
+            "qwen3:8b",
+            "default",
+            "Decide next step.",
+            None,
+            None,
+            &[],
+            None,
+            &schema,
+            Some(2048),
+            false,
+            false,
+            None,
+        )
+        .expect("plain OpenAI-compat body");
+        assert!(plain.get("chat_template_kwargs").is_none());
+        assert!(plain.get("cache_prompt").is_none());
+        assert!(plain.get("reasoning_effort").is_none());
+        assert!(plain.get("id_slot").is_none());
+    }
+
+    #[test]
+    fn stream_captures_cached_tokens_from_sglang_vllm_and_llama_timings() {
+        let cancel = Cancellation::default();
+        let mut stream = ChatCompletions::new("Qwen/Qwen3-8B-FP8", &cancel, "call-1", "default");
+        stream.set_profile_id(AccessMode::ColabCli.profile());
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"Qwen/Qwen3-8B-FP8\",\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"Qwen/Qwen3-8B-FP8\",\"choices\":[],\"usage\":{\"prompt_tokens\":4096,\"completion_tokens\":32,\"total_tokens\":4128,\"prompt_tokens_details\":{\"cached_tokens\":3584}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.push(sse.as_bytes()).expect("push SSE");
+        let text = stream.finish().expect("finish stream");
+        assert_eq!(text, "{\"ok\":true}");
+        assert_eq!(stream.usage.input_tokens, Some(4096));
+        assert_eq!(stream.usage.output_tokens, Some(32));
+        assert_eq!(stream.usage.cached_input_tokens, Some(3584));
     }
 }

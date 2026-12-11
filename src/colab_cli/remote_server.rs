@@ -3,10 +3,11 @@
 //!
 //! Generates self-contained Python 3 scripts executed on a Google Colab VM via
 //! `colab exec` to probe remote accelerators (T4/L4/G4/A100/H100/TPU/CPU),
-//! provision and launch one of four OpenAI-compatible serving engines
-//! (`llama-server`, `vllm`, `vllm-tpu`, or `ollama`) bound strictly to
-//! `127.0.0.1:<remote_port>`, verify `/health` and authenticated `/v1/models`,
-//! and emit a structured `AI_PERSONAS_COLAB_READY_JSON:` readiness report.
+//! provision and launch one of six OpenAI-compatible serving engines
+//! (`llama-server`, `vllm`, `sglang`, `vllm-tpu`, `sglang-jax`, or `ollama`)
+//! bound strictly to `127.0.0.1:<remote_port>`, verify `/health` and
+//! authenticated `/v1/models`, and emit a structured
+//! `AI_PERSONAS_COLAB_READY_JSON:` readiness report.
 
 use super::accelerators::{ColabAccelerator, ColabServingEngine};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -62,6 +63,10 @@ pub struct RemoteServerLaunchReport {
     pub kv_unified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cont_batching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_dtype: Option<String>,
     pub gpu_name: Option<String>,
     pub vram_gb: Option<f64>,
     pub driver_version: Option<String>,
@@ -639,6 +644,8 @@ def _has_google_tpu_pci():
 
 
 def _detect_tpu_hardware(has_nvidia_gpu=False):
+    if has_nvidia_gpu:
+        return False
     if glob.glob("/dev/accel*"):
         return True
     if (
@@ -650,10 +657,9 @@ def _detect_tpu_hardware(has_nvidia_gpu=False):
         return True
     if _has_google_tpu_pci():
         return True
-    if not has_nvidia_gpu:
-        vfio_devs = [p for p in glob.glob("/dev/vfio/*") if os.path.basename(p) != "vfio"]
-        if vfio_devs:
-            return True
+    vfio_devs = [p for p in glob.glob("/dev/vfio/*") if os.path.basename(p) != "vfio"]
+    if vfio_devs:
+        return True
     return False
 
 
@@ -1831,6 +1837,39 @@ def _spawn_detached(cmd, env=None, append_log=False, banner=None):
     return proc
 
 
+def _gguf_total_size_bytes(model_path):
+    if not model_path:
+        return 0
+    total = 0
+    seen = set()
+
+    def _add(p):
+        nonlocal total
+        if not p or p in seen:
+            return
+        seen.add(p)
+        try:
+            if os.path.isfile(p):
+                total += os.path.getsize(p)
+        except OSError:
+            pass
+
+    _add(model_path)
+    base = os.path.basename(model_path)
+    parent = os.path.dirname(model_path)
+    m = _SPLIT_GGUF_RE.match(base)
+    if m and parent:
+        prefix, _shard_str, total_str, ext = m.groups()
+        try:
+            total_shards = int(total_str)
+        except ValueError:
+            total_shards = 0
+        if 1 < total_shards <= 256:
+            for i in range(1, total_shards + 1):
+                _add(os.path.join(parent, f"{prefix}-{i:05d}-of-{total_shards:05d}{ext}"))
+    return total
+
+
 def _launch_llama_server(hw):
     bin_path, lib_dir, has_gpu, bin_fallback_note = _ensure_llama_server(hw)
     model_path = _download_gguf_files(
@@ -1846,17 +1885,57 @@ def _launch_llama_server(hw):
     def supports(flag):
         return (not help_text) or _help_has_flag(help_text, flag)
 
+    def supports_verified(flag):
+        return bool(help_text) and _help_has_flag(help_text, flag)
+
     cont_batching_enabled = bool(supports("--cont-batching"))
     kv_unified_enabled = bool(supports("--kv-unified"))
+    prefix_caching_enabled = bool(supports("--cache-prompt"))
+
+    # Probe prompt-lookup n-gram speculative decoding flags ONLY when verified
+    # active in `--help` (skipping flags marked removed/deprecated in newer builds).
+    speculative_args = []
+    if _help_flag_active(help_text, "--spec-type") and ("ngram-simple" in help_text):
+        speculative_args.extend(["--spec-type", "ngram-simple"])
+        if _help_flag_active(help_text, "--spec-draft-n-max"):
+            speculative_args.extend(["--spec-draft-n-max", "16"])
+    elif _help_flag_active(help_text, "--speculative-type") and ("ngram-simple" in help_text):
+        speculative_args.extend(["--speculative-type", "ngram-simple"])
+        if _help_flag_active(help_text, "--speculative-ngram-max"):
+            speculative_args.extend(["--speculative-ngram-max", "16"])
+        elif _help_flag_active(help_text, "--draft-max"):
+            speculative_args.extend(["--draft-max", "16"])
+    elif _help_flag_active(help_text, "--speculative-ngram-max"):
+        speculative_args.extend(["--speculative-ngram-max", "16"])
+        if _help_flag_active(help_text, "--draft-max"):
+            speculative_args.extend(["--draft-max", "16"])
 
     cpu_cores = int(hw.get("cpu_cores") or 2)
     vram_gb = float(hw.get("vram_gb") or 0.0)
+    ram_gb = float(hw.get("ram_gb") or 0.0)
+    model_size_gb = _gguf_total_size_bytes(model_path) / (1024.0 * 1024.0 * 1024.0)
     port = int(_SPEC["remote_port"])
     ctx_size = int(_SPEC["ctx_size"])
     parallel_slots = int(_SPEC["parallel_slots"])
     model_id = _SPEC["model_id"]
     api_key = _SPEC["api_key"]
     env = _llama_env(lib_dir)
+
+    def compute_cache_ram_mib(use_gpu, auto_fit):
+        if ram_gb <= 0.0:
+            return 0
+        if use_gpu and not auto_fit:
+            if ram_gb >= 16.0:
+                raw_mib = int(ram_gb * 1024.0 * 0.35)
+                clamped = max(2048, min(24576, raw_mib))
+                return (clamped // 256) * 256
+            return 1024 if ram_gb >= 8.0 else 0
+        remaining_gb = max(0.0, ram_gb - model_size_gb - 2.0)
+        raw_mib = int(remaining_gb * 1024.0 * 0.25)
+        if raw_mib < 256:
+            return 0
+        clamped = min(16384, raw_mib)
+        return (clamped // 256) * 256
 
     # Tune prefill batch/ubatch sizes to the actual probed GPU VRAM so 30K-token
     # prompts ingest quickly without OOMing 16 GB T4 compute buffers.
@@ -1878,8 +1957,10 @@ def _launch_llama_server(hw):
         batch_size,
         ubatch_size,
         auto_fit=False,
+        use_speculative=False,
     ):
         threads = min(max(cpu_cores, 1), 8) if use_gpu else max(cpu_cores - 1, 1)
+        cache_ram_mib = compute_cache_ram_mib(use_gpu, auto_fit)
         cmd = [
             bin_path,
             "--model",
@@ -1915,13 +1996,20 @@ def _launch_llama_server(hw):
             cmd.append("--cont-batching")
         if kv_unified_enabled:
             cmd.append("--kv-unified")
+            if supports_verified("--kv-unified-per-slot") and try_slots > 1:
+                per_slot_ctx = min(try_ctx, max(32768, try_ctx // max(1, min(try_slots, 2))))
+                cmd.extend(["--kv-unified-per-slot", str(per_slot_ctx)])
+        if cache_ram_mib > 0 and supports_verified("--cache-ram"):
+            cmd.extend(["--cache-ram", str(cache_ram_mib)])
+        if cache_ram_mib > 0 and supports_verified("--cache-idle-slots"):
+            cmd.append("--cache-idle-slots")
         if supports("--timeout"):
             cmd.extend(["--timeout", "900"])
         if supports("--metrics"):
             cmd.append("--metrics")
         if supports("--slots"):
             cmd.append("--slots")
-        if supports("--cache-prompt"):
+        if prefix_caching_enabled:
             cmd.append("--cache-prompt")
         if supports("--cache-reuse"):
             cmd.extend(["--cache-reuse", "256"])
@@ -1937,6 +2025,8 @@ def _launch_llama_server(hw):
             cmd.append("--no-webui")
         if supports("--reasoning-format"):
             cmd.extend(["--reasoning-format", "auto"])
+        if use_speculative and speculative_args:
+            cmd.extend(speculative_args)
 
         if use_gpu:
             if auto_fit and supports("--fit"):
@@ -1949,10 +2039,26 @@ def _launch_llama_server(hw):
                 cmd.extend(["--device", "none"])
             if supports("--poll"):
                 cmd.extend(["--poll", "0"])
-        return cmd
+        return cmd, cache_ram_mib
 
     attempts = []
     if has_gpu:
+        if speculative_args:
+            attempts.append(
+                (
+                    "GPU q8_0 + flash-attn on + ngram-spec",
+                    True,
+                    "q8_0",
+                    "on",
+                    ctx_size,
+                    parallel_slots,
+                    default_batch,
+                    default_ubatch,
+                    False,
+                    True,
+                    bin_fallback_note,
+                )
+            )
         attempts.append(
             (
                 "GPU q8_0 + flash-attn on",
@@ -1964,16 +2070,17 @@ def _launch_llama_server(hw):
                 default_batch,
                 default_ubatch,
                 False,
+                False,
                 bin_fallback_note,
             )
         )
+        step2_batch = min(default_batch, 2048)
+        step2_ubatch = min(default_ubatch, 512)
         # When parallel_slots >= 3 fails/OOMs on GPU, step down to 2 parallel
         # slots first while keeping full ctx_size, q8_0 KV, --flash-attn on,
         # --cont-batching, --kv-unified, and --slot-prompt-similarity 0.50
-        # BEFORE dropping all the way down to 1 slot.
+        # BEFORE dropping KV precision or dropping to 1 slot.
         if parallel_slots >= 3:
-            step2_batch = min(default_batch, 2048)
-            step2_ubatch = min(default_ubatch, 512)
             attempts.append(
                 (
                     f"GPU q8_0 + flash-attn on (2-slot ctx={ctx_size} ub={step2_ubatch})",
@@ -1985,6 +2092,7 @@ def _launch_llama_server(hw):
                     step2_batch,
                     step2_ubatch,
                     False,
+                    False,
                     _append_note(
                         bin_fallback_note,
                         f"Reduced llama-server from {parallel_slots} to 2 parallel slots "
@@ -1993,10 +2101,53 @@ def _launch_llama_server(hw):
                     ),
                 )
             )
-        # When running single-slot with >32K requested context (e.g., 30B MoE on L4 24GB
-        # with 53GB host RAM), try hybrid GPU `--fit on` at full context (up to 64K) BEFORE
-        # shrinking ctx_size down to 32K, so we spill just a few layers to RAM while keeping
-        # a full 48K-64K context window and avoiding HTTP 400 prompt-overflow errors.
+        # Smart q4_0 KV step-down on tight VRAM: keep 2 concurrent slots and 100%
+        # GPU VRAM execution before dropping to 1 slot or spilling layers to CPU RAM.
+        if parallel_slots >= 2:
+            attempts.append(
+                (
+                    f"GPU q4_0 + flash-attn on (2-slot ctx={ctx_size} ub={step2_ubatch})",
+                    True,
+                    "q4_0",
+                    "on",
+                    ctx_size,
+                    2,
+                    step2_batch,
+                    step2_ubatch,
+                    False,
+                    False,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Stepped down llama-server KV cache to q4_0 (2 slots, ctx={ctx_size}, "
+                        f"batch={step2_batch}/{step2_ubatch}) with flash-attn on to stay 100% in GPU VRAM",
+                    ),
+                )
+            )
+        # Try 1-slot q4_0 at full requested ctx_size in 100% GPU VRAM BEFORE hybrid
+        # CPU auto-fit spill or context truncation (keeps 30B MoEs on L4 24GB or
+        # 14B on T4 16GB at 60+ tok/s instead of spilling layers to CPU at ~9 tok/s).
+        attempts.append(
+            (
+                f"GPU q4_0 + flash-attn on (1-slot ctx={ctx_size} ub=256)",
+                True,
+                "q4_0",
+                "on",
+                ctx_size,
+                1,
+                min(default_batch, 1024),
+                256,
+                False,
+                False,
+                _append_note(
+                    bin_fallback_note,
+                    f"Stepped down llama-server to 1 slot with q4_0 KV cache (ctx={ctx_size}, ubatch=256) "
+                    "to stay 100% in GPU VRAM",
+                ),
+            )
+        )
+        # When running single-slot with >32K requested context and even 1-slot q4_0
+        # did not fit 100% in VRAM, try hybrid GPU `--fit on` at full context (up to 64K)
+        # BEFORE shrinking ctx_size down to 32K, to avoid HTTP 400 prompt-overflow errors.
         if supports("--fit") and parallel_slots == 1 and ctx_size > 32768:
             fit_full_ctx = min(ctx_size, 65536)
             attempts.append(
@@ -2010,14 +2161,15 @@ def _launch_llama_server(hw):
                     min(default_batch, 1024),
                     256,
                     True,
+                    False,
                     _append_note(
                         bin_fallback_note,
                         f"Used hybrid GPU auto-fit with q8_0 KV cache (1 slot, ctx={fit_full_ctx}) to preserve full context window",
                     ),
                 )
             )
-        # Before dropping q8_0 KV or GPU layers, step down slots/ctx/ubatch while
-        # keeping 100% GPU execution + q8_0 KV + flash-attn (avoids blowing VRAM with f16).
+        # Before dropping GPU layers, step down slots/ctx/ubatch while keeping 100%
+        # GPU execution + quantized KV + flash-attn (avoids blowing VRAM with f16).
         stepped_ctx = min(ctx_size, 32768) if parallel_slots > 1 else max(16384, min(ctx_size, (ctx_size // 4096) * 2048))
         if stepped_ctx < 8192:
             stepped_ctx = min(ctx_size, 8192)
@@ -2033,7 +2185,30 @@ def _launch_llama_server(hw):
                     min(default_batch, 1024),
                     256,
                     False,
-                    f"Reduced llama-server to 1 slot (ctx={stepped_ctx}, ubatch=256) with q8_0 KV to fit GPU VRAM",
+                    False,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Reduced llama-server to 1 slot (ctx={stepped_ctx}, ubatch=256) with q8_0 KV to fit GPU VRAM",
+                    ),
+                )
+            )
+        if stepped_ctx < ctx_size:
+            attempts.append(
+                (
+                    f"GPU q4_0 + flash-attn on (1-slot ctx={stepped_ctx} ub=256)",
+                    True,
+                    "q4_0",
+                    "on",
+                    stepped_ctx,
+                    1,
+                    min(default_batch, 1024),
+                    256,
+                    False,
+                    False,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Reduced llama-server to 1 slot (ctx={stepped_ctx}, ubatch=256) with q4_0 KV to stay 100% in GPU VRAM",
+                    ),
                 )
             )
         if supports("--fit"):
@@ -2049,7 +2224,11 @@ def _launch_llama_server(hw):
                     min(default_batch, 1024),
                     256,
                     True,
-                    f"Fell back to hybrid GPU auto-fit with q8_0 KV cache (1 slot, ctx={fit_ctx})",
+                    False,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Fell back to hybrid GPU auto-fit with q8_0 KV cache (1 slot, ctx={fit_ctx})",
+                    ),
                 )
             )
         f16_ctx = min(ctx_size, 32768)
@@ -2064,7 +2243,11 @@ def _launch_llama_server(hw):
                 min(default_batch, 1024),
                 256,
                 False,
-                f"Retried GPU with f16 KV cache and --flash-attn off (1 slot, ctx={f16_ctx}) after q8_0/flash-attn startup failed",
+                False,
+                _append_note(
+                    bin_fallback_note,
+                    f"Retried GPU with f16 KV cache and --flash-attn off (1 slot, ctx={f16_ctx}) after q8_0/q4_0/flash-attn startup failed",
+                ),
             )
         )
         if supports("--fit"):
@@ -2080,7 +2263,11 @@ def _launch_llama_server(hw):
                     1024,
                     256,
                     True,
-                    f"Fell back to hybrid GPU auto-fit with f16 KV cache and --flash-attn off (ctx={fit_f16_ctx})",
+                    False,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Fell back to hybrid GPU auto-fit with f16 KV cache and --flash-attn off (ctx={fit_f16_ctx})",
+                    ),
                 )
             )
         cpu_ctx = min(ctx_size, 16384)
@@ -2095,10 +2282,30 @@ def _launch_llama_server(hw):
                 1024,
                 256,
                 False,
-                f"GPU llama-server startup failed; fell back to CPU execution (ctx={cpu_ctx})",
+                False,
+                _append_note(
+                    bin_fallback_note,
+                    f"GPU llama-server startup failed; fell back to CPU execution (ctx={cpu_ctx})",
+                ),
             )
         )
     else:
+        if speculative_args:
+            attempts.append(
+                (
+                    "CPU q8_0 + flash-attn on + ngram-spec",
+                    False,
+                    "q8_0",
+                    "on",
+                    ctx_size,
+                    parallel_slots,
+                    default_batch,
+                    default_ubatch,
+                    False,
+                    True,
+                    bin_fallback_note,
+                )
+            )
         attempts.append(
             (
                 "CPU q8_0 + flash-attn on",
@@ -2109,6 +2316,7 @@ def _launch_llama_server(hw):
                 parallel_slots,
                 default_batch,
                 default_ubatch,
+                False,
                 False,
                 bin_fallback_note,
             )
@@ -2125,7 +2333,11 @@ def _launch_llama_server(hw):
                 1024,
                 256,
                 False,
-                f"Retried CPU with f16 KV cache and --flash-attn off (1 slot, ctx={cpu_step_ctx})",
+                False,
+                _append_note(
+                    bin_fallback_note,
+                    f"Retried CPU with f16 KV cache and --flash-attn off (1 slot, ctx={cpu_step_ctx})",
+                ),
             )
         )
 
@@ -2140,16 +2352,12 @@ def _launch_llama_server(hw):
         try_batch,
         try_ubatch,
         auto_fit,
+        use_speculative,
         note,
     ) in enumerate(attempts):
         if idx > 0:
             _stop_prior_listener(port)
-        _log(
-            f"Starting llama-server ({label}, parallel_slots={try_slots}, ctx_size={try_ctx}, "
-            f"batch_size={try_batch}, ubatch_size={try_ubatch}, "
-            f"kv_unified={kv_unified_enabled}, cont_batching={cont_batching_enabled})..."
-        )
-        cmd = build_cmd(
+        cmd, cache_ram_mib = build_cmd(
             use_gpu=use_gpu,
             kv_type=kv_type,
             flash_attn=fa,
@@ -2158,6 +2366,14 @@ def _launch_llama_server(hw):
             batch_size=try_batch,
             ubatch_size=try_ubatch,
             auto_fit=auto_fit,
+            use_speculative=use_speculative,
+        )
+        _log(
+            f"Starting llama-server ({label}, parallel_slots={try_slots}, ctx_size={try_ctx}, "
+            f"batch_size={try_batch}, ubatch_size={try_ubatch}, kv_type={kv_type}, "
+            f"cache_ram_mib={cache_ram_mib}, kv_unified={kv_unified_enabled}, "
+            f"cont_batching={cont_batching_enabled}, prefix_caching={prefix_caching_enabled}, "
+            f"speculative={bool(use_speculative and speculative_args)})..."
         )
         append_log = idx > 0
         log_offset = _log_file_size() if append_log else 0
@@ -2186,10 +2402,15 @@ def _launch_llama_server(hw):
             _SPEC["ubatch_size"] = try_ubatch
             _SPEC["kv_unified"] = kv_unified_enabled
             _SPEC["cont_batching"] = cont_batching_enabled
+            _SPEC["prefix_caching"] = prefix_caching_enabled
+            _SPEC["kv_cache_dtype"] = kv_type
             _log(
                 f"llama-server ready (pid={proc.pid}, parallel_slots={try_slots}, "
                 f"ctx_size={try_ctx}, batch_size={try_batch}, ubatch_size={try_ubatch}, "
-                f"kv_unified={kv_unified_enabled}, cont_batching={cont_batching_enabled})"
+                f"kv_cache_dtype={kv_type}, cache_ram_mib={cache_ram_mib}, "
+                f"kv_unified={kv_unified_enabled}, cont_batching={cont_batching_enabled}, "
+                f"prefix_caching={prefix_caching_enabled}, "
+                f"speculative={bool(use_speculative and speculative_args)})"
             )
             return proc.pid, note
         last_err = err
@@ -2288,23 +2509,50 @@ _VLLM_OOM_OR_CTX_PATTERNS = (
     "resource exhausted",
     "out of memory",
     "outofmemory",
+    "not enough memory",
     "cannot allocate",
+    "failed to allocate",
     "insufficient memory",
     "memory_limit",
+    "mem_fraction_static",
     "longer than the model",
     "is larger than the maximum",
     "is greater than the derived",
     "exceeds the model's max",
+    "exceeds max context",
+    "exceeds maximum context",
+    "context length is larger",
+)
+
+_VLLM_CTX_LIMIT_PATTERNS = (
+    "longer than the model",
+    "is larger than the maximum",
+    "is greater than the derived",
+    "exceeds the model's max",
+    "exceeds max context",
+    "exceeds maximum context",
+    "context length is larger",
 )
 
 _VLLM_CLI_VALIDATION_PATTERNS = (
     "unrecognized arguments",
+    "invalid choice:",
     "validation error for structuredoutputsconfig",
     "validation error for engineargs",
     "validation error for asyncengineargs",
     "is only supported for",
     "invalid loads value",
     "only fast tokenizers are supported",
+)
+
+_TPU_BATCH_ERROR_PATTERNS = (
+    "xgrammar",
+    "bitmask",
+    "batch size",
+    "max_num_seqs",
+    "max_running_requests",
+    "tpu hbm",
+    "hbm oom",
 )
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
@@ -2467,6 +2715,7 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
         "model_type": None,
         "torch_dtype": None,
         "quant_method": None,
+        "num_nextn_predict_layers": 0,
         "supports_enable_thinking": False,
         "has_fast_tokenizer": False,
     }
@@ -2556,6 +2805,17 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
             info["torch_dtype"] = raw_dt.strip().lower()
             break
 
+    known_quant_methods = (
+        "fp8",
+        "awq_marlin",
+        "awq",
+        "gptq_marlin",
+        "gptq",
+        "compressed-tensors",
+        "mxfp4",
+        "nvfp4",
+        "bitsandbytes",
+    )
     for sub in (cfg, text_cfg, llm_cfg):
         qcfg = sub.get("quantization_config")
         if isinstance(qcfg, dict):
@@ -2563,6 +2823,28 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
             if isinstance(qm, str) and qm.strip():
                 info["quant_method"] = qm.strip().lower()
                 break
+            qfmt = str(qcfg.get("format") or qcfg.get("quant_type") or "").strip().lower()
+            if qfmt:
+                for cand_q in known_quant_methods:
+                    if cand_q in qfmt:
+                        info["quant_method"] = cand_q
+                        break
+                if info["quant_method"]:
+                    break
+            if qcfg.get("load_in_4bit") or qcfg.get("load_in_8bit"):
+                info["quant_method"] = "bitsandbytes"
+                break
+        elif isinstance(sub.get("quant_method"), str) and sub["quant_method"].strip():
+            info["quant_method"] = sub["quant_method"].strip().lower()
+            break
+
+    for sub in (cfg, text_cfg, llm_cfg):
+        raw_mtp = sub.get("num_nextn_predict_layers")
+        if raw_mtp is None:
+            raw_mtp = sub.get("mtp_num_hidden_layers")
+        if isinstance(raw_mtp, int) and not isinstance(raw_mtp, bool) and raw_mtp > 0:
+            info["num_nextn_predict_layers"] = raw_mtp
+            break
 
     if _chat_template_has_enable_thinking(tok_cfg.get("chat_template")):
         info["supports_enable_thinking"] = True
@@ -2588,6 +2870,32 @@ def _help_has_flag(help_text, flag):
     return bool(re.search(r"(?<!-)" + re.escape(flag) + r"(?![A-Za-z0-9_-])", help_text))
 
 
+def _help_flag_active(help_text, flag):
+    if not help_text or not _help_has_flag(help_text, flag):
+        return False
+    defn_pat = re.compile(
+        r"^\s*(?:-[A-Za-z0-9_.-]+(?:,\s*|\s+/\s+))*"
+        + re.escape(flag)
+        + r"(?![A-Za-z0-9_-])"
+    )
+    lines = help_text.splitlines()
+    matched_defn = False
+    for i, ln in enumerate(lines):
+        if defn_pat.search(ln):
+            matched_defn = True
+            block = [ln]
+            for j in range(i + 1, min(len(lines), i + 4)):
+                nxt = lines[j].lstrip()
+                if not nxt or nxt.startswith("-"):
+                    break
+                block.append(lines[j])
+            window = "\n".join(block).lower()
+            if "has been removed" in window or "argument was removed" in window:
+                return False
+            return True
+    return not matched_defn and _help_has_flag(help_text, flag)
+
+
 def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
     target_flags = {
         "structured_outputs_config": "--structured-outputs-config",
@@ -2595,15 +2903,16 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
         "default_chat_template_kwargs": "--default-chat-template-kwargs",
         "enable_prefix_caching": "--enable-prefix-caching",
         "max_num_seqs": "--max-num-seqs",
+        "kv_cache_dtype": "--kv-cache-dtype",
+        "enable_chunked_prefill": "--enable-chunked-prefill",
+        "max_num_batched_tokens": "--max-num-batched-tokens",
+        "async_scheduling": "--async-scheduling",
+        "swap_space": "--swap-space",
+        "speculative_config": "--speculative-config",
+        "enable_auto_tool_choice": "--enable-auto-tool-choice",
     }
-    result = {
-        "structured_outputs_config": False,
-        "override_generation_config": False,
-        "default_chat_template_kwargs": False,
-        "enable_prefix_caching": False,
-        "max_num_seqs": False,
-        "structured_outputs_backend": None,
-    }
+    result = {key: False for key in target_flags}
+    result["structured_outputs_backend"] = None
 
     help_text = ""
     res = _run_cmd([vllm_bin, "serve", "--help"], timeout=45)
@@ -2664,9 +2973,19 @@ def _is_vllm_oom_or_ctx_error(err_text):
     return any(p in low for p in _VLLM_OOM_OR_CTX_PATTERNS)
 
 
+def _is_vllm_ctx_limit_error(err_text):
+    low = (err_text or "").lower()
+    return any(p in low for p in _VLLM_CTX_LIMIT_PATTERNS)
+
+
 def _is_vllm_cli_validation_error(err_text):
     low = (err_text or "").lower()
     return any(p in low for p in _VLLM_CLI_VALIDATION_PATTERNS)
+
+
+def _is_tpu_batch_or_oom_error(err_text):
+    low = (err_text or "").lower()
+    return _is_vllm_oom_or_ctx_error(low) or any(p in low for p in _TPU_BATCH_ERROR_PATTERNS)
 
 
 def _is_benign_vllm_log_line(ln):
@@ -2678,6 +2997,117 @@ def _is_benign_vllm_log_line(ln):
         or ") warning " in ln
         or bool(_TS_BENIGN_LOG_RE.match(ln))
     )
+
+
+def _is_vllm_kv_dtype_error(err_text):
+    if not err_text:
+        return False
+    for raw_ln in err_text.splitlines():
+        ln = _ANSI_ESCAPE_RE.sub("", raw_ln).strip().lower()
+        if not ln or _is_benign_vllm_log_line(ln):
+            continue
+        if any(
+            k in ln
+            for k in (
+                "kv_cache_dtype",
+                "kv-cache-dtype",
+                "kv cache dtype",
+                "fp8 kv cache",
+                "fp8_e4m3",
+                "fp8_e5m2",
+                "fp8_inc",
+            )
+        ):
+            return True
+        if "fp8" in ln and any(
+            k in ln
+            for k in (
+                "kv",
+                "cache",
+                "flash_attn",
+                "flashinfer",
+                "not supported",
+                "unsupported",
+                "does not support",
+                "incompatible",
+                "invalid",
+                "assertion",
+                "compute capability",
+                "not implemented",
+                "pallas",
+            )
+        ):
+            return True
+    return False
+
+
+def _is_vllm_speculative_error(err_text):
+    if not err_text:
+        return False
+    for raw_ln in err_text.splitlines():
+        ln = _ANSI_ESCAPE_RE.sub("", raw_ln).strip().lower()
+        if not ln or _is_benign_vllm_log_line(ln):
+            continue
+        if any(
+            k in ln
+            for k in (
+                "speculative_config",
+                "speculative-config",
+                "speculative decoding",
+                "speculative_decoding",
+                "num_speculative_tokens",
+                "num_nextn_predict_layers",
+                "mtp",
+                "draft_model",
+                "speculator",
+            )
+        ):
+            return True
+    return False
+
+
+def _is_sglang_hicache_error(err_text):
+    if not err_text:
+        return False
+    for raw_ln in err_text.splitlines():
+        ln = _ANSI_ESCAPE_RE.sub("", raw_ln).strip().lower()
+        if not ln or _is_benign_vllm_log_line(ln):
+            continue
+        if any(
+            k in ln
+            for k in (
+                "hierarchical-cache",
+                "hierarchical_cache",
+                "hicache",
+                "hiradix",
+            )
+        ):
+            return True
+    return False
+
+
+def _resolve_tpu_cache_dirs():
+    drive_root = "/content/drive/MyDrive"
+    if os.path.isdir(drive_root) and os.access(drive_root, os.W_OK):
+        try:
+            drive_base = os.path.join(drive_root, ".ai-personas-colab")
+            xla_cache = os.path.join(drive_base, "xla_cache")
+            jax_cache = os.path.join(drive_base, "jax_cache")
+            os.makedirs(xla_cache, exist_ok=True)
+            os.makedirs(jax_cache, exist_ok=True)
+            probe_file = os.path.join(drive_base, f".write-probe-{os.getpid()}")
+            with open(probe_file, "wb") as pf:
+                pf.write(b"ok")
+            os.unlink(probe_file)
+            _log(f"Using persistent Google Drive TPU compilation cache at {drive_base}")
+            return xla_cache, jax_cache
+        except OSError as exc:
+            _log(f"Google Drive TPU cache unavailable ({exc}); using local /tmp cache")
+    xla_cache = os.path.join(WORK_DIR, "xla_cache")
+    jax_cache = os.path.join(WORK_DIR, "jax_cache")
+    os.makedirs(xla_cache, exist_ok=True)
+    os.makedirs(jax_cache, exist_ok=True)
+    return xla_cache, jax_cache
 
 
 def _is_vllm_dtype_conflict(err_text, dtype_arg):
@@ -2813,6 +3243,7 @@ def _launch_vllm(hw):
         f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
         f"native_max_len={model_cfg.get('native_max_len')}, dtype={model_cfg.get('torch_dtype')}, "
         f"quant={model_cfg.get('quant_method')}, "
+        f"mtp_layers={model_cfg.get('num_nextn_predict_layers')}, "
         f"enable_thinking={model_cfg.get('supports_enable_thinking')}, "
         f"fast_tokenizer={model_cfg.get('has_fast_tokenizer')}"
     )
@@ -2843,6 +3274,13 @@ def _launch_vllm(hw):
     _log(
         f"Probed vLLM CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
         f"max_num_seqs={vllm_flags['max_num_seqs']}, "
+        f"kv_cache_dtype={vllm_flags['kv_cache_dtype']}, "
+        f"chunked_prefill={vllm_flags['enable_chunked_prefill']}, "
+        f"max_num_batched_tokens={vllm_flags['max_num_batched_tokens']}, "
+        f"async_scheduling={vllm_flags['async_scheduling']}, "
+        f"swap_space={vllm_flags['swap_space']}, "
+        f"speculative_config={vllm_flags['speculative_config']}, "
+        f"auto_tool_choice={vllm_flags['enable_auto_tool_choice']}, "
         f"structured_outputs={vllm_flags['structured_outputs_config']} "
         f"(backend={vllm_flags['structured_outputs_backend']}), "
         f"override_gen_cfg={vllm_flags['override_generation_config']}, "
@@ -2858,7 +3296,12 @@ def _launch_vllm(hw):
     gpu_upper = (hw.get("gpu_name") or "").upper()
     cc = hw.get("compute_cap")
     vram_gb = float(hw.get("vram_gb") or 0.0)
+    ram_gb = float(hw.get("ram_gb") or 0.0)
     is_turing_or_older = (cc is not None and cc < 8.0) or ("T4" in gpu_upper)
+    is_fp8_kv_gpu = (cc is not None and cc >= 8.9) or (
+        cc is None
+        and any(k in gpu_upper for k in ("NVIDIA L4", "H100", "H200", "RTX PRO 6000", "BLACKWELL"))
+    )
     model_type = model_cfg.get("model_type") or ""
     dtype_arg = None
     if is_turing_or_older:
@@ -2876,18 +3319,24 @@ def _launch_vllm(hw):
     # fragmentation so vLLM does not OOM or stall during warmup.
     gpu_mem_util = 0.90 if vram_gb >= 38.0 else 0.85
     gpu_mem_util_str = f"{gpu_mem_util:.2f}"
+    batched_tokens = 8192 if vram_gb >= 38.0 else 4096
+    swap_space_gb = 16 if ram_gb >= 48.0 else (8 if ram_gb >= 24.0 else 0)
 
     if vram_gb >= 64.0:
-        slot_cap = 8
+        slot_cap = 16
     elif vram_gb >= 38.0:
-        slot_cap = 6
+        slot_cap = 12
     elif vram_gb >= 20.0:
-        slot_cap = 4
+        slot_cap = 8
     else:
-        slot_cap = 2
+        slot_cap = 4
     requested_slots = int(_SPEC.get("parallel_slots") or 2)
-    target_seqs = max(1, min(requested_slots, slot_cap))
+    target_seqs = max(1, min(max(requested_slots, 4 if vram_gb >= 20.0 else 2), slot_cap))
     initial_target_seqs = target_seqs
+
+    kv_cache_dtype_arg = "fp8" if (is_fp8_kv_gpu and vllm_flags.get("kv_cache_dtype")) else None
+    has_mtp = int(model_cfg.get("num_nextn_predict_layers") or 0) > 0
+    use_speculative = bool(has_mtp and vllm_flags.get("speculative_config") and vram_gb >= 22.0)
 
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
@@ -2896,6 +3345,8 @@ def _launch_vllm(hw):
     retried_without_optional_flags = False
     retried_dtype_fallback = False
     retried_float32_fallback = False
+    retried_kv_dtype_fallback = False
+    retried_without_speculative = False
 
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
@@ -2921,19 +3372,52 @@ def _launch_vllm(hw):
         if dtype_arg:
             cmd.extend(["--dtype", dtype_arg])
 
-        # Keep --max-num-seqs outside optional tuning flags so a CLI validation
-        # fallback never drops --max-num-seqs back to vLLM's 256 default on L4/T4.
+        # Keep --max-num-seqs, --enable-prefix-caching, and --kv-cache-dtype
+        # outside optional tuning flags so a CLI validation retry never disables
+        # prefix caching or drops --max-num-seqs back to vLLM's 256 default.
         use_max_num_seqs = bool(vllm_flags.get("max_num_seqs"))
         if use_max_num_seqs:
             cmd.extend(["--max-num-seqs", str(target_seqs)])
         active_max_num_seqs = target_seqs if use_max_num_seqs else "default"
 
-        passed_optional_flags = False
         prefix_caching_enabled = False
+        if vllm_flags.get("enable_prefix_caching"):
+            cmd.append("--enable-prefix-caching")
+            prefix_caching_enabled = True
+
+        if kv_cache_dtype_arg:
+            cmd.extend(["--kv-cache-dtype", kv_cache_dtype_arg])
+
+        if use_speculative:
+            cmd.extend(
+                [
+                    "--speculative-config",
+                    json.dumps(
+                        {"method": "mtp", "num_speculative_tokens": 2},
+                        separators=(",", ":"),
+                    ),
+                ]
+            )
+
+        passed_optional_flags = False
+        chunked_prefill_active = False
+        async_sched_active = False
+        active_swap_space = 0
         if use_optional_flags:
-            if vllm_flags.get("enable_prefix_caching"):
-                cmd.append("--enable-prefix-caching")
-                prefix_caching_enabled = True
+            if vllm_flags.get("enable_chunked_prefill"):
+                cmd.append("--enable-chunked-prefill")
+                chunked_prefill_active = True
+                passed_optional_flags = True
+            if vllm_flags.get("max_num_batched_tokens"):
+                cmd.extend(["--max-num-batched-tokens", str(batched_tokens)])
+                passed_optional_flags = True
+            if vllm_flags.get("async_scheduling"):
+                cmd.append("--async-scheduling")
+                async_sched_active = True
+                passed_optional_flags = True
+            if swap_space_gb > 0 and vllm_flags.get("swap_space"):
+                cmd.extend(["--swap-space", str(swap_space_gb)])
+                active_swap_space = swap_space_gb
                 passed_optional_flags = True
             if try_ctx > 2048 and vllm_flags.get("override_generation_config"):
                 cmd.extend(
@@ -2973,6 +3457,11 @@ def _launch_vllm(hw):
             f"Starting vLLM server for {hf_repo} on 127.0.0.1:{port} "
             f"(max_model_len={try_ctx}, max_num_seqs={active_max_num_seqs}, "
             f"prefix_caching={prefix_caching_enabled}, "
+            f"kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+            f"chunked_prefill={chunked_prefill_active}, "
+            f"max_num_batched_tokens={batched_tokens if (use_optional_flags and vllm_flags.get('max_num_batched_tokens')) else 'default'}, "
+            f"async_scheduling={async_sched_active}, swap_space={active_swap_space}, "
+            f"speculative_mtp={use_speculative}, "
             f"gpu_memory_utilization={gpu_mem_util_str}, "
             f"dtype={dtype_arg or 'default'}, "
             f"optional_flags={passed_optional_flags})..."
@@ -2985,7 +3474,8 @@ def _launch_vllm(hw):
             append_log=append_log,
             banner=(
                 f"vLLM attempt {attempt_num + 1} (ctx={try_ctx}, max_num_seqs={active_max_num_seqs}, "
-                f"prefix_caching={prefix_caching_enabled}, gpu_mem_util={gpu_mem_util_str}, "
+                f"prefix_caching={prefix_caching_enabled}, kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+                f"speculative_mtp={use_speculative}, gpu_mem_util={gpu_mem_util_str}, "
                 f"dtype={dtype_arg or 'default'}, optional_flags={passed_optional_flags})"
                 if append_log
                 else None
@@ -3008,7 +3498,10 @@ def _launch_vllm(hw):
             _SPEC["ctx_size"] = try_ctx
             if use_max_num_seqs:
                 _SPEC["parallel_slots"] = target_seqs
+            _SPEC["kv_unified"] = True
             _SPEC["cont_batching"] = True
+            _SPEC["prefix_caching"] = prefix_caching_enabled
+            _SPEC["kv_cache_dtype"] = kv_cache_dtype_arg or "auto"
             if is_turing_or_older and dtype_arg == "half":
                 fallback_note = _append_note(
                     fallback_note, "Added --dtype half for Turing/T4 (sm_75) compatibility"
@@ -3022,6 +3515,16 @@ def _launch_vllm(hw):
                 fallback_note = _append_note(
                     fallback_note,
                     "Retried with --dtype float32 after bfloat16 was rejected on Turing/T4",
+                )
+            if retried_kv_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Fell back to default KV cache dtype after --kv-cache-dtype fp8 was rejected",
+                )
+            if retried_without_speculative:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Disabled native MTP speculative decoding after startup error",
                 )
             if retried_without_optional_flags:
                 fallback_note = _append_note(
@@ -3041,7 +3544,12 @@ def _launch_vllm(hw):
             _log(
                 f"vLLM ready (pid={proc.pid}, max_model_len={try_ctx}, "
                 f"max_num_seqs={active_max_num_seqs}, "
+                f"kv_unified=True, cont_batching=True, "
                 f"prefix_caching={prefix_caching_enabled}, "
+                f"kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+                f"chunked_prefill={chunked_prefill_active}, "
+                f"async_scheduling={async_sched_active}, "
+                f"speculative_mtp={use_speculative}, "
                 f"gpu_memory_utilization={gpu_mem_util_str}, "
                 f"dtype={dtype_arg or 'default'})"
             )
@@ -3080,6 +3588,26 @@ def _launch_vllm(hw):
             continue
 
         if (
+            use_speculative
+            and (not retried_without_speculative)
+            and (_is_vllm_speculative_error(check_text) or _is_vllm_cli_validation_error(check_text))
+        ):
+            retried_without_speculative = True
+            use_speculative = False
+            _log("vLLM rejected native MTP --speculative-config; retrying without speculative decoding...")
+            continue
+
+        if (
+            kv_cache_dtype_arg
+            and (not retried_kv_dtype_fallback)
+            and _is_vllm_kv_dtype_error(check_text)
+        ):
+            retried_kv_dtype_fallback = True
+            kv_cache_dtype_arg = None
+            _log("vLLM rejected --kv-cache-dtype fp8; retrying with default KV cache dtype...")
+            continue
+
+        if (
             passed_optional_flags
             and (not retried_without_optional_flags)
             and _is_vllm_cli_validation_error(check_text)
@@ -3092,6 +3620,22 @@ def _launch_vllm(hw):
             continue
 
         if _is_vllm_oom_or_ctx_error(check_text):
+            if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying vLLM with reduced --max-model-len {next_ctx} "
+                    f"(after {try_ctx} exceeded model context limit)..."
+                )
+                ctx_idx += 1
+                continue
+            if use_max_num_seqs and target_seqs > 4:
+                next_seqs = max(4, target_seqs // 2)
+                _log(
+                    f"Retrying vLLM with reduced --max-num-seqs {next_seqs} "
+                    f"(after max_num_seqs={target_seqs}, max_model_len={try_ctx} hit memory error)..."
+                )
+                target_seqs = next_seqs
+                continue
             if use_max_num_seqs and target_seqs > 2:
                 next_seqs = 2
                 _log(
@@ -3099,6 +3643,11 @@ def _launch_vllm(hw):
                     f"(after max_num_seqs={target_seqs}, max_model_len={try_ctx} hit memory error)..."
                 )
                 target_seqs = next_seqs
+                continue
+            if use_speculative and not retried_without_speculative:
+                retried_without_speculative = True
+                use_speculative = False
+                _log("Retrying vLLM without MTP --speculative-config after memory error...")
                 continue
             if ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
@@ -3117,22 +3666,90 @@ def _launch_vllm(hw):
                 continue
             break
 
+        # Safety net for opaque crashes (e.g., bare AssertionError on Gemma 4 FP8 KV
+        # or unsupported MTP / optional tuning flags) before failing launch.
+        if use_speculative and not retried_without_speculative:
+            retried_without_speculative = True
+            use_speculative = False
+            _log("vLLM failed with MTP speculative decoding enabled; retrying without speculative decoding...")
+            continue
+        if kv_cache_dtype_arg and not retried_kv_dtype_fallback:
+            retried_kv_dtype_fallback = True
+            kv_cache_dtype_arg = None
+            _log("vLLM failed with --kv-cache-dtype fp8 enabled; retrying with default KV cache dtype...")
+            continue
+        if passed_optional_flags and not retried_without_optional_flags:
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log("vLLM failed with optional tuning flags enabled; retrying without optional flags...")
+            continue
+
         break
 
     raise RuntimeError(f"vLLM failed to become ready: {last_err}")
 
 
-def _launch_vllm_tpu(hw):
-    if not hw.get("tpu_detected"):
-        raise RuntimeError(
-            "vLLM TPU engine requires a Google Cloud TPU, but no TPU hardware was detected on this Colab VM."
-        )
-    _release_tpu_lock(include_vfio=True)
+def _probe_sglang_flags(py_bin, allow_guidance=True):
+    target_flags = {
+        "enable_hierarchical_cache": "--enable-hierarchical-cache",
+        "kv_cache_dtype": "--kv-cache-dtype",
+        "chunked_prefill_size": "--chunked-prefill-size",
+        "grammar_backend": "--grammar-backend",
+        "max_running_requests": "--max-running-requests",
+        "mem_fraction_static": "--mem-fraction-static",
+        "context_length": "--context-length",
+        "speculative_algorithm": "--speculative-algorithm",
+        "disable_radix_cache": "--disable-radix-cache",
+        "chat_template_kwargs": "--chat-template-kwargs",
+        "reasoning_parser": "--reasoning-parser",
+        "served_model_name": "--served-model-name",
+        "dtype": "--dtype",
+        "api_key": "--api-key",
+    }
+    result = {key: False for key in target_flags}
+    result["grammar_backend_value"] = None
 
-    xla_cache = os.path.join(WORK_DIR, "xla_cache")
-    jax_cache = os.path.join(WORK_DIR, "jax_cache")
-    os.makedirs(xla_cache, exist_ok=True)
-    os.makedirs(jax_cache, exist_ok=True)
+    help_text = ""
+    res = _run_cmd([py_bin, "-m", "sglang.launch_server", "--help"], timeout=45)
+    if res is not None:
+        help_text = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    for key, flag in target_flags.items():
+        result[key] = _help_has_flag(help_text, flag)
+
+    if not help_text.strip():
+        for core_key in (
+            "context_length",
+            "mem_fraction_static",
+            "max_running_requests",
+            "served_model_name",
+            "dtype",
+            "api_key",
+        ):
+            result[core_key] = True
+
+    if result["grammar_backend"]:
+        if allow_guidance:
+            llg_probe = _run_cmd([py_bin, "-c", "import llguidance"], timeout=15)
+            if llg_probe is not None and llg_probe.returncode == 0 and (
+                not help_text or "llguidance" in help_text
+            ):
+                result["grammar_backend_value"] = "llguidance"
+        if result["grammar_backend_value"] is None:
+            xg_probe = _run_cmd([py_bin, "-c", "import xgrammar"], timeout=15)
+            if xg_probe is not None and xg_probe.returncode == 0 and (
+                not help_text or "xgrammar" in help_text
+            ):
+                result["grammar_backend_value"] = "xgrammar"
+
+    return result
+
+
+def _launch_sglang(hw):
+    if not hw.get("gpu_name"):
+        raise RuntimeError(
+            "SGLang GPU engine requires an NVIDIA GPU, but none was detected on this Colab VM."
+        )
 
     port = int(_SPEC["remote_port"])
     requested_ctx_size = int(_SPEC["ctx_size"])
@@ -3142,11 +3759,474 @@ def _launch_vllm_tpu(hw):
     hf_repo = _SPEC["hf_repo"]
     fallback_note = None
 
+    venv_dir = "/tmp/ai-personas-sglang"
+    uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+    sglang_installed = False
+    chk_sgl = _run_cmd(
+        [
+            py_bin,
+            "-c",
+            "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sglang.launch_server') else 1)",
+        ],
+        timeout=20,
+    )
+    if chk_sgl is not None and chk_sgl.returncode == 0:
+        sglang_installed = True
+    else:
+        last_install_err = ""
+        for idx, pkg in enumerate(("sglang[all]", "sglang")):
+            try:
+                _install_venv_package(uv_bin, py_bin, pkg, timeout=600)
+                chk = _run_cmd(
+                    [
+                        py_bin,
+                        "-c",
+                        "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sglang.launch_server') else 1)",
+                    ],
+                    timeout=20,
+                )
+                if chk is not None and chk.returncode == 0:
+                    sglang_installed = True
+                    if idx > 0:
+                        fallback_note = _append_note(
+                            fallback_note,
+                            "Installed base sglang package after sglang[all] failed",
+                        )
+                    break
+                last_install_err = f"{pkg} installed without sglang.launch_server module"
+            except Exception as exc:
+                last_install_err = _redact(str(exc))
+                _log(f"SGLang package {pkg} install failed ({last_install_err}); trying fallback...")
+
+        if not sglang_installed:
+            short_err = _redact(last_install_err)[:240]
+            _log(f"SGLang installation failed ({short_err}); falling back cleanly to vLLM GPU...")
+            _SPEC["engine"] = "vllm"
+            pid, vllm_note = _launch_vllm(hw)
+            return pid, _append_note(
+                f"SGLang installation failed ({short_err}); fell back to vLLM GPU",
+                vllm_note,
+            )
+
     model_cfg = _probe_hf_model_config(hf_repo, _SPEC.get("hf_token"))
     _log(
         f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
         f"native_max_len={model_cfg.get('native_max_len')}, dtype={model_cfg.get('torch_dtype')}, "
         f"quant={model_cfg.get('quant_method')}, "
+        f"mtp_layers={model_cfg.get('num_nextn_predict_layers')}, "
+        f"enable_thinking={model_cfg.get('supports_enable_thinking')}, "
+        f"fast_tokenizer={model_cfg.get('has_fast_tokenizer')}"
+    )
+    native_max_len = model_cfg.get("native_max_len")
+    if isinstance(native_max_len, int) and native_max_len < ctx_size:
+        clamped_ctx = max(512, native_max_len)
+        if clamped_ctx < ctx_size:
+            _log(
+                f"Clamping context_length from {ctx_size} to {clamped_ctx} "
+                f"(model native_max_len={native_max_len})"
+            )
+            ctx_size = clamped_ctx
+            _SPEC["ctx_size"] = ctx_size
+            fallback_note = _append_note(
+                fallback_note,
+                f"Clamped context_length from {requested_ctx_size} to {ctx_size} (model native_max_len={native_max_len})",
+            )
+
+    sglang_flags = _probe_sglang_flags(
+        py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
+    )
+    _log(
+        f"Probed SGLang CLI flags: hicache={sglang_flags['enable_hierarchical_cache']}, "
+        f"kv_cache_dtype={sglang_flags['kv_cache_dtype']}, "
+        f"chunked_prefill_size={sglang_flags['chunked_prefill_size']}, "
+        f"grammar_backend={sglang_flags['grammar_backend']} "
+        f"(value={sglang_flags['grammar_backend_value']}), "
+        f"max_running_requests={sglang_flags['max_running_requests']}, "
+        f"mem_fraction_static={sglang_flags['mem_fraction_static']}, "
+        f"context_length={sglang_flags['context_length']}, "
+        f"speculative_algorithm={sglang_flags['speculative_algorithm']}, "
+        f"chat_template_kwargs={sglang_flags['chat_template_kwargs']}, "
+        f"reasoning_parser={sglang_flags['reasoning_parser']}"
+    )
+
+    env = os.environ.copy()
+    if _SPEC.get("hf_token"):
+        env["HF_TOKEN"] = _SPEC["hf_token"]
+        env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
+
+    gpu_upper = (hw.get("gpu_name") or "").upper()
+    cc = hw.get("compute_cap")
+    vram_gb = float(hw.get("vram_gb") or 0.0)
+    ram_gb = float(hw.get("ram_gb") or 0.0)
+    is_turing_or_older = (cc is not None and cc < 8.0) or ("T4" in gpu_upper)
+    is_fp8_kv_gpu = (cc is not None and cc >= 8.9) or (
+        cc is None
+        and any(k in gpu_upper for k in ("NVIDIA L4", "H100", "H200", "RTX PRO 6000", "BLACKWELL"))
+    )
+    model_type = model_cfg.get("model_type") or ""
+    dtype_arg = None
+    if is_turing_or_older:
+        if model_type in _FLOAT16_INCOMPATIBLE_MODEL_TYPES:
+            dtype_arg = "auto"
+            fallback_note = _append_note(
+                fallback_note,
+                f"Used --dtype auto on Turing/T4 for float16-incompatible model_type={model_type}",
+            )
+        else:
+            dtype_arg = "half"
+
+    mem_fraction_static = 0.88 if vram_gb >= 38.0 else 0.84
+    mem_fraction_str = f"{mem_fraction_static:.2f}"
+    chunked_prefill_size = 8192 if vram_gb >= 38.0 else 4096
+
+    if vram_gb >= 64.0:
+        slot_cap = 16
+    elif vram_gb >= 38.0:
+        slot_cap = 12
+    elif vram_gb >= 20.0:
+        slot_cap = 8
+    else:
+        slot_cap = 4
+    requested_slots = int(_SPEC.get("parallel_slots") or 2)
+    target_reqs = max(1, min(max(requested_slots, 4 if vram_gb >= 20.0 else 2), slot_cap))
+    initial_target_reqs = target_reqs
+
+    kv_cache_dtype_arg = (
+        "fp8_e4m3" if (is_fp8_kv_gpu and sglang_flags.get("kv_cache_dtype")) else None
+    )
+    use_hicache = bool(ram_gb >= 32.0 and sglang_flags.get("enable_hierarchical_cache"))
+
+    ctx_candidates = _build_ctx_candidates(ctx_size)
+    last_err = ""
+    attempt_num = 0
+    use_optional_flags = True
+    retried_without_optional_flags = False
+    retried_dtype_fallback = False
+    retried_float32_fallback = False
+    retried_kv_dtype_fallback = False
+    retried_without_hicache = False
+
+    ctx_idx = 0
+    while ctx_idx < len(ctx_candidates):
+        try_ctx = ctx_candidates[ctx_idx]
+        if attempt_num > 0:
+            _stop_prior_listener(port)
+
+        cmd = [
+            py_bin,
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
+            hf_repo,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        if sglang_flags.get("served_model_name"):
+            cmd.extend(["--served-model-name", model_id])
+        if sglang_flags.get("api_key"):
+            cmd.extend(["--api-key", api_key])
+        if sglang_flags.get("context_length"):
+            cmd.extend(["--context-length", str(try_ctx)])
+        if sglang_flags.get("mem_fraction_static"):
+            cmd.extend(["--mem-fraction-static", mem_fraction_str])
+        if dtype_arg and sglang_flags.get("dtype"):
+            cmd.extend(["--dtype", dtype_arg])
+
+        use_max_reqs = bool(sglang_flags.get("max_running_requests"))
+        if use_max_reqs:
+            cmd.extend(["--max-running-requests", str(target_reqs)])
+        active_max_reqs = target_reqs if use_max_reqs else "default"
+
+        # RadixAttention prefix caching is ON by default in SGLang (never pass --disable-radix-cache).
+        if use_hicache:
+            cmd.append("--enable-hierarchical-cache")
+        if kv_cache_dtype_arg:
+            cmd.extend(["--kv-cache-dtype", kv_cache_dtype_arg])
+
+        passed_optional_flags = False
+        if use_optional_flags:
+            if sglang_flags.get("chunked_prefill_size"):
+                cmd.extend(["--chunked-prefill-size", str(chunked_prefill_size)])
+                passed_optional_flags = True
+            gb_val = sglang_flags.get("grammar_backend_value")
+            if sglang_flags.get("grammar_backend") and gb_val:
+                cmd.extend(["--grammar-backend", gb_val])
+                passed_optional_flags = True
+            if model_cfg.get("supports_enable_thinking") and sglang_flags.get(
+                "chat_template_kwargs"
+            ):
+                cmd.extend(
+                    [
+                        "--chat-template-kwargs",
+                        json.dumps({"enable_thinking": False}, separators=(",", ":")),
+                    ]
+                )
+                passed_optional_flags = True
+
+        _log(
+            f"Starting SGLang server for {hf_repo} on 127.0.0.1:{port} "
+            f"(context_length={try_ctx}, max_running_requests={active_max_reqs}, "
+            f"radix_cache=True, hicache={use_hicache}, "
+            f"kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+            f"chunked_prefill_size={chunked_prefill_size if (use_optional_flags and sglang_flags.get('chunked_prefill_size')) else 'default'}, "
+            f"mem_fraction_static={mem_fraction_str}, "
+            f"dtype={dtype_arg or 'default'}, "
+            f"optional_flags={passed_optional_flags})..."
+        )
+        append_log = attempt_num > 0
+        log_offset = _log_file_size() if append_log else 0
+        proc = _spawn_detached(
+            cmd,
+            env=env,
+            append_log=append_log,
+            banner=(
+                f"SGLang attempt {attempt_num + 1} (ctx={try_ctx}, max_running_requests={active_max_reqs}, "
+                f"hicache={use_hicache}, kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+                f"mem_fraction_static={mem_fraction_str}, dtype={dtype_arg or 'default'}, "
+                f"optional_flags={passed_optional_flags})"
+                if append_log
+                else None
+            ),
+        )
+        attempt_num += 1
+        ok, err = _wait_for_ready(
+            proc,
+            port=port,
+            api_key=api_key,
+            model_id=model_id,
+            timeout_secs=360,
+            health_path="/health",
+            require_model_match=bool(sglang_flags.get("served_model_name")),
+            label="sglang",
+            log_offset=log_offset,
+            max_log_lines=150,
+        )
+        if ok:
+            if not sglang_flags.get("served_model_name"):
+                m_status, m_data = _http_get_json(port, "/v1/models", api_key=api_key, timeout=6.0)
+                if m_status == 200 and isinstance(m_data, dict):
+                    m_arr = m_data.get("data")
+                    if isinstance(m_arr, list) and m_arr:
+                        served_ids = [
+                            str(item.get("id")).strip()
+                            for item in m_arr
+                            if isinstance(item, dict)
+                            and isinstance(item.get("id"), str)
+                            and item.get("id").strip()
+                        ]
+                        if served_ids and model_id not in served_ids:
+                            _SPEC["model_id"] = served_ids[0]
+            _SPEC["ctx_size"] = try_ctx
+            if use_max_reqs:
+                _SPEC["parallel_slots"] = target_reqs
+            _SPEC["kv_unified"] = True
+            _SPEC["cont_batching"] = True
+            _SPEC["prefix_caching"] = True
+            _SPEC["kv_cache_dtype"] = kv_cache_dtype_arg or "auto"
+            if is_turing_or_older and dtype_arg == "half":
+                fallback_note = _append_note(
+                    fallback_note, "Added --dtype half for Turing/T4 (sm_75) compatibility"
+                )
+            if retried_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried SGLang with --dtype auto after --dtype half was rejected by model",
+                )
+            if retried_float32_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried SGLang with --dtype float32 after bfloat16 was rejected on Turing/T4",
+                )
+            if retried_kv_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Fell back to default KV cache dtype after --kv-cache-dtype fp8_e4m3 was rejected",
+                )
+            if retried_without_hicache:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Disabled SGLang HiCache (--enable-hierarchical-cache) after startup error",
+                )
+            if retried_without_optional_flags:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried SGLang without optional tuning flags after CLI validation error",
+                )
+            if use_max_reqs and target_reqs < initial_target_reqs:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Reduced SGLang --max-running-requests from {initial_target_reqs} to {target_reqs} to fit GPU VRAM",
+                )
+            if try_ctx < ctx_size:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Started SGLang with reduced context_length={try_ctx} to fit GPU VRAM",
+                )
+            _log(
+                f"SGLang ready (pid={proc.pid}, context_length={try_ctx}, "
+                f"max_running_requests={active_max_reqs}, "
+                f"kv_unified=True, cont_batching=True, prefix_caching=True, "
+                f"hicache={use_hicache}, kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+                f"mem_fraction_static={mem_fraction_str}, dtype={dtype_arg or 'default'})"
+            )
+            return proc.pid, fallback_note
+
+        last_err = err
+        was_alive = proc.poll() is None
+        _terminate_pid(proc.pid)
+        err_low = err.lower()
+        if "rejected bearer api key" in err_low:
+            break
+        if "timed out waiting" in err_low and was_alive:
+            _log("SGLang startup timed out while server process was still running; skipping retry.")
+            break
+
+        attempt_log = _read_log_since(log_offset)
+        check_text = f"{err}\n{attempt_log}" if attempt_log else err
+
+        if dtype_arg == "half" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
+            check_text, "half"
+        ):
+            retried_dtype_fallback = True
+            dtype_arg = "auto"
+            _log("SGLang reported float16 incompatibility; retrying with --dtype auto...")
+            continue
+
+        if (
+            is_turing_or_older
+            and dtype_arg == "auto"
+            and (not retried_float32_fallback)
+            and "bfloat16 is only supported on gpus" in check_text.lower()
+        ):
+            retried_float32_fallback = True
+            dtype_arg = "float32"
+            _log("SGLang reported bfloat16 incompatibility on Turing/T4; retrying with --dtype float32...")
+            continue
+
+        if (
+            kv_cache_dtype_arg
+            and (not retried_kv_dtype_fallback)
+            and _is_vllm_kv_dtype_error(check_text)
+        ):
+            retried_kv_dtype_fallback = True
+            kv_cache_dtype_arg = None
+            _log("SGLang rejected --kv-cache-dtype fp8_e4m3; retrying with default KV cache dtype...")
+            continue
+
+        if (
+            use_hicache
+            and (not retried_without_hicache)
+            and _is_sglang_hicache_error(check_text)
+        ):
+            retried_without_hicache = True
+            use_hicache = False
+            _log("SGLang rejected --enable-hierarchical-cache; retrying without HiCache...")
+            continue
+
+        if (
+            passed_optional_flags
+            and (not retried_without_optional_flags)
+            and _is_vllm_cli_validation_error(check_text)
+        ):
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log("SGLang reported CLI/flag validation error; retrying without optional tuning flags...")
+            continue
+
+        if _is_vllm_oom_or_ctx_error(check_text):
+            if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying SGLang with reduced --context-length {next_ctx} "
+                    f"(after {try_ctx} exceeded model context limit)..."
+                )
+                ctx_idx += 1
+                continue
+            if use_max_reqs and target_reqs > 4:
+                next_reqs = max(4, target_reqs // 2)
+                _log(
+                    f"Retrying SGLang with reduced --max-running-requests {next_reqs} "
+                    f"(after max_running_requests={target_reqs}, context_length={try_ctx} hit memory error)..."
+                )
+                target_reqs = next_reqs
+                continue
+            if use_max_reqs and target_reqs > 2:
+                next_reqs = 2
+                _log(
+                    f"Retrying SGLang with reduced --max-running-requests {next_reqs} "
+                    f"(after max_running_requests={target_reqs}, context_length={try_ctx} hit memory error)..."
+                )
+                target_reqs = next_reqs
+                continue
+            if use_hicache and not retried_without_hicache:
+                retried_without_hicache = True
+                use_hicache = False
+                _log("Retrying SGLang without HiCache after memory error...")
+                continue
+            if ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying SGLang with reduced --context-length {next_ctx} "
+                    f"(after {try_ctx} failed with memory/context error)..."
+                )
+                ctx_idx += 1
+                continue
+            if use_max_reqs and target_reqs > 1:
+                _log(
+                    f"Retrying SGLang with --max-running-requests 1 at context_length={try_ctx} "
+                    f"(after max_running_requests={target_reqs} hit memory error)..."
+                )
+                target_reqs = 1
+                continue
+            break
+
+        if kv_cache_dtype_arg and not retried_kv_dtype_fallback:
+            retried_kv_dtype_fallback = True
+            kv_cache_dtype_arg = None
+            _log("SGLang failed with --kv-cache-dtype fp8_e4m3; retrying with default KV cache dtype...")
+            continue
+        if use_hicache and not retried_without_hicache:
+            retried_without_hicache = True
+            use_hicache = False
+            _log("SGLang failed with HiCache enabled; retrying without HiCache...")
+            continue
+        if passed_optional_flags and not retried_without_optional_flags:
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log("SGLang failed with optional tuning flags enabled; retrying without optional flags...")
+            continue
+
+        break
+
+    raise RuntimeError(f"SGLang failed to become ready: {last_err}")
+
+
+def _launch_vllm_tpu(hw):
+    if not hw.get("tpu_detected"):
+        raise RuntimeError(
+            "vLLM TPU engine requires a Google Cloud TPU, but no TPU hardware was detected on this Colab VM."
+        )
+    _release_tpu_lock(include_vfio=True)
+
+    xla_cache, jax_cache = _resolve_tpu_cache_dirs()
+
+    port = int(_SPEC["remote_port"])
+    requested_ctx_size = int(_SPEC["ctx_size"])
+    ctx_size = requested_ctx_size
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+    hf_repo = _SPEC["hf_repo"]
+    accel = str(_SPEC.get("accelerator") or "").upper()
+    fallback_note = None
+
+    model_cfg = _probe_hf_model_config(hf_repo, _SPEC.get("hf_token"))
+    _log(
+        f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
+        f"native_max_len={model_cfg.get('native_max_len')}, dtype={model_cfg.get('torch_dtype')}, "
+        f"quant={model_cfg.get('quant_method')}, "
+        f"mtp_layers={model_cfg.get('num_nextn_predict_layers')}, "
         f"enable_thinking={model_cfg.get('supports_enable_thinking')}, "
         f"fast_tokenizer={model_cfg.get('has_fast_tokenizer')}"
     )
@@ -3176,11 +4256,10 @@ def _launch_vllm_tpu(hw):
     venv_dir = "/tmp/ai-personas-vllm-tpu"
     uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
     vllm_bin = os.path.join(venv_dir, "bin", "vllm")
+    installed_pkg = None
 
     if not os.path.isfile(vllm_bin):
-        accel = str(_SPEC.get("accelerator") or "").upper()
         pkg_order = ["vllm-torchtpu", "vllm-tpu"] if accel == "V6E1" else ["vllm-tpu", "vllm-torchtpu"]
-        installed_pkg = None
         last_install_err = ""
         for idx, pkg in enumerate(pkg_order):
             if idx > 0:
@@ -3228,30 +4307,56 @@ def _launch_vllm_tpu(hw):
                 f"Failed installing vLLM TPU backend: {last_install_err or 'vllm binary not found'}"
             )
 
+    is_torchtpu = installed_pkg == "vllm-torchtpu"
+    if not is_torchtpu:
+        tp_chk = _run_cmd(
+            [
+                py_bin,
+                "-c",
+                "import importlib.metadata as m; m.version('vllm-torchtpu')",
+            ],
+            timeout=15,
+        )
+        is_torchtpu = bool(tp_chk is not None and tp_chk.returncode == 0)
+
     vllm_flags = _probe_vllm_flags(
         vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
     )
     _log(
         f"Probed vLLM TPU CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
         f"max_num_seqs={vllm_flags['max_num_seqs']}, "
+        f"kv_cache_dtype={vllm_flags['kv_cache_dtype']}, "
+        f"async_scheduling={vllm_flags['async_scheduling']}, "
         f"structured_outputs={vllm_flags['structured_outputs_config']} "
         f"(backend={vllm_flags['structured_outputs_backend']}), "
         f"override_gen_cfg={vllm_flags['override_generation_config']}, "
-        f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}"
+        f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}, "
+        f"vllm_torchtpu={is_torchtpu}"
     )
 
-    # vllm-tpu's TPU runner hits concurrent XGrammar bitmask rejections when
-    # multiple schema-constrained requests execute in the same batch; setting
-    # --max-num-seqs 1 queues concurrent HTTP requests cleanly in the vLLM
-    # scheduler while preserving full TPU HBM KV budget for long prompts.
-    max_num_seqs = 1
+    # Restore continuous batching on TPU (4 on V6E1 31.25GB HBM, 2 on V5E1 16GB HBM)
+    # whenever llguidance or vllm-torchtpu is available; only force 1 when legacy
+    # vllm-tpu relies solely on xgrammar (which hit concurrent bitmask rejections).
+    so_backend = vllm_flags.get("structured_outputs_backend")
+    if so_backend == "guidance" or is_torchtpu or so_backend != "xgrammar":
+        max_num_seqs = 4 if accel == "V6E1" else 2
+    else:
+        max_num_seqs = 1
+    initial_max_num_seqs = max_num_seqs
     _SPEC["parallel_slots"] = max_num_seqs
+
+    # Quantized checkpoints (fp8, nvfp4, mxfp4, int8, compressed-tensors) need
+    # --dtype auto so vLLM preserves native quantized weight loaders.
+    dtype_arg = "auto" if model_cfg.get("quant_method") else "bfloat16"
+    kv_cache_dtype_arg = (
+        "fp8" if (accel == "V6E1" and vllm_flags.get("kv_cache_dtype")) else None
+    )
 
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
     attempt_num = 0
-    dtype_arg = "bfloat16"
     retried_dtype_fallback = False
+    retried_kv_dtype_fallback = False
     use_optional_flags = True
     retried_without_optional_flags = False
 
@@ -3277,8 +4382,22 @@ def _launch_vllm_tpu(hw):
             "--max-num-seqs",
             str(max_num_seqs),
         ]
+        # Keep --enable-prefix-caching and --kv-cache-dtype OUTSIDE optional tuning
+        # flags so a CLI validation retry never disables TPU prefix caching.
+        prefix_caching_enabled = False
+        if vllm_flags.get("enable_prefix_caching"):
+            cmd.append("--enable-prefix-caching")
+            prefix_caching_enabled = True
+        if kv_cache_dtype_arg:
+            cmd.extend(["--kv-cache-dtype", kv_cache_dtype_arg])
+
         passed_optional_flags = False
+        async_sched_active = False
         if use_optional_flags:
+            if vllm_flags.get("async_scheduling"):
+                cmd.append("--async-scheduling")
+                async_sched_active = True
+                passed_optional_flags = True
             if try_ctx > 2048 and vllm_flags.get("override_generation_config"):
                 cmd.extend(
                     [
@@ -3290,7 +4409,6 @@ def _launch_vllm_tpu(hw):
                     ]
                 )
                 passed_optional_flags = True
-            so_backend = vllm_flags.get("structured_outputs_backend")
             if vllm_flags.get("structured_outputs_config") and so_backend:
                 cmd.extend(
                     [
@@ -3317,6 +4435,9 @@ def _launch_vllm_tpu(hw):
         _log(
             f"Starting vLLM TPU server for {hf_repo} on 127.0.0.1:{port} "
             f"(max_model_len={try_ctx}, max_num_seqs={max_num_seqs}, dtype={dtype_arg}, "
+            f"prefix_caching={prefix_caching_enabled}, "
+            f"kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+            f"async_scheduling={async_sched_active}, "
             f"optional_flags={passed_optional_flags}, waiting up to 600s for XLA compilation)..."
         )
         append_log = attempt_num > 0
@@ -3326,7 +4447,9 @@ def _launch_vllm_tpu(hw):
             env=env,
             append_log=append_log,
             banner=(
-                f"vLLM TPU attempt {attempt_num + 1} (ctx={try_ctx}, dtype={dtype_arg}, optional_flags={passed_optional_flags})"
+                f"vLLM TPU attempt {attempt_num + 1} (ctx={try_ctx}, max_num_seqs={max_num_seqs}, "
+                f"dtype={dtype_arg}, prefix_caching={prefix_caching_enabled}, "
+                f"kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, optional_flags={passed_optional_flags})"
                 if append_log
                 else None
             ),
@@ -3347,15 +4470,29 @@ def _launch_vllm_tpu(hw):
         if ok:
             _SPEC["ctx_size"] = try_ctx
             _SPEC["parallel_slots"] = max_num_seqs
+            _SPEC["kv_unified"] = True
+            _SPEC["cont_batching"] = max_num_seqs > 1
+            _SPEC["prefix_caching"] = prefix_caching_enabled
+            _SPEC["kv_cache_dtype"] = kv_cache_dtype_arg or "auto"
             if retried_dtype_fallback:
                 fallback_note = _append_note(
                     fallback_note,
                     "Retried with --dtype auto after --dtype bfloat16 dtype conflict",
                 )
+            if retried_kv_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Fell back to default KV cache dtype after --kv-cache-dtype fp8 was rejected on TPU",
+                )
             if retried_without_optional_flags:
                 fallback_note = _append_note(
                     fallback_note,
                     "Retried without optional vLLM tuning flags after CLI validation error",
+                )
+            if max_num_seqs < initial_max_num_seqs:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Reduced vLLM TPU --max-num-seqs from {initial_max_num_seqs} to {max_num_seqs} for TPU HBM/batch stability",
                 )
             if try_ctx < ctx_size:
                 fallback_note = _append_note(
@@ -3364,7 +4501,11 @@ def _launch_vllm_tpu(hw):
                 )
             _log(
                 f"vLLM TPU ready (pid={proc.pid}, max_model_len={try_ctx}, "
-                f"max_num_seqs={max_num_seqs}, dtype={dtype_arg})"
+                f"max_num_seqs={max_num_seqs}, dtype={dtype_arg}, "
+                f"kv_unified=True, cont_batching={max_num_seqs > 1}, "
+                f"prefix_caching={prefix_caching_enabled}, "
+                f"kv_cache_dtype={kv_cache_dtype_arg or 'auto'}, "
+                f"async_scheduling={async_sched_active})"
             )
             return proc.pid, fallback_note
 
@@ -3390,6 +4531,16 @@ def _launch_vllm_tpu(hw):
             continue
 
         if (
+            kv_cache_dtype_arg
+            and (not retried_kv_dtype_fallback)
+            and _is_vllm_kv_dtype_error(check_text)
+        ):
+            retried_kv_dtype_fallback = True
+            kv_cache_dtype_arg = None
+            _log("vLLM TPU rejected --kv-cache-dtype fp8; retrying with default KV cache dtype...")
+            continue
+
+        if (
             passed_optional_flags
             and (not retried_without_optional_flags)
             and _is_vllm_cli_validation_error(check_text)
@@ -3401,7 +4552,29 @@ def _launch_vllm_tpu(hw):
             )
             continue
 
-        if _is_vllm_oom_or_ctx_error(check_text):
+        if _is_tpu_batch_or_oom_error(check_text):
+            if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying vLLM TPU with reduced --max-model-len {next_ctx} "
+                    f"(after {try_ctx} exceeded model context limit)..."
+                )
+                ctx_idx += 1
+                continue
+            if max_num_seqs > 2:
+                max_num_seqs = 2
+                _log(
+                    f"Retrying vLLM TPU with reduced --max-num-seqs {max_num_seqs} "
+                    f"(after TPU OOM/batch error at max_model_len={try_ctx})..."
+                )
+                continue
+            if max_num_seqs > 1:
+                max_num_seqs = 1
+                _log(
+                    f"Retrying vLLM TPU with --max-num-seqs 1 "
+                    f"(after TPU OOM/batch error at max_model_len={try_ctx})..."
+                )
+                continue
             if ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
                 _log(
@@ -3412,9 +4585,437 @@ def _launch_vllm_tpu(hw):
                 continue
             break
 
+        # Safety net for opaque TPU errors (e.g., FP8 KV assertion, optional flag, or multi-seq batching).
+        if kv_cache_dtype_arg and not retried_kv_dtype_fallback:
+            retried_kv_dtype_fallback = True
+            kv_cache_dtype_arg = None
+            _log("vLLM TPU failed with --kv-cache-dtype fp8; retrying with default KV cache dtype...")
+            continue
+        if passed_optional_flags and not retried_without_optional_flags:
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log("vLLM TPU failed with optional flags; retrying without optional tuning flags...")
+            continue
+        if max_num_seqs > 2:
+            max_num_seqs = 2
+            _log("vLLM TPU failed at max_num_seqs=4; retrying with --max-num-seqs 2...")
+            continue
+        if max_num_seqs > 1:
+            max_num_seqs = 1
+            _log("vLLM TPU failed at max_num_seqs=2; retrying with --max-num-seqs 1...")
+            continue
+
         break
 
     raise RuntimeError(f"vLLM TPU failed to become ready: {last_err}")
+
+
+def _find_sglang_jax_module(py_bin):
+    for mod in ("sgl_jax.launch_server", "sglang_jax.launch_server"):
+        chk = _run_cmd(
+            [
+                py_bin,
+                "-c",
+                f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({mod!r}) else 1)",
+            ],
+            timeout=20,
+        )
+        if chk is not None and chk.returncode == 0:
+            return mod
+    return None
+
+
+def _probe_sglang_jax_flags(py_bin, mod_name, allow_guidance=True):
+    target_flags = {
+        "served_model_name": "--served-model-name",
+        "api_key": "--api-key",
+        "device": "--device",
+        "tp_size": "--tp-size",
+        "tensor_parallel_size": "--tensor-parallel-size",
+        "dtype": "--dtype",
+        "context_length": "--context-length",
+        "max_running_requests": "--max-running-requests",
+        "mem_fraction_static": "--mem-fraction-static",
+        "chunked_prefill_size": "--chunked-prefill-size",
+        "kv_cache_dtype": "--kv-cache-dtype",
+        "page_size": "--page-size",
+        "attention_backend": "--attention-backend",
+        "grammar_backend": "--grammar-backend",
+        "disable_radix_cache": "--disable-radix-cache",
+        "chat_template_kwargs": "--chat-template-kwargs",
+    }
+    result = {key: False for key in target_flags}
+    result["grammar_backend_value"] = None
+
+    probe_env = os.environ.copy()
+    probe_env["JAX_PLATFORMS"] = "cpu"
+    help_text = ""
+    res = _run_cmd([py_bin, "-m", mod_name, "--help"], timeout=45, env=probe_env)
+    if res is not None:
+        help_text = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    for key, flag in target_flags.items():
+        result[key] = _help_has_flag(help_text, flag)
+
+    if not help_text.strip():
+        for core_key in (
+            "device",
+            "tp_size",
+            "dtype",
+            "context_length",
+            "max_running_requests",
+            "mem_fraction_static",
+        ):
+            result[core_key] = True
+
+    if result["grammar_backend"]:
+        if allow_guidance:
+            llg_probe = _run_cmd([py_bin, "-c", "import llguidance"], timeout=15)
+            if llg_probe is not None and llg_probe.returncode == 0 and (
+                not help_text or "llguidance" in help_text
+            ):
+                result["grammar_backend_value"] = "llguidance"
+        if result["grammar_backend_value"] is None:
+            xg_probe = _run_cmd([py_bin, "-c", "import xgrammar"], timeout=15)
+            if xg_probe is not None and xg_probe.returncode == 0 and (
+                not help_text or "xgrammar" in help_text
+            ):
+                result["grammar_backend_value"] = "xgrammar"
+
+    return result
+
+
+def _launch_sglang_jax(hw):
+    if not hw.get("tpu_detected"):
+        raise RuntimeError(
+            "SGLang-JAX engine requires a Google Cloud TPU, but no TPU hardware was detected on this Colab VM."
+        )
+    _release_tpu_lock(include_vfio=True)
+
+    xla_cache, jax_cache = _resolve_tpu_cache_dirs()
+
+    port = int(_SPEC["remote_port"])
+    requested_ctx_size = int(_SPEC["ctx_size"])
+    ctx_size = requested_ctx_size
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+    hf_repo = _SPEC["hf_repo"]
+    accel = str(_SPEC.get("accelerator") or "").upper()
+    fallback_note = None
+
+    venv_dir = "/tmp/ai-personas-sglang-jax"
+    uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+    mod_name = _find_sglang_jax_module(py_bin)
+    if not mod_name:
+        last_install_err = ""
+        for idx, pkg in enumerate(("sglang-jax[tpu]", "sglang-jax")):
+            if idx > 0:
+                _log(f"Recreating clean venv at {venv_dir} before trying {pkg}...")
+                shutil.rmtree(venv_dir, ignore_errors=True)
+                uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+            try:
+                _install_venv_package(uv_bin, py_bin, pkg, timeout=600)
+                mod_name = _find_sglang_jax_module(py_bin)
+                if mod_name:
+                    if idx > 0:
+                        fallback_note = _append_note(
+                            fallback_note,
+                            "Installed base sglang-jax package after sglang-jax[tpu] failed",
+                        )
+                    break
+                last_install_err = f"{pkg} installed without sgl_jax.launch_server entrypoint"
+            except Exception as exc:
+                last_install_err = _redact(str(exc))
+                _log(f"SGLang-JAX package {pkg} install failed ({last_install_err}); trying fallback...")
+
+        if not mod_name:
+            short_err = _redact(last_install_err)[:240]
+            _log(f"SGLang-JAX installation failed ({short_err}); falling back cleanly to vLLM TPU...")
+            _SPEC["engine"] = "vllm_tpu"
+            pid, vllm_tpu_note = _launch_vllm_tpu(hw)
+            return pid, _append_note(
+                f"SGLang-JAX installation failed ({short_err}); fell back to vLLM TPU",
+                vllm_tpu_note,
+            )
+
+    model_cfg = _probe_hf_model_config(hf_repo, _SPEC.get("hf_token"))
+    _log(
+        f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
+        f"native_max_len={model_cfg.get('native_max_len')}, dtype={model_cfg.get('torch_dtype')}, "
+        f"quant={model_cfg.get('quant_method')}, "
+        f"enable_thinking={model_cfg.get('supports_enable_thinking')}, "
+        f"fast_tokenizer={model_cfg.get('has_fast_tokenizer')}"
+    )
+    native_max_len = model_cfg.get("native_max_len")
+    if isinstance(native_max_len, int) and native_max_len < ctx_size:
+        clamped_ctx = max(512, native_max_len)
+        if clamped_ctx < ctx_size:
+            _log(
+                f"Clamping context_length from {ctx_size} to {clamped_ctx} "
+                f"(model native_max_len={native_max_len})"
+            )
+            ctx_size = clamped_ctx
+            _SPEC["ctx_size"] = ctx_size
+            fallback_note = _append_note(
+                fallback_note,
+                f"Clamped context_length from {requested_ctx_size} to {ctx_size} (model native_max_len={native_max_len})",
+            )
+
+    sj_flags = _probe_sglang_jax_flags(
+        py_bin, mod_name, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
+    )
+    _log(
+        f"Probed SGLang-JAX ({mod_name}) CLI flags: served_model_name={sj_flags['served_model_name']}, "
+        f"api_key={sj_flags['api_key']}, max_running_requests={sj_flags['max_running_requests']}, "
+        f"context_length={sj_flags['context_length']}, mem_fraction_static={sj_flags['mem_fraction_static']}, "
+        f"chunked_prefill_size={sj_flags['chunked_prefill_size']}, "
+        f"kv_cache_dtype={sj_flags['kv_cache_dtype']}, "
+        f"grammar_backend={sj_flags['grammar_backend']} (value={sj_flags['grammar_backend_value']})"
+    )
+
+    env = os.environ.copy()
+    env["JAX_COMPILATION_CACHE_DIR"] = jax_cache
+    env["VLLM_XLA_CACHE_PATH"] = xla_cache
+    if _SPEC.get("hf_token"):
+        env["HF_TOKEN"] = _SPEC["hf_token"]
+        env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
+
+    max_running_reqs = 4 if accel == "V6E1" else 2
+    initial_max_running_reqs = max_running_reqs
+    mem_fraction_static = 0.85 if accel == "V6E1" else 0.80
+    mem_fraction_str = f"{mem_fraction_static:.2f}"
+    chunked_prefill_size = 4096 if accel == "V6E1" else 2048
+    dtype_arg = "auto" if model_cfg.get("quant_method") else "bfloat16"
+
+    ctx_candidates = _build_ctx_candidates(ctx_size)
+    last_err = ""
+    attempt_num = 0
+    retried_dtype_fallback = False
+    use_optional_flags = True
+    retried_without_optional_flags = False
+
+    ctx_idx = 0
+    while ctx_idx < len(ctx_candidates):
+        try_ctx = ctx_candidates[ctx_idx]
+        if attempt_num > 0:
+            _stop_prior_listener(port)
+            _release_tpu_lock(include_vfio=True)
+
+        cmd = [
+            py_bin,
+            "-u",
+            "-m",
+            mod_name,
+            "--model-path",
+            hf_repo,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        if sj_flags.get("served_model_name"):
+            cmd.extend(["--served-model-name", model_id])
+        if sj_flags.get("api_key"):
+            cmd.extend(["--api-key", api_key])
+        if sj_flags.get("device"):
+            cmd.extend(["--device", "tpu"])
+        if sj_flags.get("tp_size"):
+            cmd.extend(["--tp-size", "1"])
+        elif sj_flags.get("tensor_parallel_size"):
+            cmd.extend(["--tensor-parallel-size", "1"])
+        if sj_flags.get("dtype"):
+            cmd.extend(["--dtype", dtype_arg])
+        if sj_flags.get("context_length"):
+            cmd.extend(["--context-length", str(try_ctx)])
+        if sj_flags.get("mem_fraction_static"):
+            cmd.extend(["--mem-fraction-static", mem_fraction_str])
+
+        use_max_reqs = bool(sj_flags.get("max_running_requests"))
+        if use_max_reqs:
+            cmd.extend(["--max-running-requests", str(max_running_reqs)])
+        active_max_reqs = max_running_reqs if use_max_reqs else "default"
+
+        # RadixAttention prefix caching is ON by default in SGLang-JAX (never pass --disable-radix-cache).
+        passed_optional_flags = False
+        if use_optional_flags:
+            if sj_flags.get("chunked_prefill_size"):
+                cmd.extend(["--chunked-prefill-size", str(chunked_prefill_size)])
+                passed_optional_flags = True
+            gb_val = sj_flags.get("grammar_backend_value")
+            if sj_flags.get("grammar_backend") and gb_val:
+                cmd.extend(["--grammar-backend", gb_val])
+                passed_optional_flags = True
+            if model_cfg.get("supports_enable_thinking") and sj_flags.get("chat_template_kwargs"):
+                cmd.extend(
+                    [
+                        "--chat-template-kwargs",
+                        json.dumps({"enable_thinking": False}, separators=(",", ":")),
+                    ]
+                )
+                passed_optional_flags = True
+
+        _log(
+            f"Starting SGLang-JAX server for {hf_repo} on 127.0.0.1:{port} "
+            f"(context_length={try_ctx}, max_running_requests={active_max_reqs}, "
+            f"radix_cache=True, mem_fraction_static={mem_fraction_str}, dtype={dtype_arg}, "
+            f"optional_flags={passed_optional_flags}, waiting up to 600s for JAX/XLA compilation)..."
+        )
+        append_log = attempt_num > 0
+        log_offset = _log_file_size() if append_log else 0
+        proc = _spawn_detached(
+            cmd,
+            env=env,
+            append_log=append_log,
+            banner=(
+                f"SGLang-JAX attempt {attempt_num + 1} (ctx={try_ctx}, max_running_requests={active_max_reqs}, "
+                f"dtype={dtype_arg}, optional_flags={passed_optional_flags})"
+                if append_log
+                else None
+            ),
+        )
+        attempt_num += 1
+        ok, err = _wait_for_ready(
+            proc,
+            port=port,
+            api_key=api_key,
+            model_id=model_id,
+            timeout_secs=600,
+            health_path="/health",
+            require_model_match=bool(sj_flags.get("served_model_name")),
+            label="sglang-jax",
+            log_offset=log_offset,
+            max_log_lines=150,
+        )
+        if ok:
+            if not sj_flags.get("served_model_name"):
+                m_status, m_data = _http_get_json(port, "/v1/models", api_key=api_key, timeout=6.0)
+                if m_status == 200 and isinstance(m_data, dict):
+                    m_arr = m_data.get("data")
+                    if isinstance(m_arr, list) and m_arr:
+                        served_ids = [
+                            str(item.get("id")).strip()
+                            for item in m_arr
+                            if isinstance(item, dict)
+                            and isinstance(item.get("id"), str)
+                            and item.get("id").strip()
+                        ]
+                        if served_ids and model_id not in served_ids:
+                            _SPEC["model_id"] = served_ids[0]
+            _SPEC["ctx_size"] = try_ctx
+            _SPEC["parallel_slots"] = max_running_reqs
+            _SPEC["kv_unified"] = True
+            _SPEC["cont_batching"] = max_running_reqs > 1
+            _SPEC["prefix_caching"] = True
+            _SPEC["kv_cache_dtype"] = "auto"
+            if retried_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried SGLang-JAX with --dtype auto after --dtype bfloat16 dtype conflict",
+                )
+            if retried_without_optional_flags:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried SGLang-JAX without optional tuning flags after CLI validation error",
+                )
+            if use_max_reqs and max_running_reqs < initial_max_running_reqs:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Reduced SGLang-JAX --max-running-requests from {initial_max_running_reqs} to {max_running_reqs} for TPU HBM stability",
+                )
+            if try_ctx < ctx_size:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Started SGLang-JAX with reduced context_length={try_ctx} to fit TPU HBM",
+                )
+            _log(
+                f"SGLang-JAX ready (pid={proc.pid}, context_length={try_ctx}, "
+                f"max_running_requests={active_max_reqs}, dtype={dtype_arg}, "
+                f"kv_unified=True, cont_batching={max_running_reqs > 1}, "
+                f"prefix_caching=True, kv_cache_dtype=auto)"
+            )
+            return proc.pid, fallback_note
+
+        last_err = err
+        was_alive = proc.poll() is None
+        _terminate_pid(proc.pid)
+        err_low = err.lower()
+        if "rejected bearer api key" in err_low:
+            break
+        if "timed out waiting" in err_low and was_alive:
+            _log("SGLang-JAX startup timed out while server process was still running; skipping retry.")
+            break
+
+        attempt_log = _read_log_since(log_offset)
+        check_text = f"{err}\n{attempt_log}" if attempt_log else err
+
+        if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
+            check_text, "bfloat16"
+        ):
+            retried_dtype_fallback = True
+            dtype_arg = "auto"
+            _log("SGLang-JAX reported bfloat16 dtype conflict; retrying with --dtype auto...")
+            continue
+
+        if (
+            passed_optional_flags
+            and (not retried_without_optional_flags)
+            and _is_vllm_cli_validation_error(check_text)
+        ):
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log("SGLang-JAX reported CLI/flag validation error; retrying without optional tuning flags...")
+            continue
+
+        if _is_tpu_batch_or_oom_error(check_text):
+            if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying SGLang-JAX with reduced --context-length {next_ctx} "
+                    f"(after {try_ctx} exceeded model context limit)..."
+                )
+                ctx_idx += 1
+                continue
+            if use_max_reqs and max_running_reqs > 2:
+                max_running_reqs = 2
+                _log(
+                    f"Retrying SGLang-JAX with reduced --max-running-requests {max_running_reqs} "
+                    f"(after TPU OOM/batch error at context_length={try_ctx})..."
+                )
+                continue
+            if use_max_reqs and max_running_reqs > 1:
+                max_running_reqs = 1
+                _log(
+                    f"Retrying SGLang-JAX with --max-running-requests 1 "
+                    f"(after TPU OOM/batch error at context_length={try_ctx})..."
+                )
+                continue
+            if ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying SGLang-JAX with reduced --context-length {next_ctx} "
+                    f"(after {try_ctx} failed with memory/context error)..."
+                )
+                ctx_idx += 1
+                continue
+            break
+
+        if passed_optional_flags and not retried_without_optional_flags:
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log("SGLang-JAX failed with optional flags; retrying without optional tuning flags...")
+            continue
+        if use_max_reqs and max_running_reqs > 2:
+            max_running_reqs = 2
+            _log("SGLang-JAX failed at max_running_requests=4; retrying with 2...")
+            continue
+        if use_max_reqs and max_running_reqs > 1:
+            max_running_reqs = 1
+            _log("SGLang-JAX failed at max_running_requests=2; retrying with 1...")
+            continue
+
+        break
+
+    raise RuntimeError(f"SGLang-JAX failed to become ready: {last_err}")
 
 
 def _ensure_ollama():
@@ -3582,24 +5183,33 @@ def _main():
         remote_pid, fallback_note = _launch_llama_server(hw)
     elif engine == "vllm":
         remote_pid, fallback_note = _launch_vllm(hw)
+    elif engine == "sglang":
+        remote_pid, fallback_note = _launch_sglang(hw)
     elif engine == "vllm_tpu":
         remote_pid, fallback_note = _launch_vllm_tpu(hw)
+    elif engine == "sglang_jax":
+        remote_pid, fallback_note = _launch_sglang_jax(hw)
     elif engine == "ollama":
         remote_pid, model_id, fallback_note = _launch_ollama(hw)
+        _SPEC["model_id"] = model_id
     else:
         raise RuntimeError(f"Unsupported remote serving engine: {engine!r}")
 
+    effective_engine = str(_SPEC.get("engine") or engine)
+    effective_model_id = str(_SPEC.get("model_id") or model_id)
     report = {
-        "engine": engine,
+        "engine": effective_engine,
         "remote_pid": int(remote_pid),
         "remote_port": int(_SPEC["remote_port"]),
-        "model_id": str(model_id),
+        "model_id": effective_model_id,
         "ctx_size": int(_SPEC["ctx_size"]),
         "parallel_slots": int(_SPEC["parallel_slots"]),
         "batch_size": _SPEC.get("batch_size"),
         "ubatch_size": _SPEC.get("ubatch_size"),
         "kv_unified": _SPEC.get("kv_unified"),
         "cont_batching": _SPEC.get("cont_batching"),
+        "prefix_caching": _SPEC.get("prefix_caching"),
+        "kv_cache_dtype": _SPEC.get("kv_cache_dtype"),
         "gpu_name": hw.get("gpu_name"),
         "vram_gb": hw.get("vram_gb"),
         "driver_version": hw.get("driver_version"),
@@ -3670,6 +5280,8 @@ def _pid_alive(pid):
 
 
 def _has_tpu_hardware():
+    if glob.glob("/dev/nvidia[0-9]*"):
+        return False
     if glob.glob("/dev/accel*"):
         return True
     if (
@@ -3928,6 +5540,8 @@ def _has_google_tpu_pci():
 
 
 def _detect_tpu_hardware(has_nvidia_gpu=False):
+    if has_nvidia_gpu:
+        return False
     if glob.glob("/dev/accel*"):
         return True
     if (
@@ -3939,10 +5553,9 @@ def _detect_tpu_hardware(has_nvidia_gpu=False):
         return True
     if _has_google_tpu_pci():
         return True
-    if not has_nvidia_gpu:
-        vfio_devs = [p for p in glob.glob("/dev/vfio/*") if os.path.basename(p) != "vfio"]
-        if vfio_devs:
-            return True
+    vfio_devs = [p for p in glob.glob("/dev/vfio/*") if os.path.basename(p) != "vfio"]
+    if vfio_devs:
+        return True
     return False
 
 

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::TcpListener,
@@ -23,7 +24,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -34,6 +35,40 @@ pub const DEFAULT_FALLBACK_LOCAL_API_KEY: &str = "local-llm";
 pub const LOCAL_LLM_API_KEY_ENV: &str = "PERSONAS_LOCAL_LLM_API_KEY";
 
 static RUNTIME_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static PROBED_ENGINE_CACHE: OnceLock<Mutex<HashMap<String, LocalServingEngine>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalServingEngine {
+    #[default]
+    LlamaServer,
+    Vllm,
+    Sglang,
+    Ollama,
+    ExternalOpenAi,
+}
+
+impl LocalServingEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LlamaServer => "llama_server",
+            Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
+            Self::Ollama => "ollama",
+            Self::ExternalOpenAi => "external_open_ai",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::LlamaServer => "llama-server",
+            Self::Vllm => "vLLM",
+            Self::Sglang => "SGLang",
+            Self::Ollama => "Ollama",
+            Self::ExternalOpenAi => "OpenAI-compatible server",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PullProgress {
@@ -86,6 +121,191 @@ pub struct LocalServerStatus {
     pub served_models: Vec<String>,
     pub state: Option<ManagedServerState>,
     pub detail: String,
+}
+
+impl LocalServerStatus {
+    /// Best-effort serving engine detected for this local endpoint.
+    pub fn detected_engine(&self) -> LocalServingEngine {
+        if self.managed {
+            return LocalServingEngine::LlamaServer;
+        }
+        detected_local_engine(Some(&self.endpoint_base))
+    }
+}
+
+fn probed_engine_cache() -> &'static Mutex<HashMap<String, LocalServingEngine>> {
+    PROBED_ENGINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_engine_cache_key(endpoint_url: &str) -> String {
+    let base = normalize_loopback_endpoint_base(endpoint_url)
+        .unwrap_or_else(|_| endpoint_url.trim().trim_end_matches('/').to_owned());
+    if let Ok(parsed) = url::Url::parse(&base) {
+        if let Some(host) = parsed.host_str() {
+            let canonical_host = if host.eq_ignore_ascii_case("localhost") {
+                "127.0.0.1".to_owned()
+            } else if host == "::1" {
+                "[::1]".to_owned()
+            } else {
+                host.to_ascii_lowercase()
+            };
+            let path = parsed.path().trim_end_matches('/');
+            let stripped = path.strip_suffix("/chat/completions").unwrap_or(path);
+            let base_path = if stripped.is_empty() { "/v1" } else { stripped };
+            return if let Some(port) = parsed.port_or_known_default() {
+                format!(
+                    "{}://{}:{}{}",
+                    parsed.scheme().to_ascii_lowercase(),
+                    canonical_host,
+                    port,
+                    base_path
+                )
+            } else {
+                format!(
+                    "{}://{}{}",
+                    parsed.scheme().to_ascii_lowercase(),
+                    canonical_host,
+                    base_path
+                )
+            };
+        }
+    }
+    base.to_ascii_lowercase()
+}
+
+fn cache_detected_engine(endpoint_base: &str, engine: LocalServingEngine) {
+    let key = canonical_engine_cache_key(endpoint_base);
+    if let Ok(mut guard) = probed_engine_cache().lock() {
+        if guard.len() >= 128 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, engine);
+    }
+}
+
+fn evict_cached_engine(endpoint_base: &str) {
+    let key = canonical_engine_cache_key(endpoint_base);
+    if let Ok(mut guard) = probed_engine_cache().lock() {
+        guard.remove(&key);
+    }
+}
+
+fn lookup_cached_engine(endpoint_url: &str) -> Option<LocalServingEngine> {
+    let key = canonical_engine_cache_key(endpoint_url);
+    probed_engine_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).copied())
+}
+
+fn resolve_endpoint_target(endpoint_url: Option<&str>) -> String {
+    endpoint_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            normalize_loopback_endpoint_base(raw)
+                .unwrap_or_else(|_| raw.trim_end_matches('/').to_owned())
+        })
+        .unwrap_or_else(|| default_endpoint_base(DEFAULT_LOCAL_LLM_PORT))
+}
+
+fn classify_engine_from_headers(headers: &reqwest::header::HeaderMap) -> Option<LocalServingEngine> {
+    for (name, val) in headers.iter() {
+        let name_lower = name.as_str().to_ascii_lowercase();
+        let val_lower = val
+            .to_str()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if name_lower.starts_with("x-vllm") || val_lower.contains("vllm") {
+            return Some(LocalServingEngine::Vllm);
+        }
+        if name_lower.starts_with("x-sglang") || val_lower.contains("sglang") {
+            return Some(LocalServingEngine::Sglang);
+        }
+        if name_lower.contains("ollama") || val_lower.contains("ollama") {
+            return Some(LocalServingEngine::Ollama);
+        }
+        if val_lower.contains("llama.cpp")
+            || val_lower.contains("llama-server")
+            || val_lower.contains("llamacpp")
+        {
+            return Some(LocalServingEngine::LlamaServer);
+        }
+    }
+    None
+}
+
+fn classify_engine_from_models_json(val: &Value) -> Option<LocalServingEngine> {
+    let arr = val["data"].as_array()?;
+    for item in arr {
+        if let Some(owned_by) = item["owned_by"].as_str() {
+            let lower = owned_by.trim().to_ascii_lowercase();
+            if lower == "vllm" || lower.contains("vllm") {
+                return Some(LocalServingEngine::Vllm);
+            }
+            if lower == "sglang" || lower.contains("sglang") {
+                return Some(LocalServingEngine::Sglang);
+            }
+            if lower == "llamacpp"
+                || lower == "llama.cpp"
+                || lower == "llama-server"
+                || lower.contains("llamacpp")
+                || lower.contains("llama.cpp")
+            {
+                return Some(LocalServingEngine::LlamaServer);
+            }
+            if lower == "library" || lower == "ollama" || lower.contains("ollama") {
+                return Some(LocalServingEngine::Ollama);
+            }
+        }
+    }
+    if val["models"].is_array()
+        && arr.iter().any(|item| item["meta"]["n_ctx_train"].is_number())
+    {
+        return Some(LocalServingEngine::LlamaServer);
+    }
+    None
+}
+
+/// Return the detected serving engine for a local LLM endpoint.
+///
+/// Checks live managed `llama-server` state first, then the cached classification
+/// populated by [`probe_server`], falling back to `LlamaServer` on the default
+/// managed port (`18080`) and `ExternalOpenAi` on unprobed custom ports.
+pub fn detected_local_engine(endpoint_url: Option<&str>) -> LocalServingEngine {
+    let target = resolve_endpoint_target(endpoint_url);
+    if let Some(state) = load_live_server_state() {
+        if endpoint_matches_managed(&state, &target) {
+            return LocalServingEngine::LlamaServer;
+        }
+    }
+    if let Some(engine) = lookup_cached_engine(&target) {
+        return engine;
+    }
+    let is_default_port = url::Url::parse(&target)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .is_some_and(|port| port == DEFAULT_LOCAL_LLM_PORT);
+    if is_default_port {
+        LocalServingEngine::LlamaServer
+    } else {
+        LocalServingEngine::ExternalOpenAi
+    }
+}
+
+/// Returns `true` if the probed local endpoint is running `vLLM` or `SGLang`.
+pub fn is_vllm_or_sglang_endpoint(endpoint_url: Option<&str>) -> bool {
+    matches!(
+        detected_local_engine(endpoint_url),
+        LocalServingEngine::Vllm | LocalServingEngine::Sglang
+    )
+}
+
+/// Returns `true` if `endpoint_url` targets a managed or probed `llama-server`
+/// (or the default local llama.cpp port `18080` when not yet probed).
+pub fn is_llama_cpp_endpoint(endpoint_url: Option<&str>) -> bool {
+    detected_local_engine(endpoint_url) == LocalServingEngine::LlamaServer
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -634,6 +854,7 @@ fn stop_managed_server_locked() -> Result<bool, String> {
         }
     }
 
+    evict_cached_engine(&state.endpoint_base);
     remove_server_state();
     remove_server_key();
     Ok(stopped)
@@ -714,9 +935,18 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
         };
     };
 
+    let mut header_engine: Option<LocalServingEngine> = None;
     let health_ok = match client.get(&health_url).send().await {
-        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) if resp.status().is_success() => {
+            header_engine = classify_engine_from_headers(resp.headers());
+            true
+        }
         Ok(resp) if resp.status().as_u16() == 503 => {
+            if let Some(eng) = classify_engine_from_headers(resp.headers()) {
+                cache_detected_engine(&base, eng);
+            } else if managed {
+                cache_detected_engine(&base, LocalServingEngine::LlamaServer);
+            }
             return LocalServerStatus {
                 healthy: false,
                 managed,
@@ -730,19 +960,28 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
                 detail: "Local LLM server is loading model weights…".into(),
             };
         }
+        Ok(resp) => {
+            header_engine = classify_engine_from_headers(resp.headers());
+            false
+        }
         _ => false,
     };
 
     let mut served_models = Vec::new();
     let mut models_unauthorized = false;
+    let mut models_engine: Option<LocalServingEngine> = None;
     let mut models_req = client.get(&models_url);
     if let Some(token) = bearer_token {
         models_req = models_req.bearer_auth(token);
     }
     let models_ok = match models_req.send().await {
         Ok(resp) if resp.status().is_success() => {
+            if header_engine.is_none() {
+                header_engine = classify_engine_from_headers(resp.headers());
+            }
             if let Ok(bytes) = resp.bytes().await {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    models_engine = classify_engine_from_models_json(&val);
                     if let Some(arr) = val["data"].as_array() {
                         for item in arr {
                             if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
@@ -761,11 +1000,42 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
             }
         }
         Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+            if header_engine.is_none() {
+                header_engine = classify_engine_from_headers(resp.headers());
+            }
             models_unauthorized = true;
+            false
+        }
+        Ok(resp) => {
+            if header_engine.is_none() {
+                header_engine = classify_engine_from_headers(resp.headers());
+            }
             false
         }
         _ => false,
     };
+
+    let is_ollama_default_port = url::Url::parse(&base)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .is_some_and(|port| port == 11434);
+    let detected_engine = if managed {
+        LocalServingEngine::LlamaServer
+    } else if let Some(eng) = models_engine.or(header_engine) {
+        eng
+    } else if models_ok && !health_ok && is_ollama_default_port {
+        LocalServingEngine::Ollama
+    } else {
+        LocalServingEngine::ExternalOpenAi
+    };
+
+    if managed {
+        cache_detected_engine(&base, LocalServingEngine::LlamaServer);
+    } else if models_ok || models_engine.is_some() || header_engine.is_some() {
+        cache_detected_engine(&base, detected_engine);
+    } else if !health_ok && !models_unauthorized {
+        evict_cached_engine(&base);
+    }
 
     let healthy = !models_unauthorized
         && !managed_key_missing
@@ -787,10 +1057,22 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
     } else if invalid_env_key {
         "PERSONAS_LOCAL_LLM_API_KEY contains invalid characters.".into()
     } else if healthy {
-        if let Some(m) = &active_model {
-            format!("Running · serving {m}")
+        let engine_tag = if managed {
+            None
         } else {
-            "Running".into()
+            match detected_engine {
+                LocalServingEngine::Vllm => Some("vLLM"),
+                LocalServingEngine::Sglang => Some("SGLang"),
+                LocalServingEngine::Ollama => Some("Ollama"),
+                LocalServingEngine::LlamaServer => Some("llama-server"),
+                LocalServingEngine::ExternalOpenAi => None,
+            }
+        };
+        match (engine_tag, &active_model) {
+            (Some(eng), Some(m)) => format!("Running ({eng}) · serving {m}"),
+            (Some(eng), None) => format!("Running ({eng})"),
+            (None, Some(m)) => format!("Running · serving {m}"),
+            (None, None) => "Running".into(),
         }
     } else if managed
         && saved
@@ -944,20 +1226,115 @@ fn help_contains_token(help_text: &str, token: &str) -> bool {
     false
 }
 
+fn help_contains_active_flag_token(help_text: &str, token: &str) -> bool {
+    let bytes = help_text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = help_text[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'-' && b != b'_'
+        };
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !b.is_ascii_alphanumeric() && b != b'-' && b != b'_'
+        };
+        if left_ok && right_ok {
+            let line_start = help_text[..idx].rfind('\n').map_or(0, |n| n + 1);
+            let line_end = help_text[end..]
+                .find('\n')
+                .map_or(help_text.len(), |n| end + n);
+            let line = &help_text[line_start..line_end];
+            if !line.to_ascii_lowercase().contains("has been removed") {
+                return true;
+            }
+        }
+        start = end;
+    }
+    false
+}
+
 fn help_supports_flag(help_text: &str, flag: &str) -> bool {
     if help_text.is_empty() {
         return false;
     }
-    if help_contains_token(help_text, flag) {
+    if help_contains_active_flag_token(help_text, flag) {
         return true;
     }
     if let Some(rest) = flag.strip_prefix("--no-") {
-        return help_contains_token(help_text, &format!("--[no-]{rest}"));
+        return help_contains_active_flag_token(help_text, &format!("--[no-]{rest}"));
     }
     if let Some(rest) = flag.strip_prefix("--") {
-        return help_contains_token(help_text, &format!("--[no-]{rest}"));
+        return help_contains_active_flag_token(help_text, &format!("--[no-]{rest}"));
     }
     false
+}
+
+/// Build safe, draft-model-free n-gram speculative decoding CLI arguments
+/// strictly from flags verified active in `llama-server --help` output.
+fn speculative_ngram_args(help_text: &str) -> Vec<&'static str> {
+    if help_text.is_empty() {
+        return Vec::new();
+    }
+    // Modern llama.cpp (e.g. b13033+) exposes `--spec-type` with comma-separated methods
+    // and per-method `--spec-ngram-simple-*` / `--spec-ngram-mod-*` parameters.
+    if help_supports_flag(help_text, "--spec-type") {
+        if help_contains_token(help_text, "ngram-simple") {
+            let mut args = vec!["--spec-type", "ngram-simple"];
+            if help_supports_flag(help_text, "--spec-ngram-simple-size-n") {
+                args.extend(["--spec-ngram-simple-size-n", "8"]);
+            }
+            if help_supports_flag(help_text, "--spec-ngram-simple-size-m") {
+                args.extend(["--spec-ngram-simple-size-m", "24"]);
+            }
+            if help_supports_flag(help_text, "--spec-ngram-simple-min-hits") {
+                args.extend(["--spec-ngram-simple-min-hits", "1"]);
+            }
+            return args;
+        }
+        if help_contains_token(help_text, "ngram-mod") {
+            let mut args = vec!["--spec-type", "ngram-mod"];
+            if help_supports_flag(help_text, "--spec-ngram-mod-n-match") {
+                args.extend(["--spec-ngram-mod-n-match", "12"]);
+            }
+            if help_supports_flag(help_text, "--spec-ngram-mod-n-min") {
+                args.extend(["--spec-ngram-mod-n-min", "16"]);
+            }
+            if help_supports_flag(help_text, "--spec-ngram-mod-n-max") {
+                args.extend(["--spec-ngram-mod-n-max", "32"]);
+            }
+            return args;
+        }
+        if help_contains_token(help_text, "ngram-cache") {
+            return vec!["--spec-type", "ngram-cache"];
+        }
+    }
+
+    // Older or custom llama.cpp builds exposing `--speculative-type`.
+    if help_supports_flag(help_text, "--speculative-type") {
+        if help_contains_token(help_text, "ngram-simple") {
+            let mut args = vec!["--speculative-type", "ngram-simple"];
+            if help_supports_flag(help_text, "--spec-ngram-size-n") {
+                args.extend(["--spec-ngram-size-n", "8"]);
+            }
+            if help_supports_flag(help_text, "--spec-ngram-size-m") {
+                args.extend(["--spec-ngram-size-m", "24"]);
+            }
+            if help_supports_flag(help_text, "--spec-ngram-min-hits") {
+                args.extend(["--spec-ngram-min-hits", "1"]);
+            }
+            return args;
+        }
+        if help_contains_token(help_text, "ngram-mod") {
+            return vec!["--speculative-type", "ngram-mod"];
+        }
+        if help_contains_token(help_text, "ngram-cache") {
+            return vec!["--speculative-type", "ngram-cache"];
+        }
+    }
+
+    Vec::new()
 }
 
 fn parse_llama_gpu_devices_stream(text: &str) -> Vec<String> {
@@ -2521,7 +2898,7 @@ impl Drop for ChildGuard {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum GpuLayersArg {
     Zero,
     All,
@@ -2543,7 +2920,16 @@ struct LaunchConfig {
     ubatch_size: u32,
     cache_ram_mib: u32,
     use_numa_distribute: bool,
+    enable_speculative: bool,
     accel_label: String,
+}
+
+#[derive(Clone, Debug)]
+struct LaunchAttempt {
+    label: String,
+    /// Optional progress message template where `{err}` is substituted with the prior attempt error.
+    retry_reason: Option<String>,
+    config: LaunchConfig,
 }
 
 fn estimate_f16_kv_bytes_per_token(spec: &LocalModelSpec) -> f64 {
@@ -2579,21 +2965,29 @@ fn compute_cache_ram_mib(
     let avail_ram = effective_available_ram_gb(hw);
     let is_unified_memory = !hw.gpus.is_empty() && hw.gpus.iter().all(|g| g.unified_memory);
     if full_gpu_offload && !is_unified_memory {
-        let raw = (avail_ram * 0.45) * 1024.0;
-        let clamped = raw.clamp(1024.0, 8192.0);
-        (((clamped / 256.0).round() as u32) * 256).clamp(1024, 8192)
+        // Scale host-RAM prompt cache to ~40% of available RAM (up to 24 GiB) so multi-persona
+        // Decision + Appraisal KV prefixes stay hot across turns, while always keeping >= 2.0 GiB
+        // free for OS + Persona Studio on low-RAM hosts.
+        let budget_gb = (avail_ram * 0.40).min((avail_ram - 2.0).max(0.0));
+        let raw = (budget_gb * 1024.0).clamp(0.0, 24_576.0);
+        let rounded = round_down_256(raw);
+        if rounded < 512 {
+            0
+        } else {
+            rounded.min(24_576)
+        }
     } else {
         if hw.ram_total_gb <= 12.0 {
             return 0;
         }
         let headroom_gb = (avail_ram - est.required_memory_gb - 2.5).max(0.0);
         let raw = (headroom_gb * 0.45) * 1024.0;
-        let clamped = raw.clamp(0.0, 4096.0);
+        let clamped = raw.clamp(0.0, 12_288.0);
         let rounded = round_down_256(clamped);
         if rounded < 512 {
             0
         } else {
-            rounded.min(4096)
+            rounded.min(12_288)
         }
     }
 }
@@ -2691,6 +3085,7 @@ fn build_cpu_launch_config(
         ubatch_size,
         cache_ram_mib,
         use_numa_distribute: has_multi_numa_nodes(),
+        enable_speculative: false,
         accel_label: format!("CPU ({threads} threads, {cache_type_k} KV)"),
     }
 }
@@ -2722,21 +3117,28 @@ fn build_gpu_optimal_launch_config(
     let model_max_ctx = spec.context_length.max(4096);
     let per_slot_ctx = est.recommended_ctx_size.clamp(4096, model_max_ctx);
 
-    // Scale unified continuous-batching slots by VRAM tier while keeping <=16 GB GPUs
-    // strictly single-slot to prevent OOM and preserving >=24K context per slot so
-    // concurrent multi-persona prompts batch cleanly without queueing or KV eviction.
-    // Threshold 22.0 GB includes 24 GB-class GPUs whose drivers report ~22.5-24.0 GiB
-    // usable VRAM (e.g. L4 23034 MiB, RTX 3090/4090 24564-24576 MiB, 32 GB unified Mac).
-    let max_parallel_slots: u32 = if hw.total_vram_gb >= 22.0 {
+    // Scale unified continuous-batching slots by VRAM tier while preserving >=24K context
+    // per slot so concurrent multi-persona Decision/Appraisal prompts batch cleanly without
+    // queueing or KV eviction:
+    // - >= 45 GB (48 GB-class RTX A6000/6000 Ada/PRO 6000, dual-24G, 64 GB+ Apple Silicon): up to 6 slots
+    // - >= 22 GB (24 GB-class L4, RTX 3090/4090/5090, 32 GB unified Mac): up to 4 slots
+    // - >= 15 GB (16 GB-class T4, RTX 4060 Ti/4080/5070 Ti/5080): up to 2 slots when unified KV fits
+    let max_parallel_slots: u32 = if hw.total_vram_gb >= 45.0 {
+        6
+    } else if hw.total_vram_gb >= 22.0 {
         4
-    } else if hw.total_vram_gb >= 20.0 {
+    } else if hw.total_vram_gb >= 15.0 {
         2
     } else {
         1
     };
 
     let (parallel_slots, ctx_size, kv_unified_per_slot) = if max_parallel_slots > 1 {
-        let pool_cap: u32 = 131_072;
+        let pool_cap: u32 = if max_parallel_slots >= 6 {
+            196_608
+        } else {
+            131_072
+        };
         let effective_max_pool = max_pool_ctx.min(pool_cap);
         let min_parallel_per_slot = 24_576u32.min(model_max_ctx);
         let target_per_slot = per_slot_ctx
@@ -2769,7 +3171,15 @@ fn build_gpu_optimal_launch_config(
     };
 
     let threads = hw.physical_cores.clamp(1, 8);
-    let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
+    let (batch_size, ubatch_size) = if hw.ram_total_gb <= 12.0 {
+        (2048, 256)
+    } else if hw.total_vram_gb >= 45.0 {
+        (4096, 1024)
+    } else if hw.total_vram_gb >= 22.0 {
+        (2048, 1024)
+    } else {
+        (2048, 512)
+    };
     let cache_ram_mib = compute_cache_ram_mib(hw, est, true);
     let (cache_type_k, cache_type_v, flash_attn) = if use_f16_retry {
         ("f16", "f16", "auto")
@@ -2793,10 +3203,11 @@ fn build_gpu_optimal_launch_config(
         cache_type_k,
         cache_type_v,
         flash_attn,
-        batch_size: 2048,
+        batch_size,
         ubatch_size,
         cache_ram_mib,
         use_numa_distribute: false,
+        enable_speculative: false,
         accel_label: active_accel.label(),
     }
 }
@@ -2842,8 +3253,211 @@ fn build_gpu_partial_launch_config(
         ubatch_size,
         cache_ram_mib,
         use_numa_distribute: false,
+        enable_speculative: false,
         accel_label: format!("Hybrid {} + CPU", active_accel.short_tag()),
     }
+}
+
+fn build_launch_attempt_ladder(
+    spec: &LocalModelSpec,
+    model_path: &Path,
+    hw: &LocalHardwareProfile,
+    est: &ModelHardwareEstimate,
+    runtime_has_gpu: bool,
+    active_accel: &AcceleratorKind,
+    speculative_supported: bool,
+) -> Vec<LaunchAttempt> {
+    let mut primary = if runtime_has_gpu {
+        match est.fit {
+            ExecutionFit::GpuOptimal => build_gpu_optimal_launch_config(
+                spec,
+                model_path,
+                hw,
+                est,
+                active_accel,
+                false,
+            ),
+            ExecutionFit::GpuPartial => {
+                build_gpu_partial_launch_config(spec, hw, est, active_accel)
+            }
+            ExecutionFit::CpuOptimal | ExecutionFit::CpuTight | ExecutionFit::TooLarge => {
+                build_cpu_launch_config(spec, model_path, hw, est)
+            }
+        }
+    } else {
+        build_cpu_launch_config(spec, model_path, hw, est)
+    };
+    primary.enable_speculative = speculative_supported;
+
+    let mut attempts = vec![LaunchAttempt {
+        label: "primary".into(),
+        retry_reason: None,
+        config: primary.clone(),
+    }];
+
+    // Clean fallback without speculative flags so unsupported architectures or custom
+    // binaries can never break startup or trigger unnecessary KV/slot/CPU degradation.
+    if primary.enable_speculative {
+        let mut no_spec = primary.clone();
+        no_spec.enable_speculative = false;
+        attempts.push(LaunchAttempt {
+            label: "primary without speculative decoding".into(),
+            retry_reason: Some(format!(
+                "{} startup with speculative decoding failed ({{err}}); retrying without speculative flags…",
+                if primary.recorded_gpu_layers > 0 {
+                    active_accel.short_tag()
+                } else {
+                    "CPU"
+                }
+            )),
+            config: no_spec,
+        });
+    }
+
+    let primary_is_gpu = primary.recorded_gpu_layers > 0;
+    if !primary_is_gpu {
+        return attempts;
+    }
+
+    // Smart q4_0 KV cache fallback on tight local GPUs: when a GPU model with
+    // parallel_slots >= 2 or large context (>= 16K) fails/OOMs with q8_0 KV,
+    // retry 100% GPU layers with q4_0 KV + flash-attn on (preserving full per-slot
+    // context / up to 2 parallel slots) BEFORE dropping to 1 slot with shrunk context
+    // or hybrid/CPU spill.
+    if matches!(est.fit, ExecutionFit::GpuOptimal)
+        && primary.cache_type_k == "q8_0"
+        && (primary.parallel_slots >= 2 || primary.ctx_size >= 16_384)
+    {
+        let mut q4_cfg = primary.clone();
+        q4_cfg.cache_type_k = "q4_0";
+        q4_cfg.cache_type_v = "q4_0";
+        q4_cfg.flash_attn = "on";
+        q4_cfg.enable_speculative = false;
+        q4_cfg.batch_size = primary.batch_size.min(2048);
+        q4_cfg.ubatch_size = primary.ubatch_size.min(512);
+        q4_cfg.accel_label = format!("{} (q4_0 KV)", active_accel.label());
+
+        if primary.parallel_slots > 2 {
+            let per_slot = primary
+                .kv_unified_per_slot
+                .unwrap_or(primary.ctx_size / primary.parallel_slots.max(1))
+                .max(primary.ctx_size / primary.parallel_slots.max(1));
+            let target_slots = 2u32;
+            let q4_pool = per_slot
+                .saturating_mul(target_slots)
+                .min(primary.ctx_size)
+                .max(8192);
+            q4_cfg.parallel_slots = target_slots;
+            q4_cfg.ctx_size = q4_pool;
+            q4_cfg.kv_unified_per_slot = Some(per_slot.min(q4_pool));
+        }
+
+        let slots_label = if q4_cfg.parallel_slots > 1 {
+            format!("{} slots, ", q4_cfg.parallel_slots)
+        } else {
+            String::new()
+        };
+        attempts.push(LaunchAttempt {
+            label: format!(
+                "GPU q4_0 KV ({}{}K ctx)",
+                slots_label,
+                q4_cfg.ctx_size / 1024
+            ),
+            retry_reason: Some(format!(
+                "{} q8_0 KV startup failed ({{err}}); retrying 100% GPU with q4_0 KV cache ({}{}K ctx)…",
+                active_accel.short_tag(),
+                slots_label,
+                q4_cfg.ctx_size / 1024
+            )),
+            config: q4_cfg,
+        });
+    }
+
+    // If a multi-slot GPU launch still fails (e.g. desktop VRAM contention on a local GPU),
+    // step down to 1 GPU slot with q8_0 KV + smaller ubatch before dropping to f16 or CPU.
+    if matches!(est.fit, ExecutionFit::GpuOptimal) && primary.parallel_slots > 1 {
+        let stepped_ctx = (primary.ctx_size / primary.parallel_slots.max(1))
+            .clamp(8192, 32_768)
+            .min(spec.context_length.max(4096));
+        let mut stepped_cfg = primary.clone();
+        stepped_cfg.parallel_slots = 1;
+        stepped_cfg.ctx_size = stepped_ctx;
+        stepped_cfg.kv_unified_per_slot = None;
+        stepped_cfg.batch_size = primary.batch_size.min(2048);
+        stepped_cfg.ubatch_size = primary.ubatch_size.min(256);
+        stepped_cfg.enable_speculative = false;
+        attempts.push(LaunchAttempt {
+            label: format!("GPU 1-slot ({}K ctx)", stepped_ctx / 1024),
+            retry_reason: Some(format!(
+                "{} {}-slot startup failed ({{err}}); retrying GPU with 1 slot ({}K ctx)…",
+                active_accel.short_tag(),
+                primary.parallel_slots,
+                stepped_ctx / 1024
+            )),
+            config: stepped_cfg,
+        });
+    } else if matches!(est.fit, ExecutionFit::GpuOptimal) && primary.ctx_size > 16_384 {
+        let stepped_ctx = (primary.ctx_size / 2)
+            .clamp(8192, 32_768)
+            .min(spec.context_length.max(4096));
+        if stepped_ctx < primary.ctx_size {
+            let mut stepped_cfg = primary.clone();
+            stepped_cfg.parallel_slots = 1;
+            stepped_cfg.ctx_size = stepped_ctx;
+            stepped_cfg.kv_unified_per_slot = None;
+            stepped_cfg.cache_type_k = "q4_0";
+            stepped_cfg.cache_type_v = "q4_0";
+            stepped_cfg.flash_attn = "on";
+            stepped_cfg.batch_size = primary.batch_size.min(2048);
+            stepped_cfg.ubatch_size = primary.ubatch_size.min(256);
+            stepped_cfg.enable_speculative = false;
+            stepped_cfg.accel_label = format!("{} (q4_0 KV)", active_accel.label());
+            attempts.push(LaunchAttempt {
+                label: format!("GPU 1-slot q4_0 ({}K ctx)", stepped_ctx / 1024),
+                retry_reason: Some(format!(
+                    "{} full-context startup failed ({{err}}); retrying 100% GPU with {}K ctx + q4_0 KV…",
+                    active_accel.short_tag(),
+                    stepped_ctx / 1024
+                )),
+                config: stepped_cfg,
+            });
+        }
+    }
+
+    // On Vulkan / ROCm full-GPU launches (determined from actual probed backend), retry once
+    // with conservative f16 KV + flash-attn auto before falling all the way back to CPU.
+    if matches!(est.fit, ExecutionFit::GpuOptimal)
+        && matches!(active_accel, AcceleratorKind::Vulkan | AcceleratorKind::Rocm)
+    {
+        let mut retry_cfg = build_gpu_optimal_launch_config(
+            spec,
+            model_path,
+            hw,
+            est,
+            active_accel,
+            true,
+        );
+        retry_cfg.enable_speculative = false;
+        attempts.push(LaunchAttempt {
+            label: "GPU f16 KV + flash-attn auto".into(),
+            retry_reason: Some(format!(
+                "{} startup failed ({{err}}); retrying GPU with f16 KV + --flash-attn auto…",
+                active_accel.short_tag()
+            )),
+            config: retry_cfg,
+        });
+    }
+
+    // Resilient CPU fallback (never uses speculative flags so startup stays rock-solid).
+    let mut cpu_cfg = build_cpu_launch_config(spec, model_path, hw, est);
+    cpu_cfg.enable_speculative = false;
+    attempts.push(LaunchAttempt {
+        label: "CPU fallback".into(),
+        retry_reason: Some("GPU startup failed ({err}); falling back to CPU mode…".into()),
+        config: cpu_cfg,
+    });
+
+    attempts
 }
 
 /// Automatically install `llama-server` if needed, pull the GGUF model from Hugging Face if needed,
@@ -2920,91 +3534,64 @@ pub async fn ensure_model_running(
     };
     let active_accel = detect_runtime_accelerator(hw, &probed_devs);
 
-    let primary = if runtime_has_gpu {
-        match est.fit {
-            ExecutionFit::GpuOptimal => build_gpu_optimal_launch_config(
-                spec,
-                &model_path,
-                hw,
-                &est,
-                &active_accel,
-                false,
-            ),
-            ExecutionFit::GpuPartial => {
-                build_gpu_partial_launch_config(spec, hw, &est, &active_accel)
-            }
-            ExecutionFit::CpuOptimal | ExecutionFit::CpuTight | ExecutionFit::TooLarge => {
-                build_cpu_launch_config(spec, &model_path, hw, &est)
-            }
-        }
-    } else {
-        build_cpu_launch_config(spec, &model_path, hw, &est)
-    };
+    // Fetch `--help` once off the async worker thread BEFORE building the launch ladder so
+    // b13033/speculative options are verified cleanly across all attempts.
+    let help_bin = bin_path.clone();
+    let help_lib = lib_dir.clone();
+    let help_text = tokio::task::spawn_blocking(move || {
+        binary_help_text(&help_bin, help_lib.as_deref())
+    })
+    .await
+    .unwrap_or_default();
+    let speculative_supported = !speculative_ngram_args(&help_text).is_empty();
 
-    let primary_is_gpu = primary.recorded_gpu_layers > 0;
-    let primary_res = launch_llama_server(
-        &bin_path,
-        lib_dir.as_deref(),
+    let attempts = build_launch_attempt_ladder(
         spec,
         &model_path,
-        port,
-        &primary,
-        false,
-        on_progress,
-        cancel.clone(),
-    )
-    .await;
-
-    let mut last_err = match primary_res {
-        Ok(state) => return Ok(state),
-        Err(err) => err,
-    };
+        hw,
+        &est,
+        runtime_has_gpu,
+        &active_accel,
+        speculative_supported,
+    );
 
     let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
-    if !primary_is_gpu || is_cancelled() {
-        return Err(last_err);
-    }
+    let mut last_err = String::from("No local LLM launch attempts were generated.");
+    for (idx, attempt) in attempts.into_iter().enumerate() {
+        if idx > 0 {
+            if is_cancelled() {
+                return Err(last_err);
+            }
+            if let Some(template) = &attempt.retry_reason {
+                on_progress(PullProgress {
+                    phase: "server_start".into(),
+                    message: template.replace("{err}", &last_err),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    speed_bytes_per_sec: 0.0,
+                });
+            }
+            let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
+        }
 
-    // If a multi-slot GPU launch failed (e.g. desktop VRAM contention on a local GPU),
-    // step down to 1 GPU slot with q8_0 KV + smaller ubatch before dropping to f16 or CPU.
-    if matches!(est.fit, ExecutionFit::GpuOptimal) && primary.parallel_slots > 1 {
-        let stepped_ctx = (primary.ctx_size / primary.parallel_slots.max(1))
-            .clamp(8192, 32_768)
-            .min(spec.context_length.max(4096));
-        on_progress(PullProgress {
-            phase: "server_start".into(),
-            message: format!(
-                "{} {}-slot startup failed ({last_err}); retrying GPU with 1 slot ({}K ctx)…",
-                active_accel.short_tag(),
-                primary.parallel_slots,
-                stepped_ctx / 1024
-            ),
-            downloaded_bytes: 0,
-            total_bytes: None,
-            speed_bytes_per_sec: 0.0,
-        });
-        let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
-        let mut stepped_cfg = primary.clone();
-        stepped_cfg.parallel_slots = 1;
-        stepped_cfg.ctx_size = stepped_ctx;
-        stepped_cfg.kv_unified_per_slot = None;
-        stepped_cfg.ubatch_size = primary.ubatch_size.min(256);
         match launch_llama_server(
             &bin_path,
             lib_dir.as_deref(),
             spec,
             &model_path,
             port,
-            &stepped_cfg,
-            true,
+            &attempt.config,
+            &help_text,
+            idx > 0,
+            (idx > 0).then_some(attempt.label.as_str()),
             on_progress,
             cancel.clone(),
         )
         .await
         {
             Ok(state) => return Ok(state),
-            Err(err_step) => {
-                last_err = err_step;
+            Err(err) => {
+                last_err = err;
                 if is_cancelled() {
                     return Err(last_err);
                 }
@@ -3012,75 +3599,7 @@ pub async fn ensure_model_running(
         }
     }
 
-    // On Vulkan / ROCm full-GPU launches (determined from actual probed backend), retry once
-    // with conservative f16 KV + flash-attn auto before falling all the way back to CPU.
-    if matches!(est.fit, ExecutionFit::GpuOptimal)
-        && matches!(active_accel, AcceleratorKind::Vulkan | AcceleratorKind::Rocm)
-    {
-        on_progress(PullProgress {
-            phase: "server_start".into(),
-            message: format!(
-                "{} startup failed ({last_err}); retrying GPU with f16 KV + --flash-attn auto…",
-                active_accel.short_tag()
-            ),
-            downloaded_bytes: 0,
-            total_bytes: None,
-            speed_bytes_per_sec: 0.0,
-        });
-        let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
-        let retry_cfg = build_gpu_optimal_launch_config(
-            spec,
-            &model_path,
-            hw,
-            &est,
-            &active_accel,
-            true,
-        );
-        match launch_llama_server(
-            &bin_path,
-            lib_dir.as_deref(),
-            spec,
-            &model_path,
-            port,
-            &retry_cfg,
-            true,
-            on_progress,
-            cancel.clone(),
-        )
-        .await
-        {
-            Ok(state) => return Ok(state),
-            Err(err2) => {
-                last_err = err2;
-                if is_cancelled() {
-                    return Err(last_err);
-                }
-            }
-        }
-    }
-
-    // Resilient CPU fallback (guarded on !cancelled and appending to log so GPU diagnostics stay intact).
-    on_progress(PullProgress {
-        phase: "server_start".into(),
-        message: format!("GPU startup failed ({last_err}); falling back to CPU mode…"),
-        downloaded_bytes: 0,
-        total_bytes: None,
-        speed_bytes_per_sec: 0.0,
-    });
-    let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
-    let cpu_cfg = build_cpu_launch_config(spec, &model_path, hw, &est);
-    launch_llama_server(
-        &bin_path,
-        lib_dir.as_deref(),
-        spec,
-        &model_path,
-        port,
-        &cpu_cfg,
-        true,
-        on_progress,
-        cancel,
-    )
-    .await
+    Err(last_err)
 }
 
 async fn wait_for_port_available(
@@ -3142,7 +3661,9 @@ async fn launch_llama_server(
     model_path: &Path,
     port: u16,
     cfg: &LaunchConfig,
+    help_text: &str,
     append_log: bool,
+    fallback_label: Option<&str>,
     on_progress: &(dyn Fn(PullProgress) + Send + Sync),
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<ManagedServerState, String> {
@@ -3150,7 +3671,10 @@ async fn launch_llama_server(
 
     let log_path = server_log_path().ok_or("Could not resolve local-llm log path.")?;
     let banner = if append_log {
-        Some(format!("Fallback launch ({})", cfg.accel_label))
+        Some(format!(
+            "Fallback launch ({})",
+            fallback_label.unwrap_or(&cfg.accel_label)
+        ))
     } else {
         None
     };
@@ -3180,16 +3704,7 @@ async fn launch_llama_server(
         speed_bytes_per_sec: 0.0,
     });
 
-    // Fetch `--help` off the async worker thread BEFORE building CLI flags so
-    // b13033-specific options are gated cleanly on custom/older user binaries.
-    let help_bin = bin_path.to_path_buf();
-    let help_lib = lib_dir.map(Path::to_path_buf);
-    let help_text = tokio::task::spawn_blocking(move || {
-        binary_help_text(&help_bin, help_lib.as_deref())
-    })
-    .await
-    .unwrap_or_default();
-    let supports_flag = |flag: &str| help_supports_flag(&help_text, flag);
+    let supports_flag = |flag: &str| help_supports_flag(help_text, flag);
 
     let mut cmd = Command::new(bin_path);
     cmd.env_remove("LLAMA_API_KEY")
@@ -3229,6 +3744,12 @@ async fn launch_llama_server(
     if supports_flag("--timeout") {
         cmd.arg("--timeout").arg("900");
     }
+    if supports_flag("--metrics") {
+        cmd.arg("--metrics");
+    }
+    if supports_flag("--slots") {
+        cmd.arg("--slots");
+    }
     if supports_flag("--cache-ram") {
         cmd.arg("--cache-ram").arg(cfg.cache_ram_mib.to_string());
     }
@@ -3255,6 +3776,12 @@ async fn launch_llama_server(
     }
     if supports_flag("--reasoning-format") {
         cmd.arg("--reasoning-format").arg("auto");
+    }
+    if cfg.enable_speculative {
+        let spec_args = speculative_ngram_args(help_text);
+        if !spec_args.is_empty() {
+            cmd.args(spec_args);
+        }
     }
 
     if cfg.recorded_gpu_layers == 0 && supports_flag("--poll") {
@@ -3296,14 +3823,11 @@ async fn launch_llama_server(
         cmd.arg("--numa").arg("distribute");
     }
 
-    let kv_unified_oversubscribed = cfg
-        .kv_unified_per_slot
-        .is_some_and(|p| cfg.ctx_size < p.saturating_mul(cfg.parallel_slots));
-    if kv_unified_oversubscribed {
-        if cfg.cache_ram_mib > 0 && supports_flag("--cache-idle-slots") {
-            cmd.arg("--cache-idle-slots");
-        }
-    } else if supports_flag("--no-cache-idle-slots") {
+    // Always enable `--cache-idle-slots` whenever host-RAM prompt caching is active so idle
+    // slots keep warm Decision/Appraisal KV prefixes in RAM across turns instead of thrashing.
+    if cfg.cache_ram_mib > 0 && supports_flag("--cache-idle-slots") {
+        cmd.arg("--cache-idle-slots");
+    } else if cfg.cache_ram_mib == 0 && supports_flag("--no-cache-idle-slots") {
         cmd.arg("--no-cache-idle-slots");
     }
     if supports_flag("--cors-origins") {
@@ -3500,10 +4024,11 @@ async fn launch_llama_server(
 
     state.status = "running".into();
     save_server_state(&state)?;
+    cache_detected_engine(&endpoint_base, LocalServingEngine::LlamaServer);
     let child = child_guard.disarm();
 
     // Reap the detached child when it eventually exits so it never becomes a zombie inside Studio.
-    let reaper_child = Arc::new(std::sync::Mutex::new(Some(child)));
+    let reaper_child = Arc::new(Mutex::new(Some(child)));
     let thread_child = Arc::clone(&reaper_child);
     if let Err(err) = std::thread::Builder::new()
         .name("llama-server-reaper".into())
@@ -3528,6 +4053,7 @@ async fn launch_llama_server(
         {
             kill_and_reap_child(&mut child);
         }
+        evict_cached_engine(&endpoint_base);
         remove_server_state();
         remove_server_key();
         return Err(format!(
@@ -3555,4 +4081,508 @@ fn read_log_tail(path: &Path, max_lines: usize) -> String {
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_llm::hardware::DetectedGpu;
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    use serde_json::json;
+
+    fn sample_hardware(
+        ram_total_gb: f64,
+        ram_available_gb: f64,
+        vram_gb: f64,
+        unified_memory: bool,
+        accel: AcceleratorKind,
+    ) -> LocalHardwareProfile {
+        let gpus = if vram_gb > 0.0 {
+            vec![DetectedGpu {
+                name: if unified_memory {
+                    "Apple M3 Max Integrated Metal GPU".into()
+                } else {
+                    "NVIDIA Test GPU".into()
+                },
+                vram_gb,
+                tdp_watts: 300.0,
+                unified_memory,
+                detection_source: "unit-test".into(),
+            }]
+        } else {
+            Vec::new()
+        };
+        LocalHardwareProfile {
+            cpu_model: "Test CPU".into(),
+            physical_cores: 16,
+            logical_cores: 32,
+            has_avx2: true,
+            has_avx512: false,
+            has_neon: unified_memory,
+            ram_total_gb,
+            ram_available_gb,
+            gpus,
+            unexposed_host_gpus: Vec::new(),
+            gpu_access_hint: None,
+            total_vram_gb: vram_gb,
+            accelerator: accel,
+            gpu_bandwidth_gb_s: 900.0,
+            cpu_bandwidth_gb_s: 80.0,
+            estimated_load_watts: 350.0,
+            electricity_usd_per_kwh: 0.15,
+            estimated_hourly_power_usd: 0.05,
+            recommended_rig_label: "Test Rig".into(),
+            runnable_models_note: String::new(),
+            capability_tier: "High".into(),
+        }
+    }
+
+    fn sample_estimate(
+        fit: ExecutionFit,
+        required_memory_gb: f64,
+        recommended_ctx_size: u32,
+    ) -> ModelHardwareEstimate {
+        ModelHardwareEstimate {
+            fit,
+            gpu_offload_pct: if matches!(fit, ExecutionFit::GpuOptimal) {
+                100
+            } else {
+                0
+            },
+            estimated_decode_tok_s: 80.0,
+            estimated_prefill_tok_s: 1200.0,
+            required_memory_gb,
+            recommended_ctx_size,
+            recommendation_score: 90.0,
+            fit_note: String::new(),
+            benchmark_source: String::new(),
+            matched_profile: String::new(),
+            confidence: String::new(),
+        }
+    }
+
+    fn sample_8b_spec() -> LocalModelSpec {
+        LocalModelSpec {
+            model_id: "qwen3-8b".into(),
+            display_name: "Qwen3 8B".into(),
+            hf_repo: "unsloth/Qwen3-8B-GGUF".into(),
+            hf_file: "Qwen3-8B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 5 * 1024 * 1024 * 1024,
+            total_params_b: 8.0,
+            active_params_b: 8.0,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 65_536,
+            num_layers: 32,
+            quality_tier: 4,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn cache_ram_mib_scales_across_16gb_64gb_128gb_hosts() {
+        let est_small = sample_estimate(ExecutionFit::GpuOptimal, 6.0, 32_768);
+        let est_medium = sample_estimate(ExecutionFit::CpuOptimal, 20.0, 32_768);
+        let est_large_cpu = sample_estimate(ExecutionFit::CpuOptimal, 26.0, 32_768);
+        let est_tight = sample_estimate(ExecutionFit::CpuTight, 9.5, 16_384);
+
+        // Full GPU offload on discrete GPUs scales ~40% of available host RAM up to 24_576 MiB.
+        let hw_low = sample_hardware(
+            8.0,
+            2.0,
+            8.0,
+            false,
+            AcceleratorKind::Cuda { cuda_version: None },
+        );
+        assert_eq!(compute_cache_ram_mib(&hw_low, &est_small, true), 0);
+
+        let hw_16 = sample_hardware(
+            16.0,
+            12.0,
+            16.0,
+            false,
+            AcceleratorKind::Cuda { cuda_version: None },
+        );
+        let cache_16 = compute_cache_ram_mib(&hw_16, &est_small, true);
+        assert_eq!(cache_16, 4864);
+
+        let hw_64 = sample_hardware(
+            64.0,
+            48.0,
+            24.0,
+            false,
+            AcceleratorKind::Cuda { cuda_version: None },
+        );
+        let cache_64 = compute_cache_ram_mib(&hw_64, &est_small, true);
+        assert_eq!(cache_64, 19_456);
+        assert!(cache_64 > 8192 && cache_64 < 24_576);
+
+        let hw_128 = sample_hardware(
+            128.0,
+            96.0,
+            48.0,
+            false,
+            AcceleratorKind::Cuda { cuda_version: None },
+        );
+        let cache_128 = compute_cache_ram_mib(&hw_128, &est_small, true);
+        assert_eq!(cache_128, 24_576);
+
+        // Hybrid / CPU / unified-memory path scales from remaining RAM headroom up to 12_288 MiB.
+        let cpu_16 = sample_hardware(16.0, 12.0, 0.0, false, AcceleratorKind::Cpu);
+        assert_eq!(compute_cache_ram_mib(&cpu_16, &est_small, false), 1536);
+        assert_eq!(compute_cache_ram_mib(&cpu_16, &est_tight, false), 0);
+
+        let cpu_64 = sample_hardware(64.0, 48.0, 0.0, false, AcceleratorKind::Cpu);
+        let cpu_cache_64 = compute_cache_ram_mib(&cpu_64, &est_large_cpu, false);
+        assert_eq!(cpu_cache_64, 8960);
+        assert!(cpu_cache_64 > 4096 && cpu_cache_64 < 12_288);
+
+        let cpu_128 = sample_hardware(128.0, 96.0, 0.0, false, AcceleratorKind::Cpu);
+        assert_eq!(compute_cache_ram_mib(&cpu_128, &est_medium, false), 12_288);
+
+        let mac_64 = sample_hardware(64.0, 48.0, 48.0, true, AcceleratorKind::Metal);
+        let mac_cache = compute_cache_ram_mib(&mac_64, &est_medium, true);
+        assert!(mac_cache > 4096 && mac_cache <= 12_288);
+    }
+
+    #[test]
+    fn classify_local_serving_engine_from_models_and_headers() {
+        let vllm_payload = json!({
+            "object": "list",
+            "data": [{ "id": "Qwen/Qwen3-30B-A3B", "owned_by": "vllm" }]
+        });
+        assert_eq!(
+            classify_engine_from_models_json(&vllm_payload),
+            Some(LocalServingEngine::Vllm)
+        );
+
+        let sglang_payload = json!({
+            "object": "list",
+            "data": [{ "id": "Qwen/Qwen3-30B-A3B", "owned_by": "sglang" }]
+        });
+        assert_eq!(
+            classify_engine_from_models_json(&sglang_payload),
+            Some(LocalServingEngine::Sglang)
+        );
+
+        let llamacpp_payload = json!({
+            "object": "list",
+            "data": [{ "id": "qwen3-8b", "owned_by": "llamacpp" }]
+        });
+        assert_eq!(
+            classify_engine_from_models_json(&llamacpp_payload),
+            Some(LocalServingEngine::LlamaServer)
+        );
+
+        let llamacpp_meta_payload = json!({
+            "models": [{ "name": "qwen3-8b" }],
+            "data": [{ "id": "qwen3-8b", "meta": { "n_ctx_train": 40960 } }]
+        });
+        assert_eq!(
+            classify_engine_from_models_json(&llamacpp_meta_payload),
+            Some(LocalServingEngine::LlamaServer)
+        );
+
+        let ollama_library_payload = json!({
+            "object": "list",
+            "data": [{ "id": "qwen3:8b", "owned_by": "library" }]
+        });
+        assert_eq!(
+            classify_engine_from_models_json(&ollama_library_payload),
+            Some(LocalServingEngine::Ollama)
+        );
+
+        let ollama_explicit_payload = json!({
+            "object": "list",
+            "data": [{ "id": "qwen3:8b", "owned_by": "ollama" }]
+        });
+        assert_eq!(
+            classify_engine_from_models_json(&ollama_explicit_payload),
+            Some(LocalServingEngine::Ollama)
+        );
+
+        let generic_payload = json!({
+            "object": "list",
+            "data": [{ "id": "custom-model", "owned_by": "organization_owner" }]
+        });
+        assert_eq!(classify_engine_from_models_json(&generic_payload), None);
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("server"),
+            HeaderValue::from_static("llama.cpp"),
+        );
+        assert_eq!(
+            classify_engine_from_headers(&hdrs),
+            Some(LocalServingEngine::LlamaServer)
+        );
+
+        let mut vllm_hdrs = HeaderMap::new();
+        vllm_hdrs.insert(
+            HeaderName::from_static("x-vllm-version"),
+            HeaderValue::from_static("0.8.0"),
+        );
+        assert_eq!(
+            classify_engine_from_headers(&vllm_hdrs),
+            Some(LocalServingEngine::Vllm)
+        );
+
+        let mut sglang_hdrs = HeaderMap::new();
+        sglang_hdrs.insert(
+            HeaderName::from_static("server"),
+            HeaderValue::from_static("sglang/0.4"),
+        );
+        assert_eq!(
+            classify_engine_from_headers(&sglang_hdrs),
+            Some(LocalServingEngine::Sglang)
+        );
+    }
+
+    #[test]
+    fn detected_local_engine_cache_and_endpoint_helpers() {
+        let ep_vllm = "http://127.0.0.1:48101/v1";
+        let ep_sglang = "http://127.0.0.1:48102/v1";
+        let ep_llama = "http://127.0.0.1:48103/v1";
+        let ep_ollama = "http://127.0.0.1:48104/v1";
+        let ep_unknown = "http://127.0.0.1:48105/v1";
+
+        cache_detected_engine(ep_vllm, LocalServingEngine::Vllm);
+        cache_detected_engine(ep_sglang, LocalServingEngine::Sglang);
+        cache_detected_engine(ep_llama, LocalServingEngine::LlamaServer);
+        cache_detected_engine(ep_ollama, LocalServingEngine::Ollama);
+        evict_cached_engine(ep_unknown);
+
+        // Loopback alias (`localhost`) + `/chat/completions` suffix resolve to the same cache key.
+        assert_eq!(
+            detected_local_engine(Some("http://localhost:48101/v1/chat/completions")),
+            LocalServingEngine::Vllm
+        );
+        assert!(is_vllm_or_sglang_endpoint(Some(
+            "http://localhost:48101/v1/chat/completions"
+        )));
+        assert!(!is_llama_cpp_endpoint(Some(ep_vllm)));
+
+        assert_eq!(
+            detected_local_engine(Some(ep_sglang)),
+            LocalServingEngine::Sglang
+        );
+        assert!(is_vllm_or_sglang_endpoint(Some(ep_sglang)));
+        assert!(!is_llama_cpp_endpoint(Some(ep_sglang)));
+
+        assert_eq!(
+            detected_local_engine(Some(ep_llama)),
+            LocalServingEngine::LlamaServer
+        );
+        assert!(is_llama_cpp_endpoint(Some(ep_llama)));
+        assert!(!is_vllm_or_sglang_endpoint(Some(ep_llama)));
+
+        assert_eq!(
+            detected_local_engine(Some(ep_ollama)),
+            LocalServingEngine::Ollama
+        );
+        assert!(!is_llama_cpp_endpoint(Some(ep_ollama)));
+        assert!(!is_vllm_or_sglang_endpoint(Some(ep_ollama)));
+
+        assert_eq!(
+            detected_local_engine(Some(ep_unknown)),
+            LocalServingEngine::ExternalOpenAi
+        );
+        assert!(!is_llama_cpp_endpoint(Some(ep_unknown)));
+
+        let ext_status = LocalServerStatus {
+            healthy: true,
+            managed: false,
+            endpoint_base: ep_vllm.to_owned(),
+            active_model: Some("Qwen/Qwen3-30B-A3B".into()),
+            served_models: vec!["Qwen/Qwen3-30B-A3B".into()],
+            state: None,
+            detail: "Running (vLLM)".into(),
+        };
+        assert_eq!(ext_status.detected_engine(), LocalServingEngine::Vllm);
+
+        let managed_status = LocalServerStatus {
+            healthy: true,
+            managed: true,
+            endpoint_base: ep_vllm.to_owned(),
+            active_model: Some("qwen3-8b".into()),
+            served_models: vec!["qwen3-8b".into()],
+            state: None,
+            detail: "Running".into(),
+        };
+        assert_eq!(
+            managed_status.detected_engine(),
+            LocalServingEngine::LlamaServer
+        );
+
+        evict_cached_engine(ep_vllm);
+        evict_cached_engine(ep_sglang);
+        evict_cached_engine(ep_llama);
+        evict_cached_engine(ep_ollama);
+    }
+
+    #[test]
+    fn gpu_parallel_slots_scale_by_vram_tier() {
+        let spec = sample_8b_spec();
+        let est = sample_estimate(ExecutionFit::GpuOptimal, 6.0, 32_768);
+        let accel = AcceleratorKind::Cuda {
+            cuda_version: Some("12.8".into()),
+        };
+        let model_path = Path::new("/nonexistent/test-8b.gguf");
+
+        let cfg_12g = build_gpu_optimal_launch_config(
+            &spec,
+            model_path,
+            &sample_hardware(32.0, 24.0, 12.0, false, accel.clone()),
+            &est,
+            &accel,
+            false,
+        );
+        assert_eq!(cfg_12g.parallel_slots, 1);
+
+        let cfg_16g = build_gpu_optimal_launch_config(
+            &spec,
+            model_path,
+            &sample_hardware(32.0, 24.0, 16.0, false, accel.clone()),
+            &est,
+            &accel,
+            false,
+        );
+        assert_eq!(cfg_16g.parallel_slots, 2);
+
+        let cfg_24g = build_gpu_optimal_launch_config(
+            &spec,
+            model_path,
+            &sample_hardware(64.0, 48.0, 24.0, false, accel.clone()),
+            &est,
+            &accel,
+            false,
+        );
+        assert_eq!(cfg_24g.parallel_slots, 4);
+
+        let cfg_48g = build_gpu_optimal_launch_config(
+            &spec,
+            model_path,
+            &sample_hardware(128.0, 96.0, 48.0, false, accel.clone()),
+            &est,
+            &accel,
+            false,
+        );
+        assert_eq!(cfg_48g.parallel_slots, 6);
+        assert_eq!(cfg_48g.ctx_size, 196_608);
+    }
+
+    #[test]
+    fn q4_0_kv_fallback_precedes_single_slot_and_cpu() {
+        let spec = sample_8b_spec();
+        let est = sample_estimate(ExecutionFit::GpuOptimal, 6.0, 32_768);
+        let accel = AcceleratorKind::Cuda {
+            cuda_version: Some("12.8".into()),
+        };
+        let model_path = Path::new("/nonexistent/test-8b.gguf");
+
+        // 24 GB GPU with speculative decoding enabled:
+        // primary (q8_0, 4 slots, spec on) -> no-spec (q8_0, 4 slots) ->
+        // q4_0 KV (100% GPU, 2 slots, 64K ctx, flash-attn on) -> 1-slot -> CPU.
+        let hw_24g = sample_hardware(64.0, 48.0, 24.0, false, accel.clone());
+        let ladder_24g =
+            build_launch_attempt_ladder(&spec, model_path, &hw_24g, &est, true, &accel, true);
+        assert_eq!(ladder_24g.len(), 5);
+        assert_eq!(ladder_24g[0].config.cache_type_k, "q8_0");
+        assert_eq!(ladder_24g[0].config.parallel_slots, 4);
+        assert!(ladder_24g[0].config.enable_speculative);
+
+        assert_eq!(ladder_24g[1].config.cache_type_k, "q8_0");
+        assert_eq!(ladder_24g[1].config.parallel_slots, 4);
+        assert!(!ladder_24g[1].config.enable_speculative);
+
+        assert_eq!(ladder_24g[2].config.gpu_layers_arg, GpuLayersArg::All);
+        assert_eq!(ladder_24g[2].config.cache_type_k, "q4_0");
+        assert_eq!(ladder_24g[2].config.cache_type_v, "q4_0");
+        assert_eq!(ladder_24g[2].config.flash_attn, "on");
+        assert_eq!(ladder_24g[2].config.parallel_slots, 2);
+        assert_eq!(ladder_24g[2].config.ctx_size, 65_536);
+        assert!(!ladder_24g[2].config.enable_speculative);
+
+        assert_eq!(ladder_24g[3].config.gpu_layers_arg, GpuLayersArg::All);
+        assert_eq!(ladder_24g[3].config.parallel_slots, 1);
+        assert_eq!(ladder_24g[3].config.ctx_size, 32_768);
+
+        assert_eq!(ladder_24g[4].config.gpu_layers_arg, GpuLayersArg::Zero);
+
+        // 16 GB GPU (2 slots, speculative disabled): q4_0 keeps 2 slots + full 64K ctx before 1-slot.
+        let hw_16g = sample_hardware(32.0, 24.0, 16.0, false, accel.clone());
+        let ladder_16g =
+            build_launch_attempt_ladder(&spec, model_path, &hw_16g, &est, true, &accel, false);
+        assert_eq!(ladder_16g.len(), 4);
+        assert_eq!(ladder_16g[0].config.cache_type_k, "q8_0");
+        assert_eq!(ladder_16g[0].config.parallel_slots, 2);
+        assert_eq!(ladder_16g[1].config.gpu_layers_arg, GpuLayersArg::All);
+        assert_eq!(ladder_16g[1].config.cache_type_k, "q4_0");
+        assert_eq!(ladder_16g[1].config.cache_type_v, "q4_0");
+        assert_eq!(ladder_16g[1].config.flash_attn, "on");
+        assert_eq!(ladder_16g[1].config.parallel_slots, 2);
+        assert_eq!(ladder_16g[1].config.ctx_size, 65_536);
+        assert_eq!(ladder_16g[2].config.parallel_slots, 1);
+        assert_eq!(ladder_16g[3].config.gpu_layers_arg, GpuLayersArg::Zero);
+
+        // 12 GB GPU (1 slot, 32K ctx): q4_0 keeps full 32K ctx on 100% GPU before shrinking to 16K.
+        let hw_12g = sample_hardware(32.0, 24.0, 12.0, false, accel.clone());
+        let ladder_12g =
+            build_launch_attempt_ladder(&spec, model_path, &hw_12g, &est, true, &accel, false);
+        assert_eq!(ladder_12g.len(), 4);
+        assert_eq!(ladder_12g[0].config.cache_type_k, "q8_0");
+        assert_eq!(ladder_12g[0].config.ctx_size, 32_768);
+        assert_eq!(ladder_12g[1].config.gpu_layers_arg, GpuLayersArg::All);
+        assert_eq!(ladder_12g[1].config.cache_type_k, "q4_0");
+        assert_eq!(ladder_12g[1].config.ctx_size, 32_768);
+        assert_eq!(ladder_12g[2].config.gpu_layers_arg, GpuLayersArg::All);
+        assert_eq!(ladder_12g[2].config.ctx_size, 16_384);
+        assert_eq!(ladder_12g[3].config.gpu_layers_arg, GpuLayersArg::Zero);
+    }
+
+    #[test]
+    fn speculative_ngram_args_only_use_verified_active_flags() {
+        let b13033_help = r#"
+--spec-type none,draft-simple,ngram-simple,ngram-mod,ngram-cache
+--spec-ngram-simple-size-n N            ngram size N for ngram-simple
+--spec-ngram-simple-size-m N            ngram size M for ngram-simple
+--spec-ngram-simple-min-hits N          minimum hits for ngram-simple
+--spec-ngram-size-n N                   the argument has been removed. use the respective
+"#;
+        assert!(!help_supports_flag(b13033_help, "--spec-ngram-size-n"));
+        assert_eq!(
+            speculative_ngram_args(b13033_help),
+            vec![
+                "--spec-type",
+                "ngram-simple",
+                "--spec-ngram-simple-size-n",
+                "8",
+                "--spec-ngram-simple-size-m",
+                "24",
+                "--spec-ngram-simple-min-hits",
+                "1",
+            ]
+        );
+
+        let legacy_help = r#"
+--speculative-type TYPE                 speculative decoding type (none, ngram-simple, ngram-mod)
+--spec-ngram-size-n N                   lookup n-gram size
+"#;
+        assert_eq!(
+            speculative_ngram_args(legacy_help),
+            vec![
+                "--speculative-type",
+                "ngram-simple",
+                "--spec-ngram-size-n",
+                "8",
+            ]
+        );
+
+        assert!(speculative_ngram_args("--slots --metrics --cache-ram N").is_empty());
+    }
 }

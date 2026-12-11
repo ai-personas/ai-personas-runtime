@@ -2,11 +2,15 @@
 //! serving engine resolution, authentication/bridge descriptors, synthetic
 //! hardware profiles, and Colab-aware model ranking.
 use crate::local_llm::{
-    benchmarks::cached_community_benchmarks, catalog::rank_models_for_hardware, AcceleratorKind,
-    DetectedGpu, LocalHardwareProfile, LocalModelSpec, RankedLocalModel,
+    benchmarks::cached_community_benchmarks,
+    catalog::{
+        curated_catalog, load_cached_dynamic_gguf, load_cached_dynamic_safetensors,
+        rank_models_for_hardware, HfSafetensorsSpec,
+    },
+    AcceleratorKind, DetectedGpu, LocalHardwareProfile, LocalModelSpec, RankedLocalModel,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 /// Supported Google Colab accelerator tiers exposed via the official `colab` CLI.
 #[derive(
@@ -108,9 +112,18 @@ impl ColabAccelerator {
         matches!(self, Self::Cpu | Self::T4 | Self::A100)
     }
 
-    /// Whether this Colab accelerator tier supports FP8 weights in vLLM / vLLM-TPU
-    /// (excludes NVIDIA T4 Turing `sm_75` and CPU-only runtimes).
+    /// Whether this Colab accelerator tier supports native FP8 weights in vLLM / SGLang /
+    /// vLLM-TPU / SGLang-JAX (excludes NVIDIA T4 Turing `sm_75`, Cloud TPU v5e-1 which lacks
+    /// native FP8 MXU and OOMs 16 GB HBM when blockwise FP8 is widened to BF16, and CPU).
     pub fn supports_fp8(self) -> bool {
+        matches!(
+            self,
+            Self::L4 | Self::G4 | Self::A100 | Self::H100 | Self::TpuV6e1
+        )
+    }
+
+    /// Whether this Colab tier is a high-end GPU/TPU accelerator (above entry T4 / CPU).
+    pub fn is_high_end(self) -> bool {
         matches!(
             self,
             Self::L4 | Self::G4 | Self::A100 | Self::H100 | Self::TpuV5e1 | Self::TpuV6e1
@@ -121,77 +134,119 @@ impl ColabAccelerator {
     /// requested accelerator times out on Google Colab's assign endpoint or
     /// lacks capacity.
     ///
-    /// On TPU VMs, `vLLM-TPU` only accelerates Hugging Face safetensors models
-    /// while GGUF models fall back to host CPU execution via `llama-server`.
-    /// Accordingly, GGUF launches skip TPU fallbacks and drop straight to CUDA
-    /// GPUs, whereas safetensors launches try `TPU v5e-1` first when `v6e-1`
-    /// lacks capacity before stepping over to CUDA GPUs and CPU.
-    pub(crate) fn fallback_candidates_for_model(
+    /// When `allow_low_tier_fallback` is `false`, high-end GPU/TPU launches stay
+    /// within peer high-end accelerators and never silently downgrade to T4 or CPU.
+    pub fn fallback_candidates_for_model_with_policy(
         self,
         high_mem: bool,
         is_gguf: bool,
+        allow_low_tier_fallback: bool,
     ) -> Vec<(Self, bool)> {
         let hm = high_mem && self.supports_high_mem();
         let mut candidates = match (self, hm) {
-            (Self::TpuV6e1, _) if is_gguf => vec![
-                (Self::L4, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-                (Self::Cpu, false),
-            ],
-            (Self::TpuV6e1, _) => vec![
-                (Self::TpuV5e1, false),
-                (Self::L4, false),
-                (Self::A100, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-                (Self::Cpu, false),
-            ],
-            (Self::TpuV5e1, _) => vec![
-                (Self::L4, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-                (Self::Cpu, false),
-            ],
-            (Self::H100, _) => vec![
-                (Self::A100, true),
-                (Self::A100, false),
-                (Self::G4, false),
-                (Self::L4, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-            ],
-            (Self::G4, _) => vec![
-                (Self::A100, true),
-                (Self::A100, false),
-                (Self::L4, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-            ],
-            (Self::A100, true) => vec![
-                (Self::A100, false),
-                (Self::L4, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-            ],
-            (Self::A100, false) => vec![
-                (Self::L4, false),
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-            ],
-            (Self::L4, _) => vec![
-                (Self::T4, true),
-                (Self::T4, false),
-                (Self::Cpu, true),
-                (Self::Cpu, false),
-            ],
+            (Self::H100, _) => {
+                let mut v = vec![
+                    (Self::G4, false),
+                    (Self::A100, true),
+                    (Self::A100, false),
+                    (Self::L4, false),
+                ];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::G4, _) => {
+                let mut v = vec![
+                    (Self::H100, false),
+                    (Self::A100, true),
+                    (Self::A100, false),
+                    (Self::L4, false),
+                ];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::A100, true) => {
+                let mut v = vec![
+                    (Self::H100, false),
+                    (Self::G4, false),
+                    (Self::A100, false),
+                    (Self::L4, false),
+                ];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::A100, false) => {
+                let mut v = vec![
+                    (Self::A100, true),
+                    (Self::G4, false),
+                    (Self::H100, false),
+                    (Self::L4, false),
+                ];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::L4, _) => {
+                if allow_low_tier_fallback {
+                    vec![
+                        (Self::A100, false),
+                        (Self::T4, true),
+                        (Self::T4, false),
+                        (Self::Cpu, true),
+                        (Self::Cpu, false),
+                    ]
+                } else {
+                    vec![
+                        (Self::A100, false),
+                        (Self::A100, true),
+                        (Self::G4, false),
+                        (Self::H100, false),
+                    ]
+                }
+            }
+            (Self::TpuV6e1, _) if is_gguf => {
+                let mut v = vec![(Self::L4, false), (Self::A100, false), (Self::G4, false)];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::TpuV6e1, _) => {
+                let mut v = vec![
+                    (Self::TpuV5e1, false),
+                    (Self::L4, false),
+                    (Self::A100, false),
+                    (Self::G4, false),
+                ];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::TpuV5e1, _) if is_gguf => {
+                let mut v = vec![(Self::L4, false), (Self::A100, false)];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
+            (Self::TpuV5e1, _) => {
+                let mut v = vec![
+                    (Self::TpuV6e1, false),
+                    (Self::L4, false),
+                    (Self::A100, false),
+                ];
+                if allow_low_tier_fallback {
+                    v.extend([(Self::T4, true), (Self::T4, false), (Self::Cpu, true)]);
+                }
+                v
+            }
             (Self::T4, true) => vec![
                 (Self::T4, false),
                 (Self::L4, false),
@@ -210,6 +265,14 @@ impl ColabAccelerator {
             candidates.retain(|(accel, _)| !accel.is_tpu());
         }
         candidates
+    }
+
+    pub fn fallback_candidates_for_model(
+        self,
+        high_mem: bool,
+        is_gguf: bool,
+    ) -> Vec<(Self, bool)> {
+        self.fallback_candidates_for_model_with_policy(high_mem, is_gguf, true)
     }
 
     pub fn display_label(self, high_mem: bool) -> &'static str {
@@ -482,7 +545,7 @@ impl ColabAccelerator {
                 }],
                 AcceleratorKind::Tpu,
                 819.0,
-                "16 GB TPU HBM (819 GB/s) + 48 GB host RAM (24 vCPU) · Serves 4B BF16 open-weights via vLLM-TPU or GGUF host-CPU fallback.",
+                "16 GB TPU HBM (819 GB/s) + 48 GB host RAM (24 vCPU) · Serves 4B BF16 open-weights via vLLM-TPU / SGLang-JAX or GGUF host-CPU fallback.",
             ),
             (Self::TpuV6e1, _) => (
                 "Intel Xeon (Google Cloud TPU v6e-1 Host)",
@@ -499,7 +562,7 @@ impl ColabAccelerator {
                 }],
                 AcceleratorKind::Tpu,
                 1600.0,
-                "31.25 GB TPU HBM (1600 GB/s) + 172 GB host RAM (44 vCPU) · Serves 4B–12B BF16 open-weights via vLLM-TPU or GGUF host-CPU fallback.",
+                "31.25 GB TPU HBM (1600 GB/s) + 172 GB host RAM (44 vCPU) · Serves 4B–14B BF16/FP8 or 30B NVFP4 open-weights via vLLM-TPU / SGLang-JAX or GGUF host-CPU fallback.",
             ),
             (Self::Cpu, false) => (
                 "Intel (Google Colab 2-vCPU VM)",
@@ -565,16 +628,20 @@ pub enum ColabServingEngine {
     Auto,
     LlamaServer,
     Vllm,
+    Sglang,
     VllmTpu,
+    SglangJax,
     Ollama,
 }
 
 impl ColabServingEngine {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Auto,
         Self::LlamaServer,
         Self::Vllm,
+        Self::Sglang,
         Self::VllmTpu,
+        Self::SglangJax,
         Self::Ollama,
     ];
 
@@ -586,7 +653,9 @@ impl ColabServingEngine {
                 Some(Self::LlamaServer)
             }
             "vllm" => Some(Self::Vllm),
+            "sglang" | "sgl" => Some(Self::Sglang),
             "vllm_tpu" | "vllmtpu" | "tpu_vllm" | "tpu" => Some(Self::VllmTpu),
+            "sglang_jax" | "sglangjax" | "sgl_jax" => Some(Self::SglangJax),
             "ollama" => Some(Self::Ollama),
             _ => None,
         }
@@ -597,7 +666,9 @@ impl ColabServingEngine {
             Self::Auto => "auto",
             Self::LlamaServer => "llama_server",
             Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
             Self::VllmTpu => "vllm_tpu",
+            Self::SglangJax => "sglang_jax",
             Self::Ollama => "ollama",
         }
     }
@@ -607,7 +678,9 @@ impl ColabServingEngine {
             Self::Auto => "Auto (Recommended)",
             Self::LlamaServer => "llama-server (GGUF / CUDA+CPU)",
             Self::Vllm => "vLLM (NVIDIA GPU)",
+            Self::Sglang => "SGLang (NVIDIA GPU · RadixAttention)",
             Self::VllmTpu => "vLLM-TPU (Cloud TPU XLA)",
+            Self::SglangJax => "SGLang-JAX (Cloud TPU · RadixAttention)",
             Self::Ollama => "Ollama",
         }
     }
@@ -616,10 +689,21 @@ impl ColabServingEngine {
         match self {
             Self::Auto => true,
             Self::LlamaServer => true,
-            Self::Vllm => accelerator.is_gpu(),
-            Self::VllmTpu => accelerator.is_tpu(),
+            Self::Vllm | Self::Sglang => accelerator.is_gpu(),
+            Self::VllmTpu | Self::SglangJax => accelerator.is_tpu(),
             Self::Ollama => true,
         }
+    }
+
+    pub fn is_vllm_or_sglang(self) -> bool {
+        matches!(
+            self,
+            Self::Vllm | Self::Sglang | Self::VllmTpu | Self::SglangJax
+        )
+    }
+
+    pub fn is_tpu_native(self) -> bool {
+        matches!(self, Self::VllmTpu | Self::SglangJax)
     }
 
     /// Resolve an engine selection into a concrete non-`Auto` serving engine that
@@ -665,6 +749,15 @@ impl ColabServingEngine {
                     Self::VllmTpu
                 }
             }
+            Self::Sglang if accelerator.is_tpu() => {
+                if is_ollama_tag {
+                    Self::Ollama
+                } else if is_gguf {
+                    Self::LlamaServer
+                } else {
+                    Self::SglangJax
+                }
+            }
             Self::VllmTpu if accelerator.is_gpu() => {
                 if is_ollama_tag {
                     Self::Ollama
@@ -672,6 +765,15 @@ impl ColabServingEngine {
                     Self::LlamaServer
                 } else {
                     Self::Vllm
+                }
+            }
+            Self::SglangJax if accelerator.is_gpu() => {
+                if is_ollama_tag {
+                    Self::Ollama
+                } else if is_gguf {
+                    Self::LlamaServer
+                } else {
+                    Self::Sglang
                 }
             }
             _ => {
@@ -762,7 +864,8 @@ impl fmt::Display for ColabBridgeKind {
     }
 }
 
-/// Curated Hugging Face preset model suited for native vLLM / vLLM-TPU serving on Colab.
+/// Curated or dynamically discovered Hugging Face preset model suited for native
+/// `vLLM` / `SGLang` / `vLLM-TPU` / `SGLang-JAX` serving on Colab.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColabPresetModel {
     pub model_id: String,
@@ -777,26 +880,21 @@ pub struct ColabPresetModel {
     pub supports_tpu: bool,
     pub supports_gpu: bool,
     pub notes: String,
+    #[serde(default)]
+    pub context_length: u32,
+    #[serde(default)]
+    pub active_params_b: f64,
+    #[serde(default)]
+    pub gated: bool,
+    #[serde(default)]
+    pub dynamic: bool,
 }
 
 /// Curated open-weights Hugging Face safetensors models optimized for Google Colab GPUs
-/// (`vLLM`) and Cloud TPUs (`vLLM-TPU`), spanning 16 GB T4 / TPU v5e-1 through 96 GB G4 / 80 GB H100.
+/// (`vLLM` / `SGLang`) and Cloud TPUs (`vLLM-TPU` / `SGLang-JAX`), spanning 16 GB T4 /
+/// TPU v5e-1 through 96 GB G4 / 80 GB H100.
 pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
     vec![
-        ColabPresetModel {
-            model_id: "Qwen/Qwen3-8B-FP8".into(),
-            display_name: "Qwen3 8B (FP8)".into(),
-            hf_repo: "Qwen/Qwen3-8B-FP8".into(),
-            hf_file: None,
-            quant: "FP8".into(),
-            size_gb: 8.6,
-            params_b: 8.2,
-            recommended_engine: ColabServingEngine::VllmTpu,
-            min_memory_gb: 14.0,
-            supports_tpu: true,
-            supports_gpu: true,
-            notes: "Ungated 8.2B FP8 model (40K ctx, strong structured JSON & tool calling) — fits TPU v5e-1 (16 GB HBM) and L4/G4/H100 Ada+ GPUs.".into(),
-        },
         ColabPresetModel {
             model_id: "Qwen/Qwen3-4B-Instruct-2507".into(),
             display_name: "Qwen3 4B Instruct (2507 · BF16)".into(),
@@ -809,7 +907,29 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             min_memory_gb: 12.0,
             supports_tpu: true,
             supports_gpu: true,
-            notes: "Fast ungated 4B instruct model (256K ctx, tool calling) — fits comfortably on TPU v5e-1 (16 GB HBM) and T4/L4 GPUs.".into(),
+            notes: "Fast ungated 4B instruct model (256K ctx, tool calling) — default for TPU v5e-1 (16 GB HBM) and T4/L4 GPUs.".into(),
+            context_length: 262_144,
+            active_params_b: 4.0,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3-8B-FP8".into(),
+            display_name: "Qwen3 8B (FP8)".into(),
+            hf_repo: "Qwen/Qwen3-8B-FP8".into(),
+            hf_file: None,
+            quant: "FP8".into(),
+            size_gb: 8.6,
+            params_b: 8.2,
+            recommended_engine: ColabServingEngine::VllmTpu,
+            min_memory_gb: 14.0,
+            supports_tpu: true,
+            supports_gpu: true,
+            notes: "Ungated 8.2B FP8 model (40K ctx, strong structured JSON & tool calling) — fits TPU v6e-1 Trillium (31.25 GB HBM) and L4/A100/G4/H100 GPUs.".into(),
+            context_length: 40_960,
+            active_params_b: 8.2,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "google/gemma-3-4b-it".into(),
@@ -824,6 +944,10 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: true,
             supports_gpu: true,
             notes: "Google Gemma 3 4B Instruct with native TPU XLA support on TPU v5e-1 and T4/L4 (requires HF_TOKEN license acceptance).".into(),
+            context_length: 131_072,
+            active_params_b: 4.0,
+            gated: true,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen2.5-7B-Instruct".into(),
@@ -838,6 +962,28 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: true,
             supports_gpu: true,
             notes: "Reliable structured JSON and tool-calling 7B model for L4 (24 GB) and TPU v6e-1 (31.25 GB HBM).".into(),
+            context_length: 32_768,
+            active_params_b: 7.6,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3-14B-FP8".into(),
+            display_name: "Qwen3 14B (FP8)".into(),
+            hf_repo: "Qwen/Qwen3-14B-FP8".into(),
+            hf_file: None,
+            quant: "FP8".into(),
+            size_gb: 15.2,
+            params_b: 14.8,
+            recommended_engine: ColabServingEngine::VllmTpu,
+            min_memory_gb: 20.0,
+            supports_tpu: true,
+            supports_gpu: true,
+            notes: "Native FP8-quantized Qwen3 14B for TPU v6e-1 Trillium (31.25 GB HBM) and Ada/Hopper/Blackwell Colab GPUs (L4, A100, H100, G4).".into(),
+            context_length: 40_960,
+            active_params_b: 14.8,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen3-8B".into(),
@@ -852,6 +998,28 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: true,
             supports_gpu: true,
             notes: "Strong 8B reasoning and coding model for L4 (24 GB) and TPU v6e-1 Trillium (31.25 GB HBM).".into(),
+            context_length: 40_960,
+            active_params_b: 8.2,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "nvidia/Qwen3-30B-A3B-NVFP4".into(),
+            display_name: "Qwen3 30B-A3B MoE (NVFP4)".into(),
+            hf_repo: "nvidia/Qwen3-30B-A3B-NVFP4".into(),
+            hf_file: None,
+            quant: "NVFP4".into(),
+            size_gb: 17.0,
+            params_b: 30.5,
+            recommended_engine: ColabServingEngine::VllmTpu,
+            min_memory_gb: 22.0,
+            supports_tpu: true,
+            supports_gpu: true,
+            notes: "Ungated NVFP4-quantized 30.5B MoE (3.3B active) — fits L4 (24 GB), TPU v6e-1 (31.25 GB HBM), A100, H100, and G4.".into(),
+            context_length: 40_960,
+            active_params_b: 3.3,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen3.5-9B".into(),
@@ -866,6 +1034,28 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: true,
             supports_gpu: true,
             notes: "High-capability 9B model with hybrid linear/GQA attention and small KV footprint for L4 (24 GB) and TPU v6e-1.".into(),
+            context_length: 262_144,
+            active_params_b: 9.0,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3-32B-AWQ".into(),
+            display_name: "Qwen3 32B (AWQ)".into(),
+            hf_repo: "Qwen/Qwen3-32B-AWQ".into(),
+            hf_file: None,
+            quant: "AWQ".into(),
+            size_gb: 18.5,
+            params_b: 32.8,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 23.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "Ungated 4-bit AWQ dense 32B powerhouse (~18.5 GB weights) — fits L4 (24 GB), A100, H100, and G4 GPUs via CUDA Marlin.".into(),
+            context_length: 40_960,
+            active_params_b: 32.8,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "google/gemma-3-12b-it".into(),
@@ -880,6 +1070,10 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: true,
             supports_gpu: true,
             notes: "Strong 12B general instruct model for TPU v6e-1 (31.25 GB HBM) and A100/H100/G4 (requires HF_TOKEN).".into(),
+            context_length: 131_072,
+            active_params_b: 12.2,
+            gated: true,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen3-14B".into(),
@@ -894,62 +1088,28 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: false,
             supports_gpu: true,
             notes: "High-accuracy 14B reasoning & tool-calling model — runs BF16 on A100 40GB/80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 40_960,
+            active_params_b: 14.8,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
-            model_id: "Qwen/Qwen3-14B-FP8".into(),
-            display_name: "Qwen3 14B (FP8)".into(),
-            hf_repo: "Qwen/Qwen3-14B-FP8".into(),
+            model_id: "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8".into(),
+            display_name: "Qwen3 30B-A3B Instruct MoE (FP8)".into(),
+            hf_repo: "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8".into(),
             hf_file: None,
             quant: "FP8".into(),
-            size_gb: 15.2,
-            params_b: 14.8,
-            recommended_engine: ColabServingEngine::Vllm,
-            min_memory_gb: 20.0,
-            supports_tpu: false,
-            supports_gpu: true,
-            notes: "Native FP8-quantized Qwen3 14B for Ada/Hopper/Blackwell Colab GPUs (L4, H100, G4) with large KV headroom.".into(),
-        },
-        ColabPresetModel {
-            model_id: "Qwen/Qwen3.5-27B".into(),
-            display_name: "Qwen3.5 27B (BF16)".into(),
-            hf_repo: "Qwen/Qwen3.5-27B".into(),
-            hf_file: None,
-            quant: "BF16".into(),
-            size_gb: 54.0,
-            params_b: 27.0,
-            recommended_engine: ColabServingEngine::Vllm,
-            min_memory_gb: 64.0,
-            supports_tpu: false,
-            supports_gpu: true,
-            notes: "Dense 27B Qwen3.5 model with compact hybrid KV cache — fits A100 80GB, H100 80GB, and G4 96GB.".into(),
-        },
-        ColabPresetModel {
-            model_id: "google/gemma-3-27b-it".into(),
-            display_name: "Gemma 3 27B Instruct (BF16)".into(),
-            hf_repo: "google/gemma-3-27b-it".into(),
-            hf_file: None,
-            quant: "BF16".into(),
-            size_gb: 54.0,
-            params_b: 27.0,
-            recommended_engine: ColabServingEngine::Vllm,
-            min_memory_gb: 64.0,
-            supports_tpu: false,
-            supports_gpu: true,
-            notes: "Flagship Gemma 3 27B BF16 for A100 80GB, H100 80GB, and G4 96GB (requires HF_TOKEN license acceptance).".into(),
-        },
-        ColabPresetModel {
-            model_id: "Qwen/Qwen3-30B-A3B-Instruct-2507".into(),
-            display_name: "Qwen3 30B-A3B Instruct MoE (BF16)".into(),
-            hf_repo: "Qwen/Qwen3-30B-A3B-Instruct-2507".into(),
-            hf_file: None,
-            quant: "BF16".into(),
-            size_gb: 61.0,
+            size_gb: 31.0,
             params_b: 30.5,
             recommended_engine: ColabServingEngine::Vllm,
-            min_memory_gb: 72.0,
+            min_memory_gb: 38.0,
             supports_tpu: false,
             supports_gpu: true,
-            notes: "30.5B MoE (3.3B active) with 256K context and very fast single-stream decode on A100 80GB, H100, and G4 96GB.".into(),
+            notes: "Ungated FP8 30.5B MoE (3.3B active, 256K ctx) — ultra-fast high-throughput serving on A100 40GB/80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 262_144,
+            active_params_b: 3.3,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen3-32B-FP8".into(),
@@ -964,6 +1124,118 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: false,
             supports_gpu: true,
             notes: "Pre-quantized ungated FP8 32B powerhouse with abundant KV cache headroom on A100 80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 40_960,
+            active_params_b: 32.8,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3.5-35B-A3B-FP8".into(),
+            display_name: "Qwen3.5 35B-A3B MoE (FP8)".into(),
+            hf_repo: "Qwen/Qwen3.5-35B-A3B-FP8".into(),
+            hf_file: None,
+            quant: "FP8".into(),
+            size_gb: 36.0,
+            params_b: 35.0,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 44.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "Ungated FP8 35B MoE (3B active, 256K ctx, hybrid KV) — huge KV headroom on A100 80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 262_144,
+            active_params_b: 3.0,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "casperhansen/llama-3.3-70b-instruct-awq".into(),
+            display_name: "Llama 3.3 70B Instruct (AWQ)".into(),
+            hf_repo: "casperhansen/llama-3.3-70b-instruct-awq".into(),
+            hf_file: None,
+            quant: "AWQ".into(),
+            size_gb: 39.5,
+            params_b: 70.6,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 48.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "Ungated 4-bit AWQ Llama 3.3 70B Instruct (~39.5 GB weights) — fits A100 80GB, H100 80GB, and G4 96GB with 30+ GB KV headroom.".into(),
+            context_length: 131_072,
+            active_params_b: 70.6,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3.5-27B".into(),
+            display_name: "Qwen3.5 27B (BF16)".into(),
+            hf_repo: "Qwen/Qwen3.5-27B".into(),
+            hf_file: None,
+            quant: "BF16".into(),
+            size_gb: 54.0,
+            params_b: 27.0,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 64.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "Dense 27B Qwen3.5 model with compact hybrid KV cache — fits A100 80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 262_144,
+            active_params_b: 27.0,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "google/gemma-3-27b-it".into(),
+            display_name: "Gemma 3 27B Instruct (BF16)".into(),
+            hf_repo: "google/gemma-3-27b-it".into(),
+            hf_file: None,
+            quant: "BF16".into(),
+            size_gb: 54.0,
+            params_b: 27.0,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 64.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "Flagship Gemma 3 27B BF16 for A100 80GB, H100 80GB, and G4 96GB (requires HF_TOKEN license acceptance).".into(),
+            context_length: 131_072,
+            active_params_b: 27.0,
+            gated: true,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3-30B-A3B-Instruct-2507".into(),
+            display_name: "Qwen3 30B-A3B Instruct MoE (BF16)".into(),
+            hf_repo: "Qwen/Qwen3-30B-A3B-Instruct-2507".into(),
+            hf_file: None,
+            quant: "BF16".into(),
+            size_gb: 61.0,
+            params_b: 30.5,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 72.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "30.5B MoE (3.3B active) with 256K context and very fast single-stream decode on A100 80GB, H100, and G4 96GB.".into(),
+            context_length: 262_144,
+            active_params_b: 3.3,
+            gated: false,
+            dynamic: false,
+        },
+        ColabPresetModel {
+            model_id: "openai/gpt-oss-120b".into(),
+            display_name: "GPT-OSS 120B MoE (MXFP4)".into(),
+            hf_repo: "openai/gpt-oss-120b".into(),
+            hf_file: None,
+            quant: "MXFP4".into(),
+            size_gb: 63.0,
+            params_b: 116.8,
+            recommended_engine: ColabServingEngine::Vllm,
+            min_memory_gb: 74.0,
+            supports_tpu: false,
+            supports_gpu: true,
+            notes: "Open-weight 116.8B MoE (5.1B active, native MXFP4) with reasoning & tool calling — fits A100 80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 131_072,
+            active_params_b: 5.1,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen3-32B".into(),
@@ -978,6 +1250,10 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: false,
             supports_gpu: true,
             notes: "Full-precision BF16 dense 32B model with strong reasoning and tool calling on A100 80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 40_960,
+            active_params_b: 32.8,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
             model_id: "Qwen/Qwen3.5-35B-A3B".into(),
@@ -992,22 +1268,100 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
             supports_tpu: false,
             supports_gpu: true,
             notes: "35B MoE (3B active) with ultra-low hybrid KV footprint for A100 80GB, H100 80GB, and G4 96GB.".into(),
+            context_length: 262_144,
+            active_params_b: 3.0,
+            gated: false,
+            dynamic: false,
         },
         ColabPresetModel {
-            model_id: "meta-llama/Llama-3.3-70B-Instruct".into(),
-            display_name: "Llama 3.3 70B Instruct (BF16)".into(),
-            hf_repo: "meta-llama/Llama-3.3-70B-Instruct".into(),
+            model_id: "RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic".into(),
+            display_name: "Llama 3.3 70B Instruct (FP8)".into(),
+            hf_repo: "RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic".into(),
             hf_file: None,
-            quant: "BF16".into(),
-            size_gb: 141.0,
+            quant: "FP8".into(),
+            size_gb: 72.0,
             params_b: 70.6,
             recommended_engine: ColabServingEngine::Vllm,
-            min_memory_gb: 150.0,
+            min_memory_gb: 78.0,
             supports_tpu: false,
             supports_gpu: true,
-            notes: "70B flagship dense instruct model in unquantized BF16 (~141 GB weights; requires >150 GB VRAM and HF_TOKEN).".into(),
+            notes: "Ungated dynamic-FP8 Llama 3.3 70B Instruct (~72 GB weights) — fits A100 80GB, H100 80GB, and G4 96GB GPUs.".into(),
+            context_length: 131_072,
+            active_params_b: 70.6,
+            gated: false,
+            dynamic: false,
         },
     ]
+}
+
+/// Convert a dynamically discovered Hugging Face safetensors spec into a `ColabPresetModel`.
+pub fn preset_from_hf_safetensors(spec: &HfSafetensorsSpec) -> ColabPresetModel {
+    let model_id = if spec.model_id.trim().is_empty() {
+        spec.hf_repo.clone()
+    } else {
+        spec.model_id.clone()
+    };
+    let display_name = if spec.display_name.trim().is_empty() {
+        spec.hf_repo.clone()
+    } else {
+        spec.display_name.clone()
+    };
+    let active_params_b = if spec.active_params_b.is_finite() && spec.active_params_b > 0.0 {
+        spec.active_params_b.min(spec.params_b.max(0.1))
+    } else {
+        spec.params_b
+    };
+    let recommended_engine = if spec.supports_tpu && spec.min_memory_gb <= 31.25 {
+        ColabServingEngine::VllmTpu
+    } else {
+        ColabServingEngine::Vllm
+    };
+    ColabPresetModel {
+        model_id,
+        display_name,
+        hf_repo: spec.hf_repo.clone(),
+        hf_file: None,
+        quant: spec.quant.clone(),
+        size_gb: spec.size_gb,
+        params_b: spec.params_b,
+        recommended_engine,
+        min_memory_gb: spec.min_memory_gb,
+        supports_tpu: spec.supports_tpu,
+        supports_gpu: spec.supports_gpu,
+        notes: spec.notes.clone(),
+        context_length: spec.context_length,
+        active_params_b,
+        gated: spec.gated,
+        dynamic: true,
+    }
+}
+
+/// Merge curated Colab presets with cached trending / user-overlay safetensors specs
+/// and any caller-supplied `extra` presets, deduplicating by `hf_repo` case-insensitively.
+pub fn merge_colab_presets(extra: &[ColabPresetModel]) -> Vec<ColabPresetModel> {
+    let mut out = Vec::new();
+    let mut seen_repos = BTreeSet::new();
+
+    for preset in curated_tpu_vllm_models() {
+        let key = preset.hf_repo.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_repos.insert(key) {
+            out.push(preset);
+        }
+    }
+    for spec in load_cached_dynamic_safetensors() {
+        let preset = preset_from_hf_safetensors(&spec);
+        let key = preset.hf_repo.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_repos.insert(key) {
+            out.push(preset);
+        }
+    }
+    for preset in extra {
+        let key = preset.hf_repo.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_repos.insert(key) {
+            out.push(preset.clone());
+        }
+    }
+    out
 }
 
 fn strip_hf_selector_prefixes(lower: &str) -> &str {
@@ -1234,12 +1588,13 @@ pub fn preset_compatible_with_accelerator(
 }
 
 fn is_gated_preset(preset: &ColabPresetModel) -> bool {
-    model_looks_likely_gated(&preset.hf_repo, Some(&preset.notes))
+    preset.gated
+        || model_looks_likely_gated(&preset.hf_repo, Some(&preset.notes))
         || model_looks_likely_gated(&preset.model_id, None)
 }
 
-/// Select the best curated `vLLM` / `vLLM-TPU` preset that fits `accelerator`
-/// (and `high_mem`) for the requested `engine`.
+/// Select the best curated `vLLM` / `SGLang` / `vLLM-TPU` / `SGLang-JAX` preset that
+/// fits `accelerator` (and `high_mem`) for the requested `engine`.
 ///
 /// Prefers ungated presets so default launches succeed without `HF_TOKEN`,
 /// then selects the largest fitting memory tier and tie-breaks by earliest
@@ -1250,8 +1605,8 @@ pub fn default_preset_for_accelerator(
     engine: ColabServingEngine,
 ) -> Option<ColabPresetModel> {
     match engine {
-        ColabServingEngine::VllmTpu if accelerator.is_tpu() => {}
-        ColabServingEngine::Vllm if accelerator.is_gpu() => {}
+        ColabServingEngine::VllmTpu | ColabServingEngine::SglangJax if accelerator.is_tpu() => {}
+        ColabServingEngine::Vllm | ColabServingEngine::Sglang if accelerator.is_gpu() => {}
         ColabServingEngine::Auto if accelerator.is_tpu() || accelerator.is_gpu() => {}
         _ => return None,
     }
@@ -1277,9 +1632,9 @@ pub fn default_preset_for_accelerator(
         .map(|(_, preset)| preset)
 }
 
-/// Rank curated GGUF catalog models plus any `extra_specs` for a given Google Colab
-/// accelerator tier using its synthetic hardware profile and an explicit
-/// `running_model_id` (performs zero subprocess spawns).
+/// Rank curated GGUF catalog models plus cached dynamic trending/overlay GGUFs and any
+/// `extra_specs` for a given Google Colab accelerator tier using its synthetic hardware
+/// profile and an explicit `running_model_id` (performs zero subprocess spawns).
 pub fn rank_models_for_colab_with_running(
     accelerator: ColabAccelerator,
     high_mem: bool,
@@ -1297,7 +1652,33 @@ pub fn rank_models_for_colab_with_running(
         accelerator.synthetic_hardware_profile(high_mem)
     };
 
-    let mut ranked = rank_models_for_hardware(&hw, extra_specs, running_model_id);
+    let curated = curated_catalog();
+    let mut seen_ids: BTreeSet<String> = curated
+        .iter()
+        .chain(extra_specs.iter())
+        .map(|s| s.model_id.to_ascii_lowercase())
+        .collect();
+    let mut seen_files: BTreeSet<(String, String)> = curated
+        .iter()
+        .chain(extra_specs.iter())
+        .map(|s| (s.hf_repo.to_ascii_lowercase(), s.hf_file.to_ascii_lowercase()))
+        .collect();
+    let mut merged_extra = extra_specs.to_vec();
+    for dyn_spec in load_cached_dynamic_gguf() {
+        let id_key = dyn_spec.model_id.to_ascii_lowercase();
+        let file_key = (
+            dyn_spec.hf_repo.to_ascii_lowercase(),
+            dyn_spec.hf_file.to_ascii_lowercase(),
+        );
+        if seen_ids.contains(&id_key) || seen_files.contains(&file_key) {
+            continue;
+        }
+        seen_ids.insert(id_key);
+        seen_files.insert(file_key);
+        merged_extra.push(dyn_spec);
+    }
+
+    let mut ranked = rank_models_for_hardware(&hw, &merged_extra, running_model_id);
     let colab_benchmarks = super::runtime::ColabBenchmarkStore::load();
     let mut community_profiles = None;
     let mut needs_recompute = false;
@@ -1449,5 +1830,265 @@ fn recompute_colab_ranking_and_badges(ranked: &mut [RankedLocalModel]) {
         if ranked[idx].badge.is_none() {
             ranked[idx].badge = Some("HIGHEST QUALITY".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_engine_parses_and_resolves_sglang_and_sglang_jax() {
+        assert_eq!(ColabServingEngine::ALL.len(), 7);
+        assert_eq!(ColabServingEngine::parse("sglang"), Some(ColabServingEngine::Sglang));
+        assert_eq!(ColabServingEngine::parse("sgl"), Some(ColabServingEngine::Sglang));
+        assert_eq!(
+            ColabServingEngine::parse("sglang_jax"),
+            Some(ColabServingEngine::SglangJax)
+        );
+        assert_eq!(
+            ColabServingEngine::parse("sglang-jax"),
+            Some(ColabServingEngine::SglangJax)
+        );
+        assert_eq!(
+            ColabServingEngine::parse("sgl_jax"),
+            Some(ColabServingEngine::SglangJax)
+        );
+        assert_eq!(ColabServingEngine::Sglang.as_str(), "sglang");
+        assert_eq!(ColabServingEngine::SglangJax.as_str(), "sglang_jax");
+
+        assert!(ColabServingEngine::Sglang.supports_accelerator(ColabAccelerator::H100));
+        assert!(!ColabServingEngine::Sglang.supports_accelerator(ColabAccelerator::TpuV6e1));
+        assert!(ColabServingEngine::SglangJax.supports_accelerator(ColabAccelerator::TpuV6e1));
+        assert!(!ColabServingEngine::SglangJax.supports_accelerator(ColabAccelerator::A100));
+
+        assert!(ColabServingEngine::Sglang.is_vllm_or_sglang());
+        assert!(ColabServingEngine::SglangJax.is_vllm_or_sglang());
+        assert!(ColabServingEngine::Vllm.is_vllm_or_sglang());
+        assert!(ColabServingEngine::VllmTpu.is_vllm_or_sglang());
+        assert!(!ColabServingEngine::LlamaServer.is_vllm_or_sglang());
+
+        assert!(ColabServingEngine::VllmTpu.is_tpu_native());
+        assert!(ColabServingEngine::SglangJax.is_tpu_native());
+        assert!(!ColabServingEngine::Sglang.is_tpu_native());
+
+        // Cross-accelerator resolution for safetensors models.
+        assert_eq!(
+            ColabServingEngine::Sglang.resolve(
+                ColabAccelerator::TpuV6e1,
+                false,
+                "Qwen/Qwen3-8B"
+            ),
+            ColabServingEngine::SglangJax
+        );
+        assert_eq!(
+            ColabServingEngine::SglangJax.resolve(
+                ColabAccelerator::H100,
+                false,
+                "Qwen/Qwen3-32B-FP8"
+            ),
+            ColabServingEngine::Sglang
+        );
+        assert_eq!(
+            ColabServingEngine::Sglang.resolve(
+                ColabAccelerator::TpuV6e1,
+                true,
+                "hf/unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M"
+            ),
+            ColabServingEngine::LlamaServer
+        );
+        assert_eq!(
+            ColabServingEngine::SglangJax.resolve(
+                ColabAccelerator::L4,
+                false,
+                "ollama:qwen3:8b"
+            ),
+            ColabServingEngine::Ollama
+        );
+    }
+
+    #[test]
+    fn tpu_v5e1_disables_fp8_and_defaults_to_ungated_bf16_qwen3_4b() {
+        assert!(!ColabAccelerator::TpuV5e1.supports_fp8());
+        assert!(!ColabAccelerator::T4.supports_fp8());
+        assert!(!ColabAccelerator::Cpu.supports_fp8());
+        assert!(ColabAccelerator::TpuV6e1.supports_fp8());
+        assert!(ColabAccelerator::L4.supports_fp8());
+        assert!(ColabAccelerator::A100.supports_fp8());
+        assert!(ColabAccelerator::H100.supports_fp8());
+        assert!(ColabAccelerator::G4.supports_fp8());
+
+        let v5e_auto = default_preset_for_accelerator(
+            ColabAccelerator::TpuV5e1,
+            false,
+            ColabServingEngine::Auto,
+        )
+        .expect("TPU v5e-1 should have a default preset");
+        assert_eq!(v5e_auto.hf_repo, "Qwen/Qwen3-4B-Instruct-2507");
+        assert_eq!(v5e_auto.quant, "BF16");
+        assert!(!model_looks_fp8(&v5e_auto.model_id, Some(&v5e_auto.quant)));
+        assert!(!is_gated_preset(&v5e_auto));
+
+        // SglangJax and Sglang are accepted by default_preset_for_accelerator.
+        let v5e_sgl_jax = default_preset_for_accelerator(
+            ColabAccelerator::TpuV5e1,
+            false,
+            ColabServingEngine::SglangJax,
+        )
+        .expect("SglangJax on TPU v5e-1 should select default preset");
+        assert_eq!(v5e_sgl_jax.hf_repo, "Qwen/Qwen3-4B-Instruct-2507");
+
+        let h100_sgl = default_preset_for_accelerator(
+            ColabAccelerator::H100,
+            false,
+            ColabServingEngine::Sglang,
+        )
+        .expect("Sglang on H100 should select default preset");
+        assert!(h100_sgl.supports_gpu && h100_sgl.min_memory_gb <= 80.0);
+    }
+
+    #[test]
+    fn high_end_fallback_policy_excludes_low_tiers_when_disallowed() {
+        assert!(ColabAccelerator::G4.is_high_end());
+        assert!(ColabAccelerator::H100.is_high_end());
+        assert!(ColabAccelerator::TpuV6e1.is_high_end());
+        assert!(!ColabAccelerator::T4.is_high_end());
+        assert!(!ColabAccelerator::Cpu.is_high_end());
+
+        let g4_strict = ColabAccelerator::G4.fallback_candidates_for_model_with_policy(
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            g4_strict,
+            vec![
+                (ColabAccelerator::H100, false),
+                (ColabAccelerator::A100, true),
+                (ColabAccelerator::A100, false),
+                (ColabAccelerator::L4, false),
+            ]
+        );
+        assert!(g4_strict
+            .iter()
+            .all(|(a, _)| !matches!(a, ColabAccelerator::T4 | ColabAccelerator::Cpu)));
+
+        let g4_full = ColabAccelerator::G4.fallback_candidates_for_model(false, false);
+        assert!(g4_full.contains(&(ColabAccelerator::T4, true)));
+        assert!(g4_full.contains(&(ColabAccelerator::Cpu, true)));
+
+        let l4_strict = ColabAccelerator::L4.fallback_candidates_for_model_with_policy(
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            l4_strict,
+            vec![
+                (ColabAccelerator::A100, false),
+                (ColabAccelerator::A100, true),
+                (ColabAccelerator::G4, false),
+                (ColabAccelerator::H100, false),
+            ]
+        );
+
+        let v6e_gguf_strict = ColabAccelerator::TpuV6e1.fallback_candidates_for_model_with_policy(
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            v6e_gguf_strict,
+            vec![
+                (ColabAccelerator::L4, false),
+                (ColabAccelerator::A100, false),
+                (ColabAccelerator::G4, false),
+            ]
+        );
+        assert!(v6e_gguf_strict.iter().all(|(a, _)| !a.is_tpu()));
+    }
+
+    #[test]
+    fn dynamic_hf_safetensors_converts_and_merges_for_future_models() {
+        let fp8_json = r#"{
+            "model_id": "FutureLab/MegaModel-42B-A4B-FP8",
+            "display_name": "MegaModel-42B-A4B (FP8)",
+            "hf_repo": "FutureLab/MegaModel-42B-A4B-FP8",
+            "quant": "FP8",
+            "size_gb": 43.0,
+            "params_b": 42.0,
+            "active_params_b": 4.0,
+            "context_length": 131072,
+            "min_memory_gb": 53.0,
+            "supports_fp8": true,
+            "supports_tpu": false,
+            "supports_gpu": true,
+            "supports_thinking": true,
+            "supports_mtp": true,
+            "gated": false,
+            "downloads": 42000,
+            "notes": "Future MoE FP8 model"
+        }"#;
+        let fp8_spec: HfSafetensorsSpec = serde_json::from_str(fp8_json).unwrap();
+        let fp8_preset = preset_from_hf_safetensors(&fp8_spec);
+        assert_eq!(fp8_preset.hf_repo, "FutureLab/MegaModel-42B-A4B-FP8");
+        assert_eq!(fp8_preset.recommended_engine, ColabServingEngine::Vllm);
+        assert_eq!(fp8_preset.active_params_b, 4.0);
+        assert_eq!(fp8_preset.context_length, 131_072);
+        assert!(fp8_preset.dynamic);
+        assert!(preset_compatible_with_accelerator(
+            &fp8_preset,
+            ColabAccelerator::H100
+        ));
+        assert!(!preset_compatible_with_accelerator(
+            &fp8_preset,
+            ColabAccelerator::T4
+        ));
+        assert!(!preset_compatible_with_accelerator(
+            &fp8_preset,
+            ColabAccelerator::TpuV6e1
+        ));
+
+        let nvfp4_json = r#"{
+            "model_id": "FutureLab/Model-30B-NVFP4",
+            "display_name": "Model-30B (NVFP4)",
+            "hf_repo": "FutureLab/Model-30B-NVFP4",
+            "quant": "NVFP4",
+            "size_gb": 17.0,
+            "params_b": 30.0,
+            "min_memory_gb": 22.0,
+            "supports_tpu": true,
+            "supports_gpu": true
+        }"#;
+        let nvfp4_spec: HfSafetensorsSpec = serde_json::from_str(nvfp4_json).unwrap();
+        let nvfp4_preset = preset_from_hf_safetensors(&nvfp4_spec);
+        assert_eq!(nvfp4_preset.recommended_engine, ColabServingEngine::VllmTpu);
+        assert_eq!(nvfp4_preset.active_params_b, 30.0);
+        assert_eq!(nvfp4_preset.context_length, 32_768);
+        assert!(nvfp4_preset.dynamic);
+        assert!(preset_compatible_with_accelerator(
+            &nvfp4_preset,
+            ColabAccelerator::TpuV6e1
+        ));
+        assert!(preset_compatible_with_accelerator(
+            &nvfp4_preset,
+            ColabAccelerator::L4
+        ));
+
+        // Merge deduplicates case-insensitively by hf_repo against curated & duplicates.
+        let mut dup_curated = nvfp4_preset.clone();
+        dup_curated.hf_repo = "qwen/qwen3-14b-fp8".into();
+        let merged = merge_colab_presets(&[fp8_preset.clone(), nvfp4_preset.clone(), dup_curated]);
+        let count_qwen14 = merged
+            .iter()
+            .filter(|p| p.hf_repo.eq_ignore_ascii_case("Qwen/Qwen3-14B-FP8"))
+            .count();
+        assert_eq!(count_qwen14, 1);
+        assert!(merged
+            .iter()
+            .any(|p| p.hf_repo == "FutureLab/MegaModel-42B-A4B-FP8"));
+        assert!(merged
+            .iter()
+            .any(|p| p.hf_repo == "FutureLab/Model-30B-NVFP4"));
     }
 }

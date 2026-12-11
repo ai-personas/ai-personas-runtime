@@ -30,6 +30,7 @@ pub(super) enum Route {
         hf_repo: Option<String>,
         hf_file: Option<String>,
         auto_stop_on_exit: bool,
+        allow_low_tier_fallback: bool,
         model: Option<String>,
     },
 }
@@ -376,6 +377,7 @@ fn bind_locked(
             hf_repo,
             hf_file,
             auto_stop_on_exit,
+            allow_low_tier_fallback,
             model: chosen_model,
         } => {
             let mut config = crate::colab_cli::WorkspaceColabConfig {
@@ -389,6 +391,7 @@ fn bind_locked(
                 hf_repo,
                 hf_file,
                 auto_stop_on_exit,
+                allow_low_tier_fallback,
             };
             config.normalize();
             config.endpoint_base =

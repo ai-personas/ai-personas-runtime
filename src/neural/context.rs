@@ -2200,12 +2200,17 @@ fn live_per_slot_context_tokens(
                 // tight (<=40K), while 28K 1-slot or 32K 2-slot servers activate compact prefix mode.
                 let divisor = state.parallel_slots.clamp(1, 2);
                 Some((state.ctx_size / divisor).max(1))
+            } else if state.engine.is_vllm_or_sglang() {
+                // PagedAttention / RadixAttention allocates KV dynamically per token, so
+                // per-slot context is the full configured `state.ctx_size`.
+                Some(state.ctx_size)
             } else {
                 Some(state.ctx_size)
             }
         }
         provider::AccessMode::LocalLlm => {
             let state = crate::local_llm::load_live_server_state()?;
+            let mut local_base: Option<String> = None;
             if let Some(local) = runtime_cfg.and_then(|c| c.local_llm.as_ref()) {
                 let mut norm = local.clone();
                 norm.normalize();
@@ -2215,12 +2220,23 @@ fn live_per_slot_context_tokens(
                     if !crate::local_llm::endpoint_matches_managed(&state, &base) {
                         return None;
                     }
+                    local_base = Some(base);
                 }
             }
             if state.ctx_size == 0 {
                 return None;
             }
-            Some((state.ctx_size / state.parallel_slots.max(1)).max(1))
+            let effective_base = local_base.as_deref().or(Some(state.endpoint_base.as_str()));
+            if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(effective_base) {
+                // PagedAttention / RadixAttention allocates KV dynamically per token.
+                Some(state.ctx_size)
+            } else {
+                // Managed local llama-server runs `--kv-unified` (shared KV pool across slots);
+                // cap the soft divisor at 2 so a 131K 4-slot local unified-KV GPU is not
+                // misclassified as tight (<=40K).
+                let divisor = state.parallel_slots.clamp(1, 2);
+                Some((state.ctx_size / divisor).max(1))
+            }
         }
         _ => None,
     }

@@ -1889,6 +1889,7 @@ impl App {
         };
         let colab_high_mem = route_is_colab && self.colab.high_mem();
         let colab_no_auto_stop = route_is_colab && !self.colab.auto_stop_on_exit();
+        let colab_strict_accelerator = route_is_colab && self.colab.strict_accelerator();
         let colab_engine = route_is_colab.then(|| self.colab.engine().as_str().to_owned());
         let colab_auth = route_is_colab.then(|| self.colab.auth_mode().cli_value().to_owned());
         let colab_session = route_is_colab
@@ -1979,6 +1980,7 @@ impl App {
                     colab_hf_file,
                     colab_auto_setup: false,
                     colab_no_auto_stop,
+                    colab_strict_accelerator,
                     codex_executable: codex.then(|| PathBuf::from(c.executable)),
                     host_home: codex.then(|| PathBuf::from(c.host_home)),
                     codex_home: codex.then(|| PathBuf::from(c.codex_home)),

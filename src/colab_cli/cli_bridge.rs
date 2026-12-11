@@ -10,6 +10,7 @@ use super::accelerators::{ColabAccelerator, ColabAuthMode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions},
@@ -33,15 +34,16 @@ https://www.googleapis.com/auth/colaboratory";
 const OAUTH_URL_PREFIX: &str = "https://accounts.google.com/o/oauth2/";
 
 const PROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_HELP_TIMEOUT: Duration = Duration::from_secs(6);
 const PROBE_AUTH_TIMEOUT: Duration = Duration::from_secs(35);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(35);
 const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_secs(30);
-const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(165);
-const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(70);
+const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(210);
+const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(330);
 const DEFAULT_GPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 60;
-const DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 45;
-const ASSIGN_SUBPROCESS_OVERHEAD_SECS: u64 = 25;
+const DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 240;
+const ASSIGN_SUBPROCESS_OVERHEAD_SECS: u64 = 45;
 const ADOPT_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTART_KERNEL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -171,6 +173,347 @@ pub struct ColabSessionEntry {
 pub struct ColabLoginPrompt {
     pub oauth_url: String,
     pub instructions: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ColabPublicApiStatus {
+    pub enabled: bool,
+    pub quota_project: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SavedPublicApiConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_project: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicApiFlagPlacement {
+    GlobalFlag,
+    NewSubcommandFlag,
+    Unsupported,
+}
+
+static PUBLIC_API_FLAG_CACHE: OnceLock<Mutex<HashMap<PathBuf, PublicApiFlagPlacement>>> =
+    OnceLock::new();
+
+fn parse_env_bool(var: &str) -> Option<bool> {
+    let raw = std::env::var(var).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn validate_gcp_project_id(project_id: &str) -> Result<&str, String> {
+    let trimmed = project_id.trim();
+    let bytes = trimmed.as_bytes();
+    let valid_len = (5..=30).contains(&bytes.len());
+    let valid_first = bytes.first().is_some_and(u8::is_ascii_lowercase);
+    let valid_rest = bytes
+        .iter()
+        .skip(1)
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let valid_last = bytes.last().is_some_and(|&b| b != b'-');
+    if !valid_len || !valid_first || !valid_rest || !valid_last {
+        return Err(
+            "Invalid GCP quota project ID: expected 5-30 characters matching [a-z][a-z0-9-]{4,29} (must start with a lowercase letter and not end with '-')."
+                .to_owned(),
+        );
+    }
+    Ok(trimmed)
+}
+
+fn public_api_state_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("public-api.json"))
+}
+
+fn colab_cli_settings_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = crate::platform::home_dir() {
+        paths.push(home.join(".config").join("colab-cli").join("settings.json"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let candidate = xdg.join("colab-cli").join("settings.json");
+        if !paths.iter().any(|existing| existing == &candidate) {
+            paths.push(candidate);
+        }
+    }
+    paths
+}
+
+fn read_json_object_file(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > 256 * 1024
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<serde_json::Value>(&raw).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn read_colab_cli_settings() -> (Option<bool>, Option<bool>) {
+    for path in colab_cli_settings_paths() {
+        if let Some(map) = read_json_object_file(&path) {
+            let use_public = map
+                .get("use_public_api")
+                .and_then(serde_json::Value::as_bool);
+            let supported = map
+                .get("public_api_supported")
+                .and_then(serde_json::Value::as_bool);
+            return (use_public, supported);
+        }
+    }
+    (None, None)
+}
+
+fn load_saved_public_api_config() -> Option<SavedPublicApiConfig> {
+    let path = public_api_state_path()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let mut cfg: SavedPublicApiConfig = serde_json::from_str(&raw).ok()?;
+    cfg.quota_project = cfg
+        .quota_project
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(cfg)
+}
+
+/// Inspect Colab Public API (`colaboratory.googleapis.com/v1beta/runtimes`) configuration
+/// across `AI_PERSONAS_COLAB_PUBLIC_API`, `COLAB_CLI_PUBLIC_API`,
+/// `GOOGLE_CLOUD_QUOTA_PROJECT`, `~/.config/colab-cli/settings.json`, and
+/// `~/.local/state/ai-personas/colab-cli/public-api.json`.
+pub fn probe_public_api_status() -> ColabPublicApiStatus {
+    let env_public_api = parse_env_bool("AI_PERSONAS_COLAB_PUBLIC_API")
+        .or_else(|| parse_env_bool("COLAB_CLI_PUBLIC_API"));
+    let env_quota_project = std::env::var("GOOGLE_CLOUD_QUOTA_PROJECT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let saved = load_saved_public_api_config();
+    let (settings_use_public, settings_supported) = read_colab_cli_settings();
+
+    let quota_project = env_quota_project
+        .or_else(|| saved.as_ref().and_then(|s| s.quota_project.clone()));
+    let enabled = match env_public_api {
+        Some(flag) => flag,
+        None => {
+            settings_use_public.unwrap_or(false)
+                || saved
+                    .as_ref()
+                    .is_some_and(|s| s.enabled && s.quota_project.is_some())
+        }
+    };
+
+    let detail = if enabled {
+        let proj_desc = quota_project
+            .as_deref()
+            .map(|p| format!(" with quota project '{p}'"))
+            .unwrap_or_else(|| " (no GOOGLE_CLOUD_QUOTA_PROJECT set)".to_owned());
+        match settings_supported {
+            Some(false) => format!(
+                "Colab Public API enabled{proj_desc}, but colab-cli previously recorded public_api_supported=false (verify IAM/Colaboratory API access or run `colab test-public-api`)."
+            ),
+            Some(true) => format!(
+                "Colab Public API enabled{proj_desc} (verified supported; uses colaboratory.googleapis.com/v1beta/runtimes)."
+            ),
+            None => format!(
+                "Colab Public API enabled{proj_desc} (uses colaboratory.googleapis.com/v1beta/runtimes async LRO provisioning)."
+            ),
+        }
+    } else {
+        match settings_supported {
+            Some(true) => "Colab Public API disabled (using legacy /tun/m/assign); account supports Public API — configure a GCP quota project to enable.".to_owned(),
+            Some(false) => "Colab Public API disabled (using legacy /tun/m/assign; colab-cli recorded public_api_supported=false).".to_owned(),
+            None => "Colab Public API disabled (using legacy /tun/m/assign). Configure a GCP quota project to enable async Public API provisioning.".to_owned(),
+        }
+    };
+
+    ColabPublicApiStatus {
+        enabled,
+        quota_project,
+        detail,
+    }
+}
+
+fn update_colab_cli_settings_public_api(path: &Path, enable: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing unsafe Colab CLI settings directory: {}",
+                    parent.display()
+                ));
+            }
+        } else {
+            crate::platform::create_private_dir_all(parent).map_err(|err| {
+                format!(
+                    "Failed to create Colab CLI settings directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    validate_regular_or_missing(path, "Colab CLI settings")?;
+    let mut map = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let raw = fs::read_to_string(path).map_err(|err| {
+                format!("Failed to read Colab CLI settings {}: {err}", path.display())
+            })?;
+            if raw.trim().is_empty() {
+                serde_json::Map::new()
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(serde_json::Value::Object(m)) => m,
+                    _ => serde_json::Map::new(),
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => {
+            return Err(format!(
+                "Failed to inspect Colab CLI settings {}: {err}",
+                path.display()
+            ));
+        }
+    };
+    map.insert(
+        "use_public_api".to_owned(),
+        serde_json::Value::Bool(enable),
+    );
+    let serialized = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
+        .map_err(|err| format!("Failed serializing Colab CLI settings: {err}"))?;
+    write_private_file_nofollow(path, &serialized)?;
+    enforce_owner_only_file_if_regular(path);
+    Ok(())
+}
+
+/// Enable or disable Google Colab Public API provisioning and persist the GCP quota project
+/// in `~/.local/state/ai-personas/colab-cli/public-api.json` (`0o600`) while safely updating
+/// `~/.config/colab-cli/settings.json` (`use_public_api`).
+pub fn configure_public_api_quota_project(
+    project_id: Option<&str>,
+) -> Result<ColabPublicApiStatus, String> {
+    let cleaned = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_gcp_project_id(raw)?.to_owned()),
+        None => None,
+    };
+    let enable = cleaned.is_some();
+
+    let settings_paths = colab_cli_settings_paths();
+    let primary_settings = settings_paths.first().ok_or_else(|| {
+        "Unable to determine `~/.config/colab-cli/settings.json` path (HOME / XDG_CONFIG_HOME unset)."
+            .to_owned()
+    })?;
+    update_colab_cli_settings_public_api(primary_settings, enable)?;
+    for extra_settings in settings_paths.iter().skip(1) {
+        if extra_settings.exists() {
+            let _ = update_colab_cli_settings_public_api(extra_settings, enable);
+        }
+    }
+
+    let state_path = public_api_state_path().ok_or_else(|| {
+        "Unable to determine AI Personas Colab state directory for public-api.json.".to_owned()
+    })?;
+    if let Some(parent) = state_path.parent() {
+        ensure_private_directory(parent)?;
+    }
+    validate_regular_or_missing(&state_path, "Colab Public API config")?;
+    let saved = SavedPublicApiConfig {
+        enabled: enable,
+        quota_project: cleaned,
+    };
+    let bytes = serde_json::to_vec_pretty(&saved)
+        .map_err(|err| format!("Failed serializing Colab Public API config: {err}"))?;
+    write_private_file_nofollow(&state_path, &bytes)?;
+    enforce_owner_only_file_if_regular(&state_path);
+
+    Ok(probe_public_api_status())
+}
+
+fn probe_public_api_flag_placement(colab_bin: &Path) -> PublicApiFlagPlacement {
+    let cache = PUBLIC_API_FLAG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(colab_bin)
+    {
+        return cached;
+    }
+
+    let help_contains_public_api = |args: &[&str]| -> bool {
+        let mut cmd = Command::new(colab_bin);
+        cmd.args(args);
+        match run_command_guarded(
+            &mut cmd,
+            None,
+            PROBE_HELP_TIMEOUT,
+            SMALL_OUTPUT_CAP,
+            None,
+            false,
+        ) {
+            CmdRunOutcome::Completed(out) => {
+                let combined = format!(
+                    "{}\n{}",
+                    strip_ansi(&String::from_utf8_lossy(&out.stdout)),
+                    strip_ansi(&String::from_utf8_lossy(&out.stderr))
+                );
+                combined.contains("--public-api")
+            }
+            _ => false,
+        }
+    };
+
+    let placement = if help_contains_public_api(&["--help"]) {
+        PublicApiFlagPlacement::GlobalFlag
+    } else if help_contains_public_api(&["new", "--help"]) {
+        PublicApiFlagPlacement::NewSubcommandFlag
+    } else {
+        PublicApiFlagPlacement::Unsupported
+    };
+
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(colab_bin.to_path_buf(), placement);
+    placement
+}
+
+fn apply_public_api_env(cmd: &mut Command, status: &ColabPublicApiStatus) {
+    if status.enabled {
+        if let Some(proj) = status
+            .quota_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let has_env_proj = std::env::var_os("GOOGLE_CLOUD_QUOTA_PROJECT")
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+            if !has_env_proj {
+                cmd.env("GOOGLE_CLOUD_QUOTA_PROJECT", proj);
+            }
+        }
+        let has_env_flag = std::env::var_os("COLAB_CLI_PUBLIC_API")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if !has_env_flag {
+            cmd.env("COLAB_CLI_PUBLIC_API", "1");
+        }
+    } else if parse_env_bool("AI_PERSONAS_COLAB_PUBLIC_API") == Some(false) {
+        cmd.env("COLAB_CLI_PUBLIC_API", "0");
+    }
 }
 
 struct PipeCapture {
@@ -1127,6 +1470,7 @@ pub fn probe_usage(
 ) -> Result<ColabUsageInfo, String> {
     let colab_bin = require_colab_binary(colab_bin_override)?;
     let mut cmd = Command::new(&colab_bin);
+    apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.args(["--auth", auth_mode.cli_value(), "usage"]);
 
     let output = run_colab_command_or_err(
@@ -1230,6 +1574,7 @@ pub fn list_sessions(
     let _cfg_perms = config_path.map(ConfigPermsGuard);
 
     let mut cmd = Command::new(&colab_bin);
+    apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.args(["--auth", auth_mode.cli_value()]);
     if let Some(cfg) = config_path {
         cmd.arg("--config").arg(cfg);
@@ -1436,6 +1781,41 @@ pub fn create_session_cancellable(
     )
 }
 
+fn compute_create_session_timeout(
+    accelerator: ColabAccelerator,
+    req_timeout_secs: u64,
+    assign_retries: u64,
+    retry_backoff_secs: u64,
+    has_explicit_override: bool,
+) -> Duration {
+    let base_timeout = if accelerator.is_tpu() {
+        CREATE_TPU_SESSION_TIMEOUT
+    } else {
+        CREATE_SESSION_TIMEOUT
+    };
+    let attempts = assign_retries.saturating_add(1);
+    let total_backoff = if assign_retries == 0 {
+        0
+    } else {
+        let shift = assign_retries.min(10) as u32;
+        retry_backoff_secs.saturating_mul((1u64 << shift).saturating_sub(1))
+    };
+    let min_ceiling_secs = req_timeout_secs
+        .saturating_add(ASSIGN_SUBPROCESS_OVERHEAD_SECS)
+        .min(1800);
+    let scaled_secs = attempts
+        .saturating_mul(req_timeout_secs)
+        .saturating_add(total_backoff)
+        .saturating_add(ASSIGN_SUBPROCESS_OVERHEAD_SECS)
+        .max(min_ceiling_secs)
+        .min(1800);
+    if has_explicit_override {
+        Duration::from_secs(scaled_secs)
+    } else {
+        Duration::from_secs(scaled_secs).max(base_timeout)
+    }
+}
+
 pub(crate) fn create_session_with_budget(
     colab_bin_override: Option<&str>,
     auth_mode: ColabAuthMode,
@@ -1458,25 +1838,37 @@ pub(crate) fn create_session_with_budget(
     let _cfg_perms = ConfigPermsGuard(config_path);
 
     let effective_high_mem = high_mem && accelerator.supports_high_mem();
+    let public_api_status = probe_public_api_status();
+    let public_api_flag = if public_api_status.enabled {
+        probe_public_api_flag_placement(&colab_bin)
+    } else {
+        PublicApiFlagPlacement::Unsupported
+    };
 
     let mut cmd = Command::new(&colab_bin);
     apply_noninteractive_env(&mut cmd);
+    apply_public_api_env(&mut cmd, &public_api_status);
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
-        .arg(config_path)
-        .args(["new", "-s", clean_name]);
+        .arg(config_path);
+    if public_api_flag == PublicApiFlagPlacement::GlobalFlag {
+        cmd.arg("--public-api");
+    }
+    cmd.args(["new", "-s", clean_name]);
+    if public_api_flag == PublicApiFlagPlacement::NewSubcommandFlag {
+        cmd.arg("--public-api");
+    }
     if let Some((flag, value)) = accelerator.cli_flag_pair() {
         cmd.args([flag, value]);
     }
     if effective_high_mem {
         cmd.arg("--high-mem");
     }
-    // Bound assign HTTP read timeout so stalled Google capacity calls fail over
-    // quickly instead of freezing for minutes (45s primary TPU default with 0
-    // retries -> 70s subprocess ceiling; 60s GPU default). Still fully honors
-    // budget.req_timeout_secs overrides (e.g. 20s cooldown fast-probe) and explicit
-    // user COLAB_CLI_REQUEST_TIMEOUT env vars, while guarding against empty or
-    // non-numeric strings that would crash `float(...)` in `colab_cli/client.py`.
+    // Configure assign HTTP read timeout for cold TPU boots (240s default; Google's
+    // google-colab-cli docs recommend up to 300s for v5e/v6e) and GPU retries (60s
+    // per POST). Honors budget overrides and explicit user COLAB_CLI_REQUEST_TIMEOUT
+    // env vars, while guarding against empty or non-numeric strings that would crash
+    // `float(...)` in `colab_cli/client.py`.
     let default_req_timeout_secs: u64 = budget.req_timeout_secs.unwrap_or(if accelerator.is_tpu() {
         DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS
     } else {
@@ -1503,7 +1895,7 @@ pub(crate) fn create_session_with_budget(
 
     let default_assign_retries = budget
         .assign_retries
-        .unwrap_or(if accelerator.is_tpu() { 0 } else { 1 });
+        .unwrap_or(if accelerator.is_tpu() { 1 } else { 2 });
     let user_assign_retries = std::env::var_os("COLAB_CLI_ASSIGN_RETRIES")
         .and_then(|raw| raw.to_string_lossy().trim().parse::<u64>().ok());
     let effective_assign_retries = match user_assign_retries {
@@ -1518,51 +1910,41 @@ pub(crate) fn create_session_with_budget(
     };
 
     let raw_retry_backoff = std::env::var_os("COLAB_CLI_RETRY_BACKOFF");
-    let user_retry_backoff = raw_retry_backoff
-        .as_ref()
-        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
-    if raw_retry_backoff.is_some() && user_retry_backoff.is_none() {
-        cmd.env_remove("COLAB_CLI_RETRY_BACKOFF");
-    }
+    let user_retry_backoff_secs = raw_retry_backoff.as_ref().and_then(|v| {
+        v.to_string_lossy()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n.ceil() as u64)
+    });
+    let effective_retry_backoff_secs = match user_retry_backoff_secs {
+        Some(secs) => secs,
+        None => {
+            if effective_assign_retries > 0 {
+                cmd.env("COLAB_CLI_RETRY_BACKOFF", "5");
+                5
+            } else {
+                if raw_retry_backoff.is_some() {
+                    cmd.env_remove("COLAB_CLI_RETRY_BACKOFF");
+                }
+                5
+            }
+        }
+    };
 
-    let base_timeout = if accelerator.is_tpu() {
-        CREATE_TPU_SESSION_TIMEOUT
-    } else {
-        CREATE_SESSION_TIMEOUT
-    };
-    let attempts = effective_assign_retries.saturating_add(1);
-    let backoff_secs = user_retry_backoff
-        .and_then(|v| v.to_string_lossy().trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| v.ceil() as u64)
-        .unwrap_or(10);
-    let total_backoff = if effective_assign_retries == 0 {
-        0
-    } else {
-        let shift = effective_assign_retries.min(10) as u32;
-        backoff_secs.saturating_mul((1u64 << shift).saturating_sub(1))
-    };
-    let min_ceiling_secs = effective_req_timeout_secs
-        .saturating_add(ASSIGN_SUBPROCESS_OVERHEAD_SECS)
-        .min(1800);
-    let scaled_secs = attempts
-        .saturating_mul(effective_req_timeout_secs)
-        .saturating_add(total_backoff)
-        .saturating_add(ASSIGN_SUBPROCESS_OVERHEAD_SECS)
-        .max(min_ceiling_secs)
-        .min(1800);
-    let timeout = if user_req_timeout_secs.is_some()
+    let has_explicit_override = user_req_timeout_secs.is_some()
         || user_assign_retries.is_some()
-        || user_retry_backoff.is_some()
+        || user_retry_backoff_secs.is_some()
         || budget.req_timeout_secs.is_some()
-        || budget.assign_retries.is_some()
-    {
-        Duration::from_secs(scaled_secs)
-    } else {
-        base_timeout
-            .min(Duration::from_secs(scaled_secs))
-            .max(Duration::from_secs(min_ceiling_secs))
-    };
+        || budget.assign_retries.is_some();
+    let timeout = compute_create_session_timeout(
+        accelerator,
+        effective_req_timeout_secs,
+        effective_assign_retries,
+        effective_retry_backoff_secs,
+        has_explicit_override,
+    );
 
     let output = run_colab_command_or_err(
         &mut cmd,
@@ -1740,6 +2122,7 @@ except Exception as exc:
     )?;
 
     let mut cmd = Command::new(&py_bin);
+    apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.arg(temp_script.path())
         .arg(auth_mode.cli_value())
         .arg(config_path)
@@ -1788,6 +2171,7 @@ pub fn stop_session(
     let _cfg_perms = ConfigPermsGuard(config_path);
 
     let mut cmd = Command::new(&colab_bin);
+    apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
         .arg(config_path)
@@ -1842,6 +2226,7 @@ pub fn restart_kernel(
     let _cfg_perms = ConfigPermsGuard(config_path);
 
     let mut cmd = Command::new(&colab_bin);
+    apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
         .arg(config_path)
@@ -1944,6 +2329,7 @@ pub fn exec_python_cancellable(
     };
 
     let mut cmd = Command::new(&colab_bin);
+    apply_public_api_env(&mut cmd, &probe_public_api_status());
     cmd.args(["--auth", auth_mode.cli_value()])
         .arg("--config")
         .arg(config_path)
@@ -2906,7 +3292,7 @@ fn run_colab_command_or_err(
                 let shape_note = if high_mem { " (high-RAM)" } else { "" };
                 if accel.is_tpu() {
                     return Err(format!(
-                        "Timed out after {}s waiting for Google Colab to allocate Cloud TPU {}{shape_note}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 180) for a longer wait.",
+                        "Timed out after {}s waiting for Google Colab to allocate Cloud TPU {}{shape_note}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 300) for a longer wait.",
                         timeout.as_secs(),
                         accel.colab_name()
                     ));
@@ -3579,7 +3965,7 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
                     );
                 }
                 return format!(
-                    "Google Colab returned HTTP {code_tag} while trying to {action}{detail_suffix}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 180) for a longer wait."
+                    "Google Colab returned HTTP {code_tag} while trying to {action}{detail_suffix}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 300) for a longer wait."
                 );
             }
             let shape_hint = if high_mem {
@@ -3644,7 +4030,7 @@ fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
                     .map(|secs| format!(" after {secs}s"))
                     .unwrap_or_default();
                 return format!(
-                    "Google Colab timed out{after_note} allocating Cloud TPU {}{shape_note}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 180) for a longer wait.",
+                    "Google Colab timed out{after_note} allocating Cloud TPU {}{shape_note}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 300) for a longer wait.",
                     accel.colab_name()
                 );
             }
@@ -4560,4 +4946,75 @@ fn unix_now_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tpu_and_gpu_assign_timeout_constants_support_cold_boots_and_retries() {
+        assert!(
+            DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS >= 180,
+            "TPU request timeout ({DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS}s) must be >= 180s for v5e/v6e cold boots"
+        );
+        assert_eq!(DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS, 240);
+        assert!(
+            CREATE_TPU_SESSION_TIMEOUT >= Duration::from_secs(300),
+            "TPU session creation ceiling ({:?}) must be >= 300s",
+            CREATE_TPU_SESSION_TIMEOUT
+        );
+        assert_eq!(CREATE_TPU_SESSION_TIMEOUT, Duration::from_secs(330));
+        assert!(
+            CREATE_SESSION_TIMEOUT >= Duration::from_secs(210),
+            "GPU session creation ceiling ({:?}) must be >= 210s for retries",
+            CREATE_SESSION_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn compute_create_session_timeout_covers_all_attempts_and_backoff() {
+        // Default TPU: 240s * 2 attempts + 5s backoff + 45s overhead = 530s (>= 330s base)
+        let tpu_default = compute_create_session_timeout(
+            ColabAccelerator::TpuV6e1,
+            DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS,
+            1,
+            5,
+            false,
+        );
+        assert_eq!(tpu_default, Duration::from_secs(530));
+
+        // Default GPU: 60s * 3 attempts + 15s backoff + 45s overhead = 240s (>= 210s base)
+        let gpu_default = compute_create_session_timeout(
+            ColabAccelerator::G4,
+            DEFAULT_GPU_ASSIGN_REQ_TIMEOUT_SECS,
+            2,
+            5,
+            false,
+        );
+        assert_eq!(gpu_default, Duration::from_secs(240));
+
+        // Explicit TPU cooldown override (120s, 0 retries) => 165s, not forced up to 330s
+        let tpu_cooldown = compute_create_session_timeout(
+            ColabAccelerator::TpuV5e1,
+            120,
+            0,
+            5,
+            true,
+        );
+        assert_eq!(tpu_cooldown, Duration::from_secs(165));
+    }
+
+    #[test]
+    fn gcp_quota_project_id_validation() {
+        assert_eq!(validate_gcp_project_id("my-colab-proj-01").unwrap(), "my-colab-proj-01");
+        assert_eq!(validate_gcp_project_id("  abcde  ").unwrap(), "abcde");
+        assert!(validate_gcp_project_id("").is_err());
+        assert!(validate_gcp_project_id("abcd").is_err());
+        assert!(validate_gcp_project_id("My-Project").is_err());
+        assert!(validate_gcp_project_id("1project").is_err());
+        assert!(validate_gcp_project_id("my-project-").is_err());
+        assert!(validate_gcp_project_id("my_project").is_err());
+        assert!(validate_gcp_project_id(&"a".repeat(31)).is_err());
+    }
 }
