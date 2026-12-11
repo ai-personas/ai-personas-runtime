@@ -846,22 +846,6 @@ fn validate_and_normalize_local_cfg(
     Ok(cfg)
 }
 
-fn check_workspace_settled(db: &rusqlite::Connection) -> Result<()> {
-    let outstanding: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM invocations WHERE state IN
-         ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))
-         OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('pending','dispatched'))",
-        [],
-        |r| r.get(0),
-    )?;
-    if outstanding {
-        return Err(failure(
-            "The previous run has unsettled work. Settle it before switching connections.",
-        ));
-    }
-    Ok(())
-}
-
 fn endpoint_port(endpoint_base: &str) -> u16 {
     url::Url::parse(endpoint_base)
         .ok()
@@ -1608,14 +1592,15 @@ async fn connect_local_llm(
     auto_start: bool,
     overrides: Option<&ConnectionModelOverride>,
 ) -> Result<Value> {
-    // Validate workspace ownership, settled state, existing config, and CLI flags
+    // Validate workspace ownership, reconcile any interrupted orphan invocations from
+    // a prior crashed/stopped run under `RunnerLock`, and inspect existing config
     // BEFORE performing any model downloads or llama-server restarts.
     // Drop `store` before awaiting `ensure_model_running`, while keeping `lock`
     // (`RunnerLock`) alive so no concurrent runner can enter a TOCTOU gap.
     let (store_root, lock, existing_cfg, first_persona) = {
-        let store = Store::open(root)?;
+        let mut store = Store::open(root)?;
         let lock = runner::RunnerLock::acquire(&store.root)?;
-        check_workspace_settled(&store.db)?;
+        runner::recover_orphans(&mut store, &lock)?;
         let existing_cfg: Config =
             serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
         let first_persona: Persona = serde_json::from_value(
@@ -1813,13 +1798,14 @@ async fn connect_colab(
     overrides: Option<&ConnectionModelOverride>,
 ) -> Result<Value> {
     use crate::colab_cli::accelerators::{ColabAccelerator, ColabAuthMode, ColabServingEngine};
-    // Validate workspace ownership, settled state, existing config, and flags
+    // Validate workspace ownership, reconcile any interrupted orphan invocations from
+    // a prior crashed/stopped run under `RunnerLock`, and inspect existing config
     // BEFORE provisioning any Colab VM or restarting the remote server.
     // Drop `store` before awaiting `ensure_colab_running`, keeping `lock` alive.
     let (store_root, lock, existing_cfg, first_persona) = {
-        let store = Store::open(root)?;
+        let mut store = Store::open(root)?;
         let lock = runner::RunnerLock::acquire(&store.root)?;
-        check_workspace_settled(&store.db)?;
+        runner::recover_orphans(&mut store, &lock)?;
         let existing_cfg: Config =
             serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
         let first_persona: Persona = serde_json::from_value(

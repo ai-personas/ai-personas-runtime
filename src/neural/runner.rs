@@ -3741,6 +3741,10 @@ fn reconcile_dispatched_outbox(
     Ok(())
 }
 
+pub(super) fn recover_orphans(store: &mut Store, _lock: &RunnerLock) -> Result<()> {
+    recover(store, None, None)
+}
+
 fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()> {
     let interrupted = store.transaction(|db|{
         let mut interrupted = Vec::new();

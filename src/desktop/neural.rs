@@ -366,17 +366,6 @@ fn operator_call(root:&std::path::Path,operator:&str,command:Command,request:Opt
         .map_err(|e| e.to_string())?;
     runtime.block_on(cli::execute_with_request(root,operator,command,request)).map_err(|e|e.to_string())
 }
-fn workspace_has_unsettled_work(root: &std::path::Path) -> Result<bool, String> {
-    let db = data::open(root).map_err(|e| e.to_string())?;
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM invocations WHERE state IN
-         ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))
-         OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('pending','dispatched'))",
-        [],
-        |r| r.get::<_, bool>(0),
-    )
-    .map_err(|e| e.to_string())
-}
 impl App {
     pub fn new(
         ctx: &egui::Context,
@@ -1029,12 +1018,6 @@ impl App {
                         .build()
                         .map_err(|e| e.to_string())?;
                     if let Command::ConnectCodex(ref route) = command {
-                        if workspace_has_unsettled_work(&root)? {
-                            return Err(
-                                "The previous run has unsettled work. Settle it before switching connections."
-                                    .into(),
-                            );
-                        }
                         let probe_model = overrides.model.as_deref().unwrap_or("gpt-5.4");
                         let probe_effort = overrides.effort.as_deref().unwrap_or("high");
                         ai_personas::auth::configure_codex(

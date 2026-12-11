@@ -4,7 +4,6 @@ use super::{
     store::{self, Store}, Result,
 };
 use crate::provider::{AccessMode, CredentialReference};
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -203,19 +202,6 @@ fn override_applies(
     overrides.personas.is_empty() || overrides.personas.iter().any(|id| id == persona_id)
 }
 
-fn settled(db: &Connection) -> Result<()> {
-    let outstanding: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM invocations WHERE state IN
-         ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))
-         OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('pending','dispatched'))",
-        [], |r| r.get(0),
-    )?;
-    if outstanding {
-        return Err(failure("The previous run has unsettled work. Settle it before switching connections."));
-    }
-    Ok(())
-}
-
 pub(super) async fn change(root: &Path, operator: &str, route: Route) -> Result<Value> {
     change_with_overrides(root, operator, route, None).await
 }
@@ -249,12 +235,16 @@ pub(super) async fn change_with_lock(
 
 fn bind_locked(
     store: &mut Store,
-    _lock: &RunnerLock,
+    lock: &RunnerLock,
     operator: &str,
     route: Route,
     overrides: Option<&super::cli::ConnectionModelOverride>,
 ) -> Result<Value> {
-    settled(&store.db)?;
+    // Switching provider connections/instances/models is an infrastructure action
+    // decoupled from persona runs. Since `RunnerLock` is held, no runner is active;
+    // transparently reconcile any interrupted orphan invocations from a prior crashed
+    // or stopped run (Lane C recovery) without blocking on pending local effects.
+    super::runner::recover_orphans(store, lock)?;
     let prior = store::required(&store.db, "config", "runtime")?;
     let mut cfg: Config = serde_json::from_value(prior.body)?;
     let first = store::list(&store.db, "persona")?.into_iter().next()
@@ -507,7 +497,6 @@ fn bind_locked(
     cfg.local_llm = local_llm;
     cfg.colab_cli = colab_cli;
     store.transaction(|db| {
-        settled(db)?;
         let personas = store::list(db, "persona")?;
         if let Some(ov) = overrides {
             for target_id in &ov.personas {

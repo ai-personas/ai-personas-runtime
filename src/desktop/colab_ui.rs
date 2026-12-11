@@ -3672,6 +3672,7 @@ impl ColabPanel {
         } else {
             p.teal
         };
+        let mut hw_switch_vm_clicked = false;
         let hw_card = egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -3703,6 +3704,36 @@ impl ColabPanel {
                             .size(10.5_f32)
                             .color(p.ink(accel_tone)),
                     );
+                    if !standalone_cta
+                        && !self.is_selected_running()
+                        && !self.selected_model_id.trim().is_empty()
+                        && self.is_signed_in()
+                        && endpoint_ok
+                        && !self.busy_starting
+                        && !self.busy_stopping
+                        && !self.is_probing()
+                    {
+                        let hw_lbl = self.accelerator.short_label(self.high_mem);
+                        let btn_lbl = if self.cached_live_state.is_some()
+                            || self.server_status.as_ref().is_some_and(|s| s.healthy)
+                        {
+                            format!("Switch VM to {hw_lbl}")
+                        } else {
+                            format!("Start {hw_lbl} VM")
+                        };
+                        if ui
+                            .add_enabled_ui(can_edit, |ui| {
+                                theme::tinted_btn(ui, &btn_lbl, p.accent)
+                            })
+                            .inner
+                            .on_hover_text(
+                                "Start or switch the Google Colab VM & model directly (independent of workspace persona state).",
+                            )
+                            .clicked()
+                        {
+                            hw_switch_vm_clicked = true;
+                        }
+                    }
                 });
 
                 ui.add_space(5.0_f32);
@@ -4409,6 +4440,9 @@ impl ColabPanel {
             p,
             dark,
         );
+        if hw_switch_vm_clicked {
+            self.trigger_start(ctx);
+        }
 
         // 3. Live Served Models Chips (when bridge is healthy and reports served models)
         let live_served: Vec<String> = self
