@@ -36,14 +36,47 @@ resolve_script_dir() {
     CDPATH= cd -P -- "$dir" && pwd -P
 }
 
-find_cargo() {
+setup_cargo_env() {
+    cargo_bin=
+    if ! command -v cc >/dev/null 2>&1 && [ -n "${HOME-}" ] && [ -x "$HOME/.local/bin/cc" ]; then
+        PATH="$HOME/.local/bin:$PATH"
+        export PATH
+    fi
     if command -v cargo >/dev/null 2>&1; then
-        command -v cargo
+        cargo_bin=$(command -v cargo)
         return 0
     fi
-    if [ -x "${HOME-}/.cargo/bin/cargo" ]; then
-        printf '%s\n' "$HOME/.cargo/bin/cargo"
+    if [ -n "${CARGO_HOME-}" ] && [ -x "$CARGO_HOME/bin/cargo" ]; then
+        PATH="$CARGO_HOME/bin:$PATH"
+        export PATH
+        cargo_bin="$CARGO_HOME/bin/cargo"
         return 0
+    fi
+    if [ -n "${HOME-}" ] && [ -x "$HOME/.cargo/bin/cargo" ]; then
+        PATH="$HOME/.cargo/bin:$PATH"
+        export PATH
+        cargo_bin="$HOME/.cargo/bin/cargo"
+        return 0
+    fi
+    xdg_data=${XDG_DATA_HOME-}
+    if [ -z "$xdg_data" ] && [ -n "${HOME-}" ]; then
+        xdg_data="$HOME/.local/share"
+    fi
+    if [ -n "$xdg_data" ]; then
+        for tc in "$xdg_data/ai-personas-toolchain" "$xdg_data/personas-toolchain"; do
+            if [ -x "$tc/cargo/bin/cargo" ]; then
+                CARGO_HOME="$tc/cargo"
+                export CARGO_HOME
+                if [ -d "$tc/rustup" ]; then
+                    RUSTUP_HOME="$tc/rustup"
+                    export RUSTUP_HOME
+                fi
+                PATH="$tc/cargo/bin:$PATH"
+                export PATH
+                cargo_bin="$tc/cargo/bin/cargo"
+                return 0
+            fi
+        done
     fi
     return 1
 }
@@ -51,7 +84,7 @@ find_cargo() {
 build_studio() {
     src_dir=$1
     [ -f "$src_dir/Cargo.toml" ] || return 1
-    cargo_bin=$(find_cargo) || {
+    setup_cargo_env || {
         printf '%s\n' 'Rust 1.88+ is required to build Persona Studio. Install Rust at https://rustup.rs and run ./personas again.' >&2
         exit 127
     }
@@ -62,7 +95,7 @@ build_studio() {
 build_runtime() {
     src_dir=$1
     [ -f "$src_dir/Cargo.toml" ] || return 1
-    cargo_bin=$(find_cargo) || {
+    setup_cargo_env || {
         printf '%s\n' 'Rust 1.88+ is required to build AI Personas. Install Rust at https://rustup.rs and run ./personas again.' >&2
         exit 127
     }
