@@ -2530,9 +2530,28 @@ fn compute_colab_ctx_and_slots(
                     }
                 }
             }
-            let single_ctx = desired_per_slot
+            let mut single_ctx = desired_per_slot
                 .min(max_rounded.max(min_slot_ctx))
                 .clamp(2_048, max_model_ctx);
+            // When a large GGUF (e.g., 18.6 GB Qwen3-30B-A3B MoE) barely fits inside pure GPU VRAM
+            // (e.g., L4 24GB) leaving <48K KV headroom, allow hybrid GPU+host-RAM (`--fit on`)
+            // on VMs with >=32 GB RAM (Colab L4 = 53 GB, A100 = 83.5 GB) so llama-server spills
+            // just a few layers to host RAM while serving a full 48K-64K context window instead
+            // of starving below ~32K and tripping HTTP 400 context-limit errors.
+            if !uses_host_ram && single_ctx < 49_152 && max_model_ctx >= 49_152 {
+                let sys_ram_gb = accelerator.system_ram_gb(high_mem);
+                if sys_ram_gb >= 32.0 {
+                    let hybrid_usable_gb =
+                        (effective_mem_gb * 0.90 + sys_ram_gb * 0.60 - weights_gb * 1.08 - 1.5)
+                            .max(0.5);
+                    let hybrid_tokens =
+                        ((hybrid_usable_gb * 1_073_741_824.0) / q8_bpt.max(1024.0)) as u64;
+                    let hybrid_rounded = (((hybrid_tokens / 4096) * 4096).min(65_536)) as u32;
+                    if hybrid_rounded >= 49_152 {
+                        single_ctx = hybrid_rounded.min(max_model_ctx);
+                    }
+                }
+            }
             return (single_ctx, 1);
         }
 

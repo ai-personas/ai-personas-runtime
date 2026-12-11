@@ -107,6 +107,56 @@ const CORE_STICKY_TOOLS: &[&str] = &[
     "workspace.write",
 ];
 
+/// Compact core tool schema subset used on constrained context windows (<= 40K tokens)
+/// so the static developer prefix leaves ample headroom for workspace data and output.
+/// All `CORE_STICKY_TOOLS` remain authorized in `available_tool_names` and inspectable via `tools.describe`.
+const COMPACT_CORE_TOOLS: &[&str] = &[
+    "asset.register",
+    "command.local",
+    "peer.message",
+    "result.deliver",
+    "tools.describe",
+    "workspace.edit",
+    "workspace.list",
+    "workspace.write",
+];
+
+/// Minimal core tool schema subset used after an HTTP 400 context-limit rejection
+/// so `context_recovery` always fits comfortably inside constrained context windows.
+const RECOVERY_CORE_TOOLS: &[&str] = &[
+    "command.local",
+    "peer.message",
+    "tools.describe",
+    "workspace.list",
+    "workspace.write",
+];
+
+/// Strip prose `"description"` annotation strings from a JSON Schema value while
+/// strictly preserving property keys inside `"properties"` maps and all types/constraints.
+fn strip_schema_descriptions(value: &mut Value) {
+    fn walk(val: &mut Value, in_properties_map: bool) {
+        match val {
+            Value::Object(map) => {
+                if !in_properties_map
+                    && map.get("description").is_some_and(Value::is_string)
+                {
+                    map.remove("description");
+                }
+                for (k, v) in map.iter_mut() {
+                    walk(v, !in_properties_map && k == "properties");
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(value, false);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub contract_object: String,
@@ -2144,7 +2194,12 @@ fn live_per_slot_context_tokens(
                 return None;
             }
             if state.engine == crate::colab_cli::ColabServingEngine::LlamaServer {
-                Some((state.ctx_size / state.parallel_slots.max(1)).max(1))
+                // Colab llama-server runs `--cont-batching --kv-unified` (one shared KV pool across
+                // concurrent slots rather than hard-dividing `ctx_size` by `parallel_slots`). Cap
+                // the soft divisor at 2 so a 131K 4-slot unified GPU server isn't misclassified as
+                // tight (<=40K), while 28K 1-slot or 32K 2-slot servers activate compact prefix mode.
+                let divisor = state.parallel_slots.clamp(1, 2);
+                Some((state.ctx_size / divisor).max(1))
             } else {
                 Some(state.ctx_size)
             }
@@ -2243,24 +2298,38 @@ pub(super) fn prepare_when(
             .iter()
             .enumerate()
             .filter_map(|(idx, ev)| {
-                let transient = ev["actor"] == "runtime"
-                    && ev["target"] == actor
-                    && ((ev["kind"] == "provider_failure"
-                        && ev["body"]["automatic_retry"] == json!(true))
-                        || ev["kind"] == "inference_recovery_scheduled");
-                transient.then_some(idx)
+                let kind = ev["kind"].as_str().unwrap_or("");
+                let is_runtime_churn = ev["target"] == actor
+                    && ((ev["actor"] == "runtime"
+                        && matches!(
+                            kind,
+                            "provider_failure"
+                                | "inference_recovery_scheduled"
+                                | "context_recovery_scheduled"
+                                | "output_recovery_scheduled"
+                                | "runner_failure"
+                                | "recovered_invocation"
+                        ))
+                        || kind == "control_changed");
+                is_runtime_churn.then_some(idx)
             })
             .collect();
         let (omitted_retry_indices, outage_retry_summary): (BTreeSet<usize>, Option<Value>) =
-            if retry_indices.len() > 6 {
-                let omitted_slice = &retry_indices[2..retry_indices.len() - 4];
+            if retry_indices.len() > 3 {
+                let omitted_slice = &retry_indices[..retry_indices.len() - 2];
                 let set: BTreeSet<usize> = omitted_slice.iter().copied().collect();
+                let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+                for &idx in omitted_slice {
+                    let k = events[idx]["kind"].as_str().unwrap_or("unknown").to_owned();
+                    *by_kind.entry(k).or_insert(0) += 1;
+                }
                 let summary = json!({
                     "total_transient_retry_events": retry_indices.len(),
                     "omitted_middle_events": omitted_slice.len(),
+                    "omitted_by_kind": by_kind,
                     "first_omitted_seq": events[omitted_slice[0]]["event"],
                     "last_omitted_seq": events[*omitted_slice.last().expect("omitted slice non-empty")]["event"],
-                    "meaning": "Intermediate automatic-retry provider_failure and inference_recovery_scheduled events from a temporary outage were omitted for context safety; opening and latest retry records are shown in new_events and all individual events remain in the database.",
+                    "meaning": "Earlier runtime failure, recovery, and pause/resume control events were folded for context safety; the latest records remain in new_events and all individual events remain retained in the database.",
                 });
                 (set, Some(summary))
             } else {
@@ -2539,17 +2608,45 @@ pub(super) fn prepare_when(
         if persona.model.is_some()&&!participation.accepted{tool_names.push("peer.respond".into());}
         if bootstrap{tool_names.retain(|n|matches!(n.as_str(),"tools.search"|"tools.describe"|"persona.initialize"|"persona.read"));}
         tool_names.sort();tool_names.dedup();
-        let core_tool_schemas: Vec<Value> = if bootstrap {
-            Vec::new()
+        let compact_prefix = !bootstrap
+            && (recovery.is_some() || pre_slot_ctx_tokens.is_some_and(|ctx| ctx <= 40_960));
+        let included_core_names: &[&str] = if bootstrap {
+            &[]
+        } else if recovery.is_some() {
+            RECOVERY_CORE_TOOLS
+        } else if compact_prefix {
+            COMPACT_CORE_TOOLS
         } else {
             CORE_STICKY_TOOLS
+        };
+        let core_tool_schemas_raw: Vec<Value> = included_core_names
+            .iter()
+            .map(|name| tools::describe(name))
+            .collect::<Result<Vec<_>>>()?;
+        let extra_tool_schemas_raw: Vec<Value> = if bootstrap {
+            tool_names
                 .iter()
                 .map(|name| tools::describe(name))
                 .collect::<Result<Vec<_>>>()?
-        };
-        let extra_tool_schemas: Vec<Value> = if bootstrap {
+        } else if compact_prefix {
+            // On constrained context windows or during context_recovery, only include extra
+            // tool schemas explicitly requested in participation.tools (outside recovery) or
+            // immediately needed for invitation acceptance (`peer.respond`). All other tools
+            // stay listed in `available_tool_names` and remain inspectable via `tools.describe`.
             tool_names
                 .iter()
+                .filter(|name| {
+                    let n = name.as_str();
+                    if included_core_names.contains(&n) {
+                        return false;
+                    }
+                    if n == "peer.respond" {
+                        return true;
+                    }
+                    recovery.is_none()
+                        && participation.tools.iter().any(|t| t == *name)
+                        && !CORE_STICKY_TOOLS.contains(&n)
+                })
                 .map(|name| tools::describe(name))
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -2558,6 +2655,30 @@ pub(super) fn prepare_when(
                 .filter(|name| !CORE_STICKY_TOOLS.contains(&name.as_str()))
                 .map(|name| tools::describe(name))
                 .collect::<Result<Vec<_>>>()?
+        };
+        let core_tool_schemas: Vec<Value> = if compact_prefix {
+            core_tool_schemas_raw
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    strip_schema_descriptions(&mut s);
+                    s
+                })
+                .collect()
+        } else {
+            core_tool_schemas_raw.clone()
+        };
+        let extra_tool_schemas: Vec<Value> = if compact_prefix {
+            extra_tool_schemas_raw
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    strip_schema_descriptions(&mut s);
+                    s
+                })
+                .collect()
+        } else {
+            extra_tool_schemas_raw.clone()
         };
         let active=persona.model.as_ref().map(|_| model(db, &persona)).transpose()?;
         let numerical=active.as_ref().map(|m|m.numerical_digest(&contract).map_err(failure)).transpose()?;
@@ -2648,7 +2769,7 @@ pub(super) fn prepare_when(
                 if let Some(schemas)=event["supplied_result"]["tools"].as_array(){
                     let names=schemas.iter().filter_map(|s|s["name"].as_str()).map(str::to_owned).collect::<Vec<_>>();
                     // A pending receipt may describe an older interface under the same name.
-                    if names.len()==schemas.len() && schemas.iter().all(|s| core_tool_schemas.contains(s) || extra_tool_schemas.contains(s)) {
+                    if names.len()==schemas.len() && schemas.iter().all(|s| core_tool_schemas_raw.contains(s) || extra_tool_schemas_raw.contains(s)) {
                         let supplied_in = if bootstrap { "available_tools" } else { "core_tool_schemas / available_tools" };
                         event["supplied_result"]=json!({"described_tools":names,"schemas_supplied_in":supplied_in});
                     }
@@ -3473,12 +3594,16 @@ pub(super) fn prepare_when(
             #[serde(skip_serializing_if = "Option::is_none")]
             core_tool_schemas: Option<&'a [Value]>,
         }
+        let mut prompt_decision_schema = decision_schema(!bootstrap, work_choice_available)?;
+        if compact_prefix {
+            strip_schema_descriptions(&mut prompt_decision_schema);
+        }
         let definitions = HostDefinitions {
             feature_contract: FeatureContractDef {
                 digest: &contract_digest,
                 definition: &contract,
             },
-            decision_schema: decision_schema(!bootstrap, work_choice_available)?,
+            decision_schema: prompt_decision_schema,
             core_tool_schemas: (!bootstrap).then_some(core_tool_schemas.as_slice()),
         };
         let prefix = format!(

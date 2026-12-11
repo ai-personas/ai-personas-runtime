@@ -1993,6 +1993,29 @@ def _launch_llama_server(hw):
                     ),
                 )
             )
+        # When running single-slot with >32K requested context (e.g., 30B MoE on L4 24GB
+        # with 53GB host RAM), try hybrid GPU `--fit on` at full context (up to 64K) BEFORE
+        # shrinking ctx_size down to 32K, so we spill just a few layers to RAM while keeping
+        # a full 48K-64K context window and avoiding HTTP 400 prompt-overflow errors.
+        if supports("--fit") and parallel_slots == 1 and ctx_size > 32768:
+            fit_full_ctx = min(ctx_size, 65536)
+            attempts.append(
+                (
+                    f"GPU auto-fit + q8_0 + flash-attn on (ctx={fit_full_ctx})",
+                    True,
+                    "q8_0",
+                    "on",
+                    fit_full_ctx,
+                    1,
+                    min(default_batch, 1024),
+                    256,
+                    True,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Used hybrid GPU auto-fit with q8_0 KV cache (1 slot, ctx={fit_full_ctx}) to preserve full context window",
+                    ),
+                )
+            )
         # Before dropping q8_0 KV or GPU layers, step down slots/ctx/ubatch while
         # keeping 100% GPU execution + q8_0 KV + flash-attn (avoids blowing VRAM with f16).
         stepped_ctx = min(ctx_size, 32768) if parallel_slots > 1 else max(16384, min(ctx_size, (ctx_size // 4096) * 2048))

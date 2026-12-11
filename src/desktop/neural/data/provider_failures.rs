@@ -249,12 +249,16 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
                 )
             }
             400 if context_limit => {
-                if is_colab_cli {
+                let base = if is_colab_cli {
                     "Google Colab context limit exceeded (HTTP 400)".to_owned()
                 } else if is_local_llm {
                     "Local LLM context limit exceeded (HTTP 400)".to_owned()
                 } else {
                     format!("{connection}: context limit exceeded (HTTP 400)")
+                };
+                match http_msg {
+                    Some(msg) if !msg.is_empty() => format!("{base}: {msg}"),
+                    _ => base,
                 }
             }
             404 if http_msg.is_none() => {
