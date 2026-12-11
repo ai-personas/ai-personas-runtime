@@ -2368,11 +2368,11 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         self.timeout = min(REQUEST_READ_TIMEOUT_SECS, self.server.pool.idle_timeout)
+        super().setup()
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress default per-request stderr spam and never risk logging auth tokens.

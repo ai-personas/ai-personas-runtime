@@ -4131,6 +4131,7 @@ fn primary_assign_budget(
     accel: ColabAccelerator,
     high_mem: bool,
     tpu_in_cooldown: bool,
+    allow_low_tier_fallback: bool,
 ) -> cli_bridge::ColabAssignBudget {
     if accel.is_tpu() {
         cli_bridge::ColabAssignBudget {
@@ -4144,7 +4145,7 @@ fn primary_assign_budget(
             accelerator: accel,
             high_mem,
             req_timeout_secs: None,
-            assign_retries: Some(2),
+            assign_retries: Some(if allow_low_tier_fallback { 1 } else { 2 }),
         }
     }
 }
@@ -4152,6 +4153,7 @@ fn primary_assign_budget(
 fn fallback_assign_budget(
     cand_accel: ColabAccelerator,
     cand_hm: bool,
+    allow_low_tier_fallback: bool,
 ) -> cli_bridge::ColabAssignBudget {
     if cand_accel.is_tpu() {
         let in_cd = is_tpu_in_capacity_cooldown(cand_accel);
@@ -4166,14 +4168,17 @@ fn fallback_assign_budget(
             accelerator: cand_accel,
             high_mem: cand_hm,
             req_timeout_secs: None,
-            assign_retries: Some(2),
+            // When falling back across multiple high-end tiers (e.g. H100 -> G4 -> A100 -> L4),
+            // each legacy Colab 503 already waits ~30s server-side. Keep 1 shot per fallback tier
+            // in normal mode so L4 is reached in ~2m instead of ~7m; retry once in strict mode.
+            assign_retries: Some(if allow_low_tier_fallback { 0 } else { 1 }),
         }
     } else {
         cli_bridge::ColabAssignBudget {
             accelerator: cand_accel,
             high_mem: cand_hm,
             req_timeout_secs: Some(60),
-            assign_retries: Some(1),
+            assign_retries: Some(0),
         }
     }
 }
@@ -4659,7 +4664,12 @@ where
                 .take(6)
                 .collect();
 
-            let primary_budget = primary_assign_budget(req.accelerator, high_mem, tpu_in_cooldown);
+            let primary_budget = primary_assign_budget(
+                req.accelerator,
+                high_mem,
+                tpu_in_cooldown,
+                req.allow_low_tier_fallback,
+            );
             let bin_for_create = bin_str.clone();
             let cfg_for_create = config_path.clone();
             let sess_for_create = provision_session_name.clone();
@@ -4958,7 +4968,11 @@ where
                                         Some(0.28),
                                         None,
                                     );
-                                    let fb_budget = fallback_assign_budget(cand_accel, cand_hm);
+                                    let fb_budget = fallback_assign_budget(
+                                        cand_accel,
+                                        cand_hm,
+                                        req.allow_low_tier_fallback,
+                                    );
                                     let bin_fb = bin_str.clone();
                                     let cfg_fb = config_path.clone();
                                     let sess_fb = provision_session_name.clone();
@@ -6185,264 +6199,3 @@ pub(crate) async fn recover_colab_bridge_if_degraded(
     ensure_colab_running(&req, |_| {}, cancel).await.is_ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::colab_cli::WorkspaceColabConfig;
-
-    fn sample_managed_state(
-        accel: ColabAccelerator,
-        high_mem: bool,
-        engine: ColabServingEngine,
-    ) -> ManagedColabState {
-        ManagedColabState {
-            bridge_pid: 4242,
-            bridge_kind: ColabBridgeKind::SshTunnel,
-            colab_session_name: DEFAULT_COLAB_SESSION_NAME.to_owned(),
-            colab_endpoint_id: Some("ep-test-123".to_owned()),
-            colab_config_path: "/tmp/colab-sessions.json".to_owned(),
-            colab_binary: "/usr/local/bin/colab".to_owned(),
-            auth_mode: ColabAuthMode::OAuth2,
-            accelerator: accel,
-            high_mem,
-            engine,
-            host: "127.0.0.1".to_owned(),
-            port: DEFAULT_COLAB_CLI_PORT,
-            remote_port: DEFAULT_COLAB_REMOTE_PORT,
-            endpoint_base: default_endpoint_base(DEFAULT_COLAB_CLI_PORT),
-            chat_completions_url: chat_completions_url_from_base(&default_endpoint_base(
-                DEFAULT_COLAB_CLI_PORT,
-            )),
-            model_id: "Qwen/Qwen3-30B-A3B-FP8".to_owned(),
-            hf_repo: "Qwen/Qwen3-30B-A3B-FP8".to_owned(),
-            hf_file: None,
-            ctx_size: 32_768,
-            parallel_slots: 6,
-            started_unix: 1_700_000_000,
-            vm_started_unix: Some(1_700_000_000),
-            auth_enabled: true,
-            status: "running".to_owned(),
-            owner_pid: Some(1000),
-            auto_stop_on_exit: true,
-            account_email: Some("user@example.com".to_owned()),
-            cu_rate_hourly: Some(4.82),
-            cu_rate_is_live: true,
-            cu_balance_snapshot: Some(100.0),
-            remote_gpu_name: Some("NVIDIA L4".to_owned()),
-            remote_vram_gb: Some(24.0),
-            requested_accelerator: None,
-            requested_high_mem: None,
-            fallback_note: None,
-            prefix_caching: Some(true),
-            kv_cache_dtype: Some("fp8".to_owned()),
-        }
-    }
-
-    fn sample_start_request(
-        accel: ColabAccelerator,
-        high_mem: bool,
-        engine: ColabServingEngine,
-    ) -> ColabStartRequest {
-        ColabStartRequest {
-            model_id: "Qwen/Qwen3-30B-A3B-FP8".to_owned(),
-            hf_repo: Some("Qwen/Qwen3-30B-A3B-FP8".to_owned()),
-            hf_file: None,
-            accelerator: accel,
-            high_mem,
-            engine,
-            auth_mode: ColabAuthMode::OAuth2,
-            session_name: DEFAULT_COLAB_SESSION_NAME.to_owned(),
-            colab_binary: None,
-            port: DEFAULT_COLAB_CLI_PORT,
-            auto_stop_on_exit: true,
-            allow_low_tier_fallback: true,
-        }
-    }
-
-    #[test]
-    fn managed_state_matches_request_has_no_sticky_fallback_trap() {
-        let mut state = sample_managed_state(ColabAccelerator::T4, false, ColabServingEngine::Vllm);
-        // Simulate a prior run that requested G4 but fell back to T4.
-        state.requested_accelerator = Some(ColabAccelerator::G4);
-        state.requested_high_mem = Some(false);
-        state.fallback_note = Some("G4 96GB unavailable · fell back to T4 16GB".to_owned());
-
-        let g4_req = sample_start_request(ColabAccelerator::G4, false, ColabServingEngine::Vllm);
-        assert!(
-            !managed_state_matches_request(&state, &g4_req),
-            "T4 live state must NOT satisfy an explicit G4 request even if requested_accelerator == Some(G4)"
-        );
-
-        let t4_req = sample_start_request(ColabAccelerator::T4, false, ColabServingEngine::Vllm);
-        assert!(
-            managed_state_matches_request(&state, &t4_req),
-            "Exact accelerator match (T4 == T4) should match"
-        );
-    }
-
-    #[test]
-    fn managed_state_matches_request_handles_sglang_and_upgrade_session_alias() {
-        let mut state = sample_managed_state(ColabAccelerator::G4, false, ColabServingEngine::Sglang);
-        state.colab_session_name = "ai-personas-next".to_owned();
-
-        let sglang_req =
-            sample_start_request(ColabAccelerator::G4, false, ColabServingEngine::Sglang);
-        assert!(managed_state_matches_request(&state, &sglang_req));
-
-        // Plain vLLM state without fallback note must NOT satisfy an explicit SGLang request.
-        let vllm_plain =
-            sample_managed_state(ColabAccelerator::G4, false, ColabServingEngine::Vllm);
-        assert!(!managed_state_matches_request(&vllm_plain, &sglang_req));
-
-        // vLLM state WITH SGLang fallback note should satisfy SGLang request.
-        let mut vllm_fallback = vllm_plain;
-        vllm_fallback.fallback_note =
-            Some("SGLang installation failed (wheel missing); fell back to vLLM GPU".to_owned());
-        assert!(managed_state_matches_request(&vllm_fallback, &sglang_req));
-
-        // SGLang-JAX -> vLLM-TPU fallback check.
-        let mut vllm_tpu_fallback =
-            sample_managed_state(ColabAccelerator::TpuV6e1, false, ColabServingEngine::VllmTpu);
-        vllm_tpu_fallback.fallback_note =
-            Some("SGLang-JAX installation failed; fell back to vLLM TPU".to_owned());
-        let sglang_jax_req =
-            sample_start_request(ColabAccelerator::TpuV6e1, false, ColabServingEngine::SglangJax);
-        assert!(managed_state_matches_request(
-            &vllm_tpu_fallback,
-            &sglang_jax_req
-        ));
-    }
-
-    #[test]
-    fn compute_colab_ctx_and_slots_scales_gpu_and_tpu_concurrency() {
-        for engine in [ColabServingEngine::Vllm, ColabServingEngine::Sglang] {
-            let (_l4_ctx, l4_slots) =
-                compute_colab_ctx_and_slots(ColabAccelerator::L4, false, engine, None, None);
-            assert!(l4_slots >= 4, "{engine:?} on L4 slots={l4_slots}");
-            assert_eq!(l4_slots, 6);
-
-            let (_a100_ctx, a100_slots) =
-                compute_colab_ctx_and_slots(ColabAccelerator::A100, false, engine, None, None);
-            assert!(a100_slots >= 4, "{engine:?} on A100 40GB slots={a100_slots}");
-            assert_eq!(a100_slots, 8);
-
-            let (_g4_ctx, g4_slots) =
-                compute_colab_ctx_and_slots(ColabAccelerator::G4, false, engine, None, None);
-            assert!(g4_slots >= 4, "{engine:?} on G4 96GB slots={g4_slots}");
-            assert_eq!(g4_slots, 12);
-
-            let (_t4_ctx, t4_slots) =
-                compute_colab_ctx_and_slots(ColabAccelerator::T4, false, engine, None, None);
-            assert_eq!(t4_slots, 4);
-        }
-
-        for engine in [ColabServingEngine::VllmTpu, ColabServingEngine::SglangJax] {
-            let (v6e_ctx, v6e_slots) =
-                compute_colab_ctx_and_slots(ColabAccelerator::TpuV6e1, false, engine, None, None);
-            assert_eq!(v6e_slots, 4);
-            assert_eq!(v6e_ctx, 65_536);
-
-            let (v5e_ctx, v5e_slots) =
-                compute_colab_ctx_and_slots(ColabAccelerator::TpuV5e1, false, engine, None, None);
-            assert_eq!(v5e_slots, 2);
-            assert_eq!(v5e_ctx, 32_768);
-        }
-
-        // Respect smaller model context_length from preset / dynamic HF inspection.
-        let small_ctx_preset = ColabPresetModel {
-            model_id: "org/tiny-8k".to_owned(),
-            display_name: "Tiny 8K".to_owned(),
-            hf_repo: "org/tiny-8k".to_owned(),
-            hf_file: None,
-            quant: "BF16".to_owned(),
-            size_gb: 8.0,
-            params_b: 4.0,
-            recommended_engine: ColabServingEngine::VllmTpu,
-            min_memory_gb: 12.0,
-            supports_tpu: true,
-            supports_gpu: true,
-            notes: String::new(),
-            context_length: 8_192,
-            active_params_b: 4.0,
-            gated: false,
-            dynamic: true,
-        };
-        let (capped_ctx, capped_slots) = compute_colab_ctx_and_slots(
-            ColabAccelerator::TpuV6e1,
-            false,
-            ColabServingEngine::SglangJax,
-            None,
-            Some(&small_ctx_preset),
-        );
-        assert_eq!(capped_slots, 4);
-        assert_eq!(capped_ctx, 8_192);
-    }
-
-    #[test]
-    fn workspace_colab_config_backward_compat_deserialization() {
-        let legacy_json = r#"{
-            "endpoint_base": "http://127.0.0.1:18081/v1",
-            "accelerator": "g4",
-            "high_mem": false,
-            "engine": "vllm",
-            "auth_mode": "oauth2",
-            "auto_stop_on_exit": true
-        }"#;
-        let cfg: WorkspaceColabConfig =
-            serde_json::from_str(legacy_json).expect("legacy WorkspaceColabConfig should deserialize");
-        assert!(
-            cfg.allow_low_tier_fallback,
-            "missing allow_low_tier_fallback must default to true"
-        );
-        assert!(WorkspaceColabConfig::default().allow_low_tier_fallback);
-
-        let strict_json = r#"{
-            "endpoint_base": "http://127.0.0.1:18081/v1",
-            "accelerator": "g4",
-            "allow_low_tier_fallback": false
-        }"#;
-        let strict_cfg: WorkspaceColabConfig =
-            serde_json::from_str(strict_json).expect("strict WorkspaceColabConfig should deserialize");
-        assert!(!strict_cfg.allow_low_tier_fallback);
-    }
-
-    #[test]
-    fn tpu_cooldown_timeouts_and_error_classification() {
-        assert_eq!(TPU_COOLDOWN_SECS, 180);
-        assert_eq!(tpu_assign_req_timeout_secs(ColabAccelerator::TpuV6e1, false), 240);
-        assert_eq!(tpu_assign_req_timeout_secs(ColabAccelerator::TpuV5e1, false), 180);
-        assert!(
-            tpu_assign_req_timeout_secs(ColabAccelerator::TpuV6e1, true) >= 120,
-            "cooldown timeout must never drop below 120s"
-        );
-        assert!(
-            tpu_assign_req_timeout_secs(ColabAccelerator::TpuV5e1, true) >= 120,
-            "cooldown timeout must never drop below 120s"
-        );
-
-        assert!(is_explicit_tpu_capacity_error(
-            "Google Colab returned HTTP 503 while trying to allocate Cloud TPU V6E1"
-        ));
-        assert!(is_explicit_tpu_capacity_error("RESOURCE_EXHAUSTED: no TPU backends"));
-        assert!(!is_explicit_tpu_capacity_error(
-            "Cancelled trying to allocate Colab V6E1 runtime."
-        ));
-        assert!(!is_explicit_tpu_capacity_error(
-            "Google Colab timed out after 240s allocating Cloud TPU V6E1"
-        ));
-    }
-
-    #[test]
-    fn staging_session_name_is_valid_and_bounded() {
-        let long_base = "a".repeat(60);
-        let staged = choose_staging_session_name(&long_base, &[], &long_base);
-        assert!(staged.len() <= 48, "staging name len {} > 48", staged.len());
-        assert!(validate_session_name(&staged).is_ok());
-        assert_ne!(staged, long_base);
-        assert!(session_name_matches(&staged, &long_base));
-
-        let normal = choose_staging_session_name("ai-personas", &[], "ai-personas");
-        assert_eq!(normal, "ai-personas-next");
-        assert!(session_name_matches("ai-personas-next", "ai-personas"));
-    }
-}

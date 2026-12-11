@@ -2904,6 +2904,8 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
         "enable_prefix_caching": "--enable-prefix-caching",
         "max_num_seqs": "--max-num-seqs",
         "kv_cache_dtype": "--kv-cache-dtype",
+        "kv_offloading_size": "--kv-offloading-size",
+        "kv_offloading_backend": "--kv-offloading-backend",
         "enable_chunked_prefill": "--enable-chunked-prefill",
         "max_num_batched_tokens": "--max-num-batched-tokens",
         "async_scheduling": "--async-scheduling",
@@ -2995,7 +2997,17 @@ def _is_benign_vllm_log_line(ln):
         or "] warning " in ln
         or ") info " in ln
         or ") warning " in ln
+        or "server_args=" in ln
         or bool(_TS_BENIGN_LOG_RE.match(ln))
+    )
+
+
+def _is_flashinfer_or_ninja_error(err_text):
+    low = (err_text or "").lower()
+    return (
+        "no such file or directory: 'ninja'" in low
+        or "run_ninja" in low
+        or ("flashinfer" in low and ("jit" in low or "ninja" in low or "compile" in low or "nvcc" in low))
     )
 
 
@@ -3267,6 +3279,11 @@ def _launch_vllm(hw):
     vllm_bin = os.path.join(venv_dir, "bin", "vllm")
     if not os.path.isfile(vllm_bin):
         _install_venv_package(uv_bin, py_bin, "vllm", timeout=600)
+    if not shutil.which("ninja") and not os.path.isfile(os.path.join(venv_dir, "bin", "ninja")):
+        try:
+            _install_venv_package(uv_bin, py_bin, "ninja", timeout=120)
+        except Exception as exc:
+            _log(f"Optional ninja install for vLLM FlashInfer skipped ({_redact(str(exc))})")
 
     vllm_flags = _probe_vllm_flags(
         vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
@@ -3275,6 +3292,7 @@ def _launch_vllm(hw):
         f"Probed vLLM CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
         f"max_num_seqs={vllm_flags['max_num_seqs']}, "
         f"kv_cache_dtype={vllm_flags['kv_cache_dtype']}, "
+        f"kv_offloading_size={vllm_flags['kv_offloading_size']}, "
         f"chunked_prefill={vllm_flags['enable_chunked_prefill']}, "
         f"max_num_batched_tokens={vllm_flags['max_num_batched_tokens']}, "
         f"async_scheduling={vllm_flags['async_scheduling']}, "
@@ -3288,6 +3306,8 @@ def _launch_vllm(hw):
     )
 
     env = os.environ.copy()
+    venv_bin_dir = os.path.join(venv_dir, "bin")
+    env["PATH"] = f"{venv_bin_dir}:{env.get('PATH', '')}" if env.get("PATH") else venv_bin_dir
     env["VLLM_API_KEY"] = api_key
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
@@ -3415,7 +3435,13 @@ def _launch_vllm(hw):
                 cmd.append("--async-scheduling")
                 async_sched_active = True
                 passed_optional_flags = True
-            if swap_space_gb > 0 and vllm_flags.get("swap_space"):
+            if swap_space_gb > 0 and vllm_flags.get("kv_offloading_size"):
+                cmd.extend(["--kv-offloading-size", str(swap_space_gb)])
+                if vllm_flags.get("kv_offloading_backend"):
+                    cmd.extend(["--kv-offloading-backend", "native"])
+                active_swap_space = swap_space_gb
+                passed_optional_flags = True
+            elif swap_space_gb > 0 and vllm_flags.get("swap_space"):
                 cmd.extend(["--swap-space", str(swap_space_gb)])
                 active_swap_space = swap_space_gb
                 passed_optional_flags = True
@@ -3695,6 +3721,9 @@ def _probe_sglang_flags(py_bin, allow_guidance=True):
         "kv_cache_dtype": "--kv-cache-dtype",
         "chunked_prefill_size": "--chunked-prefill-size",
         "grammar_backend": "--grammar-backend",
+        "attention_backend": "--attention-backend",
+        "cuda_graph_max_bs": "--cuda-graph-max-bs",
+        "disable_cuda_graph": "--disable-cuda-graph",
         "max_running_requests": "--max-running-requests",
         "mem_fraction_static": "--mem-fraction-static",
         "context_length": "--context-length",
@@ -3808,6 +3837,12 @@ def _launch_sglang(hw):
                 vllm_note,
             )
 
+    if not shutil.which("ninja") and not os.path.isfile(os.path.join(venv_dir, "bin", "ninja")):
+        try:
+            _install_venv_package(uv_bin, py_bin, "ninja", timeout=120)
+        except Exception as exc:
+            _log(f"Optional ninja install for SGLang FlashInfer skipped ({_redact(str(exc))})")
+
     model_cfg = _probe_hf_model_config(hf_repo, _SPEC.get("hf_token"))
     _log(
         f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
@@ -3850,6 +3885,8 @@ def _launch_sglang(hw):
     )
 
     env = os.environ.copy()
+    venv_bin_dir = os.path.join(venv_dir, "bin")
+    env["PATH"] = f"{venv_bin_dir}:{env.get('PATH', '')}" if env.get("PATH") else venv_bin_dir
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
@@ -3875,7 +3912,7 @@ def _launch_sglang(hw):
         else:
             dtype_arg = "half"
 
-    mem_fraction_static = 0.88 if vram_gb >= 38.0 else 0.84
+    mem_fraction_static = 0.88 if vram_gb >= 38.0 else 0.78
     mem_fraction_str = f"{mem_fraction_static:.2f}"
     chunked_prefill_size = 8192 if vram_gb >= 38.0 else 4096
 
@@ -3895,6 +3932,8 @@ def _launch_sglang(hw):
         "fp8_e4m3" if (is_fp8_kv_gpu and sglang_flags.get("kv_cache_dtype")) else None
     )
     use_hicache = bool(ram_gb >= 32.0 and sglang_flags.get("enable_hierarchical_cache"))
+    attention_backend_arg = None
+    disable_cuda_graph = False
 
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
@@ -3905,6 +3944,8 @@ def _launch_sglang(hw):
     retried_float32_fallback = False
     retried_kv_dtype_fallback = False
     retried_without_hicache = False
+    retried_triton_backend = False
+    retried_without_cuda_graph = False
 
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
@@ -3944,6 +3985,12 @@ def _launch_sglang(hw):
             cmd.append("--enable-hierarchical-cache")
         if kv_cache_dtype_arg:
             cmd.extend(["--kv-cache-dtype", kv_cache_dtype_arg])
+        if attention_backend_arg and sglang_flags.get("attention_backend"):
+            cmd.extend(["--attention-backend", attention_backend_arg])
+        if disable_cuda_graph and sglang_flags.get("disable_cuda_graph"):
+            cmd.append("--disable-cuda-graph")
+        elif vram_gb < 38.0 and sglang_flags.get("cuda_graph_max_bs"):
+            cmd.extend(["--cuda-graph-max-bs", str(min(16, max(target_reqs * 2, 8)))])
 
         passed_optional_flags = False
         if use_optional_flags:
@@ -4086,6 +4133,16 @@ def _launch_sglang(hw):
         attempt_log = _read_log_since(log_offset)
         check_text = f"{err}\n{attempt_log}" if attempt_log else err
 
+        if (
+            (not retried_triton_backend)
+            and sglang_flags.get("attention_backend")
+            and _is_flashinfer_or_ninja_error(check_text)
+        ):
+            retried_triton_backend = True
+            attention_backend_arg = "triton"
+            _log("SGLang FlashInfer/ninja JIT failed; retrying with --attention-backend triton...")
+            continue
+
         if dtype_arg == "half" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "half"
         ):
@@ -4135,7 +4192,7 @@ def _launch_sglang(hw):
             _log("SGLang reported CLI/flag validation error; retrying without optional tuning flags...")
             continue
 
-        if _is_vllm_oom_or_ctx_error(check_text):
+        if (not _is_flashinfer_or_ninja_error(check_text)) and _is_vllm_oom_or_ctx_error(check_text):
             if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
                 _log(
@@ -4192,6 +4249,16 @@ def _launch_sglang(hw):
             use_hicache = False
             _log("SGLang failed with HiCache enabled; retrying without HiCache...")
             continue
+        if (
+            (not retried_without_cuda_graph)
+            and sglang_flags.get("disable_cuda_graph")
+            and "cuda graph" in check_text.lower()
+        ):
+            retried_without_cuda_graph = True
+            disable_cuda_graph = True
+            _log("SGLang failed during CUDA graph capture; retrying with --disable-cuda-graph...")
+            continue
+
         if passed_optional_flags and not retried_without_optional_flags:
             retried_without_optional_flags = True
             use_optional_flags = False
@@ -4200,7 +4267,14 @@ def _launch_sglang(hw):
 
         break
 
-    raise RuntimeError(f"SGLang failed to become ready: {last_err}")
+    short_err = " ".join(_redact(last_err).split())[:220]
+    _log(f"SGLang failed to start ({short_err}); falling back cleanly to vLLM GPU...")
+    _SPEC["engine"] = "vllm"
+    pid, vllm_note = _launch_vllm(hw)
+    return pid, _append_note(
+        f"SGLang failed to start ({short_err}); fell back to vLLM GPU",
+        vllm_note,
+    )
 
 
 def _launch_vllm_tpu(hw):

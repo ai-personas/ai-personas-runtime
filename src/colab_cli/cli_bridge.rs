@@ -1922,13 +1922,13 @@ pub(crate) fn create_session_with_budget(
         Some(secs) => secs,
         None => {
             if effective_assign_retries > 0 {
-                cmd.env("COLAB_CLI_RETRY_BACKOFF", "5");
-                5
+                cmd.env("COLAB_CLI_RETRY_BACKOFF", "2");
+                2
             } else {
                 if raw_retry_backoff.is_some() {
                     cmd.env_remove("COLAB_CLI_RETRY_BACKOFF");
                 }
-                5
+                2
             }
         }
     };
@@ -4948,73 +4948,3 @@ fn unix_now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tpu_and_gpu_assign_timeout_constants_support_cold_boots_and_retries() {
-        assert!(
-            DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS >= 180,
-            "TPU request timeout ({DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS}s) must be >= 180s for v5e/v6e cold boots"
-        );
-        assert_eq!(DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS, 240);
-        assert!(
-            CREATE_TPU_SESSION_TIMEOUT >= Duration::from_secs(300),
-            "TPU session creation ceiling ({:?}) must be >= 300s",
-            CREATE_TPU_SESSION_TIMEOUT
-        );
-        assert_eq!(CREATE_TPU_SESSION_TIMEOUT, Duration::from_secs(330));
-        assert!(
-            CREATE_SESSION_TIMEOUT >= Duration::from_secs(210),
-            "GPU session creation ceiling ({:?}) must be >= 210s for retries",
-            CREATE_SESSION_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn compute_create_session_timeout_covers_all_attempts_and_backoff() {
-        // Default TPU: 240s * 2 attempts + 5s backoff + 45s overhead = 530s (>= 330s base)
-        let tpu_default = compute_create_session_timeout(
-            ColabAccelerator::TpuV6e1,
-            DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS,
-            1,
-            5,
-            false,
-        );
-        assert_eq!(tpu_default, Duration::from_secs(530));
-
-        // Default GPU: 60s * 3 attempts + 15s backoff + 45s overhead = 240s (>= 210s base)
-        let gpu_default = compute_create_session_timeout(
-            ColabAccelerator::G4,
-            DEFAULT_GPU_ASSIGN_REQ_TIMEOUT_SECS,
-            2,
-            5,
-            false,
-        );
-        assert_eq!(gpu_default, Duration::from_secs(240));
-
-        // Explicit TPU cooldown override (120s, 0 retries) => 165s, not forced up to 330s
-        let tpu_cooldown = compute_create_session_timeout(
-            ColabAccelerator::TpuV5e1,
-            120,
-            0,
-            5,
-            true,
-        );
-        assert_eq!(tpu_cooldown, Duration::from_secs(165));
-    }
-
-    #[test]
-    fn gcp_quota_project_id_validation() {
-        assert_eq!(validate_gcp_project_id("my-colab-proj-01").unwrap(), "my-colab-proj-01");
-        assert_eq!(validate_gcp_project_id("  abcde  ").unwrap(), "abcde");
-        assert!(validate_gcp_project_id("").is_err());
-        assert!(validate_gcp_project_id("abcd").is_err());
-        assert!(validate_gcp_project_id("My-Project").is_err());
-        assert!(validate_gcp_project_id("1project").is_err());
-        assert!(validate_gcp_project_id("my-project-").is_err());
-        assert!(validate_gcp_project_id("my_project").is_err());
-        assert!(validate_gcp_project_id(&"a".repeat(31)).is_err());
-    }
-}

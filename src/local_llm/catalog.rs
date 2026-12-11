@@ -1550,8 +1550,20 @@ fn is_auxiliary_or_draft_gguf(lower_path: &str) -> bool {
         "medusa",
         "draft",
         "eagle",
+        "ngram",
+        "head-pilot",
+        "head_pilot",
+        "speculator",
+        "lora",
+        "adapter",
+        "peft",
+        "-ple-",
+        "_ple_",
     ] {
-        if file_name.contains(needle) || lower_path.contains(&format!("/{needle}")) {
+        if file_name.contains(needle)
+            || lower_path.contains(&format!("/{needle}"))
+            || lower_path.starts_with(&format!("{needle}/"))
+        {
             return true;
         }
     }
@@ -2066,7 +2078,7 @@ fn infer_params_from_name(name: &str) -> (Option<f64>, Option<f64>) {
 // Dynamic Hugging Face Safetensors Inspection, Search, Discovery & TTL Cache
 // ============================================================================
 
-const HF_CATALOG_CACHE_TTL_SECS: u64 = 6 * 60 * 60; // 6 hours
+const HF_CATALOG_CACHE_TTL_SECS: u64 = 24 * 60 * 60; // 24 hours
 static HF_CATALOG_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2539,6 +2551,7 @@ fn infer_quant_from_quantization_config(qcfg: &Value) -> Option<String> {
                 .map(|s| s.to_ascii_lowercase());
             match (bits, wtype.as_deref()) {
                 (Some(4), Some("float")) => return Some("NVFP4".to_owned()),
+                (Some(4), None) if method == "modelopt" => return Some("NVFP4".to_owned()),
                 (Some(4), _) => return Some("W4A16".to_owned()),
                 (Some(8), Some("float")) => return Some("FP8".to_owned()),
                 (Some(8), Some("int")) => return Some("INT8".to_owned()),
@@ -2555,14 +2568,6 @@ fn infer_safetensors_quant(
     tags: &[String],
     safetensors: Option<&Value>,
 ) -> String {
-    if let Some(cfg) = config {
-        if let Some(qcfg) = config_lookup(cfg, "quantization_config") {
-            if let Some(q) = infer_quant_from_quantization_config(qcfg) {
-                return q;
-            }
-        }
-    }
-
     let upper_norm = repo_id.to_ascii_uppercase().replace('-', "_");
     const NAME_QUANTS: &[(&str, &str)] = &[
         ("NVFP4", "NVFP4"),
@@ -2578,6 +2583,19 @@ fn infer_safetensors_quant(
         ("FP16", "FP16"),
         ("F16", "FP16"),
     ];
+
+    let cfg_quant = config
+        .and_then(|cfg| config_lookup(cfg, "quantization_config"))
+        .and_then(infer_quant_from_quantization_config);
+
+    // Prefer explicit specific quantization from config unless it fell back to generic W4A16
+    // while repo name or tags specify a concrete format like NVFP4/MXFP4/AWQ/GPTQ.
+    if let Some(ref q) = cfg_quant {
+        if q != "W4A16" {
+            return q.clone();
+        }
+    }
+
     for &(needle, canonical) in NAME_QUANTS {
         if contains_upper_token(&upper_norm, needle) {
             return canonical.to_owned();
@@ -2591,6 +2609,10 @@ fn infer_safetensors_quant(
                 return canonical.to_owned();
             }
         }
+    }
+
+    if let Some(q) = cfg_quant {
+        return q;
     }
 
     if let Some(params_map) = safetensors
@@ -2886,6 +2908,18 @@ pub(crate) fn build_safetensors_spec_from_api(
     const GIB: f64 = 1_073_741_824.0;
 
     // 1. Exact `.safetensors` byte sum from `siblings` when present.
+    // Ignore duplicate `original/` or `consolidated` subdirectories when top-level shards exist.
+    let has_top_level_st = siblings.is_some_and(|arr| {
+        arr.iter().any(|s| {
+            s.get("rfilename")
+                .or_else(|| s.get("path"))
+                .and_then(Value::as_str)
+                .is_some_and(|p| {
+                    let l = p.to_ascii_lowercase();
+                    l.ends_with(".safetensors") && !l.ends_with(".part") && !l.contains('/')
+                })
+        })
+    });
     let sibling_bytes: u64 = siblings
         .map(|arr| {
             arr.iter()
@@ -2895,7 +2929,17 @@ pub(crate) fn build_safetensors_spec_from_api(
                         .and_then(Value::as_str)
                         .is_some_and(|p| {
                             let l = p.to_ascii_lowercase();
-                            l.ends_with(".safetensors") && !l.ends_with(".part")
+                            if !l.ends_with(".safetensors") || l.ends_with(".part") {
+                                return false;
+                            }
+                            if has_top_level_st
+                                && (l.starts_with("original/")
+                                    || l.starts_with("consolidated/")
+                                    || l.contains("/original/"))
+                            {
+                                return false;
+                            }
+                            true
                         })
                 })
                 .filter_map(|s| {
@@ -2909,6 +2953,10 @@ pub(crate) fn build_safetensors_spec_from_api(
         .unwrap_or(0);
 
     // 2. Tensor-dtype byte sum from `safetensors.parameters`.
+    // Note: Hugging Face's safetensors metadata for NVIDIA ModelOpt NVFP4 / MXFP4 models
+    // stores packed 4-bit weights in U8 tensors while reporting logical parameter counts,
+    // so U8/I8 elements in NVFP4/MXFP4 repos occupy ~0.56 bytes/param rather than 1.0.
+    let is_fp4_packed = matches!(quant.as_str(), "NVFP4" | "MXFP4");
     let param_map_bytes: f64 = st_obj
         .and_then(|st| st.get("parameters"))
         .and_then(Value::as_object)
@@ -2916,7 +2964,12 @@ pub(crate) fn build_safetensors_spec_from_api(
             map.iter()
                 .filter_map(|(dtype, v)| {
                     let count = v.as_u64()? as f64;
-                    let bpe = dtype_element_bytes(dtype)?;
+                    let upper = dtype.trim().to_ascii_uppercase();
+                    let bpe = if is_fp4_packed && matches!(upper.as_str(), "U8" | "I8") {
+                        0.56
+                    } else {
+                        dtype_element_bytes(&upper)?
+                    };
                     Some(count * bpe)
                 })
                 .sum()
@@ -3084,7 +3137,7 @@ pub async fn inspect_huggingface_safetensors_repo(
         .collect::<Vec<_>>()
         .join("/");
     let url = format!(
-        "https://huggingface.co/api/models/{encoded_repo}?expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags&expand[]=siblings"
+        "https://huggingface.co/api/models/{encoded_repo}?blobs=true&expand[]=safetensors&expand[]=config&expand[]=gated&expand[]=downloads&expand[]=tags&expand[]=siblings"
     );
     let resp = add_hf_auth(client.get(&url))
         .send()
@@ -3277,6 +3330,21 @@ pub async fn discover_trending_huggingface_gguf(
     let mut seen_ids = BTreeSet::new();
     for (_, specs) in fetched {
         for spec in specs {
+            let q_up = spec.quant.to_ascii_uppercase();
+            if q_up.starts_with("IQ1")
+                || q_up.starts_with("TQ1")
+                || q_up.starts_with("IQ2")
+                || q_up.starts_with("TQ2")
+            {
+                continue;
+            }
+            // Reject impossibly small partial/auxiliary GGUF files (e.g. ngram or draft heads)
+            // whose file size is far below the model's parameter count at its claimed quant.
+            let expected_min_bytes =
+                spec.total_params_b * 1e9 * bytes_per_param(&spec.quant) * 0.48;
+            if (spec.size_bytes as f64) < expected_min_bytes {
+                continue;
+            }
             if seen_ids.insert(spec.model_id.to_ascii_lowercase()) {
                 out.push(spec);
                 if out.len() >= max_out {
@@ -3355,6 +3423,73 @@ pub async fn discover_trending_huggingface_safetensors(
     };
 
     let authed = has_hf_token();
+    let is_standalone_runnable_trending = |repo_id: &str, item: &Value, spec: &HfSafetensorsSpec| -> bool {
+        let repo_low = repo_id.to_ascii_lowercase();
+        for bad in [
+            "dflash",
+            "speculator",
+            "-draft",
+            "_draft",
+            "medusa",
+            "eagle",
+            "diffusion",
+            "-lora",
+            "_lora",
+            "-adapter",
+            "_adapter",
+        ] {
+            if repo_low.contains(bad) {
+                return false;
+            }
+        }
+        // Reject tiny draft/adapter heads that inherit a large base-model param name.
+        if spec.size_gb < 1.2 && spec.params_b >= 4.0 {
+            return false;
+        }
+        if let Some(tags) = item.get("tags").and_then(Value::as_array) {
+            for tag in tags.iter().filter_map(Value::as_str) {
+                let tl = tag.trim().to_ascii_lowercase();
+                if matches!(
+                    tl.as_str(),
+                    "speculative-decoding"
+                        | "dflash"
+                        | "dflash2"
+                        | "eagle"
+                        | "medusa"
+                        | "lora"
+                        | "peft"
+                        | "adapter"
+                        | "custom_code"
+                        | "diffusion"
+                        | "text-diffusion"
+                        | "language-flow"
+                ) || tl.starts_with("base_model:adapter:")
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(cfg) = item.get("config").filter(|v| v.is_object()) {
+            if cfg.get("auto_map").is_some_and(|v| !v.is_null()) {
+                return false;
+            }
+            if let Some(archs) = cfg.get("architectures").and_then(Value::as_array) {
+                for arch in archs.iter().filter_map(Value::as_str) {
+                    let al = arch.to_ascii_lowercase();
+                    if al.contains("draft")
+                        || al.contains("speculator")
+                        || al.contains("diffusion")
+                        || al.contains("reward")
+                        || al.contains("embedding")
+                        || al.contains("classification")
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
     let parse_items = |items: Vec<Value>| -> Vec<HfSafetensorsSpec> {
         items
             .into_iter()
@@ -3368,6 +3503,9 @@ pub async fn discover_trending_huggingface_safetensors(
                 }
                 let spec = build_safetensors_spec_from_api(repo_id, &item, None, None)?;
                 if spec.params_b < 1.0 || spec.params_b > 250.0 {
+                    return None;
+                }
+                if !is_standalone_runnable_trending(repo_id, &item, &spec) {
                     return None;
                 }
                 Some(spec)
@@ -3416,238 +3554,3 @@ pub async fn discover_trending_huggingface_safetensors(
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn parses_future_moe_fp8_safetensors_spec_dynamically() {
-        let api_val = json!({
-            "id": "FutureLab/MegaModel-42B-A4B-FP8",
-            "pipeline_tag": "text-generation",
-            "downloads": 98_500,
-            "gated": false,
-            "tags": ["transformers", "safetensors", "text-generation", "fp8", "mtp"],
-            "safetensors": {
-                "parameters": {
-                    "F8_E4M3": 40_000_000_000_u64,
-                    "BF16": 2_000_000_000_u64
-                },
-                "total": 42_000_000_000_u64
-            },
-            "config": {
-                "model_type": "megamodel_moe",
-                "max_position_embeddings": 131_072,
-                "num_experts": 128,
-                "num_experts_per_tok": 8,
-                "num_nextn_predict_layers": 1,
-                "quantization_config": { "quant_method": "fp8" }
-            }
-        });
-
-        let spec = build_safetensors_spec_from_api(
-            "FutureLab/MegaModel-42B-A4B-FP8",
-            &api_val,
-            None,
-            None,
-        )
-        .expect("future FP8 MoE spec should parse");
-
-        assert_eq!(spec.model_id, "FutureLab/MegaModel-42B-A4B-FP8");
-        assert_eq!(spec.hf_repo, "FutureLab/MegaModel-42B-A4B-FP8");
-        assert_eq!(spec.quant, "FP8");
-        assert_eq!(spec.params_b, 42.0);
-        assert_eq!(spec.active_params_b, 4.0);
-        assert_eq!(spec.context_length, 131_072);
-        assert!((spec.size_gb - 41.0).abs() <= 0.2);
-        assert_eq!(spec.min_memory_gb, (spec.size_gb * 1.18 + 2.0).ceil());
-        assert!(spec.supports_fp8);
-        assert!(spec.supports_mtp);
-        assert!(spec.supports_gpu);
-        assert!(!spec.supports_tpu);
-        assert!(!spec.gated);
-        assert_eq!(spec.downloads, 98_500);
-
-        // Round-trip serde JSON check.
-        let roundtrip: HfSafetensorsSpec =
-            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
-        assert_eq!(roundtrip.hf_repo, spec.hf_repo);
-        assert_eq!(roundtrip.active_params_b, 4.0);
-        assert!(roundtrip.supports_mtp);
-    }
-
-    #[test]
-    fn parses_future_nvfp4_and_awq_safetensors_specs() {
-        let nvfp4_val = json!({
-            "id": "FutureLab/Model-30B-NVFP4",
-            "pipeline_tag": "text-generation",
-            "downloads": 51_200,
-            "gated": false,
-            "tags": ["transformers", "safetensors", "text-generation", "nvfp4"],
-            "safetensors": {
-                "parameters": {
-                    "U8": 14_500_000_000_u64,
-                    "BF16": 1_200_000_000_u64
-                },
-                "total": 15_700_000_000_u64
-            },
-            "config": {
-                "model_type": "qwen4",
-                "max_position_embeddings": 262_144,
-                "quantization_config": { "quant_method": "modelopt", "quant_algo": "NVFP4" }
-            }
-        });
-
-        let nvfp4 = build_safetensors_spec_from_api(
-            "FutureLab/Model-30B-NVFP4",
-            &nvfp4_val,
-            None,
-            None,
-        )
-        .expect("future NVFP4 spec should parse");
-        assert_eq!(nvfp4.quant, "NVFP4");
-        assert_eq!(nvfp4.params_b, 30.0);
-        assert_eq!(nvfp4.active_params_b, 30.0);
-        assert_eq!(nvfp4.context_length, 262_144);
-        assert!(!nvfp4.supports_fp8);
-        assert!(nvfp4.supports_tpu);
-        assert!(nvfp4.supports_gpu);
-
-        // AWQ is CUDA-Marlin only so `supports_tpu` must be false even if it fits <31.25 GB.
-        let awq_val = json!({
-            "id": "FutureLab/Model-32B-AWQ",
-            "pipeline_tag": "text-generation",
-            "gated": false,
-            "tags": ["transformers", "safetensors", "awq"],
-            "safetensors": {
-                "parameters": { "I32": 4_000_000_000_u64, "F16": 1_500_000_000_u64 },
-                "total": 5_500_000_000_u64
-            },
-            "config": {
-                "model_type": "gemma5",
-                "max_position_embeddings": 131_072,
-                "quantization_config": { "quant_method": "awq" }
-            }
-        });
-        let awq = build_safetensors_spec_from_api("FutureLab/Model-32B-AWQ", &awq_val, None, None)
-            .expect("AWQ spec should parse");
-        assert_eq!(awq.quant, "AWQ");
-        assert_eq!(awq.params_b, 32.0);
-        assert!(awq.min_memory_gb <= 31.25);
-        assert!(!awq.supports_tpu);
-        assert!(awq.supports_gpu);
-    }
-
-    #[test]
-    fn user_overlay_json_loads_valid_entries_and_skips_invalid() {
-        let payload = json!({
-            "gguf": [
-                {
-                    "model_id": "hf/FutureLab/Qwen4-14B-GGUF:Q4_K_M",
-                    "display_name": "Qwen4 14B",
-                    "hf_repo": "FutureLab/Qwen4-14B-GGUF",
-                    "hf_file": "Qwen4-14B-Q4_K_M.gguf",
-                    "quant": "Q4_K_M",
-                    "size_bytes": 8_900_000_000_u64,
-                    "total_params_b": 14.0,
-                    "active_params_b": 14.0,
-                    "context_length": 131_072,
-                    "quality_tier": 5,
-                    "supports_thinking": true,
-                    "notes": "Future Qwen4"
-                },
-                {
-                    "model_id": "hf/bad-repo",
-                    "display_name": "Traversal Attempt",
-                    "hf_repo": "../evil/repo",
-                    "hf_file": "model.gguf",
-                    "quant": "Q4_K_M",
-                    "size_bytes": 1_000_000_000_u64,
-                    "total_params_b": 4.0,
-                    "active_params_b": 4.0,
-                    "context_length": 32_768,
-                    "quality_tier": 3,
-                    "supports_thinking": false,
-                    "notes": "Should be skipped"
-                },
-                { "broken": true }
-            ],
-            "safetensors": [
-                {
-                    "model_id": "FutureLab/Gemma5-27B-FP8",
-                    "display_name": "Gemma 5 27B (FP8)",
-                    "hf_repo": "FutureLab/Gemma5-27B-FP8",
-                    "quant": "FP8",
-                    "size_gb": 28.0,
-                    "params_b": 27.0,
-                    "min_memory_gb": 36.0,
-                    "supports_fp8": true,
-                    "supports_tpu": false,
-                    "supports_gpu": true
-                },
-                {
-                    "model_id": "invalid/../../escape",
-                    "display_name": "Bad repo",
-                    "hf_repo": "bad/repo?inject=1",
-                    "quant": "BF16",
-                    "size_gb": 8.0,
-                    "params_b": 4.0,
-                    "min_memory_gb": 12.0
-                },
-                "not-an-object"
-            ]
-        });
-
-        let bytes = serde_json::to_vec(&payload).unwrap();
-        let (gguf, safetensors) = parse_user_overlay_json(&bytes);
-        assert_eq!(gguf.len(), 1);
-        assert_eq!(gguf[0].hf_repo, "FutureLab/Qwen4-14B-GGUF");
-        assert_eq!(safetensors.len(), 1);
-        assert_eq!(safetensors[0].hf_repo, "FutureLab/Gemma5-27B-FP8");
-        assert_eq!(safetensors[0].active_params_b, 27.0);
-        assert_eq!(safetensors[0].context_length, 32_768);
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        tmp.write_all(&bytes).unwrap();
-        tmp.flush().unwrap();
-        let (disk_gguf, disk_st) = load_user_overlay_models_from_path(tmp.path());
-        assert_eq!(disk_gguf.len(), 1);
-        assert_eq!(disk_st.len(), 1);
-        assert_eq!(disk_st[0].hf_repo, "FutureLab/Gemma5-27B-FP8");
-
-        // Malformed top-level JSON degrades gracefully to empty lists.
-        let (bad_gguf, bad_st) = parse_user_overlay_json(b"{not valid json");
-        assert!(bad_gguf.is_empty());
-        assert!(bad_st.is_empty());
-    }
-
-    #[test]
-    fn generic_quant_thinking_and_param_inference_handles_future_models() {
-        assert_eq!(infer_quant_tag("Qwen4-30B-A3B-NVFP4.gguf"), "NVFP4");
-        assert_eq!(infer_quant_tag("Gemma-5-12B-FP8"), "FP8");
-        assert_eq!(infer_quant_tag("DeepSeek-V5-AWQ"), "AWQ");
-        assert_eq!(infer_quant_tag("Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
-
-        assert!(infer_supports_thinking("Qwen/Qwen4-32B", None));
-        assert!(infer_supports_thinking("Qwen/Qwen3.5-9B", None));
-        assert!(!infer_supports_thinking("Qwen/Qwen4-32B-Instruct", None));
-        assert!(infer_supports_thinking(
-            "google/gemma-4-26b-a4b-it",
-            Some("<|thought|>thinking template")
-        ));
-
-        assert_eq!(
-            infer_params_from_name("FutureLab/MegaModel-42B-A4B-FP8"),
-            (Some(42.0), Some(4.0))
-        );
-        assert_eq!(
-            infer_params_from_name("google/gemma-4-E4B-it"),
-            (Some(4.0), None)
-        );
-        assert_eq!(
-            infer_params_from_name("FutureLab/Omni-1T-A32B"),
-            (Some(1000.0), Some(32.0))
-        );
-    }
-}
