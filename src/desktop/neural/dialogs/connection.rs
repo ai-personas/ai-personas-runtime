@@ -1490,13 +1490,22 @@ impl Form {
                 } else {
                     None
                 };
+                let same_vm_switch = running_hw
+                    .as_deref()
+                    .is_some_and(|hw| hw.eq_ignore_ascii_case(target_hw))
+                    && running_differs;
                 let mut hover = if run_active {
+                    let fast_note = if same_vm_switch {
+                        " Reuses the already-running VM & installed runtime for a fast model/engine swap (~35–55s)."
+                    } else {
+                        ""
+                    };
                     match cu_rate_desc.as_deref() {
                         Some(rate) => format!(
-                            "Gracefully finish the in-flight turn, switch Google Colab to {target_hw} ({rate}) with the selected model, update the workspace, and automatically resume the run."
+                            "Gracefully finish the in-flight turn, switch Google Colab to {target_hw} ({rate}) with the selected model, update the workspace, and automatically resume the run.{fast_note}"
                         ),
                         None => format!(
-                            "Gracefully finish the in-flight turn, switch Google Colab to {target_hw} with the selected model, update the workspace, and automatically resume the run."
+                            "Gracefully finish the in-flight turn, switch Google Colab to {target_hw} with the selected model, update the workspace, and automatically resume the run.{fast_note}"
                         ),
                     }
                 } else if running_matches {

@@ -539,14 +539,19 @@ static LOCAL_LLM_DISPATCH_GATE: std::sync::OnceLock<LocalLlmDispatchGate> =
     std::sync::OnceLock::new();
 
 fn local_llm_is_constrained_gpu() -> bool {
-    let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
-    if let Some(state) = crate::local_llm::load_live_server_state() {
-        if state.parallel_slots <= 1 {
-            return true;
-        }
-        return !(hw.has_gpu() && hw.total_vram_gb > CONSTRAINED_GPU_VRAM_GB);
+    if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(None) {
+        return false;
     }
-    !hw.has_gpu() || hw.total_vram_gb <= CONSTRAINED_GPU_VRAM_GB
+    if let Some(state) = crate::local_llm::load_live_server_state() {
+        // Only serialize heavy prompts when the server has a single slot.
+        // Multi-slot unified-KV servers (GPU or multi-core CPU) batch concurrently.
+        return state.parallel_slots <= 1;
+    }
+    let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
+    if hw.has_gpu() && hw.total_vram_gb > CONSTRAINED_GPU_VRAM_GB {
+        return false;
+    }
+    !(hw.physical_cores >= 8 && hw.ram_available_gb >= 12.0)
 }
 
 fn desired_local_llm_permits() -> usize {
@@ -561,6 +566,8 @@ fn desired_local_llm_permits() -> usize {
     } else if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
         4
     } else if hw.has_gpu() && hw.total_vram_gb >= 15.0 {
+        2
+    } else if hw.physical_cores >= 8 && hw.ram_available_gb >= 12.0 {
         2
     } else {
         1
@@ -918,9 +925,9 @@ fn colab_is_constrained_gpu(colab: Option<&crate::colab_cli::WorkspaceColabConfi
             if state.accelerator.is_cpu() || state.parallel_slots <= 1 {
                 return true;
             }
-            return state.accelerator.accelerator_memory_gb(state.high_mem)
-                <= CONSTRAINED_GPU_VRAM_GB
-                && state.engine == crate::colab_cli::ColabServingEngine::LlamaServer;
+            // Any live multi-slot GPU/TPU server (vLLM, SGLang, or multi-slot llama-server)
+            // handles concurrent personas natively without client-side heavy-prompt mutexing.
+            return false;
         }
     }
     if let Some(cfg) = colab {

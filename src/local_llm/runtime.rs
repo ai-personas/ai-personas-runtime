@@ -3071,13 +3071,39 @@ fn build_cpu_launch_config(
     let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
     let cache_ram_mib = compute_cache_ram_mib(hw, est, false);
 
+    // On multi-core CPUs with ample RAM headroom, enable 2–3 unified-KV parallel slots
+    // so multiple personas stream concurrently via llama-server continuous batching
+    // instead of queuing strictly 1-at-a-time.
+    let (parallel_slots, ctx_size, kv_unified_per_slot) = if hw.physical_cores >= 8
+        && avail_ram >= 12.0
+        && fit_ctx >= 32_768
+    {
+        let desired_slots: u32 = if hw.physical_cores >= 14
+            && avail_ram >= 20.0
+            && weights_gb <= 6.0
+        {
+            3
+        } else {
+            2
+        };
+        let pool_ctx = fit_ctx.clamp(49_152, 98_304).min(spec.context_length.max(32_768));
+        let pool_kv_gb = compute_kv_gb(f16_bpt, pool_ctx, !use_f16_kv);
+        if (weights_gb + pool_kv_gb + 1.5) <= (avail_ram * 0.82) && pool_ctx >= 49_152 {
+            (desired_slots, pool_ctx, Some(32_768.min(pool_ctx)))
+        } else {
+            (1, fit_ctx, None)
+        }
+    } else {
+        (1, fit_ctx, None)
+    };
+
     LaunchConfig {
         gpu_layers_arg: GpuLayersArg::Zero,
         recorded_gpu_layers: 0,
         threads,
-        ctx_size: fit_ctx,
-        parallel_slots: 1,
-        kv_unified_per_slot: None,
+        ctx_size,
+        parallel_slots,
+        kv_unified_per_slot,
         cache_type_k,
         cache_type_v,
         flash_attn: "on",
@@ -3370,6 +3396,23 @@ fn build_launch_attempt_ladder(
                 q4_cfg.ctx_size / 1024
             )),
             config: q4_cfg,
+        });
+    }
+
+    if matches!(est.fit, ExecutionFit::CpuOptimal | ExecutionFit::CpuTight) && primary.parallel_slots > 1 {
+        let mut cpu_1slot = primary.clone();
+        cpu_1slot.parallel_slots = 1;
+        cpu_1slot.ctx_size = primary.ctx_size.min(32_768);
+        cpu_1slot.kv_unified_per_slot = None;
+        cpu_1slot.enable_speculative = false;
+        attempts.push(LaunchAttempt {
+            label: format!("CPU 1-slot ({}K ctx)", cpu_1slot.ctx_size / 1024),
+            retry_reason: Some(format!(
+                "CPU {}-slot startup failed ({{err}}); retrying CPU with 1 slot ({}K ctx)…",
+                primary.parallel_slots,
+                cpu_1slot.ctx_size / 1024
+            )),
+            config: cpu_1slot,
         });
     }
 

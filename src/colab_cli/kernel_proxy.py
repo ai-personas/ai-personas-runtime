@@ -1108,6 +1108,8 @@ class _ColabKernelPool:
         self._active_healthy_streams = 0
         self._active_in_flight_streams = 0
         self._has_ever_succeeded = False
+        self._prewarm_started = False
+        self._prewarm_stop = threading.Event()
 
         if not self._use_subprocess_fallback:
             try:
@@ -1510,12 +1512,63 @@ class _ColabKernelPool:
                     f"Kernel slot #{slot.slot_index}{kid_info} established first "
                     "healthy connection to remote inference server."
                 )
+                if not self._use_subprocess_fallback and self.max_kernels > 1:
+                    self._start_prewarm_secondary_kernels()
             else:
                 _log(
                     "Established first healthy connection to remote inference server "
                     "(subprocess mode)."
                 )
         return flipped
+
+    def _start_prewarm_secondary_kernels(self) -> None:
+        with self._lock:
+            if self._prewarm_started or self._closed or self._secondary_rejected:
+                return
+            self._prewarm_started = True
+        target_warm = min(self.max_kernels, 6)
+        if target_warm <= 1:
+            return
+
+        def _prewarm_worker() -> None:
+            for _ in range(target_warm - 1):
+                if self._closed or self._prewarm_stop.is_set() or self._secondary_rejected:
+                    return
+                with self._lock:
+                    if len(self._all_slots) + self._pending_spawns >= target_warm:
+                        return
+                # Stagger secondary spawns so Colab's Jupyter gateway never hits
+                # thundering-herd 503 / WebSocket drops when multi-persona bursts arrive.
+                if self._prewarm_stop.wait(0.85):
+                    return
+                if self._closed or self._secondary_rejected:
+                    return
+                slot = self._try_spawn_secondary_slot()
+                if slot is None:
+                    continue
+                try:
+                    url, token = self._get_fresh_credentials(force=False)
+                    rt = slot.ensure_runtime(url, token)
+                    if rt is not None and not self._closed:
+                        rt.execute_code("1", timeout=15)
+                        self._sync_slot_ids(slot, rt)
+                        _log(
+                            f"Pre-warmed kernel slot #{slot.slot_index} WebSocket ready for concurrent streaming."
+                        )
+                except Exception as exc:
+                    _log(
+                        f"Pre-warm connect for slot #{slot.slot_index} deferred ({exc}); "
+                        "slot will connect on first request."
+                    )
+                    slot.close_connection(permanent=False)
+                finally:
+                    self._available.put(slot)
+
+        threading.Thread(
+            target=_prewarm_worker,
+            name="colab-kernel-prewarm",
+            daemon=True,
+        ).start()
 
     def _mark_stream_in_flight(self, slot: Optional[_KernelSlot], active: bool) -> None:
         with self._active_streams_lock:
@@ -2236,6 +2289,7 @@ class _ColabKernelPool:
             self._subprocess_lock.release()
 
     def close(self) -> None:
+        self._prewarm_stop.set()
         with self._lock:
             self._closed = True
             slots = list(self._all_slots)

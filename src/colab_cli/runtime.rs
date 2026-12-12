@@ -47,7 +47,11 @@ static COLAB_BENCHMARK_STORE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::ne
 static SESSION_HF_TOKEN: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
 static TPU_CAPACITY_COOLDOWN: OnceLock<std::sync::Mutex<HashMap<ColabAccelerator, Instant>>> =
     OnceLock::new();
+static GPU_CAPACITY_COOLDOWN: OnceLock<
+    std::sync::Mutex<HashMap<(ColabAccelerator, bool), Instant>>,
+> = OnceLock::new();
 const TPU_COOLDOWN_SECS: u64 = 180;
+const GPU_FALLBACK_COOLDOWN_SECS: u64 = 120;
 
 fn tpu_assign_req_timeout_secs(accel: ColabAccelerator, in_cooldown: bool) -> u64 {
     if in_cooldown {
@@ -136,6 +140,45 @@ fn clear_tpu_capacity_cooldown(accel: ColabAccelerator) {
     if let Some(lock) = TPU_CAPACITY_COOLDOWN.get() {
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&accel);
+    }
+}
+
+fn is_gpu_in_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) -> bool {
+    if !accel.is_gpu() {
+        return false;
+    }
+    let key = (accel, high_mem && accel.supports_high_mem());
+    let lock = GPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&failed_at) = map.get(&key) else {
+        return false;
+    };
+    if failed_at.elapsed() < Duration::from_secs(GPU_FALLBACK_COOLDOWN_SECS) {
+        true
+    } else {
+        map.remove(&key);
+        false
+    }
+}
+
+fn record_gpu_fallback_capacity_failure(accel: ColabAccelerator, high_mem: bool) {
+    if !accel.is_gpu() {
+        return;
+    }
+    let key = (accel, high_mem && accel.supports_high_mem());
+    let lock = GPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(key, Instant::now());
+}
+
+fn clear_gpu_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) {
+    if !accel.is_gpu() {
+        return;
+    }
+    let key = (accel, high_mem && accel.supports_high_mem());
+    if let Some(lock) = GPU_CAPACITY_COOLDOWN.get() {
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key);
     }
 }
 
@@ -4950,6 +4993,7 @@ where
             match primary_res {
                 Ok(out) => {
                     clear_tpu_capacity_cooldown(req.accelerator);
+                    clear_gpu_fallback_cooldown(req.accelerator, high_mem);
                     provisioned_out = Some(out);
                 }
                 Err(primary_err) => {
@@ -4989,6 +5033,13 @@ where
                     // On TPU assign failure, ONLY enter cooldown on explicit capacity/503/quota
                     // rejections (NEVER on local cancellation or timeout). Still perform a brief
                     // 3s cancellable grace re-check on `list_sessions` to catch late TPU boots.
+                    if provisioned_out.is_none()
+                        && req.accelerator.is_gpu()
+                        && req.accelerator.is_high_end()
+                        && primary_capacity_or_timeout
+                    {
+                        record_gpu_fallback_capacity_failure(req.accelerator, high_mem);
+                    }
                     if provisioned_out.is_none()
                         && req.accelerator.is_tpu()
                         && (primary_timed_out || primary_capacity_or_timeout)
@@ -5120,7 +5171,20 @@ where
                             }
 
                             if provisioned_out.is_none() {
-                                for &(cand_accel, cand_hm) in &effective_fallbacks {
+                                // Skip recently 503-rejected high-end GPU fallback tiers for 120s
+                                // so automatic switches reach an available tier in seconds rather
+                                // than re-waiting 30s on each known-congested tier.
+                                let non_cooled: Vec<(ColabAccelerator, bool)> = effective_fallbacks
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(a, hm)| !is_gpu_in_fallback_cooldown(a, hm))
+                                    .collect();
+                                let fallback_order = if non_cooled.is_empty() {
+                                    effective_fallbacks.clone()
+                                } else {
+                                    non_cooled
+                                };
+                                for &(cand_accel, cand_hm) in &fallback_order {
                                     if check_cancelled(
                                         &cancel,
                                         "falling back to alternative Colab accelerator",
@@ -5249,6 +5313,7 @@ where
                                     match fb_res {
                                         Ok(out) => {
                                             clear_tpu_capacity_cooldown(cand_accel);
+                                            clear_gpu_fallback_cooldown(cand_accel, cand_hm);
                                             actual_accel = cand_accel;
                                             actual_high_mem = cand_hm;
                                             accel_fallback_note = Some(format_accel_fallback_note(
@@ -5307,6 +5372,16 @@ where
                                                 && is_explicit_tpu_capacity_error(&fb_err)
                                             {
                                                 record_tpu_capacity_failure(cand_accel);
+                                            } else if cand_accel.is_gpu()
+                                                && cand_accel.is_high_end()
+                                                && cli_bridge::is_assign_capacity_or_timeout_error(
+                                                    &fb_err,
+                                                )
+                                            {
+                                                record_gpu_fallback_capacity_failure(
+                                                    cand_accel,
+                                                    cand_hm,
+                                                );
                                             }
                                             emit_progress(
                                                 &mut on_progress,

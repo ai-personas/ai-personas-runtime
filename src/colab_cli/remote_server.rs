@@ -2923,6 +2923,7 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=4
         "enable_auto_tool_choice": "--enable-auto-tool-choice",
         "language_model_only": "--language-model-only",
         "limit_mm_per_prompt": "--limit-mm-per-prompt",
+        "compilation_config": "--compilation-config",
     }
     result = {key: False for key in target_flags}
     result["structured_outputs_backend"] = None
@@ -3306,6 +3307,7 @@ def _launch_vllm(hw):
         f"max_num_seqs={vllm_flags['max_num_seqs']}, "
         f"kv_cache_dtype={vllm_flags['kv_cache_dtype']}, "
         f"kv_offloading_size={vllm_flags['kv_offloading_size']}, "
+        f"compilation_config={vllm_flags['compilation_config']}, "
         f"chunked_prefill={vllm_flags['enable_chunked_prefill']}, "
         f"max_num_batched_tokens={vllm_flags['max_num_batched_tokens']}, "
         f"async_scheduling={vllm_flags['async_scheduling']}, "
@@ -3320,8 +3322,23 @@ def _launch_vllm(hw):
 
     env = os.environ.copy()
     venv_bin_dir = os.path.join(venv_dir, "bin")
-    env["PATH"] = f"{venv_bin_dir}:{env.get('PATH', '')}" if env.get("PATH") else venv_bin_dir
+    path_parts = [venv_bin_dir]
+    if os.path.isdir("/usr/local/cuda/bin"):
+        path_parts.append("/usr/local/cuda/bin")
+        env.setdefault("CUDA_HOME", "/usr/local/cuda")
+    if env.get("PATH"):
+        path_parts.append(env["PATH"])
+    env["PATH"] = ":".join(path_parts)
     env["VLLM_API_KEY"] = api_key
+    env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    drive_root = "/content/drive/MyDrive"
+    if os.path.isdir(drive_root) and os.access(drive_root, os.W_OK):
+        try:
+            vllm_cache = os.path.join(drive_root, ".ai-personas-colab", "vllm_cache")
+            os.makedirs(vllm_cache, exist_ok=True)
+            env["VLLM_CACHE_ROOT"] = vllm_cache
+        except OSError:
+            pass
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
@@ -3352,7 +3369,7 @@ def _launch_vllm(hw):
     # fragmentation so vLLM does not OOM or stall during warmup.
     gpu_mem_util = 0.90 if vram_gb >= 38.0 else 0.85
     gpu_mem_util_str = f"{gpu_mem_util:.2f}"
-    batched_tokens = 8192 if vram_gb >= 38.0 else 4096
+    batched_tokens = 8192 if vram_gb >= 20.0 else 4096
     swap_space_gb = 16 if ram_gb >= 48.0 else (8 if ram_gb >= 24.0 else 0)
 
     if vram_gb >= 64.0:
@@ -3370,6 +3387,7 @@ def _launch_vllm(hw):
     kv_cache_dtype_arg = "fp8" if (is_fp8_kv_gpu and vllm_flags.get("kv_cache_dtype")) else None
     has_mtp = int(model_cfg.get("num_nextn_predict_layers") or 0) > 0
     use_speculative = bool(has_mtp and vllm_flags.get("speculative_config") and vram_gb >= 22.0)
+    use_fast_compile_cfg = bool(vllm_flags.get("compilation_config"))
 
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
@@ -3377,6 +3395,7 @@ def _launch_vllm(hw):
     oom_retries = 0
     use_optional_flags = True
     retried_without_optional_flags = False
+    retried_without_compile_cfg = False
     retried_dtype_fallback = False
     retried_float32_fallback = False
     retried_kv_dtype_fallback = False
@@ -3430,6 +3449,18 @@ def _launch_vllm(hw):
                     "--speculative-config",
                     json.dumps(
                         {"method": "mtp", "num_speculative_tokens": 2},
+                        separators=(",", ":"),
+                    ),
+                ]
+            )
+        # Skip 150-220s cold Inductor torch.compile while keeping fast CUDA graphs
+        # for 1-16 concurrent personas — slashes Colab L4/A100 switch time by ~4x.
+        if use_fast_compile_cfg:
+            cmd.extend(
+                [
+                    "--compilation-config",
+                    json.dumps(
+                        {"mode": 0, "cudagraph_capture_sizes": [1, 2, 4, 8, 16]},
                         separators=(",", ":"),
                     ),
                 ]
@@ -3662,6 +3693,22 @@ def _launch_vllm(hw):
             continue
 
         if (
+            use_fast_compile_cfg
+            and (not retried_without_compile_cfg)
+            and (
+                _is_vllm_cli_validation_error(check_text)
+                or "compilation-config" in check_text.lower()
+                or "compilation_config" in check_text.lower()
+                or "compilationconfig" in check_text.lower()
+                or "cudagraph_capture_sizes" in check_text.lower()
+            )
+        ):
+            retried_without_compile_cfg = True
+            use_fast_compile_cfg = False
+            _log("vLLM rejected --compilation-config; retrying with default compilation settings...")
+            continue
+
+        if (
             passed_optional_flags
             and (not retried_without_optional_flags)
             and _is_vllm_cli_validation_error(check_text)
@@ -3727,7 +3774,12 @@ def _launch_vllm(hw):
             break
 
         # Safety net for opaque crashes (e.g., bare AssertionError on Gemma 4 FP8 KV
-        # or unsupported MTP / optional tuning flags) before failing launch.
+        # or unsupported MTP / compilation-config / optional tuning flags) before failing launch.
+        if use_fast_compile_cfg and not retried_without_compile_cfg:
+            retried_without_compile_cfg = True
+            use_fast_compile_cfg = False
+            _log("vLLM failed with --compilation-config enabled; retrying with default compilation settings...")
+            continue
         if use_speculative and not retried_without_speculative:
             retried_without_speculative = True
             use_speculative = False
@@ -3920,7 +3972,14 @@ def _launch_sglang(hw):
 
     env = os.environ.copy()
     venv_bin_dir = os.path.join(venv_dir, "bin")
-    env["PATH"] = f"{venv_bin_dir}:{env.get('PATH', '')}" if env.get("PATH") else venv_bin_dir
+    path_parts = [venv_bin_dir]
+    if os.path.isdir("/usr/local/cuda/bin"):
+        path_parts.append("/usr/local/cuda/bin")
+        env.setdefault("CUDA_HOME", "/usr/local/cuda")
+    if env.get("PATH"):
+        path_parts.append(env["PATH"])
+    env["PATH"] = ":".join(path_parts)
+    env["HF_XET_HIGH_PERFORMANCE"] = "1"
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
@@ -4357,6 +4416,7 @@ def _launch_vllm_tpu(hw):
     env["VLLM_XLA_CACHE_PATH"] = xla_cache
     env["JAX_COMPILATION_CACHE_DIR"] = jax_cache
     env["VLLM_API_KEY"] = api_key
+    env["HF_XET_HIGH_PERFORMANCE"] = "1"
     if _SPEC.get("hf_token"):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
