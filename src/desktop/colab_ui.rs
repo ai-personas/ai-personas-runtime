@@ -126,10 +126,13 @@ enum WorkerMsg {
     AuthRefreshed {
         seq: u64,
         auth: ColabAuthStatus,
-        usage: Option<ColabUsageInfo>,
-        sessions: Vec<ColabSessionEntry>,
         detected_binary: Option<PathBuf>,
         public_api: ColabPublicApiStatus,
+    },
+    UsageSessionsRefreshed {
+        seq: u64,
+        usage: Option<ColabUsageInfo>,
+        sessions: Vec<ColabSessionEntry>,
     },
     Probed {
         seq: u64,
@@ -157,8 +160,8 @@ enum WorkerMsg {
         safetensors: Result<Vec<ColabPresetModel>, String>,
     },
     PublicApiConfigured(Result<ColabPublicApiStatus, String>),
-    StartProgress(ColabProgress),
-    StartFinished(Result<ManagedColabState, String>),
+    StartProgress(u64, ColabProgress),
+    StartFinished(u64, Result<ManagedColabState, String>),
     StopFinished(Result<ColabStopOutcome, String>),
 }
 
@@ -234,6 +237,8 @@ pub struct ColabPanel {
     in_flight_probe: bool,
     pending_probe: bool,
     login_seq: u64,
+    start_gen: u64,
+    pending_restart_after_cancel: bool,
 
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMsg>,
@@ -383,6 +388,8 @@ impl ColabPanel {
             in_flight_probe: false,
             pending_probe: false,
             login_seq: 0,
+            start_gen: 0,
+            pending_restart_after_cancel: false,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -731,13 +738,7 @@ impl ColabPanel {
     /// in-flight (or queued to run), preventing premature Start clicks before
     /// auth and active session discovery resolve.
     pub fn is_probing(&self) -> bool {
-        !self.hydrate_started
-            || self.busy_auth
-            || self.auth_needs_refresh
-            || self.auth_status.is_none()
-            || self.in_flight_probe
-            || self.pending_probe
-            || !self.probed_once
+        !self.hydrate_started || self.auth_status.is_none()
     }
 
     fn active_managed_state(&self) -> Option<&ManagedColabState> {
@@ -1525,6 +1526,7 @@ impl ColabPanel {
         }
         if from_user {
             self.user_edited = true;
+            self.error = None;
         }
     }
 
@@ -1542,6 +1544,7 @@ impl ColabPanel {
         }
         if from_user {
             self.user_edited = true;
+            self.error = None;
         }
     }
 
@@ -1574,6 +1577,7 @@ impl ColabPanel {
         }
         if from_user {
             self.user_edited = true;
+            self.error = None;
         }
     }
 
@@ -1654,6 +1658,7 @@ impl ColabPanel {
             }
         }
         self.user_edited = true;
+        self.error = None;
     }
 
     fn on_accelerator_changed(&mut self, accel: ColabAccelerator, high_mem: bool) {
@@ -1680,6 +1685,7 @@ impl ColabPanel {
             self.engine = ColabServingEngine::Auto;
         }
         self.user_edited = true;
+        self.error = None;
         self.rebuild_ranked();
         let has_custom_input = !self.custom_model_input.trim().is_empty();
         if self.accelerator.is_tpu() {
@@ -1803,11 +1809,21 @@ impl ColabPanel {
             });
             ctx.request_repaint();
 
-            // Phase 2: slower Google Colab CLI auth, Compute Units usage & remote sessions
+            // Phase 2a: fast cached/CLI auth status so controls unlock immediately
             let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
             let auth = cli_bridge::probe_auth(bin_override.as_deref(), effective_auth_mode);
+            let is_signed_in = auth.is_signed_in();
             let public_api = cli_bridge::probe_public_api_status();
-            let (usage, sessions) = if auth.is_signed_in() {
+            let _ = tx.send(WorkerMsg::AuthRefreshed {
+                seq: auth_seq,
+                auth,
+                detected_binary,
+                public_api,
+            });
+            ctx.request_repaint();
+
+            // Phase 2b: slower Compute Units usage & remote sessions in background
+            if is_signed_in {
                 let u = cli_bridge::probe_usage(bin_override.as_deref(), effective_auth_mode).ok();
                 let cfg_path = colab_cli::sessions_config_path();
                 let s = cli_bridge::list_sessions(
@@ -1816,19 +1832,13 @@ impl ColabPanel {
                     cfg_path.as_deref(),
                 )
                 .unwrap_or_default();
-                (u, s)
-            } else {
-                (None, Vec::new())
-            };
-            let _ = tx.send(WorkerMsg::AuthRefreshed {
-                seq: auth_seq,
-                auth,
-                usage,
-                sessions,
-                detected_binary,
-                public_api,
-            });
-            ctx.request_repaint();
+                let _ = tx.send(WorkerMsg::UsageSessionsRefreshed {
+                    seq: auth_seq,
+                    usage: u,
+                    sessions: s,
+                });
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1848,8 +1858,17 @@ impl ColabPanel {
         std::thread::spawn(move || {
             let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
             let auth = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode);
+            let is_signed_in = auth.is_signed_in();
             let public_api = cli_bridge::probe_public_api_status();
-            let (usage, sessions) = if auth.is_signed_in() {
+            let _ = tx.send(WorkerMsg::AuthRefreshed {
+                seq,
+                auth,
+                detected_binary,
+                public_api,
+            });
+            ctx.request_repaint();
+
+            if is_signed_in {
                 let u = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode).ok();
                 let cfg_path = colab_cli::sessions_config_path();
                 let s = cli_bridge::list_sessions(
@@ -1858,19 +1877,13 @@ impl ColabPanel {
                     cfg_path.as_deref(),
                 )
                 .unwrap_or_default();
-                (u, s)
-            } else {
-                (None, Vec::new())
-            };
-            let _ = tx.send(WorkerMsg::AuthRefreshed {
-                seq,
-                auth,
-                usage,
-                sessions,
-                detected_binary,
-                public_api,
-            });
-            ctx.request_repaint();
+                let _ = tx.send(WorkerMsg::UsageSessionsRefreshed {
+                    seq,
+                    usage: u,
+                    sessions: s,
+                });
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -2398,8 +2411,53 @@ impl ColabPanel {
         });
     }
 
+    /// Best-effort background weight prefetch over the live local bridge (`/_ap/prefetch`)
+    /// so model weights download while an active turn finishes or before cutover.
+    pub fn trigger_prefetch_selected(&self) {
+        let Some(live) = self.cached_live_state.as_ref() else {
+            return;
+        };
+        if live.accelerator != self.accelerator || live.high_mem != self.high_mem {
+            return;
+        }
+        let model_id = self.selected_model_id.trim().to_owned();
+        if model_id.is_empty() || live.model_id.eq_ignore_ascii_case(&model_id) {
+            return;
+        }
+        let endpoint = live.endpoint_base.clone();
+        let hf_repo = self.hf_repo().map(str::to_owned);
+        let hf_file = self.hf_file().map(str::to_owned);
+        std::thread::spawn(move || {
+            let _ = runtime::request_remote_prefetch_blocking(
+                &endpoint,
+                &model_id,
+                hf_repo.as_deref(),
+                hf_file.as_deref(),
+            );
+        });
+    }
+
     pub fn trigger_start(&mut self, ctx: &egui::Context) {
-        if self.busy_starting || self.busy_stopping {
+        if self.busy_stopping {
+            return;
+        }
+        if self.busy_starting {
+            // Preempt the in-flight boot and queue an immediate restart for the latest selection.
+            self.cancel.store(true, Ordering::Release);
+            self.pending_restart_after_cancel = true;
+            self.error = None;
+            let model_id = self.selected_model_id.trim();
+            self.progress = Some(ColabProgress {
+                stage: "switching".into(),
+                message: format!(
+                    "Switching target to {} ({})…",
+                    self.accelerator.short_label(self.high_mem),
+                    if model_id.is_empty() { "selected model" } else { model_id }
+                ),
+                pct: Some(0.05_f32),
+                detail: None,
+            });
+            ctx.request_repaint();
             return;
         }
         let norm_endpoint = match runtime::normalize_colab_endpoint_base(&self.endpoint_base) {
@@ -2439,6 +2497,9 @@ impl ColabPanel {
         };
 
         self.busy_starting = true;
+        self.pending_restart_after_cancel = false;
+        self.start_gen = self.start_gen.wrapping_add(1);
+        let start_gen = self.start_gen;
         self.error = None;
         self.notice = None;
         self.progress = Some(ColabProgress {
@@ -2466,7 +2527,7 @@ impl ColabPanel {
                     let res = rt.block_on(runtime::ensure_colab_running(
                         &req,
                         move |prog| {
-                            let _ = tx_prog.send(WorkerMsg::StartProgress(prog));
+                            let _ = tx_prog.send(WorkerMsg::StartProgress(start_gen, prog));
                             ctx_prog.request_repaint();
                         },
                         cancel,
@@ -2474,7 +2535,7 @@ impl ColabPanel {
                     rt.shutdown_timeout(std::time::Duration::from_secs(2));
                     res
                 });
-            let _ = tx.send(WorkerMsg::StartFinished(result));
+            let _ = tx.send(WorkerMsg::StartFinished(start_gen, result));
             ctx.request_repaint();
         });
     }
@@ -2695,8 +2756,6 @@ impl ColabPanel {
                 WorkerMsg::AuthRefreshed {
                     seq,
                     auth,
-                    usage,
-                    sessions,
                     detected_binary,
                     public_api,
                 } => {
@@ -2704,15 +2763,28 @@ impl ColabPanel {
                         continue;
                     }
                     self.busy_auth = false;
+                    if !auth.is_signed_in() {
+                        self.usage_info = None;
+                        self.sessions.clear();
+                    }
                     self.auth_status = Some(auth);
-                    self.usage_info = usage;
-                    self.sessions = sessions;
                     self.detected_binary = detected_binary;
                     if !self.public_api_project_edited {
                         self.public_api_project_input =
                             public_api.quota_project.clone().unwrap_or_default();
                     }
                     self.public_api_status = Some(public_api);
+                }
+                WorkerMsg::UsageSessionsRefreshed {
+                    seq,
+                    usage,
+                    sessions,
+                } => {
+                    if seq != self.auth_seq {
+                        continue;
+                    }
+                    self.usage_info = usage;
+                    self.sessions = sessions;
                 }
                 WorkerMsg::Probed {
                     seq,
@@ -3099,13 +3171,20 @@ impl ColabPanel {
                         }
                     }
                 }
-                WorkerMsg::StartProgress(prog) => {
-                    if !self.cancel.load(Ordering::Acquire) {
+                WorkerMsg::StartProgress(gen, prog) => {
+                    if gen == self.start_gen && !self.cancel.load(Ordering::Acquire) {
                         self.progress = Some(prog);
                     }
                 }
-                WorkerMsg::StartFinished(res) => {
+                WorkerMsg::StartFinished(gen, res) => {
+                    if gen != self.start_gen {
+                        continue;
+                    }
                     self.busy_starting = false;
+                    if std::mem::take(&mut self.pending_restart_after_cancel) {
+                        self.trigger_start(ctx);
+                        continue;
+                    }
                     match res {
                         Ok(state) => {
                             let fell_back = state.requested_accelerator.is_some_and(|ra| {
@@ -3297,7 +3376,7 @@ impl ColabPanel {
         }
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let can_edit = editable && !self.busy_starting && !self.busy_stopping;
+        let can_edit = editable && !self.busy_stopping;
 
         // 0. Prominent Current Running Instance Card (Frame-1 instant from session.json / live probe)
         let showing_running_card = self.cached_live_state.is_some()

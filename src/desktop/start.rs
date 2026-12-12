@@ -1819,9 +1819,8 @@ impl App {
         }
         if route_is_colab && !self.colab.is_selected_running() {
             self.error = None;
-            self.pending_create_after_colab = true;
+            self.pending_create_after_colab = false;
             self.colab.trigger_start(ctx);
-            return;
         }
         self.create_now(ctx, false);
     }
@@ -2346,9 +2345,6 @@ impl App {
                         missing.push("Google Colab sign-in".into());
                     }
                 }
-                if self.colab.is_starting() {
-                    missing.push("Google Colab runtime provisioning is still in progress".into());
-                }
                 if self.colab.is_stopping() {
                     missing.push("Google Colab VM release is still in progress".into());
                 }
@@ -2356,7 +2352,6 @@ impl App {
                     && endpoint_ok
                     && auth_ok
                     && !action_needed
-                    && !self.colab.is_starting()
                     && !self.colab.is_stopping()
             }
             ProviderRoute::Codex => {

@@ -521,8 +521,10 @@ impl Form {
                         return Some(self.build_connect_colab_command(false));
                     }
                     self.local_error = None;
-                    self.pending_apply_after_colab = true;
+                    self.pending_apply_after_colab = false;
                     self.colab.trigger_start(ctx);
+                    app.pending_connection_override = None;
+                    return Some(self.build_connect_colab_command(false));
                 } else {
                     self.resume_workspace_after_colab = false;
                 }
@@ -1042,8 +1044,7 @@ impl Form {
                 })
             }
             Some(Choice::Colab) => {
-                if self.colab.is_starting()
-                    || self.colab.is_stopping()
+                if self.colab.is_stopping()
                     || self.pending_colab_drain_switch
                     || self.colab_probing()
                     || self.colab.action_required_summary().is_some()
@@ -1063,6 +1064,8 @@ impl Form {
                     self.local_error = None;
                     self.pending_colab_drain_switch = true;
                     self.resume_workspace_after_colab = true;
+                    // Stage model weights on the live remote supervisor while the active turn drains.
+                    self.colab.trigger_prefetch_selected();
                     app.request_finish_active_run(ctx);
                     ctx.request_repaint_after(std::time::Duration::from_millis(150));
                     return None;
@@ -1070,9 +1073,8 @@ impl Form {
                 let will_auto_start = !self.colab.is_selected_running();
                 if will_auto_start {
                     self.local_error = None;
-                    self.pending_apply_after_colab = true;
+                    self.pending_apply_after_colab = false;
                     self.colab.trigger_start(ctx);
-                    return None;
                 }
                 self.local_error = None;
                 app.pending_connection_override = None;
@@ -1436,7 +1438,7 @@ impl Form {
                 primary_label = Some(if self.pending_colab_drain_switch {
                     "Finishing active turn…".to_owned()
                 } else if self.colab.is_starting() {
-                    "Provisioning Colab…".to_owned()
+                    format!("Save & Switch to {target_hw}")
                 } else if self.colab.is_stopping() {
                     "Stopping Colab…".to_owned()
                 } else if probing {
@@ -1472,7 +1474,6 @@ impl Form {
                     && endpoint_ok
                     && auth_ok
                     && !action_needed
-                    && !self.colab.is_starting()
                     && !self.colab.is_stopping();
                 let (cu_rate, cu_live) = if running_matches {
                     self.colab

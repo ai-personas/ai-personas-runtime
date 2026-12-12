@@ -114,7 +114,7 @@ fn is_tpu_in_capacity_cooldown(accel: ColabAccelerator) -> bool {
     let lock = TPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&failed_at) = map.get(&accel) else {
-        return false;
+        return is_tpu_persisted_in_cooldown(accel);
     };
     if failed_at.elapsed() < Duration::from_secs(TPU_COOLDOWN_SECS) {
         true
@@ -131,6 +131,8 @@ fn record_tpu_capacity_failure(accel: ColabAccelerator) {
     let lock = TPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
     map.insert(accel, Instant::now());
+    drop(map);
+    persist_tpu_cooldown_entry(accel, Some(now_unix()));
 }
 
 fn clear_tpu_capacity_cooldown(accel: ColabAccelerator) {
@@ -141,6 +143,7 @@ fn clear_tpu_capacity_cooldown(accel: ColabAccelerator) {
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&accel);
     }
+    persist_tpu_cooldown_entry(accel, None);
 }
 
 fn is_gpu_in_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) -> bool {
@@ -151,7 +154,7 @@ fn is_gpu_in_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) -> bool 
     let lock = GPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&failed_at) = map.get(&key) else {
-        return false;
+        return is_gpu_persisted_in_cooldown(accel, key.1);
     };
     if failed_at.elapsed() < Duration::from_secs(GPU_FALLBACK_COOLDOWN_SECS) {
         true
@@ -169,6 +172,81 @@ fn record_gpu_fallback_capacity_failure(accel: ColabAccelerator, high_mem: bool)
     let lock = GPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
     map.insert(key, Instant::now());
+    drop(map);
+    persist_gpu_cooldown_entry(accel, key.1, Some(now_unix()));
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedAccelCooldowns {
+    #[serde(default)]
+    tpu_unix: HashMap<String, u64>,
+    #[serde(default)]
+    gpu_unix: HashMap<String, u64>,
+}
+
+fn accel_cooldowns_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("accel-cooldowns.json"))
+}
+
+fn load_persisted_cooldowns() -> PersistedAccelCooldowns {
+    let Some(path) = accel_cooldowns_path() else {
+        return PersistedAccelCooldowns::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_persisted_cooldowns(data: &PersistedAccelCooldowns) {
+    let Some(path) = accel_cooldowns_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(data) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn persist_tpu_cooldown_entry(accel: ColabAccelerator, unix_ts: Option<u64>) {
+    let mut data = load_persisted_cooldowns();
+    let k = format!("{accel:?}");
+    match unix_ts {
+        Some(ts) => { data.tpu_unix.insert(k, ts); }
+        None => { data.tpu_unix.remove(&k); }
+    }
+    save_persisted_cooldowns(&data);
+}
+
+fn persist_gpu_cooldown_entry(accel: ColabAccelerator, high_mem: bool, unix_ts: Option<u64>) {
+    let mut data = load_persisted_cooldowns();
+    let k = format!("{accel:?}:{}", if high_mem { 1 } else { 0 });
+    match unix_ts {
+        Some(ts) => { data.gpu_unix.insert(k, ts); }
+        None => { data.gpu_unix.remove(&k); }
+    }
+    save_persisted_cooldowns(&data);
+}
+
+fn is_tpu_persisted_in_cooldown(accel: ColabAccelerator) -> bool {
+    let data = load_persisted_cooldowns();
+    let k = format!("{accel:?}");
+    data.tpu_unix
+        .get(&k)
+        .is_some_and(|&ts| now_unix().saturating_sub(ts) < TPU_COOLDOWN_SECS)
+}
+
+fn is_gpu_persisted_in_cooldown(accel: ColabAccelerator, high_mem: bool) -> bool {
+    let data = load_persisted_cooldowns();
+    let k = format!("{accel:?}:{}", if high_mem { 1 } else { 0 });
+    data.gpu_unix
+        .get(&k)
+        .is_some_and(|&ts| now_unix().saturating_sub(ts) < GPU_FALLBACK_COOLDOWN_SECS)
 }
 
 fn clear_gpu_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) {
@@ -180,6 +258,98 @@ fn clear_gpu_fallback_cooldown(accel: ColabAccelerator, high_mem: bool) {
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&key);
     }
+    persist_gpu_cooldown_entry(accel, key.1, None);
+}
+
+const SSH_BLACKLIST_TTL_SECS: u64 = 24 * 60 * 60;
+static SSH_FAILED_ENDPOINTS: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn ssh_blacklist_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("ssh-blacklist.json"))
+}
+
+fn is_ssh_blacklisted_for_endpoint(endpoint_id: Option<&str>) -> bool {
+    let Some(ep) = endpoint_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let now = now_unix();
+    let lock = SSH_FAILED_ENDPOINTS.get_or_init(|| {
+        let loaded: HashMap<String, u64> = ssh_blacklist_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        std::sync::Mutex::new(loaded)
+    });
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(ep).copied() {
+        Some(ts) if now.saturating_sub(ts) < SSH_BLACKLIST_TTL_SECS => true,
+        Some(_) => {
+            map.remove(ep);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_ssh_failure_for_endpoint(endpoint_id: Option<&str>) {
+    let Some(ep) = endpoint_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let now = now_unix();
+    let lock = SSH_FAILED_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let snapshot = {
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, ts| now.saturating_sub(*ts) < SSH_BLACKLIST_TTL_SECS);
+        map.insert(ep.to_owned(), now);
+        map.clone()
+    };
+    if let Some(path) = ssh_blacklist_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+/// Best-effort remote model weight prefetch notification over the live loopback bridge.
+/// Returns `Ok(())` when acknowledged or silently skips if the remote listener doesn't expose `/_ap/prefetch`.
+pub fn request_remote_prefetch_blocking(
+    endpoint_base: &str,
+    model_id: &str,
+    hf_repo: Option<&str>,
+    hf_file: Option<&str>,
+) -> Result<(), String> {
+    let base = endpoint_base.trim_end_matches('/').trim_end_matches("/v1");
+    let url = format!("{base}/_ap/prefetch");
+    let api_key = load_server_key().unwrap_or_default();
+    let body = serde_json::json!({
+        "model_id": model_id,
+        "hf_repo": hf_repo,
+        "hf_file": hf_file,
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        if let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+        {
+            let mut req = client.post(&url).header("content-type", "application/json").body(body.to_string());
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
+            }
+            let _ = req.send().await;
+        }
+    });
+    Ok(())
 }
 
 /// Store or clear an in-memory Hugging Face token for the current process
@@ -4253,7 +4423,7 @@ async fn create_session_with_tpu_parallel_poll<F>(
 where
     F: FnMut(ColabProgress),
 {
-    if !budget.accelerator.is_tpu() {
+    if !budget.accelerator.is_tpu() && !budget.accelerator.is_gpu() {
         let bin_for_create = bin_str.to_owned();
         let cfg_for_create = config_path.to_path_buf();
         let sess_for_create = session_name.to_owned();
@@ -4395,9 +4565,9 @@ where
                         None,
                     );
                 }
-                if elapsed_s >= 18
+                if elapsed_s >= 4
                     && poll_handle.is_none()
-                    && last_poll_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(12))
+                    && last_poll_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
                 {
                     last_poll_at = Some(Instant::now());
                     let bin_poll = bin_str.to_owned();
@@ -4470,9 +4640,122 @@ async fn cleanup_partial_staging_session(
     .await;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InFlightBootKey {
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    engine: ColabServingEngine,
+    model_id_lower: String,
+    port: u16,
+}
+
+struct InFlightBootEntry {
+    key: InFlightBootKey,
+    progress_rx: tokio::sync::watch::Receiver<Option<ColabProgress>>,
+    result_rx: tokio::sync::watch::Receiver<Option<Result<ManagedColabState, String>>>,
+}
+
+static IN_FLIGHT_BOOT: OnceLock<std::sync::Mutex<Option<InFlightBootEntry>>> = OnceLock::new();
+
+struct InFlightBootGuard;
+impl Drop for InFlightBootGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = IN_FLIGHT_BOOT.get() {
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+    }
+}
+
 /// Ensure a Google Colab runtime, remote OpenAI-compatible inference server, and
 /// authenticated local loopback bridge (`127.0.0.1:<port>/v1`) are running and ready.
+/// Concurrent in-process callers targeting the exact same normalized runtime coalesce onto
+/// the active boot and receive live progress updates instead of queuing a duplicate boot.
 pub async fn ensure_colab_running<F>(
+    req: &ColabStartRequest,
+    mut on_progress: F,
+    cancel: Arc<AtomicBool>,
+) -> Result<ManagedColabState, String>
+where
+    F: FnMut(ColabProgress) + Send + 'static,
+{
+    let coalesce_port = if req.port == 0 {
+        DEFAULT_COLAB_CLI_PORT
+    } else {
+        req.port
+    };
+    let boot_key = InFlightBootKey {
+        accelerator: req.accelerator,
+        high_mem: req.high_mem && req.accelerator.supports_high_mem(),
+        engine: req.engine,
+        model_id_lower: req.model_id.trim().to_ascii_lowercase(),
+        port: coalesce_port,
+    };
+
+    let joined = {
+        let lock = IN_FLIGHT_BOOT.get_or_init(|| std::sync::Mutex::new(None));
+        let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref()
+            .filter(|e| e.key == boot_key)
+            .map(|e| (e.progress_rx.clone(), e.result_rx.clone()))
+    };
+
+    if let Some((mut prog_rx, mut res_rx)) = joined {
+        if let Some(latest) = prog_rx.borrow().clone() {
+            on_progress(latest);
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            if let Some(final_res) = res_rx.borrow().clone() {
+                return final_res;
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled waiting for Google Colab runtime.".into());
+            }
+            tokio::select! {
+                Ok(()) = prog_rx.changed() => {
+                    if let Some(p) = prog_rx.borrow().clone() {
+                        on_progress(p);
+                    }
+                }
+                Ok(()) = res_rx.changed() => {
+                    if let Some(final_res) = res_rx.borrow().clone() {
+                        return final_res;
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
+    let (prog_tx, prog_rx) = tokio::sync::watch::channel::<Option<ColabProgress>>(None);
+    let (res_tx, res_rx) =
+        tokio::sync::watch::channel::<Option<Result<ManagedColabState, String>>>(None);
+    {
+        let lock = IN_FLIGHT_BOOT.get_or_init(|| std::sync::Mutex::new(None));
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(InFlightBootEntry {
+            key: boot_key,
+            progress_rx: prog_rx,
+            result_rx: res_rx,
+        });
+    }
+    let _in_flight_guard = InFlightBootGuard;
+    let prog_tx_clone = prog_tx.clone();
+    let res = ensure_colab_running_inner(
+        req,
+        move |p| {
+            let _ = prog_tx_clone.send(Some(p.clone()));
+            on_progress(p);
+        },
+        cancel,
+    )
+    .await;
+    let _ = res_tx.send(Some(res.clone()));
+    res
+}
+
+async fn ensure_colab_running_inner<F>(
     req: &ColabStartRequest,
     mut on_progress: F,
     cancel: Arc<AtomicBool>,
@@ -5691,16 +5974,61 @@ where
         state_cleanup.arm();
         reattached
     } else {
-        // 7. Stop any prior local bridge BEFORE overwriting server.key and arming StateCleanupGuard
-        //    so a failure/cancellation during Steps 8-9 never corrupts or orphans an existing bridge.
-        let _ = run_blocking_cancellable(&cancel, "stopping previous local Colab bridge", || {
-            Ok(stop_local_bridge_process_only())
-        })
-        .await?;
+        // 7. On same-VM non-TPU model swaps with a live local bridge, preserve the existing
+        //    bridge process and endpoint-scoped `server.key` so the old model keeps serving while
+        //    the new weights download and we avoid tearing down warm kernel WebSocket slots.
+        let can_preserve_bridge = reused_existing_session
+            && !launch.engine.is_tpu_native()
+            && prior_state.as_ref().is_some_and(|p| {
+                p.colab_endpoint_id.is_some()
+                    && p.colab_endpoint_id == colab_endpoint_id
+                    && p.port == port
+                    && (launch.engine != ColabServingEngine::Ollama
+                        || p.bridge_kind == ColabBridgeKind::KernelProxy)
+            })
+            && current.healthy
+            && current.managed;
 
-        let api_key = generate_colab_api_key()?;
-        let key_path = absolutize_path(&save_server_key(&api_key)?)?;
-        state_cleanup.arm();
+        let (api_key, key_path) = if can_preserve_bridge {
+            if let (Some(existing_key), Some(existing_key_path)) =
+                (load_server_key(), server_key_path())
+            {
+                if let Ok(abs_key) = absolutize_path(&existing_key_path) {
+                    (existing_key, abs_key)
+                } else {
+                    let _ = run_blocking_cancellable(
+                        &cancel,
+                        "stopping previous local Colab bridge",
+                        || Ok(stop_local_bridge_process_only()),
+                    )
+                    .await?;
+                    let k = generate_colab_api_key()?;
+                    let kp = absolutize_path(&save_server_key(&k)?)?;
+                    state_cleanup.arm();
+                    (k, kp)
+                }
+            } else {
+                let _ = run_blocking_cancellable(
+                    &cancel,
+                    "stopping previous local Colab bridge",
+                    || Ok(stop_local_bridge_process_only()),
+                )
+                .await?;
+                let k = generate_colab_api_key()?;
+                let kp = absolutize_path(&save_server_key(&k)?)?;
+                state_cleanup.arm();
+                (k, kp)
+            }
+        } else {
+            let _ = run_blocking_cancellable(&cancel, "stopping previous local Colab bridge", || {
+                Ok(stop_local_bridge_process_only())
+            })
+            .await?;
+            let k = generate_colab_api_key()?;
+            let kp = absolutize_path(&save_server_key(&k)?)?;
+            state_cleanup.arm();
+            (k, kp)
+        };
 
         // 8. For native TPU engines (vLLM-TPU / SGLang-JAX), restart the Colab kernel first
         //    to release any libtpu device lock.
@@ -5956,12 +6284,73 @@ where
         .map_err(|e| format!("Failed initializing Colab bridge health client: {e}"))?;
 
     let mut active_bridge: Option<(BridgeChildGuard, ColabBridgeKind, bool)> = None;
+    let mut preserved_bridge_info: Option<(u32, ColabBridgeKind)> = None;
     let mut kernel_proxy_paths: Option<(PathBuf, PathBuf)> = None;
     let mut tried_ssh = false;
 
+    // Fast-path: if we preserved a live local bridge on the same VM across a model swap,
+    // verify that `/v1/models` now lists the newly loaded model over the existing bridge.
+    if reused_existing_session && !actual_engine.is_tpu_native() {
+        if let Some(ref prior) = prior_state {
+            if prior.colab_endpoint_id.is_some()
+                && prior.colab_endpoint_id == colab_endpoint_id
+                && prior.port == port
+                && prior.remote_port == actual_remote_port
+                && (actual_engine != ColabServingEngine::Ollama
+                    || prior.bridge_kind == ColabBridgeKind::KernelProxy)
+                && bridge_process_alive(prior.bridge_pid, prior.bridge_kind)
+            {
+                let verify_deadline = Instant::now() + Duration::from_secs(12);
+                while Instant::now() < verify_deadline {
+                    check_cancelled(&cancel, "verifying preserved Colab bridge")?;
+                    if let ModelsCheckOutcome::Ready(served_models) =
+                        check_authenticated_models(&probe_client, &models_url, &api_key).await
+                    {
+                        if served_models_match(&served_models, &final_model_id, actual_engine) {
+                            emit_progress(
+                                &mut on_progress,
+                                "bridge_reused",
+                                format!(
+                                    "Reused live {} bridge on 127.0.0.1:{port} for {final_model_id}.",
+                                    prior.bridge_kind.label()
+                                ),
+                                Some(0.92),
+                                None,
+                            );
+                            preserved_bridge_info = Some((prior.bridge_pid, prior.bridge_kind));
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if preserved_bridge_info.is_none() {
+                    // Preserved bridge didn't pick up the new model; stop it cleanly before respawning.
+                    let _ = run_blocking_cancellable(
+                        &cancel,
+                        "stopping stale local Colab bridge",
+                        || Ok(stop_local_bridge_process_only()),
+                    )
+                    .await?;
+                    wait_for_port_available(port, Some(&cancel)).await?;
+                }
+            }
+        }
+    }
+
     // Remote `ollama serve` does not enforce Bearer tokens; route Ollama through the
     // authenticated local `kernel_proxy.py` bridge so Bearer auth is always enforced.
-    let has_ssh = if actual_engine == ColabServingEngine::Ollama {
+    let has_ssh = if preserved_bridge_info.is_some() {
+        false
+    } else if is_ssh_blacklisted_for_endpoint(colab_endpoint_id.as_deref()) {
+        emit_progress(
+            &mut on_progress,
+            "bridge_proxy",
+            "Skipping OpenSSH (cached unavailable on this VM); opening Jupyter kernel proxy…",
+            Some(0.80),
+            None,
+        );
+        false
+    } else if actual_engine == ColabServingEngine::Ollama {
         emit_progress(
             &mut on_progress,
             "bridge_proxy",
@@ -6005,7 +6394,7 @@ where
                     Ok(ssh_child) => {
                         tried_ssh = true;
                         let mut ssh_guard = BridgeChildGuard::new(ssh_child);
-                        let ssh_deadline = Instant::now() + Duration::from_secs(45);
+                        let ssh_deadline = Instant::now() + Duration::from_secs(8);
                         let mut ssh_ready = false;
                         let mut ssh_fail_reason: Option<String> = None;
 
@@ -6067,13 +6456,14 @@ where
                             active_bridge = Some((ssh_guard, ColabBridgeKind::SshTunnel, true));
                         } else {
                             drop(ssh_guard);
+                            record_ssh_failure_for_endpoint(colab_endpoint_id.as_deref());
                             let ssh_tail = read_log_tail_scrubbed(&log_path, 8, &api_key);
                             wait_for_port_available(port, Some(&cancel)).await?;
                             let fallback_msg = match ssh_fail_reason {
                                 Some(reason) => format!(
                                     "OpenSSH tunnel failed ({reason}); falling back to Jupyter kernel proxy…"
                                 ),
-                                None => "OpenSSH tunnel did not establish within 45s; falling back to Jupyter kernel proxy…"
+                                None => "OpenSSH tunnel did not establish within 8s; falling back to Jupyter kernel proxy…"
                                     .to_owned(),
                             };
                             emit_progress(
@@ -6108,7 +6498,7 @@ where
         }
     }
 
-    if active_bridge.is_none() {
+    if active_bridge.is_none() && preserved_bridge_info.is_none() {
         emit_progress(
             &mut on_progress,
             "bridge_proxy",
@@ -6153,9 +6543,15 @@ where
         active_bridge = Some((BridgeChildGuard::new(proxy_child), ColabBridgeKind::KernelProxy, false));
     }
 
-    let Some((mut child_guard, bridge_kind, already_verified)) = active_bridge else {
-        return Err("Failed launching Colab loopback bridge.".into());
-    };
+    let (mut child_guard_opt, bridge_pid, bridge_kind, already_verified) =
+        if let Some((pid, kind)) = preserved_bridge_info {
+            (None, pid, kind, true)
+        } else if let Some((guard, kind, verified)) = active_bridge {
+            let pid = guard.pid();
+            (Some(guard), pid, kind, verified)
+        } else {
+            return Err("Failed launching Colab loopback bridge.".into());
+        };
 
     let started_unix = now_unix();
     let same_vm_prior = prior_state
@@ -6166,30 +6562,28 @@ where
         .filter(|t| *t > 0 && *t <= started_unix)
         .unwrap_or(started_unix);
 
-    // The usage probe in step 4 ran before any VM was assigned, so its hourly rate is 0
-    // and we fell back to the reference preset. Re-probe now that the runtime exists to
-    // record the real live CU/hr burn and a fresh balance snapshot.
-    let (cu_rate_hourly, cu_rate_is_live, cu_balance_snapshot) = if cu_rate_is_live {
-        (cu_rate_hourly, cu_rate_is_live, cu_balance_snapshot)
-    } else {
-        let bin_for_usage = Some(colab_bin.to_string_lossy().into_owned());
-        let fresh = run_blocking_cancellable(&cancel, "checking live Colab usage", move || {
-            Ok(cli_bridge::probe_usage(bin_for_usage.as_deref(), auth_mode).ok())
-        })
-        .await?;
-        let fresh_rate = fresh
-            .as_ref()
-            .map(|u| u.consumption_rate_hourly)
-            .filter(|r| r.is_finite() && *r > 0.0);
-        (
-            fresh_rate.or(cu_rate_hourly),
-            fresh_rate.is_some(),
-            fresh
-                .as_ref()
-                .map(|u| u.balance_compute_units)
-                .or(cu_balance_snapshot),
-        )
-    };
+    // Refresh live CU/hr burn and balance asynchronously off the critical path so the
+    // user can start chatting immediately once the bridge is verified.
+    if !cu_rate_is_live {
+        let bin_for_usage = colab_bin.to_string_lossy().into_owned();
+        let expected_ep = colab_endpoint_id.clone();
+        std::thread::spawn(move || {
+            if let Ok(fresh) = cli_bridge::probe_usage(Some(bin_for_usage.as_str()), auth_mode) {
+                let fresh_rate = Some(fresh.consumption_rate_hourly)
+                    .filter(|r| r.is_finite() && *r > 0.0);
+                if let Some(mut live) = load_live_colab_state() {
+                    if live.colab_endpoint_id == expected_ep {
+                        if let Some(rate) = fresh_rate {
+                            live.cu_rate_hourly = Some(rate);
+                            live.cu_rate_is_live = true;
+                        }
+                        live.cu_balance_snapshot = Some(fresh.balance_compute_units);
+                        let _ = save_colab_state(&live);
+                    }
+                }
+            }
+        });
+    }
 
     let combined_fallback_note = match (accel_fallback_note, report_fallback_note) {
         (Some(a), Some(b)) if a != b => Some(format!("{a}; {b}")),
@@ -6218,7 +6612,7 @@ where
     };
 
     let mut state = ManagedColabState {
-        bridge_pid: child_guard.pid(),
+        bridge_pid,
         bridge_kind,
         colab_session_name: active_session_name,
         colab_endpoint_id,
@@ -6278,7 +6672,7 @@ where
         for attempt in 0..max_attempts {
             if attempt > 0 {
                 check_cancelled(&cancel, "verifying Colab loopback bridge")?;
-                child_guard.kill_and_wait();
+                if let Some(ref mut cg) = child_guard_opt { cg.kill_and_wait(); }
                 wait_for_port_available(port, Some(&cancel)).await?;
                 emit_progress(
                     &mut on_progress,
@@ -6312,8 +6706,8 @@ where
                         state.colab_session_name
                     )
                 })?;
-                child_guard = BridgeChildGuard::new(retry_child);
-                state.bridge_pid = child_guard.pid();
+                child_guard_opt = Some(BridgeChildGuard::new(retry_child));
+                state.bridge_pid = child_guard_opt.as_ref().map(|cg| cg.pid()).unwrap_or(state.bridge_pid);
                 save_colab_state(&state)?;
             }
 
@@ -6345,7 +6739,7 @@ where
             let ready_deadline = Instant::now() + Duration::from_secs(attempt_budget_secs);
             while Instant::now() < ready_deadline {
                 check_cancelled(&cancel, "verifying Colab loopback bridge")?;
-                if let Ok(Some(exit)) = child_guard.try_wait() {
+                if let Ok(Some(exit)) = child_guard_opt.as_mut().map(|cg| cg.try_wait()).unwrap_or(Ok(None)) {
                     last_verify_err = format!(
                         "Colab loopback bridge ({}) exited prematurely ({exit})",
                         bridge_kind.label()
@@ -6390,7 +6784,7 @@ where
                 };
 
                 if health_ok {
-                    if let Ok(Some(exit)) = child_guard.try_wait() {
+                    if let Ok(Some(exit)) = child_guard_opt.as_mut().map(|cg| cg.try_wait()).unwrap_or(Ok(None)) {
                         last_verify_err = format!(
                             "Colab loopback bridge exited during readiness check ({exit}); another process may have answered /health"
                         );
@@ -6452,7 +6846,7 @@ where
     state.status = "running".into();
     save_colab_state(&state)?;
 
-    let maybe_child = child_guard.disarm();
+    let maybe_child = child_guard_opt.and_then(|cg| cg.disarm());
     state_cleanup.disarm();
 
     // Reap the detached bridge child when it eventually exits so it never becomes a zombie.

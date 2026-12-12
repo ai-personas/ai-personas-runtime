@@ -1209,14 +1209,97 @@ pub fn probe_cli_version(colab_bin: &Path) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+const AUTH_CACHE_TTL_SECS: u64 = 15 * 60;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedAuthEntry {
+    colab_bin: String,
+    auth_mode: ColabAuthMode,
+    cached_at_unix: u64,
+    status: ColabAuthStatus,
+}
+
+fn auth_cache_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("auth-cache.json"))
+}
+
+pub fn invalidate_auth_cache() {
+    if let Some(path) = auth_cache_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn load_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode) -> Option<ColabAuthStatus> {
+    let path = auth_cache_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let entry: CachedAuthEntry = serde_json::from_str(&raw).ok()?;
+    if entry.auth_mode != auth_mode || entry.colab_bin != colab_bin.to_string_lossy() {
+        return None;
+    }
+    let now = unix_now_secs();
+    let age = now.saturating_sub(entry.cached_at_unix);
+    let max_ttl = match &entry.status {
+        ColabAuthStatus::SignedIn { expires_in_min: Some(mins), .. } => {
+            AUTH_CACHE_TTL_SECS.min(mins.saturating_mul(60).saturating_sub(60))
+        }
+        ColabAuthStatus::SignedIn { .. } => AUTH_CACHE_TTL_SECS,
+        _ => return None,
+    };
+    if age <= max_ttl {
+        Some(entry.status)
+    } else {
+        None
+    }
+}
+
+fn save_cached_auth(colab_bin: &Path, auth_mode: ColabAuthMode, status: &ColabAuthStatus) {
+    if !status.is_signed_in() {
+        return;
+    }
+    let Some(path) = auth_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let entry = CachedAuthEntry {
+        colab_bin: colab_bin.to_string_lossy().into_owned(),
+        auth_mode,
+        cached_at_unix: unix_now_secs(),
+        status: status.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 /// Non-interactive authentication probe (`colab --auth <mode> whoami`, 35s timeout, `Stdio::null()`).
+/// Uses a short-lived local `auth-cache.json` (up to 15 min) for signed-in sessions to avoid
+/// spawning repeated CLI subprocesses on every UI open or switch.
 pub fn probe_auth(colab_bin_override: Option<&str>, auth_mode: ColabAuthMode) -> ColabAuthStatus {
     let Some(colab_bin) = find_colab_binary(colab_bin_override) else {
         return ColabAuthStatus::CliMissing {
             install_hint: "Run `ai-personas colab install-cli` or `uv tool install --python 3.12 google-colab-cli`.".to_owned(),
         };
     };
-    probe_auth_with_bin(&colab_bin, auth_mode)
+    if let Some(cached) = load_cached_auth(&colab_bin, auth_mode) {
+        return cached;
+    }
+    let status = probe_auth_with_bin(&colab_bin, auth_mode);
+    save_cached_auth(&colab_bin, auth_mode, &status);
+    status
+}
+
+/// Force a live `colab whoami` probe, bypassing and refreshing `auth-cache.json`.
+pub fn probe_auth_fresh(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+) -> ColabAuthStatus {
+    invalidate_auth_cache();
+    probe_auth(colab_bin_override, auth_mode)
 }
 
 fn probe_auth_with_bin(colab_bin: &Path, auth_mode: ColabAuthMode) -> ColabAuthStatus {

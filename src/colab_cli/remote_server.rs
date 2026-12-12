@@ -1036,6 +1036,121 @@ def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gg
             pass
 
     part_path = dest_path + ".part"
+
+    def _try_parallel_range_download():
+        import concurrent.futures
+        import threading
+        probe_headers = {"User-Agent": "ai-personas-colab/0.3", "Range": "bytes=0-0"}
+        if hf_token and _is_hf_https_url(url):
+            probe_headers["Authorization"] = f"Bearer {hf_token}"
+        try:
+            probe_req = urllib.request.Request(url, headers=probe_headers)
+            with _URL_OPENER.open(probe_req, timeout=20) as pr:
+                if getattr(pr, "status", 200) != 206:
+                    return False
+                cr = pr.headers.get("Content-Range", "")
+                if "/" not in cr:
+                    return False
+                total_len = int(cr.rsplit("/", 1)[1])
+        except Exception:
+            return False
+        if total_len < 32 * 1024 * 1024:
+            return False
+        with open(part_path, "wb") as f:
+            f.truncate(total_len)
+        workers = 8
+        chunk_size = (total_len + workers - 1) // workers
+        ranges = []
+        for idx in range(workers):
+            start = idx * chunk_size
+            if start >= total_len:
+                break
+            end = min(total_len - 1, start + chunk_size - 1)
+            ranges.append((start, end))
+        progress_bytes = [0]
+        progress_lock = threading.Lock()
+        last_log_t = [time.monotonic()]
+        _log(f"Downloading {nice_label} ({total_len / (1024*1024):.1f} MiB via {len(ranges)} parallel streams)...")
+
+        def _fetch_range(bounds):
+            start, end = bounds
+            for r_attempt in range(3):
+                r_headers = {
+                    "User-Agent": "ai-personas-colab/0.3",
+                    "Range": f"bytes={start}-{end}",
+                }
+                if hf_token and _is_hf_https_url(url):
+                    r_headers["Authorization"] = f"Bearer {hf_token}"
+                r_req = urllib.request.Request(url, headers=r_headers)
+                try:
+                    with _URL_OPENER.open(r_req, timeout=60) as resp:
+                        if getattr(resp, "status", 200) not in (200, 206):
+                            raise RuntimeError(f"HTTP {getattr(resp, 'status', 0)}")
+                        offset = start
+                        with open(part_path, "r+b") as fh:
+                            fh.seek(offset)
+                            while offset <= end:
+                                want = min(1024 * 512, end - offset + 1)
+                                data = resp.read(want)
+                                if not data:
+                                    break
+                                fh.write(data)
+                                n = len(data)
+                                offset += n
+                                with progress_lock:
+                                    progress_bytes[0] += n
+                                    now_t = time.monotonic()
+                                    if now_t - last_log_t[0] >= 5.0:
+                                        pct = (progress_bytes[0] * 100.0) / total_len
+                                        _log(
+                                            f"Downloading {nice_label}: "
+                                            f"{progress_bytes[0] / (1024*1024):.1f}/{total_len / (1024*1024):.1f} MiB ({pct:.0f}%)"
+                                        )
+                                        last_log_t[0] = now_t
+                        if offset <= end:
+                            raise RuntimeError("truncated range stream")
+                        return True
+                except Exception:
+                    if r_attempt == 2:
+                        raise
+                    time.sleep(1.5 * (r_attempt + 1))
+            return False
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                futs = [pool.submit(_fetch_range, b) for b in ranges]
+                for fut in futs:
+                    fut.result()
+            return os.path.isfile(part_path) and os.path.getsize(part_path) == total_len
+        except Exception as exc:
+            _log(f"Parallel range download fallback for {nice_label}: {exc}")
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
+            return False
+
+    if not (os.path.isfile(part_path) and os.path.getsize(part_path) > 0):
+        if _try_parallel_range_download():
+            if check_gguf_magic and not _file_has_gguf_magic(part_path):
+                try:
+                    os.unlink(part_path)
+                except OSError:
+                    pass
+                raise RuntimeError(f"Downloaded file {nice_label} failed GGUF header magic verification")
+            if expected_sha256:
+                actual = _file_sha256(part_path)
+                if actual != expected_sha256.lower():
+                    try:
+                        os.unlink(part_path)
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {nice_label}: expected {expected_sha256.lower()}, got {actual}"
+                    )
+            os.replace(part_path, dest_path)
+            return dest_path
+
     for attempt in range(3):
         existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
         headers = {"User-Agent": "ai-personas-colab/0.3"}
@@ -1257,11 +1372,56 @@ def _probe_llama_gpu_devices(bin_path, lib_dir):
     return devices
 
 
+_PROBE_CACHE_PATH = os.path.join(WORK_DIR, "probe_cache.json")
+
+
+def _probe_cache_key(tag, bin_path):
+    try:
+        st = os.stat(bin_path)
+        return f"{tag}:{os.path.realpath(bin_path)}:{int(st.st_mtime)}:{st.st_size}"
+    except OSError:
+        return f"{tag}:{bin_path}"
+
+
+def _probe_cache_get(tag, bin_path):
+    try:
+        with open(_PROBE_CACHE_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data.get(_probe_cache_key(tag, bin_path))
+    except Exception:
+        pass
+    return None
+
+
+def _probe_cache_put(tag, bin_path, value):
+    try:
+        data = {}
+        if os.path.isfile(_PROBE_CACHE_PATH):
+            with open(_PROBE_CACHE_PATH, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                data = loaded
+        data[_probe_cache_key(tag, bin_path)] = value
+        tmp = _PROBE_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, _PROBE_CACHE_PATH)
+    except Exception:
+        pass
+
+
 def _llama_help_text(bin_path, lib_dir):
+    cached = _probe_cache_get("llama_help", bin_path)
+    if isinstance(cached, str) and cached:
+        return cached
     res = _run_cmd([bin_path, "--help"], timeout=10, env=_llama_env(lib_dir))
     if not res:
         return ""
-    return (res.stdout or "") + "\n" + (res.stderr or "")
+    txt = (res.stdout or "") + "\n" + (res.stderr or "")
+    if txt.strip():
+        _probe_cache_put("llama_help", bin_path, txt)
+    return txt
 
 
 def _cuda_at_least(ver_str, req_major, req_minor):
@@ -1879,6 +2039,8 @@ def _launch_llama_server(hw):
         _SPEC.get("sha256"),
         _SPEC.get("hf_token"),
     )
+    # Weights are now on local disk; stop the prior listener right before starting llama-server.
+    _stop_prior_listener(int(_SPEC["remote_port"]))
 
     help_text = _llama_help_text(bin_path, lib_dir)
 
@@ -2458,7 +2620,7 @@ def _ensure_isolated_venv(venv_dir):
     if uv_bin:
         try:
             _run_long_cmd_with_heartbeat(
-                [uv_bin, "venv", venv_dir, "--python", "3.12"],
+                [uv_bin, "venv", "--system-site-packages", venv_dir, "--python", "3.12"],
                 label=f"Creating uv Python 3.12 venv at {venv_dir}",
                 timeout=180,
             )
@@ -2466,14 +2628,14 @@ def _ensure_isolated_venv(venv_dir):
         except Exception as exc:
             _log(f"uv venv --python 3.12 unavailable ({exc}); retrying with default Python")
             _run_long_cmd_with_heartbeat(
-                [uv_bin, "venv", venv_dir],
+                [uv_bin, "venv", "--system-site-packages", venv_dir],
                 label=f"Creating uv venv at {venv_dir}",
                 timeout=180,
             )
             return uv_bin, py_bin
 
     _run_long_cmd_with_heartbeat(
-        [sys.executable, "-m", "venv", venv_dir],
+        [sys.executable, "-m", "venv", "--system-site-packages", venv_dir],
         label=f"Creating Python venv at {venv_dir}",
         timeout=180,
     )
@@ -2925,6 +3087,11 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=4
         "limit_mm_per_prompt": "--limit-mm-per-prompt",
         "compilation_config": "--compilation-config",
     }
+    cache_tag = f"vllm_flags_{int(bool(allow_guidance))}"
+    cached_vllm = _probe_cache_get(cache_tag, vllm_bin)
+    if isinstance(cached_vllm, dict) and not cached_vllm.get("help_timed_out"):
+        return cached_vllm
+
     result = {key: False for key in target_flags}
     result["structured_outputs_backend"] = None
     result["help_timed_out"] = False
@@ -2981,6 +3148,8 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=4
             if xg_probe is not None and xg_probe.returncode == 0:
                 result["structured_outputs_backend"] = "xgrammar"
 
+    if not result.get("help_timed_out"):
+        _probe_cache_put(cache_tag, vllm_bin, result)
     return result
 
 
@@ -5267,26 +5436,33 @@ def _launch_ollama(hw):
     env["OLLAMA_CONTEXT_LENGTH"] = str(ctx_size)
     env["OLLAMA_KEEP_ALIVE"] = "-1"
 
-    _log(f"Starting Ollama daemon on 127.0.0.1:{port} (ctx={ctx_size})...")
-    proc = _spawn_detached([ollama_bin, "serve"], env=env)
+    reused_ollama_pid = None
+    existing_status, _ = _http_get_json(port, "/api/tags", timeout=2.0)
+    if existing_status is not None and 200 <= existing_status < 300:
+        _log(f"Reusing warm Ollama daemon on 127.0.0.1:{port}...")
+        reused_ollama_pid = _read_pid_file() or os.getpid()
+        proc = None
+    else:
+        _log(f"Starting Ollama daemon on 127.0.0.1:{port} (ctx={ctx_size})...")
+        proc = _spawn_detached([ollama_bin, "serve"], env=env)
 
-    # Wait for Ollama daemon API readiness
-    deadline = time.monotonic() + 30.0
-    daemon_up = False
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        # Wait for Ollama daemon API readiness
+        deadline = time.monotonic() + 30.0
+        daemon_up = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _terminate_pid(proc.pid)
+                raise RuntimeError(f"ollama serve exited prematurely. Log tail:\n{_read_log_tail()}")
+            status, _ = _http_get_json(
+                port, "/api/tags", timeout=min(5.0, max(0.5, deadline - time.monotonic()))
+            )
+            if status is not None and 200 <= status < 300:
+                daemon_up = True
+                break
+            time.sleep(0.4)
+        if not daemon_up:
             _terminate_pid(proc.pid)
-            raise RuntimeError(f"ollama serve exited prematurely. Log tail:\n{_read_log_tail()}")
-        status, _ = _http_get_json(
-            port, "/api/tags", timeout=min(5.0, max(0.5, deadline - time.monotonic()))
-        )
-        if status is not None and 200 <= status < 300:
-            daemon_up = True
-            break
-        time.sleep(0.4)
-    if not daemon_up:
-        _terminate_pid(proc.pid)
-        raise RuntimeError(f"Timed out waiting for ollama serve. Log tail:\n{_read_log_tail()}")
+            raise RuntimeError(f"Timed out waiting for ollama serve. Log tail:\n{_read_log_tail()}")
 
     fallback_note = None
     try:
@@ -5312,7 +5488,8 @@ def _launch_ollama(hw):
             else:
                 raise first_exc
     except Exception:
-        _terminate_pid(proc.pid)
+        if proc is not None:
+            _terminate_pid(proc.pid)
         raise
 
     effective_model_id = clean_model_id or pull_target
@@ -5321,21 +5498,22 @@ def _launch_ollama(hw):
         if not (cp_res and cp_res.returncode == 0):
             effective_model_id = pull_target
 
-    ok, err = _wait_for_ready(
-        proc,
-        port=port,
-        api_key=api_key,
-        model_id=effective_model_id,
-        timeout_secs=60,
-        health_path="/",
-        require_model_match=False,
-        label="ollama",
-    )
-    if not ok:
-        _terminate_pid(proc.pid)
-        raise RuntimeError(f"Ollama readiness check failed: {err}")
-
-    return proc.pid, effective_model_id, fallback_note
+    if proc is not None:
+        ok, err = _wait_for_ready(
+            proc,
+            port=port,
+            api_key=api_key,
+            model_id=effective_model_id,
+            timeout_secs=60,
+            health_path="/",
+            require_model_match=False,
+            label="ollama",
+        )
+        if not ok:
+            _terminate_pid(proc.pid)
+            raise RuntimeError(f"Ollama readiness check failed: {err}")
+        return proc.pid, effective_model_id, fallback_note
+    return int(reused_ollama_pid or 0), effective_model_id, fallback_note
 
 
 def _main():
@@ -5348,9 +5526,17 @@ def _main():
     )
 
     _write_key_atomic(_SPEC["api_key"])
-    _stop_prior_listener(int(_SPEC["remote_port"]))
-
     engine = _SPEC["engine"]
+    remote_port = int(_SPEC["remote_port"])
+    # Download-before-kill: for llama_server, keep the active listener serving while GGUF weights
+    # download, and only stop it right before binding the new llama-server. For Ollama, keep the
+    # warm daemon alive when it is already serving on remote_port.
+    if engine == "ollama":
+        st_ol, _ = _http_get_json(remote_port, "/api/tags", timeout=1.5)
+        if not (st_ol is not None and 200 <= st_ol < 300):
+            _stop_prior_listener(remote_port)
+    elif engine != "llama_server":
+        _stop_prior_listener(remote_port)
     model_id = _SPEC["model_id"]
     fallback_note = None
 
