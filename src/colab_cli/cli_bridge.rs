@@ -2794,14 +2794,76 @@ fn duplicate_stderr_stdio() -> Option<Stdio> {
     }
 }
 
-/// Install `google-colab-cli` in an isolated Python 3.12 tool environment via `uv`.
+static AUTO_INSTALL_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+fn ensure_uv_binary() -> Result<PathBuf, String> {
+    if let Some(uv) = find_uv_binary() {
+        return Ok(uv);
+    }
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"]);
+        let _ = run_command_guarded(
+            &mut cmd,
+            None,
+            Duration::from_secs(120),
+            SMALL_OUTPUT_CAP,
+            None,
+            false,
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-ExecutionPolicy",
+            "ByPass",
+            "-NoProfile",
+            "-Command",
+            "irm https://astral.sh/uv/install.ps1 | iex",
+        ]);
+        let _ = run_command_guarded(
+            &mut cmd,
+            None,
+            Duration::from_secs(120),
+            SMALL_OUTPUT_CAP,
+            None,
+            false,
+        );
+    }
+    find_uv_binary().ok_or_else(|| {
+        "Could not locate or automatically install `uv`. Install `uv` (https://docs.astral.sh/uv/) or install `google-colab-cli` via `pip install google-colab-cli`.".to_owned()
+    })
+}
+
+/// Return the `colab` binary if installed, or seamlessly install `google-colab-cli`
+/// (bootstrapping `uv` first if needed) on the local machine.
+pub fn ensure_colab_binary(colab_bin_override: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(found) = find_colab_binary(colab_bin_override) {
+        return Ok(found);
+    }
+    if colab_bin_override.is_some_and(|s| !s.trim().is_empty()) {
+        return Err(format!(
+            "Configured Google Colab CLI path '{}' was not found.",
+            colab_bin_override.unwrap_or_default().trim()
+        ));
+    }
+    let lock = AUTO_INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = find_colab_binary(None) {
+        return Ok(found);
+    }
+    install_colab_cli_via_uv()
+}
+
+/// Install `google-colab-cli` in an isolated Python tool environment via `uv`
+/// (automatically bootstrapping `uv` if it is not yet installed).
 pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
-    let uv_bin = find_uv_binary().ok_or_else(|| {
-        "Could not locate `uv` on PATH or in `~/.local/bin/uv`. Install `uv` (https://docs.astral.sh/uv/) or install `google-colab-cli` via `pip install google-colab-cli`.".to_owned()
-    })?;
+    let uv_bin = ensure_uv_binary()?;
 
     let mut cmd = Command::new(&uv_bin);
-    cmd.args(["tool", "install", "--python", "3.12", "google-colab-cli"]);
+    cmd.args(["tool", "install", "google-colab-cli"]);
 
     match run_command_guarded(
         &mut cmd,

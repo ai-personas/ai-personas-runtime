@@ -4817,10 +4817,7 @@ where
     let auth_mode = req.auth_mode;
     let (colab_bin, account_email) =
         run_blocking_cancellable(&cancel, "checking Google Colab authentication", move || {
-            let raw_bin = cli_bridge::find_colab_binary(bin_override.as_deref()).ok_or_else(|| {
-                "Google Colab CLI ('colab') was not found. Install it via `ai-personas colab install-cli` (or `uv tool install google-colab-cli`) and sign in with `ai-personas colab login`."
-                    .to_owned()
-            })?;
+            let raw_bin = cli_bridge::ensure_colab_binary(bin_override.as_deref())?;
             let bin = absolutize_path(&raw_bin)?;
             let bin_probe_override = bin.to_str().or(bin_override.as_deref());
             match cli_bridge::probe_auth(bin_probe_override, auth_mode) {

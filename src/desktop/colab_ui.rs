@@ -215,6 +215,7 @@ pub struct ColabPanel {
 
     busy_auth: bool,
     busy_installing: bool,
+    auto_install_attempted: bool,
     busy_searching: bool,
     busy_trending: bool,
     busy_public_api: bool,
@@ -368,6 +369,7 @@ impl ColabPanel {
             busy_login_submit: false,
             busy_auth: false,
             busy_installing: false,
+            auto_install_attempted: false,
             busy_searching: false,
             busy_trending: false,
             busy_public_api: false,
@@ -2767,7 +2769,12 @@ impl ColabPanel {
                         self.usage_info = None;
                         self.sessions.clear();
                     }
+                    let cli_missing = matches!(auth, ColabAuthStatus::CliMissing { .. });
                     self.auth_status = Some(auth);
+                    if cli_missing && !self.auto_install_attempted && !self.busy_installing {
+                        self.auto_install_attempted = true;
+                        self.trigger_install_cli(ctx);
+                    }
                     self.detected_binary = detected_binary;
                     if !self.public_api_project_edited {
                         self.public_api_project_input =
