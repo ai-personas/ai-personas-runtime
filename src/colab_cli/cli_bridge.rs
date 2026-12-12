@@ -40,9 +40,9 @@ const LOGOUT_TIMEOUT: Duration = Duration::from_secs(35);
 const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(210);
-const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(330);
+const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(210);
 const DEFAULT_GPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 60;
-const DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 240;
+const DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 150;
 const ASSIGN_SUBPROCESS_OVERHEAD_SECS: u64 = 45;
 const ADOPT_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1895,7 +1895,7 @@ pub(crate) fn create_session_with_budget(
 
     let default_assign_retries = budget
         .assign_retries
-        .unwrap_or(if accelerator.is_tpu() { 1 } else { 2 });
+        .unwrap_or(if accelerator.is_tpu() { 0 } else { 2 });
     let user_assign_retries = std::env::var_os("COLAB_CLI_ASSIGN_RETRIES")
         .and_then(|raw| raw.to_string_lossy().trim().parse::<u64>().ok());
     let effective_assign_retries = match user_assign_retries {
@@ -2295,6 +2295,29 @@ pub fn exec_python_cancellable(
     timeout_secs: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    exec_python_streaming(
+        colab_bin_override,
+        auth_mode,
+        config_path,
+        session_name,
+        python_code,
+        timeout_secs,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_python_streaming(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    python_code: &str,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<String, String> {
     let clean_name = normalize_session_name(session_name)?;
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(format!(
@@ -2337,7 +2360,7 @@ pub fn exec_python_cancellable(
         .arg(temp_script.path())
         .args(["--timeout", "0"]);
 
-    let output = run_colab_command_or_err(
+    let output = run_colab_command_or_err_streaming(
         &mut cmd,
         None,
         effective_timeout,
@@ -2347,6 +2370,7 @@ pub fn exec_python_cancellable(
         None,
         false,
         cancel,
+        on_stdout_line,
     )?;
 
     let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -3032,6 +3056,26 @@ fn run_command_guarded(
     cancel: Option<&AtomicBool>,
     detect_traceback_hang: bool,
 ) -> CmdRunOutcome {
+    run_command_guarded_streaming(
+        cmd,
+        stdin_payload,
+        timeout,
+        output_cap,
+        cancel,
+        detect_traceback_hang,
+        None,
+    )
+}
+
+fn run_command_guarded_streaming(
+    cmd: &mut Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    output_cap: u64,
+    cancel: Option<&AtomicBool>,
+    detect_traceback_hang: bool,
+    on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> CmdRunOutcome {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return CmdRunOutcome::Cancelled;
     }
@@ -3098,8 +3142,36 @@ fn run_command_guarded(
 
     let deadline = Instant::now() + timeout;
     let mut last_hang_scan = Instant::now();
+    let mut last_stdout_emitted_len: usize = 0;
     let mut fatal_traceback_seen_at: Option<Instant> = None;
     let wait_outcome = loop {
+        if let Some(cb) = on_stdout_line {
+            let new_lines: Vec<String> = {
+                let (lock, _) = &*pipe_state;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.stdout.len() > last_stdout_emitted_len {
+                    let slice = &guard.stdout[last_stdout_emitted_len..];
+                    if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
+                        let complete = &slice[..=last_nl];
+                        last_stdout_emitted_len += last_nl + 1;
+                        String::from_utf8_lossy(complete)
+                            .lines()
+                            .map(|l| strip_ansi(l).trim().to_owned())
+                            .filter(|l| !l.is_empty())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+            for line in new_lines {
+                cb(&line);
+            }
+        }
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             if child.try_wait().ok().flatten().is_none() {
                 crate::platform::kill_process_tree(&mut child);
@@ -3231,8 +3303,43 @@ fn run_colab_command_or_err(
     high_mem: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Output, String> {
+    run_colab_command_or_err_streaming(
+        cmd,
+        stdin_payload,
+        timeout,
+        output_cap,
+        action,
+        auth_mode,
+        accelerator,
+        high_mem,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_colab_command_or_err_streaming(
+    cmd: &mut Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    output_cap: u64,
+    action: &str,
+    auth_mode: ColabAuthMode,
+    accelerator: Option<ColabAccelerator>,
+    high_mem: bool,
+    cancel: Option<&AtomicBool>,
+    on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<Output, String> {
     let program_display = cmd.get_program().to_string_lossy().into_owned();
-    match run_command_guarded(cmd, stdin_payload, timeout, output_cap, cancel, true) {
+    match run_command_guarded_streaming(
+        cmd,
+        stdin_payload,
+        timeout,
+        output_cap,
+        cancel,
+        true,
+        on_stdout_line,
+    ) {
         CmdRunOutcome::Completed(out) => Ok(out),
         CmdRunOutcome::SpawnError(err) => Err(format!(
             "Failed to launch `{program_display}` to {action}: {err}"

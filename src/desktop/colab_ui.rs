@@ -4150,15 +4150,17 @@ impl ColabPanel {
                             String::new()
                         };
                         ui.push_id(("colab-disconnected", idx, &sess.name, &sess.endpoint), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                                design::pill_tag(
-                                    ui,
-                                    "ACTIVE COLAB VM · BRIDGE DISCONNECTED",
-                                    p.amber,
-                                    true,
-                                    true,
-                                );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                                ui.horizontal_wrapped(|ui| {
+                                    design::pill_tag(
+                                        ui,
+                                        "ACTIVE COLAB VM · BRIDGE DISCONNECTED",
+                                        p.amber,
+                                        true,
+                                        true,
+                                    );
+                                });
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!(
@@ -4169,35 +4171,38 @@ impl ColabPanel {
                                     )
                                     .wrap(),
                                 );
-                                let reconnect_enabled = can_edit
-                                    && !self.is_probing()
-                                    && !self.busy_stopping
-                                    && self.is_signed_in()
-                                    && endpoint_ok;
-                                if ui
-                                    .add_enabled_ui(reconnect_enabled, |ui| {
-                                        theme::tinted_btn(ui, "Reconnect Bridge (fast)", p.blue)
-                                    })
-                                    .inner
-                                    .on_hover_text(
-                                        "Fast-reattach the local loopback bridge to your warm remote Colab VM (~10s, without re-downloading the model).",
-                                    )
-                                    .clicked()
-                                {
-                                    reconnect_target = Some(parsed);
-                                }
-                                if ui
-                                    .add_enabled_ui(can_edit && !self.busy_stopping, |ui| {
-                                        theme::tinted_btn(ui, "Stop VM", p.coral)
-                                    })
-                                    .inner
-                                    .on_hover_text(
-                                        "Stop the active remote Colab VM immediately to end Compute Unit burn.",
-                                    )
-                                    .clicked()
-                                {
-                                    stop_disconnected_vm = true;
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                    let reconnect_enabled = can_edit
+                                        && !self.is_probing()
+                                        && !self.busy_stopping
+                                        && self.is_signed_in()
+                                        && endpoint_ok;
+                                    if ui
+                                        .add_enabled_ui(reconnect_enabled, |ui| {
+                                            theme::tinted_btn(ui, "Reconnect Bridge (fast)", p.blue)
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Fast-reattach the local loopback bridge to your warm remote Colab VM (~10s, without re-downloading the model).",
+                                        )
+                                        .clicked()
+                                    {
+                                        reconnect_target = Some(parsed);
+                                    }
+                                    if ui
+                                        .add_enabled_ui(can_edit && !self.busy_stopping, |ui| {
+                                            theme::tinted_btn(ui, "Stop VM", p.coral)
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Stop the active remote Colab VM immediately to end Compute Unit burn.",
+                                        )
+                                        .clicked()
+                                    {
+                                        stop_disconnected_vm = true;
+                                    }
+                                });
                             });
                         });
                     }
@@ -4652,9 +4657,9 @@ impl ColabPanel {
                     } else {
                         let info_fill = p.wash(p.teal);
                         let tpu_note = if self.allow_low_tier_fallback {
-                            "Google Colab TPU capacity is heavily limited and frequently times out or returns 503. Studio probes TPU for 45s (20s if recently unavailable) and automatically falls back to GPU (L4 24GB allocates in ~3s)."
+                            "Google Colab TPU capacity varies by region. Studio probes TPU up to 150s while polling Colab assignments every 12s (adopting as soon as allocated), then automatically falls back to peer TPU/GPU."
                         } else {
-                            "Google Colab TPU capacity is heavily limited and frequently times out or returns 503. Strict high-end mode is enabled: Studio tries only peer high-end TPU/GPU tiers and will not downgrade to T4 or CPU."
+                            "Google Colab TPU capacity varies by region. Strict high-end mode is enabled: Studio probes TPU up to 150s with live assignment polling and tries only peer high-end TPU/GPU tiers (never downgrading to T4 or CPU)."
                         };
                         let info_resp = egui::Frame::new()
                             .fill(info_fill)
@@ -4969,7 +4974,16 @@ impl ColabPanel {
                             | ColabAccelerator::A100
                             | ColabAccelerator::H100
                     );
-                if self.is_signed_in() && requires_paid_tos && !self.is_selected_running() {
+                let already_paid_verified = self.usage_info.as_ref().is_some_and(|u| {
+                    u.balance_compute_units > 0.0
+                        || u.consumption_rate_hourly > 0.0
+                        || u.active_assignments > 0
+                }) || !self.sessions.is_empty();
+                if self.is_signed_in()
+                    && requires_paid_tos
+                    && !already_paid_verified
+                    && !self.is_selected_running()
+                {
                     let acct = match &self.auth_status {
                         Some(ColabAuthStatus::SignedIn { email: Some(e), .. })
                             if !e.trim().is_empty() =>
@@ -5771,6 +5785,7 @@ impl ColabPanel {
                             };
                             egui::ScrollArea::vertical()
                                 .id_salt(ui.id().with("colab-safetensors-preset-scroll"))
+                                .min_scrolled_height(scroll_h)
                                 .max_height(scroll_h)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| render_preset_rows(ui, &mut picked_preset));
@@ -7915,7 +7930,10 @@ fn paint_session_status_strip(
                 "Colab VM stays running & keeps burning compute units after Studio exits — remember to stop when idle.",
             );
         }
-        if has_stoppable {
+    });
+    if has_stoppable {
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
             let stop_lbl = if busy_stopping {
                 "Stopping VM…"
             } else {
@@ -7933,8 +7951,8 @@ fn paint_session_status_strip(
             {
                 stop_clicked = true;
             }
-        }
-    });
+        });
+    }
     stop_clicked
 }
 

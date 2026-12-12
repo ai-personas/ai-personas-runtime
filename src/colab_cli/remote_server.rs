@@ -2716,6 +2716,7 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
         "torch_dtype": None,
         "quant_method": None,
         "num_nextn_predict_layers": 0,
+        "is_multimodal": False,
         "supports_enable_thinking": False,
         "has_fast_tokenizer": False,
     }
@@ -2846,6 +2847,14 @@ def _probe_hf_model_config(hf_repo, hf_token=None):
             info["num_nextn_predict_layers"] = raw_mtp
             break
 
+    if isinstance(cfg.get("vision_config"), dict) or isinstance(cfg.get("visual"), dict):
+        info["is_multimodal"] = True
+    elif isinstance(cfg.get("architectures"), list):
+        for arch in cfg["architectures"]:
+            if isinstance(arch, str) and "conditionalgeneration" in arch.lower():
+                info["is_multimodal"] = True
+                break
+
     if _chat_template_has_enable_thinking(tok_cfg.get("chat_template")):
         info["supports_enable_thinking"] = True
     else:
@@ -2896,7 +2905,7 @@ def _help_flag_active(help_text, flag):
     return not matched_defn and _help_has_flag(help_text, flag)
 
 
-def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
+def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True, help_timeout=45):
     target_flags = {
         "structured_outputs_config": "--structured-outputs-config",
         "override_generation_config": "--override-generation-config",
@@ -2912,12 +2921,15 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
         "swap_space": "--swap-space",
         "speculative_config": "--speculative-config",
         "enable_auto_tool_choice": "--enable-auto-tool-choice",
+        "language_model_only": "--language-model-only",
+        "limit_mm_per_prompt": "--limit-mm-per-prompt",
     }
     result = {key: False for key in target_flags}
     result["structured_outputs_backend"] = None
+    result["help_timed_out"] = False
 
     help_text = ""
-    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=45)
+    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=help_timeout)
     if res is not None:
         help_text = (res.stdout or "") + "\n" + (res.stderr or "")
 
@@ -2932,7 +2944,7 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
             or not _help_has_flag(help_text, "--max-model-len")
         )
     ):
-        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=45)
+        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=help_timeout)
         if res_all is not None and res_all.returncode == 0:
             help_text += "\n" + (res_all.stdout or "") + "\n" + (res_all.stderr or "")
         elif "--help=" in help_text and not _help_has_flag(help_text, "--max-model-len"):
@@ -2952,6 +2964,7 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
         # --max-num-seqs has existed in every vLLM release; keep it enabled if
         # `vllm serve --help` timed out so vLLM never falls back to default 256.
         result["max_num_seqs"] = True
+        result["help_timed_out"] = True
 
     if not py_bin:
         cand_py = os.path.join(os.path.dirname(vllm_bin), "python")
@@ -3361,16 +3374,19 @@ def _launch_vllm(hw):
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
     attempt_num = 0
+    oom_retries = 0
     use_optional_flags = True
     retried_without_optional_flags = False
     retried_dtype_fallback = False
     retried_float32_fallback = False
     retried_kv_dtype_fallback = False
     retried_without_speculative = False
+    bumped_gpu_mem_util = False
 
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
+        gpu_mem_util_str = f"{gpu_mem_util:.2f}"
         if attempt_num > 0:
             _stop_prior_listener(port)
 
@@ -3468,6 +3484,18 @@ def _launch_vllm(hw):
                     ]
                 )
                 passed_optional_flags = True
+            if model_cfg.get("is_multimodal"):
+                if vllm_flags.get("language_model_only"):
+                    cmd.append("--language-model-only")
+                    passed_optional_flags = True
+                elif vllm_flags.get("limit_mm_per_prompt"):
+                    cmd.extend(
+                        [
+                            "--limit-mm-per-prompt",
+                            json.dumps({"image": 0, "video": 0}, separators=(",", ":")),
+                        ]
+                    )
+                    passed_optional_flags = True
             if model_cfg.get("supports_enable_thinking") and vllm_flags.get(
                 "default_chat_template_kwargs"
             ):
@@ -3654,41 +3682,47 @@ def _launch_vllm(hw):
                 )
                 ctx_idx += 1
                 continue
-            if use_max_num_seqs and target_seqs > 4:
-                next_seqs = max(4, target_seqs // 2)
+            # Cap OOM retries to 3 smart steps so a model whose weights exceed VRAM
+            # fails fast with an actionable suggestion instead of looping for 15+ minutes.
+            oom_retries += 1
+            if oom_retries > 3:
                 _log(
-                    f"Retrying vLLM with reduced --max-num-seqs {next_seqs} "
-                    f"(after max_num_seqs={target_seqs}, max_model_len={try_ctx} hit memory error)..."
+                    f"Model {hf_repo} still exceeds available GPU VRAM ({vram_gb:.1f} GB) after "
+                    "3 OOM adjustments; pick an FP8/AWQ/NVFP4 quantized checkpoint or a GGUF model."
                 )
-                target_seqs = next_seqs
+                break
+            if (not bumped_gpu_mem_util) and gpu_mem_util < 0.92:
+                bumped_gpu_mem_util = True
+                gpu_mem_util = 0.92
+                if use_speculative and not retried_without_speculative:
+                    retried_without_speculative = True
+                    use_speculative = False
+                _log(
+                    f"Retrying vLLM with higher --gpu-memory-utilization 0.92 "
+                    f"(after {try_ctx} hit VRAM limit)..."
+                )
                 continue
             if use_max_num_seqs and target_seqs > 2:
-                next_seqs = 2
+                target_seqs = 2
+                if ctx_idx + 1 < len(ctx_candidates) and try_ctx > 16384:
+                    while ctx_idx + 1 < len(ctx_candidates) and ctx_candidates[ctx_idx] > 16384:
+                        ctx_idx += 1
                 _log(
-                    f"Retrying vLLM with reduced --max-num-seqs {next_seqs} "
-                    f"(after max_num_seqs={target_seqs}, max_model_len={try_ctx} hit memory error)..."
+                    f"Retrying vLLM with reduced --max-num-seqs {target_seqs}, "
+                    f"--max-model-len {ctx_candidates[ctx_idx]} (after VRAM OOM)..."
                 )
-                target_seqs = next_seqs
-                continue
-            if use_speculative and not retried_without_speculative:
-                retried_without_speculative = True
-                use_speculative = False
-                _log("Retrying vLLM without MTP --speculative-config after memory error...")
                 continue
             if ctx_idx + 1 < len(ctx_candidates):
-                next_ctx = ctx_candidates[ctx_idx + 1]
+                while ctx_idx + 1 < len(ctx_candidates) and ctx_candidates[ctx_idx] > 8192:
+                    ctx_idx += 1
+                if ctx_candidates[ctx_idx] == try_ctx and ctx_idx + 1 < len(ctx_candidates):
+                    ctx_idx += 1
+                if use_max_num_seqs and target_seqs > 1:
+                    target_seqs = 1
                 _log(
-                    f"Retrying vLLM with reduced --max-model-len {next_ctx} "
-                    f"(after {try_ctx} failed with memory/context error)..."
+                    f"Retrying vLLM with --max-num-seqs {target_seqs}, "
+                    f"--max-model-len {ctx_candidates[ctx_idx]} (final VRAM OOM step)..."
                 )
-                ctx_idx += 1
-                continue
-            if use_max_num_seqs and target_seqs > 1:
-                _log(
-                    f"Retrying vLLM with --max-num-seqs 1 at max_model_len={try_ctx} "
-                    f"(after max_num_seqs={target_seqs} hit memory error)..."
-                )
-                target_seqs = 1
                 continue
             break
 
@@ -4394,7 +4428,10 @@ def _launch_vllm_tpu(hw):
         is_torchtpu = bool(tp_chk is not None and tp_chk.returncode == 0)
 
     vllm_flags = _probe_vllm_flags(
-        vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
+        vllm_bin,
+        py_bin,
+        allow_guidance=bool(model_cfg.get("has_fast_tokenizer")),
+        help_timeout=90,
     )
     _log(
         f"Probed vLLM TPU CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
@@ -4408,12 +4445,14 @@ def _launch_vllm_tpu(hw):
         f"vllm_torchtpu={is_torchtpu}"
     )
 
-    # Restore continuous batching on TPU (4 on V6E1 31.25GB HBM, 2 on V5E1 16GB HBM)
-    # whenever llguidance or vllm-torchtpu is available; only force 1 when legacy
-    # vllm-tpu relies solely on xgrammar (which hit concurrent bitmask rejections).
+    # On vllm-tpu (JAX tpu-inference), batched structured outputs (max_num_seqs > 1)
+    # trigger a known tpu_runner.py grammar bitmask indexing bug ("grammar rejected tokens"
+    # -> Internal server error) whenever 2+ schema-constrained requests run concurrently.
+    # Keep max_num_seqs = 1 on vllm-tpu for 100% reliable JSON-schema persona runs (55-90 tok/s
+    # with ~80% prefix caching); allow batched max_num_seqs = 2 only on vllm-torchtpu.
     so_backend = vllm_flags.get("structured_outputs_backend")
-    if so_backend == "guidance" or is_torchtpu or so_backend != "xgrammar":
-        max_num_seqs = 4 if accel == "V6E1" else 2
+    if is_torchtpu and so_backend == "guidance":
+        max_num_seqs = 2
     else:
         max_num_seqs = 1
     initial_max_num_seqs = max_num_seqs
@@ -4458,7 +4497,9 @@ def _launch_vllm_tpu(hw):
         ]
         # Keep --enable-prefix-caching and --kv-cache-dtype OUTSIDE optional tuning
         # flags so a CLI validation retry never disables TPU prefix caching.
-        prefix_caching_enabled = False
+        # Note: vLLM V1 on TPU enables Automatic Prefix Caching by default even if
+        # `vllm serve --help` timed out during cold JAX/libtpu import.
+        prefix_caching_enabled = bool(vllm_flags.get("help_timed_out"))
         if vllm_flags.get("enable_prefix_caching"):
             cmd.append("--enable-prefix-caching")
             prefix_caching_enabled = True

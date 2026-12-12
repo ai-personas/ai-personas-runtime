@@ -51,12 +51,12 @@ const TPU_COOLDOWN_SECS: u64 = 180;
 
 fn tpu_assign_req_timeout_secs(accel: ColabAccelerator, in_cooldown: bool) -> u64 {
     if in_cooldown {
-        120
+        90
     } else {
         match accel {
-            ColabAccelerator::TpuV6e1 => 240,
-            ColabAccelerator::TpuV5e1 => 180,
-            _ => 180,
+            ColabAccelerator::TpuV6e1 => 150,
+            ColabAccelerator::TpuV5e1 => 150,
+            _ => 150,
         }
     }
 }
@@ -2621,10 +2621,12 @@ fn compute_colab_ctx_and_slots(
         } else {
             4
         }
-    } else if matches!(
-        engine,
-        ColabServingEngine::VllmTpu | ColabServingEngine::SglangJax
-    ) {
+    } else if engine == ColabServingEngine::VllmTpu {
+        // vllm-tpu (JAX tpu-inference) hits a tpu_runner.py grammar-bitmask bug when
+        // 2+ schema-constrained requests batch concurrently; keep 1 reliable slot
+        // (with ~80% prefix caching at 55-90 tok/s).
+        1
+    } else if engine == ColabServingEngine::SglangJax {
         match accelerator {
             ColabAccelerator::TpuV6e1 => 4,
             ColabAccelerator::TpuV5e1 => 2,
@@ -4138,7 +4140,10 @@ fn primary_assign_budget(
             accelerator: accel,
             high_mem,
             req_timeout_secs: Some(tpu_assign_req_timeout_secs(accel, tpu_in_cooldown)),
-            assign_retries: Some(if tpu_in_cooldown { 0 } else { 1 }),
+            // Single-shot 150s POST paired with parallel GET /tun/m/assignments polling
+            // avoids 8-minute double-240s Google GFE 502 waits while adopting allocated
+            // TPUs within ~12s of boot even if the POST socket hangs.
+            assign_retries: Some(0),
         }
     } else {
         cli_bridge::ColabAssignBudget {
@@ -4161,7 +4166,7 @@ fn fallback_assign_budget(
             accelerator: cand_accel,
             high_mem: cand_hm,
             req_timeout_secs: Some(tpu_assign_req_timeout_secs(cand_accel, in_cd)),
-            assign_retries: Some(if in_cd { 0 } else { 1 }),
+            assign_retries: Some(0),
         }
     } else if cand_accel.is_high_end() {
         cli_bridge::ColabAssignBudget {
@@ -4179,6 +4184,191 @@ fn fallback_assign_budget(
             high_mem: cand_hm,
             req_timeout_secs: Some(60),
             assign_retries: Some(0),
+        }
+    }
+}
+
+/// Provisions a Colab session, adding parallel `GET /tun/m/assignments` polling for TPU
+/// targets. Google's legacy `POST /tun/m/assign?variant=TPU` frequently keeps the HTTP
+/// socket open (until GFE's 240s 502) even after the TPU slice has already been assigned.
+/// Polling `list_sessions()` every 12s while `colab new --tpu` is in flight detects and
+/// adopts the TPU immediately while keeping live elapsed progress visible in Studio.
+#[allow(clippy::too_many_arguments)]
+async fn create_session_with_tpu_parallel_poll<F>(
+    bin_str: &str,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    budget: cli_bridge::ColabAssignBudget,
+    existing_endpoints: &std::collections::HashSet<String>,
+    stage_label: &str,
+    progress_pct: f32,
+    action_desc: &str,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut F,
+) -> Result<Result<String, String>, String>
+where
+    F: FnMut(ColabProgress),
+{
+    if !budget.accelerator.is_tpu() {
+        let bin_for_create = bin_str.to_owned();
+        let cfg_for_create = config_path.to_path_buf();
+        let sess_for_create = session_name.to_owned();
+        return run_cancellable_blocking_task(cancel, action_desc, move |cancel_flag| {
+            Ok(cli_bridge::create_session_with_budget(
+                Some(bin_for_create.as_str()),
+                auth_mode,
+                &cfg_for_create,
+                &sess_for_create,
+                budget,
+                Some(&cancel_flag),
+            ))
+        })
+        .await;
+    }
+
+    check_cancelled(cancel, action_desc)?;
+    let child_cancel = Arc::new(AtomicBool::new(false));
+    let child_cancel_for_create = Arc::clone(&child_cancel);
+    let bin_for_create = bin_str.to_owned();
+    let cfg_for_create = config_path.to_path_buf();
+    let sess_for_create = session_name.to_owned();
+    let mut create_handle = tokio::task::spawn_blocking(move || {
+        cli_bridge::create_session_with_budget(
+            Some(bin_for_create.as_str()),
+            auth_mode,
+            &cfg_for_create,
+            &sess_for_create,
+            budget,
+            Some(&child_cancel_for_create),
+        )
+    });
+
+    let started = Instant::now();
+    let mut last_poll_at: Option<Instant> = None;
+    let mut last_progress_secs: u64 = 0;
+    let mut poll_handle: Option<tokio::task::JoinHandle<Vec<ColabSessionEntry>>> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut user_cancel_seen_at: Option<Instant> = None;
+
+    loop {
+        let maybe_poll_done = if let Some(ref mut ph) = poll_handle {
+            if ph.is_finished() {
+                let finished = poll_handle.take().unwrap();
+                Some(finished.await.unwrap_or_default())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(polled_sessions) = maybe_poll_done {
+            if let Some(found) = polled_sessions.iter().find(|s| {
+                let ep = s.endpoint.trim();
+                !ep.is_empty()
+                    && !existing_endpoints.contains(ep)
+                    && session_matches_request(s, budget.accelerator, budget.high_mem, true)
+            }) {
+                let found_ep = found.endpoint.trim().to_owned();
+                let elapsed_s = started.elapsed().as_secs();
+                emit_progress(
+                    on_progress,
+                    stage_label,
+                    format!(
+                        "Colab {} runtime '{}' assigned after {elapsed_s}s; attaching…",
+                        budget.accelerator.short_label(budget.high_mem),
+                        found_ep
+                    ),
+                    Some((progress_pct + 0.04).min(0.33)),
+                    None,
+                );
+                child_cancel.store(true, Ordering::Release);
+                if found.name == session_name && !found.is_orphan {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), &mut create_handle).await;
+                    return Ok(Ok(found_ep));
+                }
+                let bin_ad = bin_str.to_owned();
+                let cfg_ad = config_path.to_path_buf();
+                let sess_ad = session_name.to_owned();
+                let ep_ad = found_ep.clone();
+                if let Ok(Ok(adopted_ep)) = run_cancellable_blocking_task(
+                    cancel,
+                    "adopting assigned Colab TPU session",
+                    move |cancel_flag| {
+                        Ok(cli_bridge::adopt_orphan_session(
+                            Some(bin_ad.as_str()),
+                            auth_mode,
+                            &cfg_ad,
+                            &sess_ad,
+                            &ep_ad,
+                            Some(&cancel_flag),
+                        ))
+                    },
+                )
+                .await
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), &mut create_handle).await;
+                    return Ok(Ok(adopted_ep));
+                }
+            }
+        }
+
+        tokio::select! {
+            biased;
+            res = &mut create_handle => {
+                if let Some(ph) = poll_handle.take() {
+                    ph.abort();
+                }
+                check_cancelled(cancel, action_desc)?;
+                return res.map_err(|e| format!("Background task failed during {action_desc}: {e}"));
+            }
+            _ = tick.tick() => {
+                if cancel.load(Ordering::Acquire) {
+                    child_cancel.store(true, Ordering::Release);
+                    if let Some(ph) = poll_handle.take() {
+                        ph.abort();
+                    }
+                    let seen = *user_cancel_seen_at.get_or_insert_with(Instant::now);
+                    if seen.elapsed() >= Duration::from_secs(5) {
+                        return Err(format!("Cancelled {action_desc}."));
+                    }
+                    continue;
+                }
+                let elapsed_s = started.elapsed().as_secs();
+                if elapsed_s >= last_progress_secs + 10 {
+                    last_progress_secs = elapsed_s;
+                    let timeout_s = budget.req_timeout_secs.unwrap_or(150);
+                    emit_progress(
+                        on_progress,
+                        stage_label,
+                        format!(
+                            "Provisioning Google Colab {} runtime '{}'… ({elapsed_s}s / {timeout_s}s — polling Colab assignments)",
+                            budget.accelerator.short_label(budget.high_mem),
+                            session_name
+                        ),
+                        Some(progress_pct),
+                        None,
+                    );
+                }
+                if elapsed_s >= 18
+                    && poll_handle.is_none()
+                    && last_poll_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(12))
+                {
+                    last_poll_at = Some(Instant::now());
+                    let bin_poll = bin_str.to_owned();
+                    let cfg_poll = config_path.to_path_buf();
+                    poll_handle = Some(tokio::task::spawn_blocking(move || {
+                        cli_bridge::list_sessions(
+                            Some(bin_poll.as_str()),
+                            auth_mode,
+                            Some(&cfg_poll),
+                        )
+                        .unwrap_or_default()
+                    }));
+                }
+            }
         }
     }
 }
@@ -4664,28 +4854,30 @@ where
                 .take(6)
                 .collect();
 
+            let existing_endpoints: std::collections::HashSet<String> = existing_sessions
+                .iter()
+                .map(|s| s.endpoint.trim().to_owned())
+                .filter(|ep| !ep.is_empty())
+                .collect();
+
             let primary_budget = primary_assign_budget(
                 req.accelerator,
                 high_mem,
                 tpu_in_cooldown,
                 req.allow_low_tier_fallback,
             );
-            let bin_for_create = bin_str.clone();
-            let cfg_for_create = config_path.clone();
-            let sess_for_create = provision_session_name.clone();
-            let mut primary_res = run_cancellable_blocking_task(
-                &cancel,
+            let mut primary_res = create_session_with_tpu_parallel_poll(
+                &bin_str,
+                auth_mode,
+                &config_path,
+                &provision_session_name,
+                primary_budget,
+                &existing_endpoints,
+                "session",
+                0.25,
                 "provisioning Google Colab session",
-                move |cancel_flag| {
-                    Ok(cli_bridge::create_session_with_budget(
-                        Some(bin_for_create.as_str()),
-                        auth_mode,
-                        &cfg_for_create,
-                        &sess_for_create,
-                        primary_budget,
-                        Some(&cancel_flag),
-                    ))
-                },
+                &cancel,
+                &mut on_progress,
             )
             .await?;
 
@@ -4737,22 +4929,18 @@ where
                     }
                     old_vm_stopped = true;
                     provision_session_name = session_name.clone();
-                    let bin_retry = bin_str.clone();
-                    let cfg_retry = config_path.clone();
-                    let sess_retry = provision_session_name.clone();
-                    primary_res = run_cancellable_blocking_task(
-                        &cancel,
+                    primary_res = create_session_with_tpu_parallel_poll(
+                        &bin_str,
+                        auth_mode,
+                        &config_path,
+                        &provision_session_name,
+                        primary_budget,
+                        &existing_endpoints,
+                        "session",
+                        0.26,
                         "provisioning Google Colab session",
-                        move |cancel_flag| {
-                            Ok(cli_bridge::create_session_with_budget(
-                                Some(bin_retry.as_str()),
-                                auth_mode,
-                                &cfg_retry,
-                                &sess_retry,
-                                primary_budget,
-                                Some(&cancel_flag),
-                            ))
-                        },
+                        &cancel,
+                        &mut on_progress,
                     )
                     .await?;
                 }
@@ -4973,22 +5161,18 @@ where
                                         cand_hm,
                                         req.allow_low_tier_fallback,
                                     );
-                                    let bin_fb = bin_str.clone();
-                                    let cfg_fb = config_path.clone();
-                                    let sess_fb = provision_session_name.clone();
-                                    let mut fb_res = run_cancellable_blocking_task(
-                                        &cancel,
+                                    let mut fb_res = create_session_with_tpu_parallel_poll(
+                                        &bin_str,
+                                        auth_mode,
+                                        &config_path,
+                                        &provision_session_name,
+                                        fb_budget,
+                                        &existing_endpoints,
+                                        "session_fallback",
+                                        0.28,
                                         "provisioning fallback Colab session",
-                                        move |cancel_flag| {
-                                            Ok(cli_bridge::create_session_with_budget(
-                                                Some(bin_fb.as_str()),
-                                                auth_mode,
-                                                &cfg_fb,
-                                                &sess_fb,
-                                                fb_budget,
-                                                Some(&cancel_flag),
-                                            ))
-                                        },
+                                        &cancel,
+                                        &mut on_progress,
                                     )
                                     .await?;
 
@@ -5045,22 +5229,18 @@ where
                                             }
                                             old_vm_stopped = true;
                                             provision_session_name = session_name.clone();
-                                            let bin_fb_retry = bin_str.clone();
-                                            let cfg_fb_retry = config_path.clone();
-                                            let sess_fb_retry = provision_session_name.clone();
-                                            fb_res = run_cancellable_blocking_task(
-                                                &cancel,
+                                            fb_res = create_session_with_tpu_parallel_poll(
+                                                &bin_str,
+                                                auth_mode,
+                                                &config_path,
+                                                &provision_session_name,
+                                                fb_budget,
+                                                &existing_endpoints,
+                                                "session_fallback",
+                                                0.29,
                                                 "provisioning fallback Colab session",
-                                                move |cancel_flag| {
-                                                    Ok(cli_bridge::create_session_with_budget(
-                                                        Some(bin_fb_retry.as_str()),
-                                                        auth_mode,
-                                                        &cfg_fb_retry,
-                                                        &sess_fb_retry,
-                                                        fb_budget,
-                                                        Some(&cancel_flag),
-                                                    ))
-                                                },
+                                                &cancel,
+                                                &mut on_progress,
                                             )
                                             .await?;
                                         }
@@ -5533,22 +5713,105 @@ where
         let bin_for_exec = bin_str.clone();
         let cfg_for_exec = config_path.clone();
         let sess_for_exec = active_session_name.clone();
-        let exec_stdout = run_cancellable_blocking_task(
-            &cancel,
-            "bootstrapping remote Colab server",
-            move |cancel_flag| {
-                cli_bridge::exec_python_cancellable(
-                    Some(bin_for_exec.as_str()),
-                    auth_mode,
-                    &cfg_for_exec,
-                    &sess_for_exec,
-                    &bootstrap_script,
-                    bootstrap_timeout_secs,
-                    Some(cancel_flag.as_ref()),
-                )
-            },
-        )
-        .await?;
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let cancel_for_exec = Arc::clone(&cancel);
+        let mut exec_handle = tokio::task::spawn_blocking(move || {
+            let cb = move |line: &str| {
+                if let Some(msg) = line.strip_prefix("[ai-personas-colab] ") {
+                    let trimmed = msg.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("FATAL:") {
+                        let _ = line_tx.send(trimmed.to_owned());
+                    }
+                }
+            };
+            cli_bridge::exec_python_streaming(
+                Some(bin_for_exec.as_str()),
+                auth_mode,
+                &cfg_for_exec,
+                &sess_for_exec,
+                &bootstrap_script,
+                bootstrap_timeout_secs,
+                Some(cancel_for_exec.as_ref()),
+                Some(&cb),
+            )
+        });
+        let boot_started = Instant::now();
+        let mut boot_tick = tokio::time::interval(Duration::from_millis(200));
+        boot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut boot_cancel_seen_at: Option<Instant> = None;
+        let mut latest_remote_line: Option<String> = None;
+        let mut last_boot_tick_secs: u64 = 0;
+        let exec_stdout = loop {
+            while let Ok(line) = line_rx.try_recv() {
+                latest_remote_line = Some(line.clone());
+                let elapsed_s = boot_started.elapsed().as_secs();
+                last_boot_tick_secs = elapsed_s;
+                let est_pct = if line.contains("ready (pid=") {
+                    0.74
+                } else if line.contains("Waiting for ") {
+                    0.66
+                } else if line.contains("Starting ") {
+                    0.60
+                } else if line.contains("Downloading ") {
+                    0.54
+                } else if line.contains("Installing ") {
+                    0.49
+                } else {
+                    0.52
+                };
+                emit_progress(
+                    &mut on_progress,
+                    "remote_bootstrap",
+                    format!(
+                        "Loading {} ({}) on {}… ({elapsed_s}s)",
+                        launch.model_id,
+                        launch.engine.label(),
+                        actual_accel.short_label(actual_high_mem)
+                    ),
+                    Some(est_pct),
+                    Some(line),
+                );
+            }
+            tokio::select! {
+                biased;
+                res = &mut exec_handle => {
+                    check_cancelled(&cancel, "bootstrapping remote Colab server")?;
+                    break res.map_err(|e| format!("Background task failed during bootstrapping remote Colab server: {e}"))??;
+                }
+                _ = boot_tick.tick() => {
+                    if cancel.load(Ordering::Acquire) {
+                        let seen = *boot_cancel_seen_at.get_or_insert_with(Instant::now);
+                        if seen.elapsed() >= Duration::from_secs(5) {
+                            return Err("Cancelled bootstrapping remote Colab server.".into());
+                        }
+                    } else {
+                        let elapsed_s = boot_started.elapsed().as_secs();
+                        if elapsed_s >= last_boot_tick_secs + 15 {
+                            last_boot_tick_secs = elapsed_s;
+                            emit_progress(
+                                &mut on_progress,
+                                "remote_bootstrap",
+                                format!(
+                                    "Loading {} ({}) on {}… ({elapsed_s}s)",
+                                    launch.model_id,
+                                    launch.engine.label(),
+                                    actual_accel.short_label(actual_high_mem)
+                                ),
+                                Some(0.55),
+                                latest_remote_line.clone().or_else(|| {
+                                    Some(format!(
+                                        "Remote port {}, {}K ctx, {} parallel slot(s)",
+                                        DEFAULT_COLAB_REMOTE_PORT,
+                                        launch.ctx_size / 1024,
+                                        launch.parallel_slots
+                                    ))
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        };
 
         let report = remote_server::parse_bootstrap_report(&exec_stdout)?;
         let actual_engine = ColabServingEngine::parse(&report.engine)
